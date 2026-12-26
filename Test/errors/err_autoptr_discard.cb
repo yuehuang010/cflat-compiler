@@ -1,0 +1,11 @@
+// An 'auto' pointer return that owns a new object is a 'move T*' return, as a written one is: the
+// caller must bind, move, delete or pass it on. Discarding it is refused (a leak otherwise).
+auto apNewDiscard<T>(T v) { return new T(v); }
+
+extern int main()
+{
+    expect_error("must not be discarded") {
+        apNewDiscard(7);
+    }
+    return 0;
+}

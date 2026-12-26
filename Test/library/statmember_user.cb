@@ -1,0 +1,7 @@
+// Second importer of statmember_owner.cb; writes the static the test then reads back.
+import "statmember_owner.cb";
+
+void statMemberUserSet(int v)
+{
+    StatMemberOwner.total = v;
+}

@@ -1,0 +1,4 @@
+// Diamond arm for test_basic.cb: runs after dyn_left.cb (import order).
+import "dyn_seq.cb";
+int dynRightVal = dynSeqNext();
+static double dynSameLine = 2; double dynRightSame() { return dynSameLine; }

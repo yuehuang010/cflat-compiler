@@ -10357,6 +10357,11 @@ bool LLVMBackend::CxxBraceCallCaptureSignature(const FunctionSymbol& candidate,
                 || !ReturnsViaInPlaceSret(candidate.ReturnType.TypeName))))
             return false;
 
+        // A CFlat callee returns its class by sret, but the wrapper calls the thin pointer with clang's
+        // register convention for a register-passed class: such a callee is not captured.
+        if (!candidate.IsCxx && !scalarResult && !indirectCallee
+            && IsRegisterPassedCxxClass(candidate.ReturnType.TypeName))
+            return false;
         // MSVC passes a member's sret after `this`, a free function's before it: a C++ member returning a
         // class cannot cross as the thin free-function pointer the wrapper calls.
         if (candidate.IsCxx && candidate.IsMethod && !scalarResult && !indirectCallee
@@ -15701,8 +15706,14 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                 {
                     if (std::string why = FuncPtrValueOwnershipReason(arg.TypeAndValue, *candParamItr);
                         !why.empty())
+                    {
+                        if (auto remedy = ownershipRemedies_.find(
+                                candidate.SourceName + " " + candParamItr->VariableName);
+                            remedy != ownershipRemedies_.end() && FuncPtrReturnsOwnedPointer(arg))
+                            why += std::format("; write the parameter type as '{}'", remedy->second);
                         LogErrorMessage("cannot pass this function-pointer value to parameter '{}': {}",
                             { candParamItr->VariableName, why });
+                    }
                 }
                 if (llvmParamTy->isStructTy())
                 {
@@ -16610,10 +16621,17 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
             TypeAndValue signature = std::move(deferredBraceCallSignature);
             const bool cflatMethodThis = candidate.IsMethod && !candidate.IsCxx
                 && !candidate.Parameters.empty();
+            // Arguments, receiver and callee as the direct call lowers them: base subobjects, and
+            // a virtual method's vtable slot (the two shared helpers are the one copy).
+            llvm::Value* captureCallee = nullptr;
+            if (candidate.IsCxx) EmitCxxArgumentBaseAdjust(candidate, argList, matched);
+            if (candidate.IsCxx && candidate.IsMethod && !argList.empty() && !candidate.Parameters.empty())
+                captureCallee = EmitCxxMemberReceiverAdjust(candidate, argList, matched);
             DeferredCxxBraceCall deferred;
             llvm::AllocaInst* callableSlot = AllocaAtEntry(
                 builder->getPtrTy(), nullptr, "cxx.brace.callable");
-            builder->CreateStore(candidate.Function, callableSlot);
+            builder->CreateStore(captureCallee != nullptr ? captureCallee : candidate.Function,
+                                 callableSlot);
             deferred.Callable.Primary = builder->CreateLoad(
                 builder->getPtrTy(), callableSlot, "cxx.brace.callable.value");
             deferred.Callable.BaseType = candidate.Function->getType();
@@ -16810,6 +16828,17 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                 || (!candidate.IsCxx && !candidate.ReturnType.Pointer && !candidate.ReturnType.IsAlias
                     && !candidate.ReturnType.IsArrayView
                     && ReturnsViaNativeSret(candidate.ReturnType.TypeName)));
+        // A register-returned owning C++ class (trivial_abi with a user destructor): the decoded value
+        // is stored into a temp the call owns, as an sret result is. No temp owned the register slot.
+        const bool cxxRegisterOwnedReturn = candidate.Recipe.hasLowering
+            && candidate.Recipe.retSlot.kind != AbiSlot::SRetReturn
+            && !candidate.ReturnType.Pointer
+            && IsImportedOwningCxxClass(candidate.ReturnType.TypeName);
+        // An empty class is ignored by the ABI (no slot): its owned temp has no bytes to fill.
+        llvm::Type* cxxRegisterRetTempTy = !cxxRegisterOwnedReturn ? nullptr
+            : candidate.Recipe.retSlot.kind == AbiSlot::Ignore
+                ? GetType(TypeAndValue{ .TypeName = candidate.ReturnType.TypeName })
+                : candidate.Recipe.retSlot.structTy;
         const bool cxxClassParam = std::any_of(candidate.Recipe.paramSlots.begin(),
             candidate.Recipe.paramSlots.end(), [&](const AbiSlot& slot) {
                 return slot.kind == AbiSlot::ByVal && slot.structTy != nullptr;
@@ -16826,7 +16855,8 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                      && j < boundArgs.size(); ++j)
                 {
                     if (cxxIndirectArgAddrs[j] == nullptr
-                        || candidate.Recipe.paramSlots[j].kind != AbiSlot::ByVal
+                        || (candidate.Recipe.paramSlots[j].kind != AbiSlot::ByVal
+                            && !IsCxxRegisterCalleeOwnedSlot(candidate, j))
                         || candidate.Recipe.paramSlots[j].structTy == nullptr
                         || !IsForeignNontrivialCxxClass(candidate.Parameters[j].TypeName))
                         continue;
@@ -16881,7 +16911,8 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                     argList[deferredScalar->second] = value;
                     continue;
                 }
-                if (candidate.Recipe.paramSlots[i].kind != AbiSlot::ByVal) continue;
+                const bool registerOwned = IsCxxRegisterCalleeOwnedSlot(candidate, i);
+                if (candidate.Recipe.paramSlots[i].kind != AbiSlot::ByVal && !registerOwned) continue;
                 const std::string& pn = candidate.Parameters[i].TypeName;
                 const bool cxxObject = IsForeignNontrivialCxxClass(pn);
                 const bool cflatHolder = !cxxObject && HasForeignNontrivialCxxField(pn);
@@ -16924,7 +16955,7 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                         parsed.IsDefaultParamForward = true;
                         parsed.CallerName.clear();
                         matched[i] = std::move(parsed);
-                        if (IsCxxParamDestroyedInCallee(pn)) UnregisterOwnedStructTemp(storage);
+                        if (IsCxxParamDestroyedInCallee(pn) && !registerOwned) UnregisterOwnedStructTemp(storage);
                         cxxIndirectArgAddrs.resize(candidate.Recipe.paramSlots.size(), nullptr);
                         cxxIndirectArgAddrs[i] = storage;
                         continue;
@@ -16950,7 +16981,7 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                     matched[i].BaseType = generated->getType();
                     matched[i].IsRvalue = true;
                     matched[i].IsCxxPrvalueTemp = true;
-                    if (IsCxxParamDestroyedInCallee(pn)) UnregisterOwnedStructTemp(storage);
+                    if (IsCxxParamDestroyedInCallee(pn) && !registerOwned) UnregisterOwnedStructTemp(storage);
                     cxxIndirectArgAddrs.resize(candidate.Recipe.paramSlots.size(), nullptr);
                     cxxIndirectArgAddrs[i] = storage;
                     continue;
@@ -16960,7 +16991,7 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                     llvm::AllocaInst* slot = matched[i].RarePtrs.get().CxxEarlyCopySlot;
                     if (matched[i].RarePtrs.get().CxxEarlyCopyDecision != nullptr)
                         matched[i].RarePtrs.get().CxxEarlyCopyDecision->setOperand(0, builder->getInt1(true));
-                    if (IsCxxParamDestroyedInCallee(pn)) UnregisterOwnedStructTemp(slot);
+                    if (IsCxxParamDestroyedInCallee(pn) && !registerOwned) UnregisterOwnedStructTemp(slot);
                     cxxIndirectArgAddrs.resize(candidate.Recipe.paramSlots.size(), nullptr);
                     cxxIndirectArgAddrs[i] = slot;
                     continue;
@@ -17084,7 +17115,9 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                             candidate.Parameters[i].VariableName, diagnosticFunctionName));
                     continue;
                 }
-                auto* structTy = candidate.Recipe.paramSlots[i].structTy;
+                auto* structTy = registerOwned
+                    ? GetType(TypeAndValue{ .TypeName = pn })
+                    : candidate.Recipe.paramSlots[i].structTy;
                 const bool calleeDestroysCxxParam = IsCxxParamDestroyedInCallee(pn);
                 // A C++ class prvalue (call, operator or constructor result) already sits in an owned
                 // temp of this full expression. C++17 elision binds that object as the parameter:
@@ -17098,8 +17131,9 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                 if (cxxObject && (IsOwnedCxxPrvalueArgument(matched[i], structTy)
                     || forwardedDefaultParam))
                 {
-                    // A callee-destroyed parameter takes the temp's destruction from the caller.
-                    if (calleeDestroysCxxParam)
+                    // A callee-destroyed parameter takes the temp's destruction from the caller
+                    // (a register argument at the hand-over, after the later copies ran).
+                    if (calleeDestroysCxxParam && !registerOwned)
                     {
                         if (auto* storageJoin = llvm::dyn_cast_or_null<llvm::PHINode>(
                                 matched[i].Storage))
@@ -17152,7 +17186,7 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                 else if (!EmitCxxByValueParamConstruct(pn, temp, matched[i].Storage, useMove,
                                                        "into a by-value parameter",
                                                        CxxConstReceiverKind(matched[i]) != 0)) continue;
-                if (cxxObject && !calleeDestroysCxxParam)
+                if (cxxObject && (!calleeDestroysCxxParam || registerOwned))
                 {
                     size_t index = pendingOwnedStructTemps.size();
                     if (matched[i].HasOwnedStructTempRange)
@@ -17277,98 +17311,12 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
         llvm::Value* cxxVirtualCallee = nullptr;
         if (candidate.IsCxx)
         {
-            for (size_t i = 0; i < candidate.Parameters.size() && i < matched.size()
-                            && i < argList.size(); ++i)
-            {
-                const TypeAndValue& pt = candidate.Parameters[i];
-                const TypeAndValue at = CxxArrayArgumentPointer(matched[i], argList[i]);
-                uint64_t off = 0;
-                bool inaccessible = false;
-                if ((IsCxxDerivedToBasePointer(at, pt) && !at.ElemPointer)
-                    || IsCxxDerivedToClangBasePointer(at, pt))
-                {
-                    argList[i] = LowerCxxPointerToBase(at.TypeName, pt.TypeName, false, argList[i],
-                                                       SpellType(*this, at), SpellType(*this, pt),
-                                                       "the argument");
-                }
-                else if (IsCxxDerivedToBasePointer(at, pt))
-                {
-                    if (FindCxxBaseOffset(at.TypeName, pt.TypeName, off, inaccessible))
-                        argList[i] = EmitCxxBaseAdjust(argList[i], off);
-                }
-                else if (!at.Pointer && pt.Pointer && !pt.ElemPointer
-                         && IsCxxDerivedToBaseReferenceBinding(at, pt, matched[i]))
-                {
-                    LowerCxxReferenceToBase(at.TypeName, pt.TypeName, matched[i], argList[i]);
-                }
-                else if (std::string spelledBase; at.Pointer && pt.Pointer && pt.TypeName == "void")
-                {
-                    // A class pointer bound as `void*` still needs its base subobject.
-                    bool bySpelling = false;
-                    if (CxxVoidParamClassRelation(candidate, i, pt, at, spelledBase, bySpelling)
-                        == CxxSpelledParamRelation::Base)
-                    {
-                        TypeAndValue spelledParam{ .TypeName = spelledBase };
-                        spelledParam.Pointer = true;
-                        argList[i] = LowerCxxPointerToBase(
-                            at.TypeName, spelledBase, bySpelling, argList[i], SpellType(*this, at),
-                            bySpelling ? spelledBase + "*" : SpellType(*this, spelledParam),
-                            "the argument");
-                    }
-                }
-            }
+            EmitCxxArgumentBaseAdjust(candidate, argList, matched);
             if (candidate.IsMethod && !argList.empty() && !candidate.Parameters.empty())
-            {
-                const std::string thisKey =
-                    CxxThisAdjustKey(candidate.Parameters[0].TypeName, candidate.UniqueName);
-                auto adj = cxxThisAdjust_.find(thisKey);
-                auto viaVirtual = cxxThisVirtualBase_.find(thisKey);
-                // The recorded offset of a virtual base holds only in a complete object of the
-                // receiver's class; any other receiver reaches the base through clang.
-                if (viaVirtual != cxxThisVirtualBase_.end() && !matched.empty()
-                    && !IsCxxCompleteObjectValue(matched[0]))
-                {
-                    TypeAndValue receiverType{ .TypeName = candidate.Parameters[0].TypeName };
-                    receiverType.Pointer = true;
-                    TypeAndValue ownerType{ .TypeName = viaVirtual->second.first };
-                    ownerType.Pointer = true;
-                    argList[0] = EmitCxxBaseAdjust(
-                        LowerCxxPointerToBase(receiverType.TypeName, ownerType.TypeName, false,
-                                              argList[0], SpellType(*this, receiverType),
-                                              SpellType(*this, ownerType), "the member call"),
-                        viaVirtual->second.second);
-                }
-                else if (adj != cxxThisAdjust_.end())
-                    argList[0] = EmitCxxBaseAdjust(argList[0], adj->second);
-                llvm::Value* adjustedThis = argList[0];
-                cxxVirtualCallee = EmitCxxVirtualCallee(candidate, argList[0], &adjustedThis);
-                if (cxxVirtualCallee != nullptr) argList[0] = adjustedThis;
-            }
+                cxxVirtualCallee = EmitCxxMemberReceiverAdjust(candidate, argList, matched);
         }
-        /*
-         * A C++ class parameter the callee destroys (MSVC, [[clang::trivial_abi]]) passed in
-         * registers or coerced: an owned prvalue's destruction moves to the callee at the call, as
-         * the indirect path above does. Nothing that can unwind is emitted between here and the call.
-         */
-        if (candidate.IsCxx && candidate.Recipe.hasLowering)
-            for (size_t i = 0; i < candidate.Recipe.paramSlots.size() && i < candidate.Parameters.size()
-                            && i < matched.size(); ++i)
-            {
-                if (candidate.Recipe.paramSlots[i].kind == AbiSlot::ByVal) continue;
-                const TypeAndValue& param = candidate.Parameters[i];
-                // A reference parameter (`const X&`, `X&&`) is passed as an address, never handed over.
-                if (param.Pointer || param.PointerDepth != 0 || param.IsCxxRef() || param.IsRvalueRef
-                    || !IsForeignNontrivialCxxClass(param.TypeName)
-                    || !IsCxxParamDestroyedInCallee(param.TypeName))
-                    continue;
-                llvm::Type* classTy = GetType(TypeAndValue{ .TypeName = param.TypeName });
-                if (classTy == nullptr || !IsOwnedCxxPrvalueArgument(matched[i], classTy)) continue;
-                if (auto* storageJoin = llvm::dyn_cast_or_null<llvm::PHINode>(matched[i].Storage))
-                    for (unsigned arm = 0; arm < storageJoin->getNumIncomingValues(); ++arm)
-                        UnregisterOwnedStructTemp(storageJoin->getIncomingValue(arm));
-                else
-                    UnregisterOwnedStructTemp(matched[i].Storage);
-            }
+        // Callee-destroyed register arguments: nothing that can unwind is emitted from here to the call.
+        HandOverCxxRegisterArguments(candidate, cxxIndirectArgAddrs, argList);
         // T518: a by-value selection called through the selected callee's address (its getter).
         if (cxxVirtualCallee == nullptr && candidate.IsCxx)
             if (auto getter = cxxDirectCalleeGetters_.find(candidate.UniqueName);
@@ -17463,6 +17411,16 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
         if (cxxClosureResultSlot != nullptr)
             result = builder->CreateLoad(GetClosureFatPtrType(), cxxClosureResultSlot,
                                          "cxx.closure.result.value");
+        if (cxxRegisterRetTempTy != nullptr && result != nullptr
+            && (candidate.Recipe.retSlot.kind == AbiSlot::Ignore || result->getType()->isStructTy()))
+        {
+            auto* registerTemp = AllocaAtEntry(cxxRegisterRetTempTy, nullptr, "cxx.rettemp.reg",
+                                               candidate.Recipe.retSlot.align);
+            MarkRegisterReturnTemp(registerTemp);
+            cxxRetTemp = registerTemp;
+            if (candidate.Recipe.retSlot.kind != AbiSlot::Ignore)
+                builder->CreateStore(result, cxxRetTemp);
+        }
         RecordOpaqueReturnCall(result, candidate.ReturnType.TypeName, functionName);
         unwindCallConsumedTemps_.clear();
         bool aliasStringTempMayOwn = !candidate.IsCxx && !candidate.External
@@ -17474,12 +17432,17 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
         // name is destroyed at the end of the full expression (runtime-compared with several).
         // A named source keeps today's non-owning alias; a mixed call frees its temps as before.
         bool resultIsAlias = candidate.ReturnsAlias && !aliasStringTempMayOwn;
-        if (candidate.IsCxx && IsCHeaderFunctionMacro(functionName) && candidate.ReturnsAlias
-            && candidate.ReturnType.Pointer)
+        // Function-like header macros, through `import "h.h"` or `import cpp "h.h"` alike (ruling C2).
+        const bool namedMacroCall = IsCHeaderFunctionMacro(functionName)
+            || IsImportedCxxFunctionMacro(functionName);
+        if (candidate.IsCxx && candidate.ReturnsAlias
+            && (candidate.ReturnType.Pointer || candidate.ReturnType.IsFunctionPointer)
+            && (namedMacroCall || cxxMacroCallWrappers_.count(candidate.UniqueName) != 0))
         {
             // Mixed pointer arguments mark both: varargs refuse it as owning, a move sink as borrowed.
             bool anyPointerArgumentOwns = false;
             bool anyPointerArgumentBorrows = false;
+            bool anyPointerArgumentTempBorrow = false;
             for (const auto& argument : matched)
                 if (argument.TypeAndValue.Pointer)
                 {
@@ -17487,12 +17450,38 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                         || IsOwningPtrTempValue(argument.Primary);
                     anyPointerArgumentOwns |= owns;
                     anyPointerArgumentBorrows |= !owns;
+                    // Asked while the statement's temporaries are still pending (`get()` on `mk()`).
+                    if (!owns && builder->GetInsertBlock() != nullptr)
+                    {
+                        bool statementOwnedTempRoot = false;
+                        CallResultFrameBorrowKind(argument.Primary, this,
+                            builder->GetInsertBlock()->getParent(), nullptr, &statementOwnedTempRoot);
+                        anyPointerArgumentTempBorrow |= statementOwnedTempRoot;
+                    }
                 }
-            if (auto* call = llvm::dyn_cast_or_null<llvm::CallInst>(result))
+            if (auto* call = llvm::dyn_cast_or_null<llvm::CallBase>(result))
             {
-                if (anyPointerArgumentOwns)
+                // "cflat.cmacro.pointer": a borrowed macro result that reads as a plain value.
+                // Keyed on the macro, since free-function templates share the wrapper symbols.
+                const auto function = cxxMacroFunctionResults_.find(candidate.UniqueName);
+                const bool functionResult = candidate.ReturnType.IsFunctionPointer;
+                // A `fnp*` argument shares the wrapper of `fnp`, so a result beside one can be either.
+                bool pointerToFunctionPointer = false;
+                for (const auto& argument : matched)
+                    pointerToFunctionPointer |= argument.TypeAndValue.Pointer
+                        && (argument.TypeAndValue.IsFunctionPointer
+                            || argument.InferSourceTypeName == "__c_fn_ptr");
+                if (!anyPointerArgumentOwns && (!functionResult
+                        || (function != cxxMacroFunctionResults_.end() && !pointerToFunctionPointer)))
+                    call->setMetadata("cflat.cmacro.pointer", llvm::MDNode::get(*context, {}));
+                // The result is the function itself, not a slot to load it from.
+                if (functionResult && function != cxxMacroFunctionResults_.end() && !function->second)
+                    call->setMetadata("cflat.cmacro.function", llvm::MDNode::get(*context, {}));
+                if (anyPointerArgumentTempBorrow)
+                    call->setMetadata("cflat.cmacro.pointer.temp", llvm::MDNode::get(*context, {}));
+                if (namedMacroCall && candidate.ReturnType.Pointer && anyPointerArgumentOwns)
                     call->setMetadata("cflat.cmacro.pointer.owning", llvm::MDNode::get(*context, {}));
-                if (anyPointerArgumentBorrows)
+                if (namedMacroCall && candidate.ReturnType.Pointer && anyPointerArgumentBorrows)
                     call->setMetadata("cflat.cmacro.pointer.borrowed", llvm::MDNode::get(*context, {}));
             }
         }
@@ -17540,7 +17529,8 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
             // A native ctor result keeps CFlat by-value ownership too (its temp is not owned).
             if (!IsLoweredCFlatOnlyStruct(candidate.ReturnType.TypeName) && !nativeValueConstructor)
                 RegisterOwnedStructTemp(cxxRetTemp, candidate.ReturnType.TypeName);
-            result = builder->CreateLoad(candidate.Recipe.retSlot.structTy, cxxRetTemp);
+            result = builder->CreateLoad(cxxRegisterRetTempTy != nullptr ? cxxRegisterRetTempTy
+                : candidate.Recipe.retSlot.structTy, cxxRetTemp);
             // The loaded value stands for the call result: a produced temporary, exactly like
             // the by-value CallInst it replaces (discard and ownership checks key on that).
             if (IsLoweredCFlatOnlyStruct(candidate.ReturnType.TypeName) || nativeValueConstructor)
@@ -17555,7 +17545,7 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                 pendingNativeCtorResults_.emplace_back(result, std::move(site));
         }
         if (candidate.Recipe.hasLowering
-            && (candidate.IsCxx || cxxClassReturn || nativeValueConstructor)
+            && (candidate.IsCxx || cxxClassReturn || nativeValueConstructor || cxxRegisterOwnedReturn)
             && !candidate.ReturnType.Pointer && result != nullptr && result->getType()->isStructTy())
         {
             // Remembered for a declaration initialized by this call: the temp (sret) or null
@@ -17764,8 +17754,11 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
             && IsOwningValueType(candidate.ReturnType.TypeName);
         if (lastCallReturnsOwned || ownedValueStructReturn)
         {
+            // A C++ closure result is no owned heap object: a discarded one is destroyed at the
+            // statement's end (RegisterDiscardedOwningStructTemp), so the no-discard check skips it.
             RegisterOwnedReturnTemp(result, functionName, candidate.ReturnType,
-                                    !aliasStringTempMayOwn);
+                                    !aliasStringTempMayOwn
+                                    && candidate.CxxClosureResult == FunctionSymbol::CxxClosureResultKind::None);
             // An `alias` return hands back a BORROW the callee still owns. Keep the entry VISIBLE
             // to the no-discard check, but never let it answer an ownership question - otherwise a
             // '?:' arm scores it owning and the receiving local destroys the callee's live value.
@@ -18428,10 +18421,53 @@ const LLVMBackend::NamedVariable* LLVMBackend::FindImplicitThisField(
         return nullptr;
     }
 
-bool LLVMBackend::HasMemberVariable(const std::string& name)
+std::string LLVMBackend::ActiveAggregateInstance(const antlr4::ParserRuleContext* definition) const
+{
+        for (const auto& [active, instance] : std::ranges::reverse_view(activeAggregateInstances_))
+            if (active == definition) return instance;
+        return {};
+}
+std::string LLVMBackend::FrameMemberOwner() const
+{
+        // Same frame walk as FindImplicitThisField: the innermost method body decides the owner.
+        for (const auto& stackFrame : std::ranges::reverse_view(stackNamedVariable))
+        {
+            const auto& functionArguments = stackFrame.functionArgument;
+            if (functionArguments.empty())
+                continue;
+            auto thisIt = FindThisArgIt(functionArguments);
+            if (thisIt == functionArguments.end())
+                return {};
+            return thisIt->first.substr(0, thisIt->first.size() - 2);
+        }
+        return {};
+}
+
+const LLVMBackend::DeclTypeAndValue* LLVMBackend::FindSharedStatic(
+    const std::string& owner, const std::string& name) const
+{
+        if (!hasSharedStatics_ || owner.empty()) return nullptr;
+        if (auto data = dataStructures.find(owner); data != dataStructures.end())
+            for (const auto& member : data->second.SharedStatics)
+                if (member.VariableName == name) return &member;
+        // Scan time: the body is not parsed yet.
+        if (auto scanned = scannedAggregates_.find(owner); scanned != scannedAggregates_.end())
+            for (const auto& member : scanned->second.Statics)
+                if (member.VariableName == name) return &member;
+        return nullptr;
+}
+
+bool LLVMBackend::HasImplicitThisField(const std::string& name)
 {
         return FindImplicitThisField(name, nullptr, nullptr) != nullptr;
-    }
+}
+
+bool LLVMBackend::HasMemberVariable(const std::string& name, const std::string& lexicalOwner)
+{
+        if (HasImplicitThisField(name)) return true;
+        if (!hasSharedStatics_) return false;
+        return FindSharedStatic(lexicalOwner.empty() ? FrameMemberOwner() : lexicalOwner, name) != nullptr;
+}
 
 LLVMBackend::NamedVariable LLVMBackend::GetMemberVariable(const std::string& name)
 {

@@ -127,23 +127,32 @@ llvm::Value* MainListener::EmitAggregateFieldInitialization(
         size_t fieldCount,
         llvm::Value* destination,
         CFlatParser::InitializerListContext* braceOverrides,
-        bool preservePartialScope)
+        bool preservePartialScope,
+        bool storeEachField,
+        size_t onlyField)
 {
     auto* compiler = Compiler();
-    std::vector<llvm::Value*> initializers;
-    std::vector<char> initializerUnsigned;
-    std::vector<char> initializedInPlace;
-    std::vector<char> skippedOverride;
+    // A struct whose construction is observable builds each field before the next default runs.
+    // (An `auto` field retypes the struct mid-walk, so a by-value build of one stays two-pass.)
+    storeEachField = storeEachField || (NeedsDeclarationOrderConstruction(structName)
+        && (destination != nullptr || std::none_of(fields.begin(), fields.end(),
+                [](const auto& field) { return field.TypeName == "auto"; })));
+    const size_t skippedLead = onlyField != SIZE_MAX ? onlyField : 0;
+    std::vector<llvm::Value*> initializers(skippedLead, nullptr);
+    std::vector<char> initializerUnsigned(skippedLead, 0);
+    std::vector<char> initializedInPlace(skippedLead, 0);
+    std::vector<char> skippedOverride(skippedLead, 1);
     std::vector<llvm::Value*> fieldDestinations(fields.size(), nullptr);
     std::unordered_set<std::string> skippedFields;
-    // `f = {}` fields the seed builds itself (below), from their type alone.
-    std::unordered_set<std::string> emptyBraceFields;
+    // A field given in the braces never runs its declared default.
+    std::unordered_set<std::string> givenFields;
     if (braceOverrides != nullptr)
     {
         for (auto* fi : braceOverrides->fieldInit())
         {
             if (fi->Identifier() == nullptr) continue;
             const std::string fieldName = fi->Identifier()->getText();
+            givenFields.insert(fieldName);
             if (fi->initializerList() != nullptr)
             {
                 auto field = std::find_if(fields.begin(), fields.end(), [&](const auto& value) {
@@ -195,8 +204,7 @@ llvm::Value* MainListener::EmitAggregateFieldInitialization(
                     auto* fieldType = compiler->GetType(*field);
                     if (fieldType != nullptr && fieldType->isStructTy())
                     {
-                        emptyBraceFields.insert(fieldName);
-                        continue;
+                        continue; // the seed builds it from its type alone
                     }
                 }
             }
@@ -206,7 +214,8 @@ llvm::Value* MainListener::EmitAggregateFieldInitialization(
     // In-place construction: fields without an initializer read as 0, like the value seed below.
     // An unsized type (a by-value member declared later) stores with alignment 1, raised once it
     // is sized: asking its layout now would cache it with the member still opaque.
-    if (destination != nullptr && structType->isSized())
+    if (onlyField != SIZE_MAX) {}
+    else if (destination != nullptr && structType->isSized())
         compiler->builder->CreateStore(llvm::Constant::getNullValue(structType), destination);
     else if (destination != nullptr)
         compiler->RecordUnsizedAlignFixup(compiler->builder->CreateAlignedStore(
@@ -215,12 +224,157 @@ llvm::Value* MainListener::EmitAggregateFieldInitialization(
     std::optional<LLVMBackend::UnwindPartialScope> partialFields;
     if (!preservePartialScope)
         partialFields.emplace(*compiler);
-    for (size_t fieldIndex = 0; fieldIndex < fields.size() && fieldIndex < fieldCount; ++fieldIndex)
+    llvm::Value* structValue = nullptr;
+    auto emitExplicitNoArgNestedOverride = [&](unsigned fieldIndex) {
+        if (destination == nullptr || braceOverrides == nullptr) return;
+        const auto& field = fields[fieldIndex];
+        if (explicitNoArgConstructors_.count(field.TypeName) == 0
+            && !(field.ConstArraySize > 0 && !field.Pointer && !field.ElemPointer
+                 && !field.IsArrayView && !compiler->IsCxxRecord(field.TypeName)
+                 && CflatStructNeedsCtorConstruction(field.TypeName)))
+            return;
+        for (auto* fi : braceOverrides->fieldInit())
+        {
+            if (fi == nullptr || fi->Identifier() == nullptr
+                || fi->Identifier()->getText() != field.VariableName
+                || fi->initializerList() == nullptr)
+                continue;
+            if (field.ConstArraySize == 0 && fieldIndex < fieldDestinations.size()
+                && fieldDestinations[fieldIndex] != nullptr)
+            {
+                auto* fieldDestination = fieldDestinations[fieldIndex];
+                compiler->NoteBraceNestedSlot(fieldDestination, destination, field.VariableName);
+                EmitFieldInitializer(fieldDestination, field.TypeName, fi->initializerList(),
+                                     false, nullptr, false,
+                                     fieldDestination, &field.TypeName);
+            }
+            else
+            {
+                const bool fieldAlreadyBuilt = field.ConstArraySize > 0 && !field.Pointer
+                    && !field.ElemPointer && !field.IsArrayView;
+                EmitFieldInitializer(destination, structName, braceOverrides, !fieldAlreadyBuilt,
+                                     &field.VariableName);
+            }
+            return;
+        }
+    };
+    auto storeField = [&](unsigned index) {
+        if (index >= structType->getNumElements())
+            return;
+        llvm::Value* rvalue = initializers[index];
+        llvm::Value* const firstPassValue = rvalue;
+        auto* destType = structType->getTypeAtIndex(index);
+        auto& field = fields[index];
+        if (index < skippedOverride.size() && skippedOverride[index])
+            return;
+        if (destination != nullptr && initializedInPlace[index])
+        {
+            emitExplicitNoArgNestedOverride(index);
+            return;
+        }
+        llvm::Value* fieldDestination = nullptr;
+        if (destination != nullptr)
+            fieldDestination = compiler->builder->CreateStructGEP(
+                structType, destination, index, field.VariableName);
+        // The Slot entry and the nested override must name the same field address, or the
+        // nested suspend misses the entry and the whole field object is unwound twice.
+        if (index < fieldDestinations.size())
+            fieldDestinations[index] = fieldDestination;
+        if (rvalue == nullptr && (destType->isStructTy() || destType->isArrayTy()))
+        {
+            if (destType->isArrayTy()
+                && (fieldCount != SIZE_MAX
+                    || !compiler->HasUnavailableNestedCxxDefault(field.TypeName)))
+                rvalue = GenerateDefaultValue(field);
+            else if (destType->isArrayTy())
+                return;
+            else if (compiler->GetFunction(field.TypeName))
+            {
+                // The callee takes sret for a native in-place ctor too (IsNativeValueConstructor).
+                const bool armFieldSret = fieldDestination != nullptr && !field.Pointer
+                    && !field.IsAlias && !field.IsArrayView
+                    && (compiler->ReturnsViaInPlaceSret(field.TypeName)
+                        || (!compiler->IsCxxRecord(field.TypeName)
+                            && compiler->IsNativeValueConstructor(field.TypeName,
+                                LLVMBackend::TypeAndValue{ .TypeName = field.TypeName }, {})));
+                if (armFieldSret)
+                {
+                    compiler->pendingCxxSretDest_ = fieldDestination;
+                    compiler->pendingCxxSretTypeName_ = field.TypeName;
+                    compiler->pendingCxxSretReturn_ = true;
+                    compiler->pendingCxxSretForFixedArray_ = true;
+                }
+                rvalue = compiler->CreateOverloadedFunctionCall(field.TypeName, {}, true);
+                const bool initializedDirectly = armFieldSret
+                    && compiler->pendingCxxSretDest_ == nullptr;
+                if (armFieldSret)
+                {
+                    compiler->pendingCxxSretDest_ = nullptr;
+                    compiler->pendingCxxSretTypeName_.clear();
+                    compiler->pendingCxxSretReturn_ = false;
+                    compiler->pendingCxxSretForFixedArray_ = false;
+                }
+                if (initializedDirectly)
+                {
+                    compiler->NoteUnwindPartial(LLVMBackend::UnwindPartialEntry::Kind::Slot,
+                                                fieldDestination, field.TypeName);
+                    emitExplicitNoArgNestedOverride(index);
+                    return;
+                }
+            }
+            else
+                rvalue = llvm::Constant::getNullValue(destType);
+        }
+        if (rvalue == nullptr)
+            return;
+
+        rvalue = SplatFieldDefaultIntoSimd(*compiler, rvalue, destType,
+            index < initializerUnsigned.size() && initializerUnsigned[index] != 0,
+            field.IsUnsignedInteger() != -1);
+        rvalue = compiler->Upconvert(rvalue, destType,
+            index < initializerUnsigned.size() && initializerUnsigned[index] != 0);
+        if (rvalue->getType() != destType)
+        {
+            if (destType->isStructTy())
+            {
+                if (compiler->GetFunction(field.TypeName))
+                    rvalue = compiler->CreateOverloadedFunctionCall(field.TypeName, {}, true);
+                else
+                    rvalue = llvm::Constant::getNullValue(destType);
+            }
+            else
+            {
+                compiler->RefuseImplicitFloatToInt(rvalue, destType, field.IsUnsignedInteger() != -1);
+                if (ShouldWarnImplicitFieldNarrowing(rvalue, destType, field.TypeName))
+                    compiler->LogWarning(std::format(
+                        "implicit narrowing to '{}' in field '{}' - use an explicit cast",
+                        SpellType(*compiler, field), field.VariableName));
+                rvalue = compiler->CreateCast(rvalue, destType, false, field.IsUnsignedInteger() != -1);
+            }
+        }
+        if (rvalue->getType() == destType)
+        {
+            if (destination != nullptr)
+                compiler->builder->CreateStore(rvalue, fieldDestination);
+            else
+                structValue = compiler->CreateInsertValue(structValue, rvalue, index);
+            if (rvalue != firstPassValue)
+                compiler->NoteUnwindPartial(LLVMBackend::UnwindPartialEntry::Kind::Value, rvalue,
+                                            field.TypeName);
+            if (destination != nullptr)
+                emitExplicitNoArgNestedOverride(index);
+        }
+    };
+    if (storeEachField && destination == nullptr)
+        structValue = llvm::Constant::getNullValue(structType);
+    const size_t firstField = onlyField != SIZE_MAX ? onlyField : 0;
+    for (size_t fieldIndex = firstField; fieldIndex < fields.size() && fieldIndex < fieldCount;
+         ++fieldIndex)
     {
-        // An `f = {}` override replaces the declaration initializer: work on a copy without it.
+        // A given field replaces the declaration initializer: work on a copy without it.
         LLVMBackend::DeclTypeAndValue emptyBraceCopy;
         auto* fieldSlot = &fields[fieldIndex];
-        if (emptyBraceFields.count(fieldSlot->VariableName) != 0)
+        if (givenFields.count(fieldSlot->VariableName) != 0)
         {
             emptyBraceCopy = *fieldSlot;
             emptyBraceCopy.Initializer = nullptr;
@@ -240,20 +394,43 @@ llvm::Value* MainListener::EmitAggregateFieldInitialization(
             skippedOverride.push_back(1);
             continue;
         }
+        // An omitted default under a brace list runs as its own function: the struct's names,
+        // earlier fields through `this`, its own full expression.
+        if (braceOverrides != nullptr && destination != nullptr && HasNonConstantFieldDefault(field))
+            if (auto* defaultFn = compiler->GetFunction(FieldDefaultFunctionName(structName, fieldIndex)))
+            {
+                compiler->CreateCallOrInvoke(defaultFn->getFunctionType(), defaultFn, { destination },
+                                             true, "", true);
+                if (!field.Pointer && !field.ElemPointer && !field.IsAlias && !field.IsArrayView)
+                {
+                    auto* built = compiler->builder->CreateStructGEP(
+                        structType, destination, (unsigned)fieldIndex, field.VariableName);
+                    if (auto* fieldType = compiler->GetType(field); fieldType->isArrayTy())
+                    {
+                        llvm::Type* elemTy = nullptr;
+                        const uint64_t n = compiler->PeelFixedArrayType(fieldType, elemTy);
+                        compiler->NoteUnwindArrayPrefix(built, elemTy, compiler->builder->getInt64(n),
+                                                        field.TypeName);
+                    }
+                    else
+                        compiler->NoteUnwindPartial(LLVMBackend::UnwindPartialEntry::Kind::Slot,
+                                                    built, field.TypeName);
+                }
+                initializers.push_back(nullptr);
+                initializerUnsigned.push_back(0);
+                initializedInPlace.push_back(0);
+                skippedOverride.push_back(1);
+                continue;
+            }
         llvm::Value* fieldDestination = nullptr;
         if (destination != nullptr && fieldIndex < structType->getNumElements())
             fieldDestination = compiler->builder->CreateStructGEP(
                 structType, destination, (unsigned)fieldIndex, field.VariableName);
         fieldDestinations[fieldIndex] = fieldDestination;
-        // A native ctor that may capture `this` builds the child in its field slot too
-        // (one ctor call or `= default`), never a temporary copied in.
+        // A native ctor that may capture `this` builds the child in its field slot, never a
+        // copied temporary. A field with no initializer is armed by the store pass below.
         const bool nativeFieldCtor = !compiler->ReturnsViaInPlaceSret(field.TypeName)
-            && field.Initializer != nullptr && FieldDefaultBraceList(field) == nullptr
-            && !FieldHasEmptyCxxBraceInitializer(field)
-            && compiler->IsNativeValueConstructor(field.TypeName,
-                LLVMBackend::TypeAndValue{ .TypeName = field.TypeName }, {})
-            && (field.Initializer->Default() != nullptr
-                || FieldInitializerIsSingleCall(field.Initializer->assignmentExpression()));
+            && FieldDefaultBuildsInSlot(field) && HasNativeInPlaceField({ field });
         const bool armFieldSret = fieldDestination != nullptr && !field.Pointer
             && !field.IsAlias && !field.IsArrayView && field.ConstArraySize == 0
             && (nativeFieldCtor || (compiler->ReturnsViaInPlaceSret(field.TypeName)
@@ -278,7 +455,18 @@ llvm::Value* MainListener::EmitAggregateFieldInitialization(
         llvm::Value* rvalue = nullptr;
         bool fieldSrcUnsigned = false;
         auto* braceList = FieldDefaultBraceList(field);
-        if (braceList != nullptr || FieldHasEmptyCxxBraceInitializer(field))
+        // A [cpp] struct member holding a native ctor field: its C++ default ctor runs in the slot.
+        bool builtByCxxCtor = false;
+        if (fieldDestination != nullptr && !field.Pointer && !field.IsAlias && !field.IsArrayView
+            && field.ConstArraySize == 0 && braceList == nullptr
+            && (field.Initializer == nullptr || field.Initializer->Default() != nullptr)
+            && compiler->CppStructHoldsInPlaceField(field.TypeName))
+        {
+            GlobalScopeGuard defaultCtorScope(global_scope);
+            builtByCxxCtor = EmitNontrivialCxxDefaultAt(fieldDestination, field);
+        }
+        if (builtByCxxCtor) {}
+        else if (braceList != nullptr || FieldHasEmptyCxxBraceInitializer(field))
         {
             GlobalScopeGuard fieldInitScope(global_scope);
             rvalue = ParseFieldDefaultBraceInitializer(structName, field, braceList,
@@ -303,7 +491,7 @@ llvm::Value* MainListener::EmitAggregateFieldInitialization(
                 rvalue = GenerateDefaultValue(field);
             }
         }
-        if (rvalue == nullptr)
+        if (rvalue == nullptr && !builtByCxxCtor)
         {
             auto* fieldType = compiler->GetType(field);
             if ((field.Initializer == nullptr || inPlaceCxxArrayDefault)
@@ -354,7 +542,7 @@ llvm::Value* MainListener::EmitAggregateFieldInitialization(
                 rvalue = GenerateDefaultValue(field);
             }
         }
-        const bool initializedDirectly = initializedArrayInPlace
+        const bool initializedDirectly = initializedArrayInPlace || builtByCxxCtor
             || (armFieldSret && compiler->pendingCxxSretDest_ == nullptr);
         if (armFieldSret)
         {
@@ -384,147 +572,37 @@ llvm::Value* MainListener::EmitAggregateFieldInitialization(
         if (!initializedDirectly)
             compiler->NoteUnwindPartial(LLVMBackend::UnwindPartialEntry::Kind::Value, rvalue,
                                         field.TypeName);
+        // Defaults that name members read the object: store before the next one runs.
+        if (storeEachField)
+            storeField((unsigned)fieldIndex);
     }
 
-    llvm::Value* structValue = llvm::Constant::getNullValue(structType);
-    auto emitExplicitNoArgNestedOverride = [&](unsigned fieldIndex) {
-        if (destination == nullptr || braceOverrides == nullptr) return;
-        const auto& field = fields[fieldIndex];
-        if (explicitNoArgConstructors_.count(field.TypeName) == 0
-            && !(field.ConstArraySize > 0 && !field.Pointer && !field.ElemPointer
-                 && !field.IsArrayView && !compiler->IsCxxRecord(field.TypeName)
-                 && CflatStructNeedsCtorConstruction(field.TypeName)))
-            return;
-        for (auto* fi : braceOverrides->fieldInit())
-        {
-            if (fi == nullptr || fi->Identifier() == nullptr
-                || fi->Identifier()->getText() != field.VariableName
-                || fi->initializerList() == nullptr)
-                continue;
-            if (field.ConstArraySize == 0 && fieldIndex < fieldDestinations.size()
-                && fieldDestinations[fieldIndex] != nullptr)
-            {
-                auto* fieldDestination = fieldDestinations[fieldIndex];
-                compiler->NoteBraceNestedSlot(fieldDestination, destination, field.VariableName);
-                EmitFieldInitializer(fieldDestination, field.TypeName, fi->initializerList(),
-                                     false, nullptr, false,
-                                     fieldDestination, &field.TypeName);
-            }
-            else
-            {
-                const bool fieldAlreadyBuilt = field.ConstArraySize > 0 && !field.Pointer
-                    && !field.ElemPointer && !field.IsArrayView;
-                EmitFieldInitializer(destination, structName, braceOverrides, !fieldAlreadyBuilt,
-                                     &field.VariableName);
-            }
-            return;
-        }
-    };
-    for (unsigned index = 0; index < initializers.size(); ++index)
-    {
-        if (index >= structType->getNumElements())
-            break;
-        llvm::Value* rvalue = initializers[index];
-        llvm::Value* const firstPassValue = rvalue;
-        auto* destType = structType->getTypeAtIndex(index);
-        auto& field = fields[index];
-        if (index < skippedOverride.size() && skippedOverride[index])
-            continue;
-        if (destination != nullptr && initializedInPlace[index])
-        {
-            emitExplicitNoArgNestedOverride(index);
-            continue;
-        }
-        llvm::Value* fieldDestination = nullptr;
-        if (destination != nullptr)
-            fieldDestination = compiler->builder->CreateStructGEP(
-                structType, destination, index, field.VariableName);
-        // The Slot entry and the nested override must name the same field address, or the
-        // nested suspend misses the entry and the whole field object is unwound twice.
-        if (index < fieldDestinations.size())
-            fieldDestinations[index] = fieldDestination;
-        if (rvalue == nullptr && (destType->isStructTy() || destType->isArrayTy()))
-        {
-            if (destType->isArrayTy()
-                && (fieldCount != SIZE_MAX
-                    || !compiler->HasUnavailableNestedCxxDefault(field.TypeName)))
-                rvalue = GenerateDefaultValue(field);
-            else if (destType->isArrayTy())
-                continue;
-            else if (compiler->GetFunction(field.TypeName))
-            {
-                const bool armFieldSret = fieldDestination != nullptr && !field.Pointer
-                    && !field.IsAlias && !field.IsArrayView
-                    && compiler->ReturnsViaInPlaceSret(field.TypeName);
-                if (armFieldSret)
-                {
-                    compiler->pendingCxxSretDest_ = fieldDestination;
-                    compiler->pendingCxxSretTypeName_ = field.TypeName;
-                    compiler->pendingCxxSretReturn_ = true;
-                    compiler->pendingCxxSretForFixedArray_ = true;
-                }
-                rvalue = compiler->CreateOverloadedFunctionCall(field.TypeName, {}, true);
-                const bool initializedDirectly = armFieldSret
-                    && compiler->pendingCxxSretDest_ == nullptr;
-                if (armFieldSret)
-                {
-                    compiler->pendingCxxSretDest_ = nullptr;
-                    compiler->pendingCxxSretTypeName_.clear();
-                    compiler->pendingCxxSretReturn_ = false;
-                    compiler->pendingCxxSretForFixedArray_ = false;
-                }
-                if (initializedDirectly)
-                {
-                    compiler->NoteUnwindPartial(LLVMBackend::UnwindPartialEntry::Kind::Slot,
-                                                fieldDestination, field.TypeName);
-                    emitExplicitNoArgNestedOverride(index);
-                    continue;
-                }
-            }
-            else
-                rvalue = llvm::Constant::getNullValue(destType);
-        }
-        if (rvalue == nullptr)
-            continue;
-
-        rvalue = SplatFieldDefaultIntoSimd(*compiler, rvalue, destType,
-            index < initializerUnsigned.size() && initializerUnsigned[index] != 0,
-            field.IsUnsignedInteger() != -1);
-        rvalue = compiler->Upconvert(rvalue, destType,
-            index < initializerUnsigned.size() && initializerUnsigned[index] != 0);
-        if (rvalue->getType() != destType)
-        {
-            if (destType->isStructTy())
-            {
-                if (compiler->GetFunction(field.TypeName))
-                    rvalue = compiler->CreateOverloadedFunctionCall(field.TypeName, {}, true);
-                else
-                    rvalue = llvm::Constant::getNullValue(destType);
-            }
-            else
-            {
-                compiler->RefuseImplicitFloatToInt(rvalue, destType, field.IsUnsignedInteger() != -1);
-                if (ShouldWarnImplicitFieldNarrowing(rvalue, destType, field.TypeName))
-                    compiler->LogWarning(std::format(
-                        "implicit narrowing to '{}' in field '{}' - use an explicit cast",
-                        SpellType(*compiler, field), field.VariableName));
-                rvalue = compiler->CreateCast(rvalue, destType, false, field.IsUnsignedInteger() != -1);
-            }
-        }
-        if (rvalue->getType() == destType)
-        {
-            if (destination != nullptr)
-                compiler->builder->CreateStore(rvalue, fieldDestination);
-            else
-                structValue = compiler->CreateInsertValue(structValue, rvalue, index);
-            if (rvalue != firstPassValue)
-                compiler->NoteUnwindPartial(LLVMBackend::UnwindPartialEntry::Kind::Value, rvalue,
-                                            field.TypeName);
-            if (destination != nullptr)
-                emitExplicitNoArgNestedOverride(index);
-        }
-    }
+    if (!storeEachField || destination != nullptr)
+        structValue = llvm::Constant::getNullValue(structType);
+    for (unsigned index = 0; !storeEachField && index < initializers.size(); ++index)
+        storeField(index);
     return structValue;
+}
+
+bool MainListener::FieldDefaultBuildsInSlot(const LLVMBackend::DeclTypeAndValue& field)
+{
+    if (FieldDefaultBraceList(field) != nullptr) return true;
+    return field.Initializer != nullptr && !FieldHasEmptyCxxBraceInitializer(field)
+        && (field.Initializer->Default() != nullptr
+            || FieldInitializerIsSingleCall(field.Initializer->assignmentExpression()));
+}
+
+bool MainListener::HasNativeInPlaceField(const std::vector<LLVMBackend::DeclTypeAndValue>& fields)
+{
+    auto* compiler = Compiler();
+    return std::any_of(fields.begin(), fields.end(), [&](const auto& field) {
+        return !field.Pointer && !field.ElemPointer && !field.IsAlias && !field.IsArrayView
+            && !field.IsFunctionPointer && !field.IsInterface
+            && (compiler->CppStructHoldsInPlaceField(field.TypeName)
+                || (!compiler->IsCxxRecord(field.TypeName)
+                    && compiler->IsNativeValueConstructor(field.TypeName,
+                        LLVMBackend::TypeAndValue{ .TypeName = field.TypeName }, {})));
+    });
 }
 
 llvm::Value* MainListener::ComputeAggregateFieldDefault(
@@ -675,6 +753,149 @@ bool MainListener::CflatStructNeedsCtorConstruction(const std::string& typeName,
     return false;
 }
 
+// True when a parse tree holds a postfix ++/-- (`int id = g++;`).
+bool MainListener::ExpressionHasPostfixIncDec(antlr4::tree::ParseTree* node)
+{
+    if (node == nullptr) return false;
+    if (auto* postfix = RuleAs<CFlatParser::PostfixExpressionContext>(node))
+        for (auto* child : postfix->children)
+            if (auto* token = TreeAs<antlr4::tree::TerminalNode>(child);
+                token != nullptr && (token->getSymbol()->getType() == CFlatParser::PlusPlus
+                    || token->getSymbol()->getType() == CFlatParser::MinusMinus))
+                return true;
+    for (auto* child : node->children)
+        if (ExpressionHasPostfixIncDec(child)) return true;
+    return false;
+}
+
+// A constant default: literals and operators only (no name, call, `new`, ++/--, interpolation).
+bool MainListener::IsConstantFieldDefault(antlr4::tree::ParseTree* node)
+{
+    if (node == nullptr) return true;
+    if (auto* token = TreeAs<antlr4::tree::TerminalNode>(node))
+    {
+        const auto type = token->getSymbol()->getType();
+        if (type == CFlatParser::Identifier || type == CFlatParser::PlusPlus
+            || type == CFlatParser::MinusMinus || type == CFlatParser::New) return false;
+        return type != CFlatParser::StringLiteral || token->getText().find('{') == std::string::npos;
+    }
+    // `.name = value` in a brace list: the designator is not a read.
+    const bool designated = RuleAs<CFlatParser::FieldInitContext>(node) != nullptr;
+    for (auto* child : node->children)
+    {
+        if (designated && TreeAs<antlr4::tree::TerminalNode>(child) != nullptr) continue;
+        if (!IsConstantFieldDefault(child)) return false;
+    }
+    return true;
+}
+
+// `new T` / `new T()`: no argument of its own.
+bool MainListener::IsBareNewDefault(antlr4::tree::ParseTree* node)
+{
+    while (node != nullptr)
+    {
+        if (auto* allocation = RuleAs<CFlatParser::NewExpressionContext>(node))
+            return (allocation->argumentExpressionList() == nullptr
+                    || allocation->argumentExpressionList()->argumentNamedExpression().empty())
+                && allocation->assignmentExpression() == nullptr
+                && allocation->initializerList() == nullptr;
+        const bool emptyCall = node->children.size() == 3
+            && TreeAs<antlr4::tree::TerminalNode>(node->children[1]) != nullptr
+            && TreeAs<antlr4::tree::TerminalNode>(node->children[2]) != nullptr;
+        if (node->children.size() != 1 && !emptyCall) return false;
+        node = node->children[0];
+    }
+    return false;
+}
+
+bool MainListener::HasNonConstantFieldDefault(const LLVMBackend::DeclTypeAndValue& field)
+{
+    if (auto* list = FieldDefaultBraceList(field)) return !IsConstantFieldDefault(list);
+    return field.Initializer != nullptr && field.Initializer->assignmentExpression() != nullptr
+        && !IsConstantFieldDefault(field.Initializer->assignmentExpression());
+}
+
+/*
+ * C++ aggregate initialization runs field by field in declaration order and never runs the default
+ * of a given field. True when that is observable: a default is not a constant, or (for the order of
+ * a ctor's walk) a by-value member has a written ctor. A brace list keeps CFlat's construct-then-
+ * replace for a member whose only effect is a written ctor or a `new T()` default.
+ */
+bool MainListener::NeedsDeclarationOrderConstruction(const std::string& typeName, bool forBraces,
+        int depth)
+{
+    if (depth > 32) return false;
+    auto* compiler = Compiler();
+    const auto data = compiler->GetDataStructure(typeName);
+    if (data.StructType == nullptr || data.IsUnion || IsOpaqueCxxRecord(typeName)) return false;
+    for (const auto& field : data.StructFields)
+    {
+        const bool bareNew = forBraces && field.Initializer != nullptr
+            && IsBareNewDefault(field.Initializer->assignmentExpression());
+        if (!bareNew && HasNonConstantFieldDefault(field)) return true;
+        if (forBraces && explicitNoArgConstructors_.count(field.TypeName) != 0) continue;
+        if (field.Pointer || field.ElemPointer || field.IsAlias || field.IsArrayView
+            || field.IsFunctionPointer || field.TypeName == typeName
+            || compiler->IsCoreUniqueType(field.TypeName))
+            continue;
+        if ((!forBraces && explicitNoArgConstructors_.count(field.TypeName) != 0)
+            || NeedsDeclarationOrderConstruction(field.TypeName, forBraces, depth + 1))
+            return true;
+    }
+    return false;
+}
+
+// A C++ record only its own constructor can build.
+bool MainListener::IsOpaqueCxxRecord(const std::string& typeName)
+{
+    return Compiler()->IsCxxRecord(typeName) && braceAggregateCppStructs_.count(typeName) == 0;
+}
+
+std::string MainListener::FieldDefaultFunctionName(const std::string& structName, size_t fieldIndex)
+{
+    return structName + ".__fielddefault_" + std::to_string(fieldIndex);
+}
+
+/*
+ * One `void f(S* this)` per non-constant field default, built in the struct's own context, for a
+ * brace list that omits the field. Same field walk as the default ctor, restricted to one field.
+ */
+void MainListener::EmitFieldDefaultFunctions(const std::string& structName,
+        llvm::StructType* structType, std::vector<LLVMBackend::DeclTypeAndValue> fields)
+{
+    auto* compiler = Compiler();
+    if (structType == nullptr || IsOpaqueCxxRecord(structName)) return;
+    for (size_t fieldIndex = 0; fieldIndex < fields.size(); ++fieldIndex)
+    {
+        const std::string functionName = FieldDefaultFunctionName(structName, fieldIndex);
+        if (!HasNonConstantFieldDefault(fields[fieldIndex])
+            || compiler->GetFunction(functionName) != nullptr) continue;
+        LLVMBackend::TypeAndValue voidReturn;
+        voidReturn.TypeName = "void";
+        LLVMBackend::DeclTypeAndValue thisParam;
+        thisParam.TypeName = structName;
+        thisParam.VariableName = structName + "__";
+        thisParam.Pointer = true;
+        auto* function = compiler->CreateFunctionDefinition(functionName, voidReturn, { thisParam });
+        ConditionalCallMoveSlotFunctionScope conditionalCallMoveSlotScope(deferredConditionalCallMoveSlot_);
+        llvm::Value* self = function->getArg(0);
+        compiler->RegisterThisPointer(thisParam, self, structType);
+        EmitAggregateFieldInitialization(structName, structType, fields, fieldIndex + 1, self,
+                                         nullptr, false, true, fieldIndex);
+        compiler->CreateReturnCall(nullptr);
+        compiler->CreateBlockBreak(nullptr, true);
+    }
+}
+
+llvm::Value* MainListener::EmitFreshBraceValue(const std::string& typeName,
+        CFlatParser::InitializerListContext* list)
+{
+    if (!CanFreshBraceInitializeAggregate(typeName, list)) return nullptr;
+    auto* compiler = Compiler(list);
+    auto* slot = compiler->CreateAlloca(compiler->GetDataStructure(typeName).StructType);
+    return EmitFreshBraceInitializeAggregate(slot, typeName, list, false) ? slot : nullptr;
+}
+
 bool MainListener::CanFreshBraceInitializeAggregate(
         const std::string& typeName,
         CFlatParser::InitializerListContext* list,
@@ -729,10 +950,12 @@ bool MainListener::CanFreshBraceInitializeAggregate(
                 && !compiler->HasForeignNontrivialCxxField(field->TypeName)
                 && compiler->HasNonTrivialDestructor(field->TypeName);
         });
+    const bool needsOrder = NeedsDeclarationOrderConstruction(typeName, /*forBraces*/ true);
     if ((explicitNoArgConstructors_.count(typeName) != 0
             && !compiler->IsImmovableCFlatStruct(typeName))
-        || compiler->IsCxxRecord(typeName)
-        || (compiler->GetFunction(typeName) == nullptr && !hasDropBearingOverride))
+        || IsOpaqueCxxRecord(typeName)
+        || (compiler->GetFunction(typeName) == nullptr && !hasDropBearingOverride
+            && !needsOrder))
         return false;
     auto containsCtorArrayOverride = [&](auto&& self, const std::string& targetType,
                                          CFlatParser::InitializerListContext* targetList,
@@ -804,6 +1027,7 @@ bool MainListener::CanFreshBraceInitializeAggregate(
     const bool immovableCtor = explicitNoArgConstructors_.count(typeName) != 0
         && compiler->IsImmovableCFlatStruct(typeName);
     if (!force && !hasEmptyFieldBrace && !hasCtorArrayOverride && !hasDropBearingOverride
+        && !needsOrder
         && !immovableCtor
         && !compiler->IsImmovableCFlatStruct(typeName)
         && !compiler->HasForeignNontrivialCxxField(typeName)) return false;
@@ -1244,6 +1468,15 @@ void MainListener::ProcessDeferredGenericMemberBodies(
             antlr4::ParserRuleContext* deferredMember = deferred.function != nullptr
                 ? static_cast<antlr4::ParserRuleContext*>(deferred.function)
                 : static_cast<antlr4::ParserRuleContext*>(deferred.destructor);
+            // The instance whose deferred body this is names its bare statics (see SharedStaticOwnerAt).
+            const antlr4::ParserRuleContext* templateDefinition = nullptr;
+            if (auto found = genericStructTemplates.find(deferred.templateName);
+                found != genericStructTemplates.end())
+                templateDefinition = found->second;
+            else if (auto classFound = genericClassTemplates.find(deferred.templateName);
+                     classFound != genericClassTemplates.end())
+                templateDefinition = classFound->second;
+            LLVMBackend::ActiveAggregateInstanceScope instanceScope(*Compiler(), templateDefinition, deferred.ownerName);
             if (deferred.kind == DeferredGenericMemberKind::Constructor)
                 ParseConstructorDefinition(deferred.function, deferred.ownerName,
                     deferred.suppliesNoArgCtor, deferred.cppCtorIndex,
@@ -1605,7 +1838,29 @@ void MainListener::ParseInlineAggregateBody(
                         FieldDefaultBraceList(field), namesMember);
                 }
                 LLVMBackend::UnwindPartialScope partialFields(*compiler);
-                if (usesImplicitMember)
+                const bool inSlot = compiler->currentFunctionAbiRecipe.retSlot.kind
+                        == LLVMBackend::AbiSlot::SRetReturn
+                    && HasNativeInPlaceField(storedFields);
+                if (inSlot)
+                {
+                    // A member built in its slot: the same field walk as a named struct's ctor.
+                    llvm::Value* sretDest = compiler->currentFunction->getArg(
+                        compiler->SRetArgIndex(compiler->currentFunctionAbiRecipe));
+                    if (usesImplicitMember)
+                    {
+                        LLVMBackend::TypeAndValue thisTv;
+                        thisTv.TypeName = typeName;
+                        thisTv.VariableName = typeName + "__";
+                        thisTv.Pointer = true;
+                        compiler->RegisterThisPointer(thisTv, sretDest, structType);
+                    }
+                    auto fields = storedFields;
+                    EmitAggregateFieldInitialization(typeName, structType, fields, SIZE_MAX,
+                                                     sretDest, nullptr, false, usesImplicitMember);
+                    partialFields.Release();
+                    compiler->CreateReturnCall(nullptr);
+                }
+                else if (usesImplicitMember)
                 {
                     llvm::Value* fieldDefaultsThis = compiler->AllocaAtEntry(
                         structType, nullptr, typeName + "__field_defaults");
@@ -1634,18 +1889,21 @@ void MainListener::ParseInlineAggregateBody(
                 }
                 else
                 {
-                    std::vector<llvm::Value*> initializers;
-                    std::vector<char> initializerUnsigned;
+                    llvm::Value* structValue = llvm::Constant::getNullValue(structType);
+                    const bool ordered = NeedsDeclarationOrderConstruction(typeName);
+                    std::vector<llvm::Value*> initializers(storedFields.size(), nullptr);
+                    std::vector<char> initializerUnsigned(storedFields.size(), 0);
+                    auto compute = [&](size_t fieldIndex) {
+                        bool fieldSrcUnsigned = false;
+                        initializers[fieldIndex] = ComputeAggregateFieldDefault(
+                            typeName, structType, storedFields, fieldIndex, fieldSrcUnsigned);
+                        initializerUnsigned[fieldIndex] = fieldSrcUnsigned ? 1 : 0;
+                    };
+                    for (size_t fieldIndex = 0; !ordered && fieldIndex < storedFields.size(); ++fieldIndex)
+                        compute(fieldIndex);
                     for (size_t fieldIndex = 0; fieldIndex < storedFields.size(); ++fieldIndex)
                     {
-                        bool fieldSrcUnsigned = false;
-                        initializers.push_back(ComputeAggregateFieldDefault(
-                            typeName, structType, storedFields, fieldIndex, fieldSrcUnsigned));
-                        initializerUnsigned.push_back(fieldSrcUnsigned ? 1 : 0);
-                    }
-                    llvm::Value* structValue = llvm::Constant::getNullValue(structType);
-                    for (size_t fieldIndex = 0; fieldIndex < initializers.size(); ++fieldIndex)
-                    {
+                        if (ordered) compute(fieldIndex);
                         auto* value = ResolveAggregateFieldValue(structType, storedFields,
                             fieldIndex, initializers[fieldIndex], initializerUnsigned[fieldIndex] != 0);
                         if (value != nullptr)
@@ -1657,6 +1915,9 @@ void MainListener::ParseInlineAggregateBody(
                 }
             }
             compiler->CreateBlockBreak(nullptr, true);
+            if (!isUnion && !hasExplicitNoArgCtor)
+                EmitFieldDefaultFunctions(typeName, structType,
+                    compiler->dataStructures.at(typeName).StructFields);
         }
 
         for (auto* func : functionDefinitions)
@@ -2146,6 +2407,34 @@ void MainListener::PreparseAggregateDefinitions(
         for (auto* ext : ctx->externalDeclaration())
             collectDefinitions(ext, {});
 
+        // A shared static is a global of its type, created with its owner: parse a later type first.
+        // The scan already decided every member; an if const condition cannot be evaluated here.
+        auto recordStaticMemberTypes = [&](auto* owner, const auto& definition) {
+            if (owner == nullptr || owner->genericTypeParameters() != nullptr) return;
+            LLVMBackend::NamespaceScope scope(Compiler(owner), definition.Namespace);
+            const auto& decisions = compilerLLVM->sharedStaticDecisions_;
+            std::vector<CFlatParser::AggregateMemberContext*> pending(owner->aggregateMember());
+            while (!pending.empty())
+            {
+                auto* member = pending.back();
+                pending.pop_back();
+                for (auto* ifConst = member->ifConstMember(); ifConst != nullptr; ifConst = ifConst->ifConstMember())
+                    for (auto* block : ifConst->ifConstMemberBlock())
+                        for (auto* child : block->aggregateMember())
+                            pending.push_back(child);
+                auto* decl = member->declaration();
+                auto found = decisions.lower_bound({ decl, std::string{} });
+                if (found != decisions.end() && found->first.first == decl
+                    && found->second == static_cast<int>(SharedStaticDecision::Shared))
+                    recordDeclarationTypes(decl->declarationSpecifiers(), definition.Namespace, definition.SourceIndex);
+            }
+        };
+        for (const auto& [typeName, definition] : aggregateDefinitions)
+        {
+            recordStaticMemberTypes(definition.Struct, definition);
+            recordStaticMemberTypes(definition.Class, definition);
+        }
+
         std::unordered_set<std::string> registeredGenericTemplates;
         std::function<void(const std::string&)> registerGenericTemplate;
         registerGenericTemplate = [&](const std::string& typeName) {
@@ -2362,6 +2651,1062 @@ bool TemplateStructNeedsInPlace(CFlatParser::StructDefinitionContext* ctx)
         return AggregateMembersNeedInPlace(ctx->aggregateMember(), ctx->directDeclarator()->getText());
 }
 
+// True when every ancestor of `owner` is file scope, a namespace or a file-scope `if const`: shared
+// storage is a file-scope global, so a nested or local aggregate never qualifies.
+static bool IsAtFileScope(antlr4::tree::ParseTree* owner)
+{
+        for (auto* up = owner->parent; up != nullptr; up = up->parent)
+            if (RuleAs<CFlatParser::ExternalDeclarationContext>(up) == nullptr
+                && RuleAs<CFlatParser::TranslationUnitContext>(up) == nullptr
+                && RuleAs<CFlatParser::NamespaceDefinitionContext>(up) == nullptr
+                && RuleAs<CFlatParser::IfConstDeclarationContext>(up) == nullptr
+                && RuleAs<CFlatParser::IfConstBlockContext>(up) == nullptr
+                && RuleAs<CFlatParser::ExpectErrorDeclarationContext>(up) == nullptr
+                && RuleAs<CFlatParser::CompilationUnitContext>(up) == nullptr)
+                return false;
+        return true;
+}
+
+// [cpp] and winrt aggregates keep master's per-instance fields (open question). A generic owner's
+// statics are decided per instantiation: each `Box<T>` instance owns its own storage.
+static bool AggregateTakesSharedStatics(antlr4::ParserRuleContext* owner)
+{
+        if (auto* structure = RuleAs<CFlatParser::StructDefinitionContext>(owner))
+            return !IsGeneratedCppStruct(structure) && IsAtFileScope(owner);
+        if (auto* classDefinition = RuleAs<CFlatParser::ClassDefinitionContext>(owner))
+        {
+            const auto annotations = ExtractAnnotations(classDefinition->annotationList());
+            return IsAtFileScope(owner)
+                && std::none_of(annotations.begin(), annotations.end(),
+                    [](const auto& ann) { return ann.Name == "winrt"; });
+        }
+        return false;
+}
+
+// Everything below reads only the parse tree, the file-scope source index, imports and pre-registered
+// facts, so a static member's decision is the same in whichever pass first asks for it.
+namespace
+{
+// The written shape of one member or global declaration.
+struct StaticTypeFacts
+{
+    bool Static = false;
+    bool ThreadLocal = false;
+    bool Const = false;          // 'const' written anywhere before the declarator
+    bool ConstObject = false;
+    bool Simd = false;
+    bool Bool = false;
+    bool Floating = false;
+    bool Integer = false;
+    bool Alias = false;          // 'alias' borrow
+    bool Unique = false;
+    bool Pointer = false;
+    bool View = false;
+    bool FixedArray = false;
+    bool FunctionPointer = false;
+    bool Closure = false;        // a 'Lambda<>' field owns its captures
+    bool Opaque = false;         // a spelling this walk cannot prove anything about
+    std::string Name;            // nominal type name; empty for a keyword primitive
+};
+
+void ReadStaticTypeSpecifier(CFlatParser::TypeSpecifierContext* type, StaticTypeFacts& facts)
+{
+    auto generic = [&](CFlatParser::GenericTypeParametersContext* parameters) {
+        if (parameters != nullptr) facts.Opaque = true;
+    };
+    if (auto* function = type->functionPointerSpecifier())
+    {
+        facts.FunctionPointer = true;
+        facts.Closure = function->Function() == nullptr;
+    }
+    else if (type->structClassUnion() != nullptr || type->tupleTypeSpecifier() != nullptr
+        || type->memberTypeSpecifier() != nullptr || type->typeName() != nullptr)
+        facts.Opaque = true;
+    else if (auto* identifier = type->genericIdentifier())
+    {
+        generic(identifier->genericTypeParameters());
+        if (identifier->Identifier() != nullptr) facts.Name = identifier->Identifier()->getText();
+        else facts.Opaque = true;
+    }
+    else if (auto* qualified = type->qualifiedGenericIdentifier())
+    {
+        generic(qualified->genericTypeParameters());
+        if (qualified->Identifier() != nullptr) facts.Name = qualified->Identifier()->getText();
+        for (auto* member : qualified->memberNameToken()) facts.Name += "." + member->getText();
+    }
+    else if (auto* root = type->rootQualifiedTypeName())
+        for (auto* id : root->Identifier())
+            facts.Name += (facts.Name.empty() ? "" : ".") + id->getText();
+    else if (type->simdTypeSpecifier() != nullptr) facts.Simd = true;
+    else if (type->getStart() != nullptr)
+    {
+        const std::string word = type->getStart()->getText();
+        if (word == "string") facts.Name = word;
+        else if (word == "bool") facts.Bool = true;
+        else if (word == "float" || word == "double") facts.Floating = true;
+        else facts.Integer = word != "auto" && word != "void" && word != "va_list" && word != "move";
+    }
+}
+
+StaticTypeFacts ReadStaticTypeFacts(CFlatParser::DeclarationSpecifiersContext* specifiers)
+{
+    StaticTypeFacts facts;
+    if (specifiers == nullptr) return facts;
+    bool isConst = false, constPointer = false;
+    for (auto* spec : specifiers->declarationSpecifier())
+    {
+        if (auto* storage = spec->storageClassSpecifier())
+        {
+            const std::string text = storage->getStart()->getText();
+            if (text == "static") facts.Static = true;
+            else if (storage->ThreadLocal() != nullptr) facts.ThreadLocal = true;
+        }
+        if (spec->typeQualifier() != nullptr) isConst = true;
+        auto* type = spec->typeSpecifier();
+        if (type == nullptr) continue;
+        if (auto* identifier = type->genericIdentifier();
+            identifier != nullptr && identifier->genericTypeParameters() == nullptr
+            && identifier->Identifier() != nullptr && spec->pointer() == nullptr)
+        {
+            const std::string word = identifier->Identifier()->getText();
+            if (word == "unique") { facts.Unique = true; continue; }
+            if (word == "alias") { facts.Alias = true; continue; }
+        }
+        ReadStaticTypeSpecifier(type, facts);
+        if (auto* pointer = spec->pointer())
+        {
+            facts.Pointer = true;
+            constPointer = pointer->getStop() != nullptr && pointer->getStop()->getText() == "const";
+        }
+        if (spec->Question() != nullptr) facts.Pointer = true;
+        if (IsArrayViewArg(spec)) facts.View = true;
+        else if (spec->arrayTypeSuffix() != nullptr) facts.FixedArray = true;
+    }
+    facts.Const = isConst;
+    facts.ConstObject = isConst && (!facts.Pointer || constPointer);
+    return facts;
+}
+
+LLVMBackend::StaticSourceIndex& SourceIndexOf(LLVMBackend* compiler, antlr4::tree::ParseTree* node)
+{
+    antlr4::tree::ParseTree* root = node;
+    while (root->parent != nullptr && RuleAs<CFlatParser::TranslationUnitContext>(root) == nullptr)
+        root = root->parent;
+    auto [found, inserted] = compiler->staticSourceIndexes_.try_emplace(root);
+    LLVMBackend::StaticSourceIndex& index = found->second;
+    auto* unit = RuleAs<CFlatParser::TranslationUnitContext>(root);
+    if (!inserted || unit == nullptr) return index;
+
+    auto qualify = [](const std::string& scope, const std::string& name) {
+        return scope.empty() ? name : scope + "." + name;
+    };
+    auto addAggregate = [&](auto&& self, auto* aggregate, const std::string& scope) -> void {
+        const std::string name = qualify(scope, aggregate->directDeclarator()->getText());
+        index.Aggregates.try_emplace(name, aggregate);
+        for (auto* member : aggregate->aggregateMember())
+        {
+            if (auto* nested = member->structDefinition()) self(self, nested, name);
+            if (auto* nested = member->classDefinition()) self(self, nested, name);
+        }
+    };
+    std::function<void(CFlatParser::ExternalDeclarationContext*, const std::string&)> visit;
+    std::function<void(CFlatParser::IfConstDeclarationContext*, const std::string&)> visitIfConst;
+    visitIfConst = [&](CFlatParser::IfConstDeclarationContext* ifConst, const std::string& scope) {
+        const auto decision = compiler->GetSourceOrderedIfConstDecision(ifConst);
+        const auto blocks = ifConst->ifConstBlock();
+        for (size_t i = 0; i < blocks.size(); ++i)
+            if (!decision || (*decision >= 0 && i == (*decision != 0 ? 0u : 1u)))
+                for (auto* child : blocks[i]->externalDeclaration()) visit(child, scope);
+        if ((!decision || *decision == 0) && ifConst->ifConstDeclaration() != nullptr)
+            visitIfConst(ifConst->ifConstDeclaration(), scope);
+    };
+    visit = [&](CFlatParser::ExternalDeclarationContext* ext, const std::string& scope) {
+        if (StackBytesRemaining() < kMinStackHeadroomBytes)
+            MainListener::LogErrorContext(compiler, ext,
+                "expression or statement is nested too deeply; split it into named temporaries",
+                compiler->GetSourceFilePath());
+        if (auto* ns = ext->namespaceDefinition())
+        {
+            std::string nested = scope;
+            for (auto* id : ns->Identifier()) nested = qualify(nested, id->getText());
+            for (auto* child : ns->externalDeclaration()) visit(child, nested);
+        }
+        else if (auto* ifConst = ext->ifConstDeclaration()) visitIfConst(ifConst, scope);
+        else if (auto* expected = ext->expectErrorDeclaration())
+            for (auto* child : expected->externalDeclaration()) visit(child, scope);
+        else if (auto* structure = ext->structDefinition()) addAggregate(addAggregate, structure, scope);
+        else if (auto* classDefinition = ext->classDefinition()) addAggregate(addAggregate, classDefinition, scope);
+        else if (auto* interface_ = ext->interfaceDefinition())
+        {
+            if (auto* name = interface_->genericIdentifier(); name != nullptr && name->Identifier() != nullptr)
+                index.Interfaces.try_emplace(qualify(scope, name->Identifier()->getText()), interface_);
+        }
+        else if (auto* func = ext->functionDefinition())
+            index.Functions.insert(qualify(scope, getFunctionName(func)));
+        else if (auto* decl = ext->declaration(); decl != nullptr && decl->initDeclaratorList() != nullptr)
+            for (auto* item : decl->initDeclaratorList()->initDeclarator())
+            {
+                auto* declarator = item->declarator();
+                if (declarator == nullptr || declarator->directDeclarator() == nullptr) continue;
+                const std::string name = getDirectDeclName(declarator->directDeclarator());
+                if (declarator->LeftParen() != nullptr) index.Functions.insert(qualify(scope, name));
+                else index.Globals.try_emplace(qualify(scope, name), LLVMBackend::StaticSourceGlobal{ decl, item, scope });
+            }
+    };
+    for (auto* ext : unit->externalDeclaration()) visit(ext, {});
+    return index;
+}
+
+// `scope` and each enclosing scope of it, innermost first, joined to `name`.
+template <typename Map>
+auto FindInScopes(Map& map, std::string scope, const std::string& name) -> decltype(map.find(name))
+{
+    while (true)
+    {
+        if (auto found = map.find(scope.empty() ? name : scope + "." + name); found != map.end())
+            return found;
+        if (scope.empty()) return map.end();
+        const auto dot = scope.rfind('.');
+        scope.resize(dot == std::string::npos ? 0 : dot);
+    }
+}
+
+bool StaticTypeMayOwn(LLVMBackend* compiler, const LLVMBackend::StaticSourceIndex& index, const StaticTypeFacts& facts,
+    const std::string& scope, std::unordered_set<std::string>& visited);
+
+// Whether a value of the file's aggregate may own a resource: a destructor, [unique] or an owning field.
+template <typename TCtx>
+bool StaticAggregateMayOwn(LLVMBackend* compiler, const LLVMBackend::StaticSourceIndex& index, TCtx* aggregate,
+    const std::string& name, std::unordered_set<std::string>& visited)
+{
+    if (IsGeneratedCppStruct(aggregate)) return true;    // a C++ base may have a destructor
+    for (const auto& annotation : ExtractAnnotations(aggregate->annotationList()))
+        if (annotation.Name == "unique") return true;
+    bool isUnion = false;
+    if constexpr (std::is_same_v<TCtx, CFlatParser::StructDefinitionContext>)
+        isUnion = aggregate->Union() != nullptr;
+    std::vector<CFlatParser::AggregateMemberContext*> pending = aggregate->aggregateMember();
+    while (!pending.empty())
+    {
+        auto* member = pending.back();
+        pending.pop_back();
+        if (member->destructorDefinition() != nullptr) return true;
+        for (auto* ifConst = member->ifConstMember(); ifConst != nullptr; ifConst = ifConst->ifConstMember())
+            for (auto* block : ifConst->ifConstMemberBlock())
+                for (auto* child : block->aggregateMember()) pending.push_back(child);
+        std::vector<CFlatParser::DeclarationContext*> declarations;
+        if (auto* decl = member->declaration()) declarations.push_back(decl);
+        if (auto* group = member->lockFieldGroup())
+            for (auto* decl : group->declaration()) declarations.push_back(decl);
+        if (isUnion) continue;
+        for (auto* decl : declarations)
+            if (StaticTypeMayOwn(compiler, index, ReadStaticTypeFacts(decl->declarationSpecifiers()),
+                    name, visited))
+                return true;
+    }
+    return false;
+}
+
+bool StaticTypeMayOwn(LLVMBackend* compiler, const LLVMBackend::StaticSourceIndex& index, const StaticTypeFacts& facts,
+    const std::string& scope, std::unordered_set<std::string>& visited)
+{
+    if (facts.Alias) return false;
+    if (facts.Unique) return true;
+    if (facts.Pointer || facts.View) return false;
+    if (facts.FunctionPointer) return facts.Closure;
+    if (facts.Opaque) return true;
+    if (facts.Name.empty()) return false;                 // keyword primitive or simd
+    const std::string resolved = compiler->ResolveTypeAlias(facts.Name);
+    if (resolved == "string" || compiler->IsCoreUniqueType(resolved)) return true;
+    if (LLVMBackend::IsPrimitiveTypeName(resolved) || resolved.ends_with("*")) return false;
+    if (const auto* function = compiler->FindFunctionTypeAlias(resolved))
+        return function->TypeName == "__closure_fat_ptr";
+    if (auto found = FindInScopes(index.Aggregates, scope, resolved); found != index.Aggregates.end())
+    {
+        if (!visited.insert(found->first).second) return false;
+        if (auto* structure = RuleAs<CFlatParser::StructDefinitionContext>(found->second))
+            return structure->genericTypeParameters() != nullptr
+                || StaticAggregateMayOwn(compiler, index, structure, found->first, visited);
+        auto* classDefinition = RuleAs<CFlatParser::ClassDefinitionContext>(found->second);
+        return classDefinition == nullptr || classDefinition->genericTypeParameters() != nullptr
+            || StaticAggregateMayOwn(compiler, index, classDefinition, found->first, visited);
+    }
+    return compiler->ParsedTypeMayOwn(scope, resolved);
+}
+
+// The shapes the file-scope-global path is known to build. Anything else is Unproven and keeps the
+// per-instance field, so a new form must be added here (with a value leg) before it is shared.
+enum class StaticShape { Unproven, Integer, Bool, Floating, Pointer, Simd, Interface, Aggregate, CRecord };
+
+// Which constant forms a destination admits: a scalar member all of them, the others only what folds there.
+struct StaticConstantForms
+{
+    bool Names = true;       // const globals, earlier const statics, sizeof / countof / offsetof, casts, ?:
+    bool FloatNames = true;  // a const floating global by name
+    bool Enumerators = true;
+    bool Logical = true;     // && and ||
+};
+
+// Proves that a static member's initializer builds the same value as a file-scope global.
+struct StaticGlobalProof
+{
+    LLVMBackend* compiler;
+    LLVMBackend::StaticSourceIndex& index;
+    const std::string scope;                    // the owner, or the global's namespace
+    const size_t position;                      // names must be declared before this source index
+    const std::vector<CFlatParser::DeclarationContext*>* members = nullptr;   // the owner's
+    CFlatParser::DeclarationContext* current = nullptr;
+    std::function<bool(CFlatParser::DeclarationContext*)> isShared{};
+    std::vector<LLVMBackend::StaticSourceGlobal*>* pending = nullptr;   // see ProveConst
+    size_t* nesting = nullptr;   // deepest aggregate named so far, for the type that holds it
+    const std::unordered_map<std::string, std::string>* values = nullptr;   // a generic instance's value arguments
+    static constexpr size_t kMaxNesting = 32;   // what the constant fold of a default is sure to reach
+
+    static bool IsScalar(StaticShape shape)
+    {
+        return shape == StaticShape::Integer || shape == StaticShape::Bool || shape == StaticShape::Floating;
+    }
+
+    // The shape of one value of the type; a fixed array's is its element's.
+    StaticShape Shape(const StaticTypeFacts& facts) const
+    {
+        if (facts.Alias || facts.Unique || facts.View || facts.FunctionPointer) return StaticShape::Unproven;
+        if (facts.Pointer) return StaticShape::Pointer;
+        if (facts.Opaque) return StaticShape::Unproven;
+        if (facts.Simd) return StaticShape::Simd;
+        if (facts.Name.empty())
+            return facts.Floating ? StaticShape::Floating : facts.Bool ? StaticShape::Bool
+                : facts.Integer ? StaticShape::Integer : StaticShape::Unproven;
+        const std::string resolved = compiler->ResolveTypeAlias(facts.Name);
+        if (auto found = FindInScopes(index.Aggregates, scope, resolved); found != index.Aggregates.end())
+            return IsFoldableAggregate(found->second, found->first) ? StaticShape::Aggregate : StaticShape::Unproven;
+        if (resolved.ends_with("*")) return StaticShape::Pointer;
+        if (LLVMBackend::IsPrimitiveTypeName(resolved))
+        {
+            const LLVMBackend::TypeAndValue type{ .TypeName = resolved };
+            return resolved == "void" ? StaticShape::Unproven : resolved == "bool" ? StaticShape::Bool
+                : type.IsFloatingPoint() >= 0 ? StaticShape::Floating : StaticShape::Integer;
+        }
+        for (std::string outer = scope;;)
+        {
+            const std::string candidate = outer.empty() ? resolved : outer + "." + resolved;
+            if (!compiler->ResolveEnumTypeName(candidate).empty()) return StaticShape::Integer;
+            if (compiler->IsInterfaceType(candidate)) return StaticShape::Interface;
+            if (compiler->IsCRecord(candidate)) return StaticShape::CRecord;
+            if (outer.empty()) return StaticShape::Unproven;
+            const auto dot = outer.rfind('.');
+            outer.resize(dot == std::string::npos ? 0 : dot);
+        }
+    }
+
+    // Default construction folds: no written constructor and only literal or empty field defaults.
+    bool IsFoldableAggregate(antlr4::ParserRuleContext* definition, const std::string& name) const
+    {
+        auto [memo, inserted] = index.FoldableAggregates.try_emplace(definition, 0);
+        size_t depth = memo->second;
+        if (inserted)
+        {
+            size_t inside = 0;
+            bool foldable = false;
+            if (auto* structure = RuleAs<CFlatParser::StructDefinitionContext>(definition))
+                foldable = HasFoldableMembers(structure, name, inside);
+            else if (auto* classDefinition = RuleAs<CFlatParser::ClassDefinitionContext>(definition))
+                foldable = HasFoldableMembers(classDefinition, name, inside);
+            depth = foldable && inside < kMaxNesting ? inside + 1 : 0;
+            index.FoldableAggregates[definition] = depth;
+        }
+        if (nesting != nullptr) *nesting = std::max(*nesting, depth);
+        return depth != 0;
+    }
+
+    template <typename TCtx>
+    bool HasFoldableMembers(TCtx* aggregate, const std::string& name, size_t& inside) const
+    {
+        // A file-scope function of the type's name is a constructor too.
+        if (aggregate->genericTypeParameters() != nullptr || aggregate->annotationList() != nullptr
+            || index.Functions.count(name) != 0)
+            return false;
+        const StaticGlobalProof inner{ compiler, index, name, position, nullptr, nullptr, {}, nullptr, &inside };
+        const std::string constructor = aggregate->directDeclarator()->getText();
+        for (auto* member : aggregate->aggregateMember())
+        {
+            if (auto* function = member->functionDefinition())
+            {
+                if (getFunctionName(function) == constructor) return false;
+            }
+            else if (auto* decl = member->declaration())
+            {
+                if (!inner.IsFoldableField(decl)) return false;
+            }
+            else if (member->usingDeclaration() == nullptr && member->structDefinition() == nullptr
+                && member->classDefinition() == nullptr)
+                return false;
+        }
+        return true;
+    }
+
+    bool IsFoldableField(CFlatParser::DeclarationContext* decl) const
+    {
+        const auto facts = ReadStaticTypeFacts(decl->declarationSpecifiers());
+        const StaticShape shape = Shape(facts);
+        auto* list = decl->initDeclaratorList();
+        if (list == nullptr || facts.ThreadLocal || shape == StaticShape::Unproven || shape == StaticShape::CRecord
+            || (facts.FixedArray && FixedArrayRank(decl) != 1))
+            return false;
+        for (auto* item : list->initDeclarator())
+        {
+            auto* direct = item->declarator() != nullptr ? item->declarator()->directDeclarator() : nullptr;
+            auto* initializer = item->initializer();
+            if (direct == nullptr || direct->assignmentExpression() != nullptr || item->LeftBrace() != nullptr
+                || (initializer == nullptr && facts.Const))
+                return false;
+            if (initializer == nullptr || initializer->Default() != nullptr) continue;
+            auto* value = initializer->assignmentExpression();
+            if (value == nullptr || facts.FixedArray) return false;
+            const StaticConstantForms literals{ false, false, false, false };
+            if (IsScalar(shape) ? !Scalar(value, shape, literals)
+                    : shape == StaticShape::Pointer ? !IsNullOrString(value)
+                    : shape != StaticShape::Interface || !IsNull(value))
+                return false;
+        }
+        return true;
+    }
+
+    static size_t FixedArrayRank(CFlatParser::DeclarationContext* decl)
+    {
+        size_t rank = 0;
+        for (auto* spec : decl->declarationSpecifiers()->declarationSpecifier())
+            if (auto* suffix = spec->arrayTypeSuffix())
+                if (auto* dimensions = suffix->arrayDimSpec()) rank += dimensions->LeftBracket().size();
+        return rank;
+    }
+
+    // The one primary expression `tree` spells, through parentheses and single-child rules.
+    static CFlatParser::PrimaryExpressionContext* SolePrimary(antlr4::tree::ParseTree* tree)
+    {
+        while (tree != nullptr)
+        {
+            if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(tree))
+            {
+                if (primary->children.size() != 3 || primary->expression() == nullptr) return primary;
+                tree = primary->expression();
+            }
+            else if (tree->children.size() == 1) tree = tree->children.front();
+            else return nullptr;
+        }
+        return nullptr;
+    }
+    static bool IsNull(antlr4::tree::ParseTree* tree)
+    {
+        auto* primary = SolePrimary(tree);
+        return primary != nullptr && primary->NullPtrConstant() != nullptr;
+    }
+    static bool IsNullOrString(antlr4::tree::ParseTree* tree)
+    {
+        auto* primary = SolePrimary(tree);
+        return primary != nullptr && (primary->NullPtrConstant() != nullptr || !primary->StringLiteral().empty());
+    }
+
+    enum class NameUse { Scalar, Address, Pointer };
+
+    // The owner's declaration of `name`, or null.
+    CFlatParser::DeclarationContext* OwnMember(const std::string& name) const
+    {
+        if (members != nullptr)
+            for (auto* decl : *members)
+                if (auto* list = decl->initDeclaratorList())
+                    for (auto* item : list->initDeclarator())
+                        if (item->declarator() != nullptr && item->declarator()->directDeclarator() != nullptr
+                            && getDirectDeclName(item->declarator()->directDeclarator()) == name)
+                            return decl;
+        return nullptr;
+    }
+
+    // The owner's method of this name hides every outer one from a member's initializer.
+    bool OwnMethod(const std::string& name) const
+    {
+        auto found = index.Aggregates.find(scope);
+        if (members == nullptr || found == index.Aggregates.end()) return false;
+        auto declares = [&](auto* aggregate) {
+            const auto all = aggregate->aggregateMember();
+            return std::any_of(all.begin(), all.end(), [&](auto* member) {
+                return member->functionDefinition() != nullptr && getFunctionName(member->functionDefinition()) == name; });
+        };
+        if (auto* structure = RuleAs<CFlatParser::StructDefinitionContext>(found->second)) return declares(structure);
+        auto* classDefinition = RuleAs<CFlatParser::ClassDefinitionContext>(found->second);
+        return classDefinition != nullptr && declares(classDefinition);
+    }
+
+    // A const global counts only when its own initializer is proven. The names an initializer uses are
+    // proven first from a work list: a generated chain of globals is too long for one stack frame per link.
+    bool ProveConst(LLVMBackend::StaticSourceGlobal& global) const
+    {
+        if (global.ProvenConst) return *global.ProvenConst;
+        if (pending != nullptr)
+        {
+            pending->push_back(&global);
+            return false;
+        }
+        std::vector<LLVMBackend::StaticSourceGlobal*> work{ &global };
+        while (!work.empty())
+        {
+            auto* next = work.back();
+            const size_t before = work.size();
+            auto* decl = static_cast<CFlatParser::DeclarationContext*>(next->Declaration);
+            const StaticGlobalProof inner{ compiler, index, next->Namespace, decl->getStart()->getStartIndex(),
+                nullptr, nullptr, {}, &work };
+            const auto facts = ReadStaticTypeFacts(decl->declarationSpecifiers());
+            const bool proven = inner.Builds(facts, inner.Shape(facts),
+                static_cast<CFlatParser::InitDeclaratorContext*>(next->Item));
+            if (work.size() != before) continue;
+            next->ProvenConst = proven;
+            work.pop_back();
+        }
+        return *global.ProvenConst;
+    }
+
+    // Whether a name, or a dotted path, is proven: as a scalar constant, as the operand of '&', or as a
+    // pointer value (a fixed array, or a const pointer unless `arraysOnly`).
+    bool Name(const std::vector<std::string>& path, NameUse use, const StaticConstantForms& forms,
+        bool arraysOnly = false) const
+    {
+        // A generic instance's value parameter is a compile-time constant of that instance.
+        if (use == NameUse::Scalar && path.size() == 1 && values != nullptr && values->contains(path[0]))
+            return forms.Names;
+        auto admits = [&](const StaticTypeFacts& facts, bool cStyleArray, auto&& constantValue) {
+            if (use == NameUse::Address) return true;
+            if (cStyleArray || (facts.FixedArray && !facts.View)) return use == NameUse::Pointer;
+            const StaticShape shape = Shape(facts);
+            if (use == NameUse::Pointer ? arraysOnly || shape != StaticShape::Pointer : !IsScalar(shape)) return false;
+            return facts.ConstObject && (forms.FloatNames || shape != StaticShape::Floating) && constantValue();
+        };
+        std::string qualifier;
+        for (size_t i = 0; i + 1 < path.size(); ++i) qualifier += (i == 0 ? "" : ".") + path[i];
+        if (members != nullptr && (qualifier.empty() || qualifier == scope || scope.ends_with("." + qualifier)))
+            if (auto* decl = OwnMember(path.back()))
+            {
+                const auto facts = ReadStaticTypeFacts(decl->declarationSpecifiers());
+                return facts.Static && decl->getStart()->getStartIndex() < current->getStart()->getStartIndex()
+                    && isShared(decl) && admits(facts, false, [] { return true; });
+            }
+        if (path.size() == 1 && OwnMethod(path[0])) return false;
+        const std::string spelled = qualifier.empty() ? path.back() : qualifier + "." + path.back();
+        if (auto found = FindInScopes(index.Globals, scope, spelled); found != index.Globals.end())
+        {
+            LLVMBackend::StaticSourceGlobal& global = found->second;
+            auto* decl = static_cast<CFlatParser::DeclarationContext*>(global.Declaration);
+            if (decl->getStart()->getStartIndex() >= position) return false;
+            const auto facts = ReadStaticTypeFacts(decl->declarationSpecifiers());
+            auto* item = static_cast<CFlatParser::InitDeclaratorContext*>(global.Item);
+            return !facts.ThreadLocal
+                && admits(facts, item->declarator()->directDeclarator()->assignmentExpression() != nullptr,
+                    [&] { return ProveConst(global); });
+        }
+        // Not this file's: an imported global or an enumerator. A C macro is not known yet and is not proven.
+        auto global = compiler->GetGlobalVariableNV(compiler->ResolveQualifiedName(spelled));
+        if (global.Storage == nullptr) global = compiler->GetGlobalVariableNV(spelled);
+        if (auto* variable = llvm::dyn_cast_or_null<llvm::GlobalVariable>(global.Storage))
+        {
+            if (variable->isThreadLocal()) return false;
+            if (compiler->IsEnumMemberStorage(variable)) return use == NameUse::Scalar && forms.Enumerators;
+            if (use == NameUse::Address) return true;
+            auto* type = variable->getValueType();
+            if (type->isArrayTy()) return use == NameUse::Pointer;
+            if (!global.TypeAndValue.IsConstObject() || LLVMBackend::GlobalConstantValue(variable) == nullptr)
+                return false;
+            return use == NameUse::Pointer ? !arraysOnly && type->isPointerTy()
+                : type->isIntegerTy() || (type->isFloatingPointTy() && forms.FloatNames);
+        }
+        return false;
+    }
+
+    // The dotted path a postfix expression spells, or empty when it calls, subscripts or steps.
+    static std::vector<std::string> Path(CFlatParser::PostfixExpressionContext* postfix)
+    {
+        auto* primary = postfix->primaryExpression();
+        if (primary == nullptr || primary->children.size() != 1 || primary->genericIdentifier() == nullptr
+            || primary->genericIdentifier()->genericTypeParameters() != nullptr
+            || primary->genericIdentifier()->Identifier() == nullptr)
+            return {};
+        std::vector<std::string> path{ primary->genericIdentifier()->Identifier()->getText() };
+        for (size_t i = 1; i < postfix->children.size(); i += 2)
+        {
+            auto* dot = TreeAs<antlr4::tree::TerminalNode>(postfix->children[i]);
+            auto* member = i + 1 < postfix->children.size()
+                ? RuleAs<CFlatParser::MemberNameTokenContext>(postfix->children[i + 1]) : nullptr;
+            if (dot == nullptr || dot->getSymbol()->getType() != CFlatParser::Dot || member == nullptr)
+                return {};
+            path.push_back(member->getText());
+        }
+        return path;
+    }
+    static std::vector<std::string> SolePath(antlr4::tree::ParseTree* tree)
+    {
+        while (tree != nullptr)
+        {
+            if (auto* postfix = RuleAs<CFlatParser::PostfixExpressionContext>(tree);
+                postfix != nullptr && postfix->children.size() > 1)
+                return Path(postfix);
+            if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(tree))
+            {
+                if (primary->children.size() == 3 && primary->expression() != nullptr) tree = primary->expression();
+                else if (auto* postfix = RuleAs<CFlatParser::PostfixExpressionContext>(primary->parent);
+                    postfix != nullptr && postfix->children.size() == 1)
+                    return Path(postfix);
+                else return {};
+            }
+            else if (tree->children.size() == 1) tree = tree->children.front();
+            else return {};
+        }
+        return {};
+    }
+
+    // True when an operand names a member of the owner, which file scope cannot see.
+    bool NamesOwnMember(antlr4::tree::ParseTree* tree) const
+    {
+        if (auto* terminal = dynamic_cast<antlr4::tree::TerminalNode*>(tree))
+            return terminal->getSymbol()->getType() == CFlatParser::Identifier
+                && OwnMember(terminal->getText()) != nullptr;
+        return std::any_of(tree->children.begin(), tree->children.end(),
+            [&](auto* child) { return NamesOwnMember(child); });
+    }
+
+    // `offsetof(T, f)` and `countof(array)`: builtins unless the file declares the name.
+    bool BuiltinCall(CFlatParser::PostfixExpressionContext* postfix) const
+    {
+        auto* primary = postfix->primaryExpression();
+        if (primary == nullptr || primary->genericIdentifier() == nullptr
+            || primary->genericIdentifier()->Identifier() == nullptr || postfix->children.size() != 4
+            || postfix->argumentExpressionList().size() != 1)
+            return false;
+        const std::string name = primary->genericIdentifier()->Identifier()->getText();
+        if ((name != "offsetof" && name != "countof")
+            || FindInScopes(index.Functions, scope, name) != index.Functions.end()
+            || FindInScopes(index.Globals, scope, name) != index.Globals.end())
+            return false;
+        const auto arguments = postfix->argumentExpressionList(0)->argumentNamedExpression();
+        if (name == "countof")
+        {
+            const auto path = arguments.size() == 1 ? SolePath(arguments[0]) : std::vector<std::string>{};
+            return !path.empty() && !NamesOwnMember(arguments[0]) && Name(path, NameUse::Pointer, {}, true);
+        }
+        return arguments.size() == 2 && OwnMember(name) == nullptr && !SolePath(arguments[0]).empty()
+            && !SolePath(arguments[1]).empty() && !NamesOwnMember(arguments[0]);
+    }
+
+    // sizeof / alignof of a type or of a plain name.
+    bool SizeOperand(CFlatParser::UnaryExpressionContext* unary) const
+    {
+        if (NamesOwnMember(unary)) return false;
+        if (unary->typeName() != nullptr) return true;
+        return unary->children.size() == 2 && unary->postfixExpression() != nullptr
+            && !SolePath(unary->postfixExpression()).empty();
+    }
+
+    // A cast to a keyword primitive, a primitive alias or an enum.
+    bool ScalarCast(CFlatParser::CastTypeNameContext* type) const
+    {
+        if (type->abstractDeclarator() != nullptr || type->typeQualifier() != nullptr) return false;
+        StaticTypeFacts facts;
+        for (auto* spec : type->typeSpecifier()) ReadStaticTypeSpecifier(spec, facts);
+        return IsScalar(Shape(facts));
+    }
+
+    bool Scalar(antlr4::tree::ParseTree* tree, StaticShape shape, const StaticConstantForms& forms) const
+    {
+        if (!ScalarConstant(tree, forms)) return false;
+        // An integer constant outside 32 bits does not always reach a floating destination.
+        if (shape != StaticShape::Floating) return true;
+        const auto integer = FoldCompileTimeIntWide(compiler, tree);
+        return !integer || (*integer > std::numeric_limits<int32_t>::min()
+            && *integer <= std::numeric_limits<int32_t>::max());
+    }
+
+    // A scalar constant expression built from the forms the destination admits.
+    bool ScalarConstant(antlr4::tree::ParseTree* tree, const StaticConstantForms& forms) const
+    {
+        while (tree->children.size() == 1 && RuleAs<CFlatParser::PostfixExpressionContext>(tree) == nullptr
+            && RuleAs<CFlatParser::PrimaryExpressionContext>(tree) == nullptr)
+            tree = tree->children.front();
+        auto operands = [&] {
+            return std::all_of(tree->children.begin(), tree->children.end(), [&](auto* child) {
+                return dynamic_cast<antlr4::tree::TerminalNode*>(child) != nullptr || ScalarConstant(child, forms); });
+        };
+        if (auto* conditional = RuleAs<CFlatParser::ConditionalExpressionContext>(tree))
+            return forms.Names && conditional->QuestionQuestion() == nullptr && operands();
+        if (RuleAs<CFlatParser::LogicalOrExpressionContext>(tree) != nullptr
+            || RuleAs<CFlatParser::LogicalAndExpressionContext>(tree) != nullptr)
+            return forms.Logical && operands();
+        if (RuleAs<CFlatParser::InclusiveOrExpressionContext>(tree) != nullptr
+            || RuleAs<CFlatParser::ExclusiveOrExpressionContext>(tree) != nullptr
+            || RuleAs<CFlatParser::AndExpressionContext>(tree) != nullptr
+            || RuleAs<CFlatParser::EqualityExpressionContext>(tree) != nullptr
+            || RuleAs<CFlatParser::RelationalExpressionContext>(tree) != nullptr
+            || RuleAs<CFlatParser::ShiftExpressionContext>(tree) != nullptr
+            || RuleAs<CFlatParser::AdditiveExpressionContext>(tree) != nullptr
+            || RuleAs<CFlatParser::MultiplicativeExpressionContext>(tree) != nullptr)
+            return operands();
+        if (auto* cast = RuleAs<CFlatParser::CastExpressionContext>(tree))
+            return forms.Names && cast->castTypeName() != nullptr && ScalarCast(cast->castTypeName())
+                && ScalarConstant(cast->castExpression(), forms);
+        if (auto* unary = RuleAs<CFlatParser::UnaryExpressionContext>(tree))
+        {
+            if (unary->unaryOperator() == nullptr) return forms.Names && SizeOperand(unary);
+            const auto op = unary->unaryOperator()->getStart()->getType();
+            return op != CFlatParser::Star && op != CFlatParser::And && !unary->children.empty()
+                && unary->children.front() == unary->unaryOperator() && ScalarConstant(unary->castExpression(), forms);
+        }
+        if (auto* postfix = RuleAs<CFlatParser::PostfixExpressionContext>(tree))
+        {
+            if (postfix->children.size() == 1) return ScalarConstant(postfix->primaryExpression(), forms);
+            if (!forms.Names) return false;
+            const auto path = Path(postfix);
+            return path.empty() ? BuiltinCall(postfix) : Name(path, NameUse::Scalar, forms);
+        }
+        auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(tree);
+        if (primary == nullptr) return false;
+        if (primary->Constant() != nullptr) return true;
+        if (primary->children.size() == 3 && primary->expression() != nullptr)
+            return ScalarConstant(primary->expression(), forms);
+        auto* generic = primary->genericIdentifier();
+        return forms.Names && generic != nullptr && primary->children.size() == 1
+            && generic->genericTypeParameters() == nullptr && generic->Identifier() != nullptr
+            && Name({ generic->Identifier()->getText() }, NameUse::Scalar, forms);
+    }
+
+    // nullptr, a string literal, `&name`, a fixed array's name, a const pointer, or a pointer cast of one.
+    bool PointerConstant(antlr4::tree::ParseTree* tree, bool element) const
+    {
+        if (IsNullOrString(tree)) return true;
+        if (const auto path = SolePath(tree); !path.empty()) return Name(path, NameUse::Pointer, {}, element);
+        while (tree->children.size() == 1) tree = tree->children.front();
+        if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(tree))
+            return primary->children.size() == 3 && primary->expression() != nullptr
+                && PointerConstant(primary->expression(), element);
+        if (auto* cast = RuleAs<CFlatParser::CastExpressionContext>(tree))
+        {
+            auto* type = cast->castTypeName();
+            if (type == nullptr || type->abstractDeclarator() == nullptr || type->abstractDeclarator()->pointer() == nullptr
+                || type->abstractDeclarator()->arrayTypeSuffix() != nullptr)
+                return false;
+            auto* operand = cast->castExpression();
+            if (IsNull(operand)) return true;
+            auto* zero = SolePrimary(operand);
+            if (zero != nullptr) return !element && zero->Constant() != nullptr;
+            while (operand->children.size() == 1 && operand->unaryExpression() == nullptr)
+                operand = RuleAs<CFlatParser::CastExpressionContext>(operand->children.front());
+            return operand->unaryExpression() != nullptr && AddressOf(operand->unaryExpression());
+        }
+        if (auto* unary = RuleAs<CFlatParser::UnaryExpressionContext>(tree)) return AddressOf(unary);
+        return false;
+    }
+    bool AddressOf(CFlatParser::UnaryExpressionContext* unary) const
+    {
+        if (unary->unaryOperator() == nullptr || unary->children.front() != unary->unaryOperator()
+            || unary->unaryOperator()->getStart()->getType() != CFlatParser::And)
+            return false;
+        const auto path = SolePath(unary->castExpression());
+        return !path.empty() && Name(path, NameUse::Address, {});
+    }
+
+    // One positional element of a fixed array's brace list, or a nested row of them.
+    bool Elements(CFlatParser::InitializerListContext* list, StaticShape shape) const
+    {
+        for (auto* field : list->fieldInit())
+        {
+            const auto values = field->assignmentExpression();
+            if (field->Identifier() != nullptr || values.size() > 1) return false;
+            if (values.empty())
+            {
+                if (field->initializerList() != nullptr && !Elements(field->initializerList(), shape)) return false;
+                continue;
+            }
+            if (shape == StaticShape::Pointer)
+            {
+                if (!PointerConstant(values[0], true)) return false;
+            }
+            else if (shape == StaticShape::Bool)
+            {
+                auto* literal = SolePrimary(values[0]);
+                if (literal == nullptr || literal->Constant() == nullptr
+                    || (literal->getText() != "true" && literal->getText() != "false"))
+                    return false;
+            }
+            else if (!Scalar(values[0], shape, { true, false, false, false })) return false;
+        }
+        return true;
+    }
+
+    // Whether the file-scope-global path builds this declarator to the value the field would get.
+    bool Builds(const StaticTypeFacts& facts, StaticShape shape, CFlatParser::InitDeclaratorContext* item) const
+    {
+        if (shape == StaticShape::Unproven || item->constantExpression() != nullptr) return false;
+        auto* initializer = item->initializer();
+        const bool bareBrace = item->LeftBrace() != nullptr;
+        const bool isArray = facts.FixedArray;
+        if (initializer == nullptr && !bareBrace)
+        {
+            // `static const int K;` is refused, as in C++; other const shapes keep the field.
+            if (facts.Const) return IsScalar(shape) && !isArray;
+            return shape != StaticShape::CRecord || isArray;
+        }
+        if (initializer != nullptr && initializer->Default() != nullptr)
+            return shape != StaticShape::CRecord || !isArray;
+        if (auto* value = initializer != nullptr ? initializer->assignmentExpression() : nullptr)
+        {
+            if (isArray) return false;
+            if (shape == StaticShape::Pointer) return PointerConstant(value, false);
+            if (shape == StaticShape::Interface) return IsNull(value);
+            StaticConstantForms forms;
+            // The global path truncates an imported enumerator to the bool's one bit.
+            forms.Enumerators = shape != StaticShape::Bool;
+            forms.Logical = shape != StaticShape::Floating;
+            return IsScalar(shape) && Scalar(value, shape, forms);
+        }
+        auto* list = bareBrace ? item->initializerList() : initializer->initializerList();
+        // An empty brace list is ambiguous on a pointer, and a bare `T x {}` is not proven beyond arrays.
+        if (list == nullptr)
+            return shape != StaticShape::Pointer && (!bareBrace || (isArray && IsScalar(shape)));
+        return isArray && (IsScalar(shape) || shape == StaticShape::Pointer) && Elements(list, shape);
+    }
+
+    // `T x = { a = 5 }` / `T x { a = 5 }` with constant values, which a file-scope global refuses.
+    bool IsConstantFieldList(const StaticTypeFacts& facts, CFlatParser::InitDeclaratorContext* item) const
+    {
+        auto* list = item->LeftBrace() != nullptr ? item->initializerList()
+            : item->initializer() != nullptr ? item->initializer()->initializerList() : nullptr;
+        if (list == nullptr || facts.Pointer || facts.FixedArray) return false;
+        const auto fields = list->fieldInit();
+        return std::all_of(fields.begin(), fields.end(), [&](auto* field) {
+            const auto values = field->assignmentExpression();
+            return field->Identifier() != nullptr && values.size() == 1
+                && (ScalarConstant(values[0], {}) || PointerConstant(values[0], false)); });
+    }
+};
+}
+
+// Whether the interface, or one it extends, may declare a field `name`; every if const arm counts.
+bool InterfaceMayDeclareField(LLVMBackend* compiler, const LLVMBackend::StaticSourceIndex& index,
+    CFlatParser::BaseSpecifierContext* base, const std::string& scope, const std::string& name,
+    std::unordered_set<CFlatParser::InterfaceDefinitionContext*>& visited)
+{
+    auto inDefinition = [&](CFlatParser::InterfaceDefinitionContext* definition, const std::string& definitionScope) {
+        if (definition == nullptr) return true;
+        if (!visited.insert(definition).second) return false;
+        std::vector<CFlatParser::InterfaceMemberContext*> pending = definition->interfaceMember();
+        while (!pending.empty())
+        {
+            auto* member = pending.back();
+            pending.pop_back();
+            if (auto* field = member->interfaceField(); field != nullptr && field->directDeclarator()->getText() == name)
+                return true;
+            for (auto* ifConst = member->ifConstInterfaceMember(); ifConst != nullptr;
+                ifConst = ifConst->ifConstInterfaceMember())
+                for (auto* block : ifConst->ifConstInterfaceBlock())
+                    for (auto* child : block->interfaceMember()) pending.push_back(child);
+        }
+        const auto bases = definition->baseSpecifier();
+        return std::any_of(bases.begin(), bases.end(), [&](auto* parent) {
+            return InterfaceMayDeclareField(compiler, index, parent, definitionScope, name, visited); });
+    };
+    const std::string spelled = BaseSpecifierName(base);
+    for (std::string outer = scope;;)
+    {
+        const std::string candidate = outer.empty() ? spelled : outer + "." + spelled;
+        if (auto found = index.Interfaces.find(candidate); found != index.Interfaces.end())
+            return inDefinition(found->second, candidate);
+        if (compiler->IsGenericInterfaceTemplateName(candidate))
+            return inDefinition(compiler->MaterializeGenericInterface(candidate), candidate);
+        if (compiler->IsInterfaceType(candidate))
+        {
+            const std::string resolved = compiler->ResolveInterfaceName(candidate);
+            if (auto found = index.Interfaces.find(resolved); found != index.Interfaces.end())
+                return inDefinition(found->second, resolved);
+            // An imported interface lists its parents' fields too.
+            const auto* fields = compiler->GetInterfaceFields(resolved);
+            return fields != nullptr && std::any_of(fields->begin(), fields->end(),
+                [&](const auto& field) { return field.VariableName == name; });
+        }
+        // A name this file does not know: nothing is proven about its fields.
+        if (outer.empty()) return true;
+        const auto dot = outer.rfind('.');
+        outer.resize(dot == std::string::npos ? 0 : dot);
+    }
+}
+
+// A static whose name the owner needs for something else keeps the per-instance field: an interface
+// field's vtable slot holds an offset in the object, and a nested type is already named Owner.name.
+template <typename TCtx>
+bool OwnerNeedsInstanceName(LLVMBackend* compiler, const LLVMBackend::StaticSourceIndex& index, TCtx* owner,
+    const std::string& ownerName, const std::string& name)
+{
+    std::vector<CFlatParser::AggregateMemberContext*> pending = owner->aggregateMember();
+    while (!pending.empty())
+    {
+        auto* member = pending.back();
+        pending.pop_back();
+        if (auto* nested = member->structDefinition(); nested != nullptr && nested->directDeclarator()->getText() == name)
+            return true;
+        if (auto* nested = member->classDefinition(); nested != nullptr && nested->directDeclarator()->getText() == name)
+            return true;
+        for (auto* ifConst = member->ifConstMember(); ifConst != nullptr; ifConst = ifConst->ifConstMember())
+            for (auto* block : ifConst->ifConstMemberBlock())
+                for (auto* child : block->aggregateMember()) pending.push_back(child);
+    }
+    std::unordered_set<CFlatParser::InterfaceDefinitionContext*> visited;
+    const auto bases = BaseClauseIdentifiers(owner);
+    return std::any_of(bases.begin(), bases.end(), [&](auto* base) {
+        return InterfaceMayDeclareField(compiler, index, base, ownerName, name, visited); });
+}
+
+// A generic owner's type parameter names its argument: `static T last` is `static int last` in Box<int>.
+static void SubstituteStaticTypeFacts(StaticTypeFacts& facts, const TypeSubstitutionMap& substitutions)
+{
+        const auto found = facts.Name.empty() ? substitutions.end() : substitutions.find(facts.Name);
+        if (found == substitutions.end()) return;
+        const std::string& spelled = found->second;
+        facts.Name.clear();
+        if (spelled == "bool") facts.Bool = true;
+        else if (spelled == "float" || spelled == "double") facts.Floating = true;
+        else if (LLVMBackend::IsPrimitiveTypeName(spelled)) facts.Integer = spelled != "void";
+        else if (spelled.ends_with("*")) facts.Pointer = true;
+        else facts.Name = spelled;
+}
+
+SharedStaticDecision DecideSharedStatic(LLVMBackend* compiler, antlr4::ParserRuleContext* owner,
+    CFlatParser::DeclarationContext* decl, const std::vector<CFlatParser::DeclarationContext*>& members,
+    const std::string& ownerName, const TypeSubstitutionMap* substitutions,
+    const std::unordered_map<std::string, std::string>* values)
+{
+        const auto decisionKey = std::make_pair(static_cast<const antlr4::tree::ParseTree*>(decl), ownerName);
+        if (auto found = compiler->sharedStaticDecisions_.find(decisionKey);
+            found != compiler->sharedStaticDecisions_.end())
+            return static_cast<SharedStaticDecision>(found->second);
+        auto decide = [&]() -> SharedStaticDecision {
+            auto facts = ReadStaticTypeFacts(decl->declarationSpecifiers());
+            if (substitutions != nullptr) SubstituteStaticTypeFacts(facts, *substitutions);
+            if (!facts.Static || facts.ThreadLocal || !AggregateTakesSharedStatics(owner))
+                return SharedStaticDecision::Instance;
+            LLVMBackend::StaticSourceIndex& index = SourceIndexOf(compiler, owner);
+            // An owning type keeps the per-instance field (phase 3).
+            if (std::unordered_set<std::string> visited; StaticTypeMayOwn(compiler, index, facts, ownerName, visited))
+                return SharedStaticDecision::Instance;
+            auto* initDecl = decl->initDeclaratorList();
+            if (initDecl == nullptr) return SharedStaticDecision::Instance;
+            for (auto* init : initDecl->initDeclarator())
+            {
+                if (init->declarator() == nullptr || init->declarator()->directDeclarator() == nullptr) continue;
+                const std::string name = getDirectDeclName(init->declarator()->directDeclarator());
+                auto* structure = RuleAs<CFlatParser::StructDefinitionContext>(owner);
+                if (structure != nullptr ? OwnerNeedsInstanceName(compiler, index, structure, ownerName, name)
+                        : OwnerNeedsInstanceName(compiler, index,
+                            RuleAs<CFlatParser::ClassDefinitionContext>(owner), ownerName, name))
+                    return SharedStaticDecision::Instance;
+            }
+            StaticGlobalProof proofOfOwner{ compiler, index, ownerName, owner->getStart()->getStartIndex(),
+                &members, decl, [&](CFlatParser::DeclarationContext* earlier) {
+                    return DecideSharedStatic(compiler, owner, earlier, members, ownerName, substitutions, values)
+                        == SharedStaticDecision::Shared;
+                } };
+            proofOfOwner.values = values;
+            const StaticGlobalProof& proof = proofOfOwner;
+            const StaticShape shape = proof.Shape(facts);
+            bool fieldList = false;
+            for (auto* init : initDecl->initDeclarator())
+            {
+                // Like a file-scope global, the C-style size form is refused; the type-first form works.
+                if (init->declarator() != nullptr && init->declarator()->directDeclarator() != nullptr
+                    && init->declarator()->directDeclarator()->assignmentExpression() != nullptr)
+                    return SharedStaticDecision::RefusedCStyleArray;
+                if (proof.IsConstantFieldList(facts, init)) fieldList = true;
+                else if (!proof.Builds(facts, shape, init)) return SharedStaticDecision::Instance;
+            }
+            // A file-scope global refuses a field list too; one copy per instance would be silent.
+            return fieldList ? SharedStaticDecision::RefusedFieldList : SharedStaticDecision::Shared;
+        };
+        const SharedStaticDecision decision = decide();
+        compiler->sharedStaticDecisions_[decisionKey] = static_cast<int>(decision);
+        return decision;
+}
+
+bool MainListener::CollectSharedStatic(antlr4::ParserRuleContext* owner, CFlatParser::DeclarationContext* decl,
+        const std::vector<LLVMBackend::DeclTypeAndValue>& fields, const std::string& ownerName,
+        const std::vector<CFlatParser::DeclarationContext*>& members, SharedStaticMembers& statics,
+        bool inLockGroup)
+{
+        if (fields.empty() || !fields.front().staticStorage) return false;
+        auto* compiler = Compiler(decl);
+        const auto kind = DecideSharedStatic(compiler, owner, decl, members, ownerName,
+            &activeTypeSubstitutions, &activeValueSubstitutions);
+        if (kind == SharedStaticDecision::Instance) return false;
+        // The scan already laid the owner out without this member: an owning type here cannot stay a field.
+        for (const auto& field : fields)
+            if (!field.Pointer && !field.ElemPointer
+                && compiler->IsOwningValueType(compiler->ResolveTypeAlias(field.TypeName)))
+            {
+                LogErrorContext(decl, std::format("cannot share 'static' member '{}' of owning type '{}'",
+                    field.VariableName, field.TypeName));
+                return false;
+            }
+        if (inLockGroup)
+        {
+            LogErrorContext(decl, "a 'static' member inside a lock clause is not supported here yet");
+            return false;
+        }
+        if (kind == SharedStaticDecision::RefusedCStyleArray)
+        {
+            LogErrorContext(decl, "a 'static' member array must be written type-first: 'static int[N] name'");
+            return false;
+        }
+        if (kind == SharedStaticDecision::RefusedFieldList)
+        {
+            LogErrorContext(decl, "a 'static' member with a field initializer list is not supported here yet");
+            return false;
+        }
+        for (const auto& field : fields)
+        {
+            statics.Members.push_back(field);
+            statics.Declarations.push_back(decl);
+        }
+        return true;
+}
+
+void MainListener::EmitSharedStatics(const std::string& ownerName, const SharedStaticMembers& statics,
+        const std::vector<LLVMBackend::DeclTypeAndValue>& fields,
+        const std::vector<LLVMBackend::BitfieldInfo>& bitfields)
+{
+        if (statics.Members.empty()) return;
+        auto* compiler = Compiler();
+        std::unordered_set<std::string> names;
+        for (const auto& field : fields) names.insert(field.VariableName);
+        for (const auto& bitfield : bitfields) names.insert(bitfield.Name);
+        std::unordered_set<CFlatParser::DeclarationContext*> refused;
+        std::vector<LLVMBackend::DeclTypeAndValue> recorded;
+        for (size_t i = 0; i < statics.Members.size(); ++i)
+        {
+            if (names.insert(statics.Members[i].VariableName).second)
+            {
+                recorded.push_back(statics.Members[i]);
+                continue;
+            }
+            LogErrorContext(statics.Declarations[i], std::format("redeclaration of field '{}' in '{}'",
+                statics.Members[i].VariableName, ownerName));
+            refused.insert(statics.Declarations[i]);
+        }
+        compiler->dataStructures[ownerName].SharedStatics = std::move(recorded);
+        compiler->hasSharedStatics_ = true;
+        const bool wasGlobalScope = global_scope;
+        global_scope = true;
+        CFlatParser::DeclarationContext* previous = nullptr;
+        for (auto* decl : statics.Declarations)
+        {
+            if (decl == previous || refused.contains(decl)) continue;
+            previous = decl;
+            ParseDeclaration(decl, ownerName);
+        }
+        global_scope = wasGlobalScope;
+}
+
 void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* ctx, const std::string& nameOverride, const std::string& namespaceName) {
         ResolvedMembersScope memberScope_(resolvedMembers_, (const void*)ctx);
         auto* compiler = Compiler(ctx);
@@ -2369,6 +3714,8 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
         auto decl = ctx->directDeclarator();
         std::string baseName = decl->getText();
         std::string structName;
+        // Set for the whole instance: its inline bodies name their own instance (see SharedStaticOwnerAt).
+        LLVMBackend::ActiveAggregateInstanceScope instanceScope(*compiler, ctx, nameOverride);
 
         // Apply nameOverride first (for generic instantiations), then namespace
         if (!nameOverride.empty())
@@ -2733,6 +4080,7 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
 
         // Build field list, expanding pack fields (T... fieldName -> fieldName_0, fieldName_1, ...)
         std::vector<LLVMBackend::DeclTypeAndValue> declList;
+        SharedStaticMembers sharedStatics;
         auto rejectNontrivialCxxUnionMember = [&](const LLVMBackend::DeclTypeAndValue& field,
                                                    antlr4::ParserRuleContext* fieldCtx) {
             if (!isUnion || field.Pointer || field.ElemPointer || field.IsArrayView) return;
@@ -2817,7 +4165,10 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
 
             if (packParamName.empty())
             {
-                for (auto& f : ParseDeclarationList({decl}))
+                auto fields = ParseDeclarationList({decl});
+                if (CollectSharedStatic(ctx, decl, fields, structName, declarationList, sharedStatics))
+                    continue;
+                for (auto& f : fields)
                 {
                     rejectNontrivialCxxUnionMember(f, decl);
                     declList.push_back(f);
@@ -2863,7 +4214,10 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
 
             for (auto* decl : lfg->declaration())
             {
-                for (auto& f : ParseDeclarationList({decl}))
+                auto groupFields = ParseDeclarationList({decl});
+                if (CollectSharedStatic(ctx, decl, groupFields, structName, declarationList, sharedStatics, true))
+                    continue;
+                for (auto& f : groupFields)
                 {
                     if (!guardianName.empty() || f.Rare.engaged()) f.Rare.mut().GuardedBy = guardianName;
                     rejectNontrivialCxxUnionMember(f, decl);
@@ -3033,6 +4387,8 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
                 structType->setBody(llvm::ArrayRef<llvm::Type*>());
             compiler->FlushPendingFunctionDeclarations(false);
         }
+
+        EmitSharedStatics(structName, sharedStatics, declList, packedBitfields);
         RecheckPendingNontrivialCxxUnionMembers(structName);
         if (deferBodiesForIncompleteTypeArgument)
             for (const auto& field : declList)
@@ -3998,6 +5354,17 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
             if (MemberDestructorDefinitions(ctx).empty())
                 EmitCppStructDestructorThunk(ctx, structName);
 
+            const bool writtenCtor = std::any_of(functionList.begin(), functionList.end(),
+                [&](auto* func) {
+                    return !FunctionDeclaresReturnType(func) && getFunctionName(func) == baseName;
+                });
+            if (hasGeneratedNoArgCtor && !hasCppBase && !writtenCtor)
+            {
+                braceAggregateCppStructs_.insert(structName);
+                EmitFieldDefaultFunctions(structName, compiler->GetDataStructureType(structName),
+                                          compiler->GetDataStructure(structName).StructFields);
+            }
+
             PrepareLaterCppStructDefinitions(ctx, namespaceName);
         }
 
@@ -4039,19 +5406,30 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
                     FieldDefaultBraceList(typeValue), namesMember);
             }
 
+            // Member-naming defaults with a field built in its slot take the slot-wise path too.
+            const bool implicitInSlot = sretCtor && usesImplicitMember
+                && compiler->IsInPlaceConstructedStruct(structName) && HasNativeInPlaceField(declList);
             if (isUnion)
             {
                 EmitUnionDefaultConstructorBody(ctx, structName, structType, declList);
             }
-            else if (sretCtor && !(usesImplicitMember
-                         && compiler->IsInPlaceConstructedStruct(structName)))
+            else if (sretCtor && (implicitInSlot || !(usesImplicitMember
+                         && compiler->IsInPlaceConstructedStruct(structName))))
             {
                 // A classified struct is built in the caller's sret slot, each C++ field
                 // constructed in place (plan cflat-struct-nontrivial-cxx-fields phase 2).
                 llvm::Value* sretDest = compiler->currentFunction->getArg(
                     compiler->SRetArgIndex(compiler->currentFunctionAbiRecipe));
+                if (usesImplicitMember)
+                {
+                    LLVMBackend::TypeAndValue thisTv;
+                    thisTv.TypeName = structName;
+                    thisTv.VariableName = structName + "__";
+                    thisTv.Pointer = true;
+                    compiler->RegisterThisPointer(thisTv, sretDest, structType);
+                }
                 EmitAggregateFieldInitialization(structName, structType, declList, SIZE_MAX,
-                                                 sretDest);
+                                                 sretDest, nullptr, false, usesImplicitMember);
                 compiler->CreateReturnCall(nullptr);
             }
             else
@@ -4097,23 +5475,26 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
                 }
                 else
                 {
-                    std::vector<llvm::Value*> initializers;
-                    std::vector<char> initializerUnsigned;
-                    for (size_t fieldIndex = 0; fieldIndex < declList.size(); ++fieldIndex)
-                    {
-                        bool fieldSrcUnsigned = false;
-                        initializers.push_back(ComputeAggregateFieldDefault(
-                            structName, structType, declList, fieldIndex, fieldSrcUnsigned));
-                        initializerUnsigned.push_back(fieldSrcUnsigned ? 1 : 0);
-                    }
-
                     // Seed with zero (not undef) so fields lacking an explicit initializer read as
                     // 0/null after `= default` / `= {}` instead of leaking stack garbage. Fields that
                     // do have an initializer are overwritten by CreateInsertValue below, so a
                     // fully-initialized struct optimizes to the same IR as the old undef seed.
                     llvm::Value* structVal = llvm::Constant::getNullValue(structType);
-                    for (size_t fieldIndex = 0; fieldIndex < initializers.size(); ++fieldIndex)
+                    // Where observable, each field is complete before the next default runs.
+                    const bool ordered = NeedsDeclarationOrderConstruction(structName);
+                    std::vector<llvm::Value*> initializers(declList.size(), nullptr);
+                    std::vector<char> initializerUnsigned(declList.size(), 0);
+                    auto compute = [&](size_t fieldIndex) {
+                        bool fieldSrcUnsigned = false;
+                        initializers[fieldIndex] = ComputeAggregateFieldDefault(
+                            structName, structType, declList, fieldIndex, fieldSrcUnsigned);
+                        initializerUnsigned[fieldIndex] = fieldSrcUnsigned ? 1 : 0;
+                    };
+                    for (size_t fieldIndex = 0; !ordered && fieldIndex < declList.size(); ++fieldIndex)
+                        compute(fieldIndex);
+                    for (size_t fieldIndex = 0; fieldIndex < declList.size(); ++fieldIndex)
                     {
+                        if (ordered) compute(fieldIndex);
                         llvm::Value* rvalue = ResolveAggregateFieldValue(
                             structType, declList, fieldIndex, initializers[fieldIndex],
                             initializerUnsigned[fieldIndex] != 0);
@@ -4129,6 +5510,7 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
 
             // Pop the stack
             compiler->CreateBlockBreak(nullptr, true);
+            if (!isUnion) EmitFieldDefaultFunctions(structName, structType, declList);
         } // end if (!hasExplicitNoArgCtor)
 
         // Register struct fields in LSP index for dot-completion
@@ -4581,7 +5963,7 @@ bool MainListener::LockRootIsImplicitThisField(const std::string& name) const {
         // something else entirely - same order the postfix implicit-this door uses.
         if (compilerLLVM->LocalVariableStorage(name) != nullptr) return false;
         if (compilerLLVM->FunctionArgumentValue(name) != nullptr) return false;
-        return compilerLLVM->HasMemberVariable(name);
+        return compilerLLVM->HasImplicitThisField(name);
     }
 
 bool MainListener::LockSetHoldsPath(const std::string& key) const {
@@ -6640,6 +8022,8 @@ void MainListener::ParseClassDefinition(CFlatParser::ClassDefinitionContext* ctx
         auto decl = ctx->directDeclarator();
         std::string baseName = decl->getText();
         std::string structName;
+        // Set for the whole instance: its inline bodies name their own instance (see SharedStaticOwnerAt).
+        LLVMBackend::ActiveAggregateInstanceScope instanceScope(*compiler, ctx, nameOverride);
 
         // Apply nameOverride first (for generic instantiations), then namespace
         if (!nameOverride.empty())
@@ -6939,6 +8323,7 @@ void MainListener::ParseClassDefinition(CFlatParser::ClassDefinitionContext* ctx
 
         // Build field list, expanding pack fields (T... fieldName -> fieldName_0, fieldName_1, ...)
         std::vector<LLVMBackend::DeclTypeAndValue> declList;
+        SharedStaticMembers sharedStatics;
         auto rejectFixedArrayMemberPrototype = [&](CFlatParser::DeclarationContext* decl) {
             auto* specs = decl->declarationSpecifiers();
             if (specs == nullptr || decl->initDeclaratorList() == nullptr) return;
@@ -6991,7 +8376,10 @@ void MainListener::ParseClassDefinition(CFlatParser::ClassDefinitionContext* ctx
 
             if (packParamName.empty())
             {
-                for (auto& f : ParseDeclarationList({decl}))
+                auto fields = ParseDeclarationList({decl});
+                if (CollectSharedStatic(ctx, decl, fields, structName, declarationList, sharedStatics))
+                    continue;
+                for (auto& f : fields)
                     declList.push_back(f);
                 continue;
             }
@@ -7030,7 +8418,10 @@ void MainListener::ParseClassDefinition(CFlatParser::ClassDefinitionContext* ctx
 
             for (auto* decl : lfg->declaration())
             {
-                for (auto& f : ParseDeclarationList({decl}))
+                auto groupFields = ParseDeclarationList({decl});
+                if (CollectSharedStatic(ctx, decl, groupFields, structName, declarationList, sharedStatics, true))
+                    continue;
+                for (auto& f : groupFields)
                 {
                     if (!guardianName.empty() || f.Rare.engaged()) f.Rare.mut().GuardedBy = guardianName;
                     declList.push_back(f);
@@ -7105,6 +8496,7 @@ void MainListener::ParseClassDefinition(CFlatParser::ClassDefinitionContext* ctx
         // so that alloca/sizeof work correctly (e.g. when passed via interface).
         if (structType->isOpaque())
             structType->setBody(llvm::ArrayRef<llvm::Type*>());
+        EmitSharedStatics(structName, sharedStatics, declList, {});
         compiler->FlushPendingFunctionDeclarations(false);
         RecheckPendingNontrivialCxxUnionMembers(structName);
         if (deferBodiesForIncompleteTypeArgument)
@@ -7194,7 +8586,9 @@ void MainListener::ParseClassDefinition(CFlatParser::ClassDefinitionContext* ctx
                 == LLVMBackend::AbiSlot::SRetReturn)
                 sretDest = compiler->currentFunction->getArg(
                     compiler->SRetArgIndex(compiler->currentFunctionAbiRecipe));
-            if (usesImplicitMember)
+            const bool implicitInSlot = usesImplicitMember && sretDest != nullptr
+                && HasNativeInPlaceField(declList);
+            if (usesImplicitMember && !implicitInSlot)
             {
                 llvm::Value* fieldDefaultsThis = sretDest != nullptr ? sretDest
                     : compiler->AllocaAtEntry(structType, nullptr,
@@ -7226,11 +8620,20 @@ void MainListener::ParseClassDefinition(CFlatParser::ClassDefinitionContext* ctx
             }
             else
             {
-                llvm::Value* structVal = EmitAggregateFieldInitialization(
-                    structName, structType, declList, SIZE_MAX, sretDest);
+                if (implicitInSlot)
+                {
+                    LLVMBackend::TypeAndValue thisTv;
+                    thisTv.TypeName = structName;
+                    thisTv.VariableName = structName + "__";
+                    thisTv.Pointer = true;
+                    compiler->RegisterThisPointer(thisTv, sretDest, structType);
+                }
+                llvm::Value* structVal = EmitAggregateFieldInitialization(structName, structType,
+                    declList, SIZE_MAX, sretDest, nullptr, false, implicitInSlot);
                 compiler->CreateReturnCall(sretDest != nullptr ? nullptr : structVal);
             }
             compiler->CreateBlockBreak(nullptr, true);
+            EmitFieldDefaultFunctions(structName, structType, declList);
         } // end if (!hasExplicitNoArgCtor)
 
         // Register class fields in LSP index for dot-completion
@@ -7876,13 +9279,35 @@ void MainListener::EmitCppStructConstructorThunk(
                                             fieldPtr, field.TypeName);
                 continue;
             }
+            // A native ctor field (or array of them) is built in its slot, never copied in.
+            const bool nativeField = HasNativeInPlaceField({ field });
+            if (nativeField && fieldInit == nullptr && destinationType->isArrayTy()
+                && FieldDefaultBraceList(field) == nullptr)
+            {
+                EmitFixedArrayDefaultInit(fieldPtr, field);
+                llvm::Type* elemTy = nullptr;
+                const uint64_t n = compiler->PeelFixedArrayType(destinationType, elemTy);
+                compiler->NoteUnwindArrayPrefix(fieldPtr, elemTy,
+                                                compiler->builder->getInt64(n), field.TypeName);
+                continue;
+            }
+            const bool armFieldSret = nativeField && destinationType->isStructTy()
+                && (fieldInit == nullptr || FieldDefaultBuildsInSlot(field));
+            if (armFieldSret)
+            {
+                compiler->pendingCxxSretDest_ = fieldPtr;
+                compiler->pendingCxxSretTypeName_ = field.TypeName;
+                compiler->pendingCxxSretReturn_ = true;
+                compiler->pendingCxxSretForFixedArray_ = true;
+            }
             llvm::Value* value = nullptr;
             bool valueUnsigned = false;
             bool fromBraceList = false;
             auto* brace = FieldDefaultBraceList(field);
             if (brace != nullptr || FieldHasEmptyCxxBraceInitializer(field))
             {
-                value = ParseFieldDefaultBraceInitializer(structName, field, brace);
+                value = ParseFieldDefaultBraceInitializer(structName, field, brace,
+                                                          armFieldSret ? fieldPtr : nullptr);
                 fromBraceList = true;
             }
             else if (field.Initializer != nullptr)
@@ -7892,6 +9317,23 @@ void MainListener::EmitCppStructConstructorThunk(
                                                          &valueUnsigned);
                 else if (field.Initializer->Default() != nullptr)
                     value = GenerateDefaultValue(field);
+            }
+            if (armFieldSret && value == nullptr && fieldInit == nullptr
+                && compiler->GetFunction(field.TypeName) != nullptr)
+                value = compiler->CreateOverloadedFunctionCall(field.TypeName, {}, true);
+            if (armFieldSret)
+            {
+                const bool builtInSlot = compiler->pendingCxxSretDest_ == nullptr;
+                compiler->pendingCxxSretDest_ = nullptr;
+                compiler->pendingCxxSretTypeName_.clear();
+                compiler->pendingCxxSretReturn_ = false;
+                compiler->pendingCxxSretForFixedArray_ = false;
+                if (builtInSlot)
+                {
+                    compiler->NoteUnwindPartial(LLVMBackend::UnwindPartialEntry::Kind::Slot,
+                                                fieldPtr, field.TypeName);
+                    continue;
+                }
             }
             if (value == nullptr && (destinationType->isStructTy() || destinationType->isArrayTy()))
                 value = GenerateDefaultValue(field);
@@ -8205,7 +9647,25 @@ void MainListener::ParseConstructorDefinition(CFlatParser::FunctionDefinitionCon
                 {
                     // Same brace-list field default the synthesized ctors honour; a user-written
                     // no-arg ctor must seed its fields identically before its own body runs.
-                    fieldVal = ParseFieldDefaultBraceInitializer(structName, field, braceList);
+                    const bool armFieldSret = braceList != nullptr
+                        && destType->isStructTy() && HasNativeInPlaceField({ field });
+                    if (armFieldSret)
+                    {
+                        compiler->pendingCxxSretDest_ = fieldPtr;
+                        compiler->pendingCxxSretTypeName_ = field.TypeName;
+                        compiler->pendingCxxSretReturn_ = true;
+                        compiler->pendingCxxSretForFixedArray_ = true;
+                    }
+                    fieldVal = ParseFieldDefaultBraceInitializer(structName, field, braceList,
+                        armFieldSret ? fieldPtr : nullptr);
+                    if (armFieldSret)
+                    {
+                        fieldInitializedInPlace = compiler->pendingCxxSretDest_ == nullptr;
+                        compiler->pendingCxxSretDest_ = nullptr;
+                        compiler->pendingCxxSretTypeName_.clear();
+                        compiler->pendingCxxSretReturn_ = false;
+                        compiler->pendingCxxSretForFixedArray_ = false;
+                    }
                     fromBraceList = true;
                 }
                 else if (field.Initializer != nullptr)
@@ -8216,8 +9676,7 @@ void MainListener::ParseConstructorDefinition(CFlatParser::FunctionDefinitionCon
                         const bool armFieldSret = fieldPtr != nullptr && !field.Pointer
                             && !field.IsAlias && !field.IsArrayView && field.ConstArraySize == 0
                             && (compiler->ReturnsViaInPlaceSret(field.TypeName)
-                                || compiler->IsNativeValueConstructor(field.TypeName,
-                                    LLVMBackend::TypeAndValue{ .TypeName = field.TypeName }, {}))
+                                || HasNativeInPlaceField({ field }))
                             && FieldInitializerIsSingleCall(assignExpr);
                         if (armFieldSret)
                         {

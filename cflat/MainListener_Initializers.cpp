@@ -1185,6 +1185,23 @@ bool MainListener::EmitForeignCxxValueIntoSlot(
             compiler->FlushOwnedTempsSince(ownedTempMark, nullptr, nullptr);
             return true;
         }
+        llvm::Value* registerSource = nullptr;
+        if (outermostTemp && compiler->IsRegisterReturnTemp(retTemp))
+            registerSource = retTemp;
+        else if (sameClass && sourceNV.IsRvalue && !sourceNV.IsExplicitMove
+                 && compiler->IsRegisterReturnTemp(sourceNV.Storage))
+            registerSource = sourceNV.Storage;   // e.g. a `?.` join of register-returned results
+        if (registerSource != nullptr)
+        {
+            // A register-returned prvalue moves its bits into the slot; its temp gives up ownership.
+            compiler->UnregisterOwnedStructTemp(registerSource);
+            compiler->builder->CreateStore(compiler->builder->CreateLoad(
+                compiler->GetType(destType), registerSource), destination);
+            compiler->FlushOwnedTempsSince(ownedTempMark, nullptr, nullptr);
+            compiler->lastCxxRetTemp_ = nullptr;
+            compiler->lastCxxRetValue_ = nullptr;
+            return true;
+        }
         if (outermostTemp)
         {
             compiler->EmitCxxCopyOrMoveConstruct(destType.TypeName, destination, retTemp,
@@ -2139,6 +2156,9 @@ bool MainListener::EmitOneFieldInit(
             srcNV.Primary = val;
             srcNV.BaseType = val->getType();
             srcNV.TypeAndValue.TypeName = "string";
+            // A call result may own its buffer (runtime flag): free the original once it is copied.
+            if (rightNV.Storage == nullptr && compiler->IsProducedStringCallResult(val))
+                compiler->RegisterOwnedStringTemp(val);
             if (auto* copied = compiler->CreateOverloadedFunctionCall("copy", { srcNV }))
                 val = copied;
         }
@@ -2703,6 +2723,8 @@ llvm::Value* MainListener::ParseFieldDefaultInitializer(
         llvm::Value* intoSlot,
         bool* constructedInPlace) {
         auto* compiler = Compiler(ae);
+        // A field default is a full expression (`int id = g++;`): its postfix ++/-- land here.
+        FullExpressionPostfixScope fieldPostfix(this, ExpressionHasPostfixIncDec(ae));
         const std::string fieldDefaultOwner = structName;
         llvm::SaveAndRestore<std::string> fieldDefaultOwnerScope(
             fieldDefaultAggregateOwner_, fieldDefaultOwner);
@@ -2955,6 +2977,19 @@ llvm::Value* MainListener::ParseFieldDefaultInitializer(
             llvm::Value* slot = intoSlot;
             if (slot == nullptr && classType != nullptr)
                 slot = compiler->AllocaAtEntry(classType, nullptr, "field.cxx.value.init");
+            // A register-returned prvalue moves its bits into the field (trivial_abi): its temp gives up ownership.
+            if (slot != nullptr && classType != nullptr && sameCxxObject && nv.Storage != nullptr
+                && !nv.IsExplicitMove && compiler->IsRegisterReturnTemp(nv.Storage))
+            {
+                compiler->UnregisterOwnedStructTemp(nv.Storage);
+                compiler->builder->CreateStore(compiler->builder->CreateLoad(classType, nv.Storage), slot);
+                if (intoSlot != nullptr)
+                {
+                    if (constructedInPlace != nullptr) *constructedInPlace = true;
+                    return nullptr;
+                }
+                return compiler->builder->CreateLoad(classType, slot);
+            }
             if (slot != nullptr && classType != nullptr && sameCxxObject && nv.Storage != nullptr
                 && (!nv.IsRvalue || nv.IsExplicitMove))
             {
@@ -3110,7 +3145,23 @@ llvm::Value* MainListener::ParseFieldDefaultInitializer(
         {
             val = compiler->CoerceCharPointerToString(val);
         }
+        // The field owns its value: a named string / list / struct is copied (or moved) as a local's
+        // initializer is, and a kept temporary is handed over, not freed by the enclosing statement.
+        if (val != nullptr && val->getType() == compiler->GetClosureFatPtrType())
+            val = CloneClosureFromNamedSource(nv, val, ae);
+        else if (val != nullptr && !cxxValueField && !field.IsAlias && field.ConstArraySize == 0
+            && !nv.TypeAndValue.Pointer && !nv.TypeAndValue.ElemPointer
+            && compiler->ResolveTypeAlias(nv.TypeAndValue.TypeName)
+                == compiler->ResolveTypeAlias(field.TypeName))
+            ConsumeOwningBraceElementSource(nv, val, nullptr, field, field.TypeName, "a field", ae);
         compiler->FlushOwnedTempsSince(fieldInitTemps, val);
+        if (val != nullptr && !field.Pointer && !field.IsAlias && val->getType()->isStructTy())
+        {
+            compiler->UnregisterOwnedStringTemp(val);
+            if (auto* load = llvm::dyn_cast<llvm::LoadInst>(val))
+                compiler->UnregisterOwnedStructTemp(
+                    llvm::getUnderlyingObject(load->getPointerOperand()));
+        }
         return val;
     }
 
@@ -3291,6 +3342,23 @@ llvm::Value* MainListener::ParseFieldDefaultBraceInitializer(
         const LLVMBackend::DeclTypeAndValue& field,
         CFlatParser::InitializerListContext* list,
         llvm::Value* inPlaceDest) {
+        // A declared default is a full expression: its temporaries end here, not at the caller's.
+        if (list == nullptr || FieldDefaultBraceList(field) != list)
+            return ParseFieldDefaultBraceValue(structName, field, list, inPlaceDest);
+        auto* compiler = Compiler(list);
+        const auto fieldInitTemps = compiler->MarkOwnedTemps();
+        auto* value = ParseFieldDefaultBraceValue(structName, field, list, inPlaceDest);
+        compiler->FlushOwnedTempsSince(fieldInitTemps, value);
+        return value;
+}
+
+llvm::Value* MainListener::ParseFieldDefaultBraceValue(
+        const std::string& structName,
+        const LLVMBackend::DeclTypeAndValue& field,
+        CFlatParser::InitializerListContext* list,
+        llvm::Value* inPlaceDest) {
+    // The list is a full expression too: `I i = {.id = g++};` lands its ++ here.
+    FullExpressionPostfixScope fieldPostfix(this, list != nullptr && ExpressionHasPostfixIncDec(list));
         auto* braceContext = list != nullptr
             ? static_cast<antlr4::ParserRuleContext*>(list)
             : field.Initializer != nullptr
@@ -4002,6 +4070,15 @@ bool MainListener::BuildTupleClassElementInPlace(llvm::Value* stage, const std::
                 == compiler->ResolveTypeAlias(typeName);
         if (builtInPlace)
         {
+            compiler->lastCxxRetTemp_ = nullptr;
+            compiler->lastCxxRetValue_ = nullptr;
+        }
+        else if (rvalueSameClass && compiler->IsRegisterReturnTemp(rightNV.Storage))
+        {
+            // A register-returned prvalue: its bits move into the field and its temp gives up ownership.
+            compiler->UnregisterOwnedStructTemp(rightNV.Storage);
+            compiler->builder->CreateStore(compiler->builder->CreateLoad(
+                compiler->GetType(LLVMBackend::TypeAndValue{ .TypeName = typeName }), rightNV.Storage), slot);
             compiler->lastCxxRetTemp_ = nullptr;
             compiler->lastCxxRetValue_ = nullptr;
         }
@@ -5799,8 +5876,15 @@ bool MainListener::ConsumeOwningBraceElementSource(
             // an LVALUE source so the element owns an independent buffer, and adopt a `move` /
             // owned temp as-is (dropping it from the temp-flush list, or the flush frees the
             // element's buffer at end of statement). Mirrors the struct-field brace-init arm.
-            if (nv.Storage != nullptr && !nv.TypeAndValue.IsMove)
+            // With no storage, a string nothing here owns (a call result, a temporary's field) is a view.
+            const bool view = nv.Storage == nullptr && !nv.IsOwningString
+                && !compiler->IsPendingOwnedStringTemp(val) && !llvm::isa<llvm::Constant>(val);
+            if ((nv.Storage != nullptr || view) && !nv.TypeAndValue.IsMove)
+            {
+                if (view && compiler->IsProducedStringCallResult(val))
+                    compiler->RegisterOwnedStringTemp(val);
                 val = compiler->EmitOwnedStringDeepCopy(val);
+            }
             compiler->UnregisterOwnedStringTemp(val);
             TransferMoveStringOwnershipOnStore(nv, ctx);
             return true;
@@ -5819,6 +5903,17 @@ bool MainListener::ConsumeOwningBraceElementSource(
             && sourceIsOwningValue
             && RejectAliasBorrowAdoption(nv, val, destKind, ctx))
             return false;
+
+        // An owning value read off a temporary moves out of it, as in a brace field.
+        if (nv.MovableTempField && sameResolvedType && sourceIsOwningValue
+            && !nv.TypeAndValue.Pointer && !nv.TypeAndValue.IsMove
+            && nv.RarePtrs.get().MoveTempStructAlloca != nullptr)
+        {
+            compiler->ClearMovableTempField(nv.RarePtrs.get().MoveTempStructType,
+                nv.RarePtrs.get().MoveTempStructAlloca, nv.RarePtrs.get().MoveTempFieldIndex,
+                val->getType(), nv.TernaryTempAlreadyRegistered);
+            return true;
+        }
 
         // A source with STORAGE is an lvalue: a named slot (alloca/global) or an INDIRECT one
         // (`*ap`, `w.b`, `arr[i]`) whose Storage is the GEP / loaded address, and has no name.
@@ -7161,8 +7256,8 @@ void MainListener::AdmitConstFloatingGlobal(LLVMBackend* compiler,
                                             const std::string& sourceName,
                                             llvm::GlobalVariable* global)
 {
-    if (compiler == nullptr || global == nullptr || !global->hasInitializer()
-        || !llvm::isa<llvm::ConstantFP>(global->getInitializer()))
+    if (compiler == nullptr
+        || !llvm::isa_and_nonnull<llvm::ConstantFP>(LLVMBackend::GlobalConstantValue(global)))
         return;
     const std::string llvmName = global->getName().str();
     if (!compiler->IsConstGlobalFP(sourceName) && !compiler->IsConstGlobalFP(llvmName)) return;
@@ -7203,8 +7298,8 @@ bool MainListener::TryFoldConstInt(llvm::Value* v, uint64_t& out,
         if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(v))
         {
             if (auto* gv = llvm::dyn_cast<llvm::GlobalVariable>(ld->getPointerOperand()))
-                if (gv->hasInitializer())
-                    if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(gv->getInitializer()))
+                if (auto* value = LLVMBackend::GlobalConstantValue(gv))
+                    if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(value))
                     {
                         if (constGlobals != nullptr
                             && constGlobals->count(std::string(gv->getName())) == 0
@@ -7220,8 +7315,8 @@ bool MainListener::TryFoldConstInt(llvm::Value* v, uint64_t& out,
             if (auto* cf = llvm::dyn_cast<llvm::ConstantFP>(value)) return cf->getValueAPF();
             if (auto* load = llvm::dyn_cast<llvm::LoadInst>(value))
                 if (auto* global = llvm::dyn_cast<llvm::GlobalVariable>(load->getPointerOperand()))
-                    if (global->hasInitializer())
-                        if (auto* cf = llvm::dyn_cast<llvm::ConstantFP>(global->getInitializer()))
+                    if (auto* stored = LLVMBackend::GlobalConstantValue(global))
+                        if (auto* cf = llvm::dyn_cast<llvm::ConstantFP>(stored))
                         {
                             if (constGlobals != nullptr
                                 && constGlobals->count(std::string(global->getName())) == 0

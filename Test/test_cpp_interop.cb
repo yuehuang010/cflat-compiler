@@ -250,6 +250,9 @@ import cpp "library/cpp_hdrglob_r3_b.hpp";
 import cpp "library/cpp_hdrglob_r5_path_a.hpp";
 import cpp "library/cpp_hdrglob_r5_path_b.hpp";
 import cpp "library/cpp_castglob.hpp";
+import cpp "library/cpp_globcxx_rv.hpp";
+import "library/globcxx_left.cb";
+import "library/globcxx_right.cb";
 if const (__POSIX__ || __WINDOWS__) { import cpp "library/cpp_hdrglob_r6_static_z.hpp"; }
 import cpp "library/cpp_hdrglob_r6_static_y.hpp";
 if const (__POSIX__ || __WINDOWS__) { import cpp "library/cpp_hdrglob_r6_inline_z.hpp"; }
@@ -11350,6 +11353,8 @@ int CppQualifiedConstValueArgs()
 
 extern int main()
 {
+    int globcxxCode = GlobCxxLegs();
+    if (globcxxCode != 0) return globcxxCode;
     int wideidCode = CxxWideIdLegs();
     if (wideidCode != 0) return wideidCode;
     int gvalnsCode = CppQualifiedConstValueArgs();
@@ -50277,4 +50282,172 @@ int CppMvEarlyParenLeg()
     }
     if (dirord.live - base != 0) return 3027210;
     return 0;
+}
+
+// GLOBCXX: file-scope globals of imported C++ class types take their initializer as a local does
+// (plan global-dynamic-initializers.md). Constructed in place, once, before main, in declaration order.
+// Values and counts checked against clang++ -std=c++20; globcxx_left/right are the diamond arms.
+int gxAddOne(int x) { return x + 1; }
+globcxx.Foo gxFoo = default;
+globcxx.R gxR = &gxFoo;
+globcxx.I gxI = 5;
+int gxSeenCall() { return gxI.value; }
+globcxx.Foo* gxFooP = &gxFoo;
+globcxx.PP gxPP = &gxFooP;
+globcxx.R gxRSpelled = globcxx.R(&gxFoo);
+globcxx.Self gxSelf = &gxFoo;
+globcxx.Pair gxPairB = { 1, 2 };
+globcxx.Pair gxPairC{ 3, 4 };
+globcxx.Cnt gxCnt = globcxx.mkc(&gxFoo);
+int gxSeen = gxI.value * 2;
+int gxAfter = gxSeenCall() + 1;
+std.function<int(int)> gxFn = gxAddOne;
+std.function<int(int)> gxLam = (int x) => { return x * 2; };
+std.string gxStr = "abc";
+std.vector<int> gxVec = globcxx.mkv();
+std.unique_ptr<int> gxUp = globcxx.mkup();
+std.shared_ptr<int> gxSp = globcxx.mksp();
+std.function<int(int)> gxAsg = default;
+void gxSetAsg() { gxAsg = gxAddOne; }
+static globcxx.I gxStatic = 5;
+int gxIntSrc = 97;
+castglob.Box gxCast = (castglob.Box)97;
+castglob.Box gxCall = castglob.makeBox(97);
+castglob.Box gxCtor = castglob.Box(gxIntSrc);
+castglob.Box gxConv = gxIntSrc;
+cpp_t45.Movable gxMoveSrc = default;
+cpp_t45.Movable gxMove = std.move(gxMoveSrc);
+t63.VecPick gxBrace{ 2, 5 };
+
+// r2: named and designated brace lists on a C++ aggregate bind at file scope as the local does.
+globcxx2.Pt2 gx2Named = {x = 1, y = 2};
+globcxx2.Pt2 gx2Desig = {.x = 3, .y = 4};
+globcxx2.Pt2 gx2Part = {y = 5};
+// A constructor taking an initializer_list is not an aggregate: it stays accepted.
+std.vector<int> gx2Vec = {1, 2, 3};
+// Reference members bound at file scope and reached without a template field stay correct.
+globcxx2.DRB2 gx2Base = {{42}, 7};
+globcxx2.RH2 gx2Direct = {42, 1};
+globcxx2.CArr2 gx2Arr = {{{42, 1}}};
+// r3: a temporary bound to a reference member lives as long as the program, whatever template field
+// or array it sits behind. Values and evaluation order match clang++ -std=c++20.
+std.array<globcxx3.RHm, 1>* gx3Mention = nullptr;
+int gx3Src = 8;
+globcxx3.W2 gx3W2 = {{{{42, 1}}}};
+globcxx3.W2m gx3W2m = {{{{42, 1}}}};
+globcxx3.W2 gx3Lv = {{{{gx3Src, 1}}}};
+globcxx3.W2 gx3Elided = {43, 1};
+static globcxx3.W2 gx3Static = {{{{44, 1}}}};
+globcxx3.RBox gx3Box = {{{45, 1}}};
+globcxx3.RBoxA gx3BoxArr = {{{{46, 1}}, {{47, 1}}}};
+globcxx3.TRH gx3Trh = {{48, 2}};
+globcxx3.RTmpl gx3Tmpl = {{{49, 1}}};
+globcxx3.Box<std.array<globcxx3.RH, 1>> gx3BoxStd = {{{{50, 1}}}};
+globcxx3.Nest gx3Nest = {{{{{{51, 1}}}}}};
+globcxx3.RCq gx3Const = {{{{52, 1}}}};
+globcxx3.RAl gx3Alias = {{{{53, 1}}}};
+globcxx3.RPt gx3PtrArg = {{{54, 1}, "a"}};
+globcxx3.RPp gx3PtrArg2 = {{{55, 1}, nullptr}};
+globcxx3.RQ gx3Quoted = {{{{56, nullptr}}}};
+globcxx3.W2k gx3Two = {1, {{{57, 1}, {58, 2}}}, 5};
+globcxx3.W2k gx3TwoElided = {2, 59, 1, 60, 2, 6};
+globcxx3.WBase gx3Base = {{{{{61, 1}}}}, 7};
+globcxx3.WArr gx3Arr = {{{{{{62, 1}}}}, {{{{63, 1}}}}}};
+globcxx3.WStr gx3Str = {{{{64, 1}}}, "ab", {1, 2}, 3};
+globcxx3.RSe gx3El = {1, 2, 3, 4, 65};
+globcxx3.RSg gx3CArr = {1, 2, 3, 4, 66};
+globcxx3.RSh gx3IntArr = {1, 2, 3, 67};
+globcxx3.RSk gx3Matrix = {1, 2, 3, 4, 5, 6, 7, 8, 68, 10};
+globcxx3.RSf gx3Both = {1, 2, 3, 4, 69, 1};
+globcxx3.RSj gx3Opaque = {1, 2, 3, 4, 7, "ab", {1, 2}, 70};
+// Calls run once each, in clause order (nx() counts up from 6).
+globcxx3.RSf gx3Calls = {globcxx3.nx(), 2, 3, globcxx3.nx(), globcxx3.nx(), 1};
+globcxx3.RSg gx3CallRef = {globcxx3.mka(globcxx3.nx()), globcxx3.nx(), globcxx3.nx(), globcxx3.nx()};
+int gx3Ptr = 71;
+int* gx3PtrVar = &gx3Ptr;
+int gx3Wide = 72;
+int gx3Mut = 1;
+globcxx3.E3 gx3En = globcxx3.E3.e3b;
+std.string gx3Text = "abc";
+globcxx3.RPi gx3Rpi = {&gx3Ptr, 1};
+globcxx3.WPi gx3Wpi = {{{{&gx3Ptr, 1}}}};
+globcxx3.RPv gx3Rpv = {gx3PtrVar, 1};
+globcxx3.RLL gx3Rll = {gx3Wide, 1};
+globcxx3.RIm gx3Rim = {gx3Mut, 1};
+globcxx3.REn gx3Ren = {gx3En, 1};
+globcxx3.RSr gx3Rsr = {gx3Text, 1};
+globcxx3.RH gx3Braced = {{73}, 1};
+globcxx3.DG gx3Dg = {3};
+globcxx3.DG gx3DgNamed = {k = 4};
+globcxx3.DO gx3Do = {5};
+globcxx3.DF gx3Df = {6};
+globcxx3.DN gx3Dn = {{7}, 8};
+globcxx3.DN gx3DnOmit = {z = 9};
+int GlobCxx3Legs()
+{
+    globcxx3.churn();
+    gx3Src = 9;
+    if (gx3W2.a[0].r != 42 || gx3W2m.a[0].r != 42 || gx3Lv.a[0].r != 9) return 9922;
+    if (gx3Elided.a[0].r != 43 || gx3Static.a[0].r != 44 || gx3Box.b.a.r != 45) return 9923;
+    if (gx3BoxArr.b[0].a.r != 46 || gx3BoxArr.b[1].a.r != 47 || gx3Trh.t.r != 48) return 9924;
+    if (gx3Tmpl.t[0].r != 49 || gx3BoxStd.a[0].r != 50 || gx3Nest.a[0][0].r != 51) return 9925;
+    if (gx3Const.a[0].r != 52 || gx3Alias.a[0].r != 53 || globcxx3.rdRPt(gx3PtrArg) != 54) return 9926;
+    if (globcxx3.rdRPp(gx3PtrArg2) != 55 || globcxx3.rdRQ(gx3Quoted) != 56) return 9927;
+    if (gx3Two.q != 1 || gx3Two.a[0].r != 57 || gx3Two.a[1].r != 58 || gx3Two.z != 5) return 9928;
+    if (gx3TwoElided.q != 2 || gx3TwoElided.a[0].r != 59 || gx3TwoElided.a[1].r != 60
+        || gx3TwoElided.z != 6) return 9929;
+    if (gx3Base.a[0].r != 61 || gx3Base.k != 7) return 9930;
+    if (gx3Arr.w[0].a[0].r != 62 || gx3Arr.w[1].a[0].r != 63) return 9931;
+    if (gx3Str.a[0].r != 64 || gx3Str.s.size() != 2 || gx3Str.v[1] != 2 || gx3Str.o.value() != 3) return 9932;
+    if (gx3El.a[0].x != 1 || gx3El.a[1].y != 4 || gx3El.r != 65) return 9933;
+    if (gx3CArr.a[0].x != 1 || gx3CArr.a[1].y != 4 || gx3CArr.r != 66) return 9934;
+    if (gx3IntArr.a[2] != 3 || gx3IntArr.r != 67) return 9935;
+    if (gx3Matrix.a[1].y != 4 || gx3Matrix.m[1][0] != 7 || gx3Matrix.r != 68 || gx3Matrix.z != 10) return 9936;
+    if (gx3Both.a[1].y != 4 || gx3Both.h[0].r != 69) return 9937;
+    if (gx3Opaque.a[1].y != 4 || gx3Opaque.o.value() != 7 || gx3Opaque.s.size() != 2
+        || gx3Opaque.v[1] != 2 || gx3Opaque.r != 70) return 9938;
+    if (gx3Calls.a[0].x != 6 || gx3Calls.a[1].y != 7 || gx3Calls.h[0].r != 8) return 9939;
+    if (gx3CallRef.a[0].x != 9 || gx3CallRef.a[0].y != 10 || gx3CallRef.a[1].x != 10
+        || gx3CallRef.a[1].y != 11 || gx3CallRef.r != 12) return 9940;
+    gx3Mut = 9;
+    gx3En = globcxx3.E3.e3c;
+    globcxx3.churn();
+    if (globcxx3.rdPi(gx3Rpi) != 71 || globcxx3.rdWPi(gx3Wpi) != 71) return 9941;
+    if (globcxx3.rdPv(gx3Rpv) != 71 || globcxx3.rdLL(gx3Rll) != 72) return 9942;
+    if (globcxx3.rdIm(gx3Rim) != 9 || globcxx3.rdEn(gx3Ren) != 2) return 9943;
+    if (globcxx3.rdSr(gx3Rsr) != 3 || gx3Braced.r != 73) return 9944;
+    globcxx3.dgSet(77);
+    if (gx3Dg.k != 3 || gx3Dg.r != 77 || gx3DgNamed.k != 4 || gx3DgNamed.r != 77) return 9945;
+    if (gx3Do.k != 5 || gx3Do.a.x != 77 || gx3Do.a.y != 5 || gx3Df.k != 6 || gx3Df.r != 77) return 9946;
+    if (gx3Dn.d.k != 7 || gx3Dn.d.r != 77 || gx3Dn.z != 8) return 9947;
+    if (gx3DnOmit.d.k != 1 || gx3DnOmit.d.r != 77 || gx3DnOmit.z != 9) return 9948;
+    return 0;
+}
+int GlobCxxLegs()
+{
+    if (gxR.value != 3 || gxI.value != 5 || gxPP.value != 9 || gxRSpelled.value != 3) return 9901;
+    if (gxSelf.me != &gxSelf || gxSelf.value != 3) return 9902;
+    if (gxPairB.a * 10 + gxPairB.b != 12 || gxPairC.a * 10 + gxPairC.b != 34) return 9903;
+    if (gxCnt.copies != 0) return 9904;
+    if (gxSeen != 10 || gxAfter != 6) return 9905;
+    if (gxFn(4) != 5 || gxLam(4) != 8) return 9906;
+    if (gxStr.size() != 3 || gxVec.size() != 3 || *gxUp != 7 || *gxSp != 8) return 9907;
+    gxSetAsg();
+    if (gxAsg(4) != 5) return 9908;
+    if (gxStatic.value != 5) return 9909;
+    if (gxCast.value + gxCall.value + gxCtor.value + gxConv.value != 388) return 9910;
+    if (gxMove.v != 7) return 9911;
+    if (gxBrace.first * 10 + gxBrace.second != 25) return 9912;
+    if (gxSeqObj.value != 1 || gxSeqInit != 2 || gxLeftVal != 3 || gxRightVal != 4) return 9913;
+    if (gxSeqCount != 4) return 9914;
+    globcxx2.Pt2 gx2LNamed = {x = 1, y = 2};
+    globcxx2.Pt2 gx2LPart = {y = 5};
+    if (gx2Named.x != gx2LNamed.x || gx2Named.y != gx2LNamed.y) return 9915;
+    if (gx2Part.x != gx2LPart.x || gx2Part.y != gx2LPart.y) return 9916;
+    if (gx2Desig.x != 3 || gx2Desig.y != 4) return 9917;
+    if (gx2Vec.size() != 3) return 9918;
+    if (gx2Base.r != 42 || gx2Base.k != 7) return 9919;
+    if (gx2Direct.r != 42 || gx2Direct.z != 1) return 9920;
+    if (gx2Arr.items[0].r != 42 || gx2Arr.items[0].z != 1) return 9921;
+    return GlobCxx3Legs();
 }

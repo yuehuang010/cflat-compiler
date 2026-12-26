@@ -211,7 +211,7 @@ bool MainListener::CastTypeNameNamesValue(CFlatParser::CastTypeNameContext* type
         const size_t dot = text.find('.');
         // A visible variable heads a member access (`(s.x)`); a bare name that is also a type
         // stays on the cast path, which reports the ambiguity.
-        if (NamesVisibleVariable(compiler, text.substr(0, dot)))
+        if (NamesVisibleVariable(compiler, text.substr(0, dot), typeName))
             return dot != std::string::npos || !compiler->IsKnownTypeName(text);
         if (dot == std::string::npos) return false;
         // A dotted global: a namespace constant (`ns.K`) or an enumerator (`E.v`).
@@ -1017,6 +1017,53 @@ void MainListener::ResolveGenericFunctionValueOperand(LLVMBackend::NamedVariable
         }
 }
 
+// A borrowing C macro's wrapper call (tagged where emitted): its result references an argument slot.
+bool MainListener::IsCMacroPointerWrapperCall(const llvm::Value* value)
+{
+        auto* call = llvm::dyn_cast_or_null<llvm::CallBase>(value);
+        return call != nullptr && call->getMetadata("cflat.cmacro.pointer") != nullptr;
+}
+
+bool MainListener::ConvertCMacroPointerValue(LLVMBackend::NamedVariable& namedVar, bool keepLvalue)
+{
+        if (!namedVar.TypeAndValue.Pointer) return false;
+        if (!(namedVar.TypeAndValue.IsAlias || namedVar.IsAliasBorrow || namedVar.PointsToAliasBorrow))
+            return false;
+        llvm::Value* reference = namedVar.Primary != nullptr ? namedVar.Primary : namedVar.Storage;
+        if (!IsCMacroPointerWrapperCall(reference)) return false;
+        auto* compiler = Compiler();
+        if (llvm::cast<llvm::CallBase>(reference)->getMetadata("cflat.cmacro.function") != nullptr)
+        {
+            namedVar.Primary = reference;
+            keepLvalue = false;
+        }
+        else
+            namedVar.Primary = compiler->builder->CreateLoad(
+                compiler->GetType(namedVar.TypeAndValue), reference);
+        // Cast and access operands stay lvalues, as `p` is: a `T*&` parameter can still bind them.
+        namedVar.Storage = keepLvalue ? reference : nullptr;
+        // A plain T* rvalue: no alias, no reference shape, so the pointer checks apply to it as usual.
+        namedVar.TypeAndValue.IsAlias = false;
+        // The macro shape records no pointer depth; a plain T* is one level, so the depth check sees it.
+        if (namedVar.TypeAndValue.PointerDepth == 0 && !namedVar.TypeAndValue.ElemPointer)
+        {
+            if (namedVar.TypeAndValue.IsFunctionPointer)
+            {
+                // Its star was the slot reference; freeze keeps a `?:` arm a value, not a slot join.
+                namedVar.TypeAndValue.Pointer = false;
+                namedVar.Primary = compiler->builder->CreateFreeze(namedVar.Primary);
+            }
+            else namedVar.TypeAndValue.PointerDepth = 1;
+        }
+        namedVar.TypeAndValue.IsCxxRefToPointer = false;
+        namedVar.TypeAndValue.IsRvalueRef = false;
+        if (namedVar.TypeAndValue.IsCxxRef()) namedVar.TypeAndValue.DropCxxRef();
+        namedVar.IsAliasBorrow = false;
+        namedVar.IsAliasReturnBorrow = false;
+        namedVar.PointsToAliasBorrow = false;
+        return true;
+}
+
 LLVMBackend::TypedValue MainListener::TypedValueOfNamedOperand(LLVMBackend::NamedVariable& namedVar,
                                                      antlr4::ParserRuleContext* ctx) {
         // A generic function instantiation named as a VALUE (`wrap<int>`) publishes only its mangled
@@ -1026,6 +1073,7 @@ LLVMBackend::TypedValue MainListener::TypedValueOfNamedOperand(LLVMBackend::Name
         // that binds the signature check.
         ResolveGenericFunctionValueOperand(namedVar, ctx);
         MaterializeNullConditionalOwningValue(namedVar, ctx);
+        ConvertCMacroPointerValue(namedVar);
         llvm::Value* loaded = LoadNamedVariable(namedVar);
         bool isUnsigned = namedVar.TypeAndValue.IsUnsignedInteger() != -1;
         if (loaded != nullptr && loaded->getType()->isIntegerTy()

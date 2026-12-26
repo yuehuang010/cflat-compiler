@@ -5813,6 +5813,8 @@ namespace cflat_cinterop
                         | (referenceDeleted ? cflat_cinterop::CxxAssignRefusedReferenceMember : 0));
                 }
                 rec.paramDestroyedInCallee = cxx->isParamDestroyedInCallee();
+                rec.canPassInRegisters = cxx->canPassInRegisters();
+                rec.isEmptyRecord = cxx->isEmpty();
                 rec.copyCtorRefusedMask = ResolveSameClassCopyCtorMask(cxx);
                 rec.hasDefaultCtor = cxx->hasDefaultConstructor();
                 rec.hasCopyCtor = cxx->hasCopyConstructorWithConstParam()

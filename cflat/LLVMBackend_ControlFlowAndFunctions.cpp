@@ -82,7 +82,7 @@ bool LLVMBackend::StructStoresClosureField(const std::string& typeName) const
     });
 }
 
-bool LLVMBackend::IsInPlaceConstructedStruct(const std::string& typeName) const
+bool LLVMBackend::IsInPlaceConstructedStruct(const std::string& typeName, bool* pending) const
 {
     if (ReturnsViaInPlaceSret(typeName)) return false;
     auto found = dataStructures.find(typeName);
@@ -91,52 +91,136 @@ bool LLVMBackend::IsInPlaceConstructedStruct(const std::string& typeName) const
     if (found->second.InPlaceDecided) return false;
     // A generic instance takes its answer from the template, so the first declaration of the
     // instance (scanner, queue, deferred unique shell) already has the in-place ABI.
-    const std::string base(MangledBase(typeName));
-    // core unique<T> stays by-value: in-place would zero-store an uninitialized local and change
-    // the 'never assigned' diagnostic (err_iface_field_missing.cb).
-    if (base != typeName && !IsCoreUniqueTemplate(base))
-    {
+    auto templateNeedsInPlace = [&](const std::string& name) {
+        const std::string base(MangledBase(name));
+        // core unique<T> stays by-value: in-place would zero-store an uninitialized local and change
+        // the 'never assigned' diagnostic (err_iface_field_missing.cb).
+        if (base == name || IsCoreUniqueTemplate(base)) return false;
         auto* templateCtx = const_cast<LLVMBackend*>(this)->MaterializeGenericStruct(base);
-        const auto* selfTy = found->second.StructType;
-        if (templateCtx != nullptr && TemplateStructNeedsInPlace(templateCtx)
-            && selfTy != nullptr && !selfTy->isOpaque())
-        {
-            auto& cached = const_cast<StructData&>(found->second);
-            cached.InPlaceDecided = true;
-            cached.InPlaceConstruct = true;
-            return true;
-        }
+        return templateCtx != nullptr && TemplateStructNeedsInPlace(templateCtx);
+    };
+    const auto* self = found->second.StructType;
+    const bool selfComplete = self != nullptr && !self->isOpaque();
+    if (templateNeedsInPlace(typeName) && selfComplete)
+    {
+        auto& cached = const_cast<StructData&>(found->second);
+        cached.InPlaceDecided = true;
+        cached.InPlaceConstruct = true;
+        return true;
     }
     std::unordered_set<std::string> seen;
-    std::function<bool(const std::string&)> walk = [&](const std::string& name) {
+    bool incomplete = false;
+    bool unbuiltInstance = false;
+    std::function<bool(const std::string&)> walk;
+    std::function<bool(const std::string&)> walkTemplate = [&](const std::string& base) {
+        if (IsCoreUniqueTemplate(base) || !seen.insert(base + "<>").second) return false;
+        auto scanned = scannedTemplates_.find(base);
+        if (scanned == scannedTemplates_.end())
+        {
+            // A template loaded from the --init cache was not scanned.
+            auto* templateCtx = const_cast<LLVMBackend*>(this)->MaterializeGenericStruct(base);
+            return templateCtx != nullptr && TemplateStructNeedsInPlace(templateCtx);
+        }
+        const auto& types = scanned->second.ValueTypes;
+        return scanned->second.NeedsInPlace || std::any_of(types.begin(), types.end(),
+            [&](const std::string& type) { return walk(type) || walkTemplate(type); });
+    };
+    walk = [&](const std::string& spelled) {
+        const std::string name = ResolveTypeAlias(spelled);
         if (!seen.insert(name).second) return false;
         auto it = dataStructures.find(name);
-        if (it == dataStructures.end() || it->second.IsUnion || IsCppStructName(name)
-            || IsCxxRecord(name))
-            return false;
+        if (it == dataStructures.end() || it->second.IsUnion) return false;
+        // A [cpp] struct keeps its C++ ABI; a plain struct holding one still builds it in its slot.
+        const bool cppStruct = IsCppStructName(name);
+        if (cppStruct ? name == typeName : IsCxxRecord(name)) return false;
         if (it->second.InPlaceConstruct) return true;
-        for (const auto& field : it->second.StructFields)
+        if (name != typeName && templateNeedsInPlace(name)) return true;
+        auto byValue = [&](const TypeAndValue& field) {
+            return !field.Pointer && !field.ElemPointer && !field.IsArrayView && !field.IsAlias
+                && !field.IsInterface && !field.IsFunctionPointer && walk(field.TypeName);
+        };
+        const auto* type = it->second.StructType;
+        if (type != nullptr && !type->isOpaque())
+            return std::any_of(it->second.StructFields.begin(), it->second.StructFields.end(), byValue);
+        // A type declared later is still a shell: read its members as the scan recorded them.
+        auto scanned = scannedAggregates_.find(name);
+        if (scanned == scannedAggregates_.end())
         {
-            if (field.Pointer || field.ElemPointer || field.IsArrayView || field.IsAlias
-                || field.IsInterface || field.IsFunctionPointer)
-                continue;
-            if (walk(field.TypeName)) return true;
+            // An unbuilt generic instance can still turn out to need the slot: its ctor waits.
+            incomplete = true;
+            if (MangledBase(name) != name) unbuiltInstance = true;
+            return false;
         }
-        return false;
+        if (scanned->second.NeedsInPlace) return true;
+        // Templates may not be registered yet, so the walk reads what the layout prepass saw.
+        if (std::any_of(scanned->second.GenericValueBases.begin(),
+                        scanned->second.GenericValueBases.end(), walkTemplate))
+            return true;
+        // A scanned member is spelled as written: `Late` inside `ns` names `ns.Late`.
+        auto scopedByValue = [&](TypeAndValue field) {
+            for (std::string scope = name; !scope.empty();)
+            {
+                const std::string candidate = scope + "." + field.TypeName;
+                if (dataStructures.count(candidate) != 0 || ResolveTypeAlias(candidate) != candidate)
+                {
+                    field.TypeName = candidate;
+                    break;
+                }
+                const auto dot = scope.rfind('.');
+                scope.resize(dot == std::string::npos ? 0 : dot);
+            }
+            return byValue(field);
+        };
+        return std::any_of(scanned->second.Members.begin(), scanned->second.Members.end(), scopedByValue);
     };
     const bool inPlace = walk(typeName);
     /*
-     * A shell's fields are not known yet: answer for now. Once the type itself is complete its
-     * ctor ABI is fixed (the synthesized ctor is emitted with the definition), so the answer is
-     * frozen there and cached by --init. A member type still a shell then (fields unknown, no
-     * syntactic in-place mark) cannot flip it later: the type stays by-value.
+     * A shell's fields are not known yet: answer for now. Once the type and every member type it
+     * reaches are known, the ctor ABI is fixed (the synthesized ctor is emitted with the
+     * definition), so the answer is frozen there and cached by --init.
      */
-    const auto* self = found->second.StructType;
-    if (!inPlace && (self == nullptr || self->isOpaque())) return false;
+    if (!inPlace && pending != nullptr) *pending = unbuiltInstance;
+    if (!inPlace && (!selfComplete || incomplete)) return false;
     auto& cached = const_cast<StructData&>(found->second);
     cached.InPlaceDecided = true;
     cached.InPlaceConstruct = inPlace;
     return inPlace;
+}
+
+bool LLVMBackend::CppStructHoldsInPlaceField(const std::string& typeName) const
+{
+    if (!IsCppStructName(typeName)) return false;
+    auto found = dataStructures.find(typeName);
+    if (found == dataStructures.end() || found->second.IsUnion) return false;
+    const auto& fields = found->second.StructFields;
+    return std::any_of(fields.begin(), fields.end(), [this](const TypeAndValue& field) {
+        return !field.Pointer && !field.ElemPointer && !field.IsArrayView && !field.IsAlias
+            && !field.IsInterface && !field.IsFunctionPointer
+            && (IsInPlaceConstructedStruct(field.TypeName)
+                || CppStructHoldsInPlaceField(field.TypeName));
+    });
+}
+
+// A complete struct by value whose ABI still waits on a member generic instance not yet built.
+llvm::StructType* LLVMBackend::InPlacePendingAggregate(
+    const TypeAndValue& returnType, const std::vector<TypeAndValue>& arguments)
+{
+    auto pendingStruct = [this](const TypeAndValue& type) -> llvm::StructType* {
+        if (type.Pointer || type.IsAlias || type.IsArrayView || type.IsInterface
+            || type.IsFunctionPointer)
+            return nullptr;
+        auto found = dataStructures.find(ResolveTypeAlias(type.TypeName));
+        if (found == dataStructures.end()) return nullptr;
+        auto* structType = found->second.StructType;
+        if (structType == nullptr || structType->isOpaque() || structType->isSized()) return nullptr;
+        bool pending = false;
+        IsInPlaceConstructedStruct(found->first, &pending);
+        return pending ? structType : nullptr;
+    };
+    if (auto* found = pendingStruct(returnType)) return found;
+    for (const auto& argument : arguments)
+        if (auto* found = pendingStruct(argument)) return found;
+    return nullptr;
 }
 
 LLVMBackend::AbiRecipe LLVMBackend::NativeValueConstructorRecipe(
@@ -1061,8 +1145,9 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
                 }
             }
         }
+        // cConvention: this call goes through a thin pointer lowered with clang's recipe.
         auto materializeCxxIndirectArgs = [&](const std::vector<TypeAndValue::FuncPtrParam>& params,
-                                              std::vector<llvm::Value*>& prepared) {
+                                              std::vector<llvm::Value*>& prepared, bool cConvention) {
             if (cxxIndirectRecipe.paramSlots.size() < params.size()) return;
             for (size_t i = 0; i < params.size(); ++i)
             {
@@ -1095,6 +1180,18 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
                         "cannot pass C++ class '{}' through a function value: the argument must "
                         "have addressable storage so its copy or move constructor can run",
                         DisplayCxxClassName(params[i].TypeName)));
+                    continue;
+                }
+                // Under clang's convention a prvalue temp IS the parameter: the callee destroys it.
+                if (cConvention && IsRegisterPassedCxxClass(params[i].TypeName)
+                    && llvm::isa<llvm::AllocaInst>(sourceStorage)
+                    && llvm::cast<llvm::AllocaInst>(sourceStorage)->getAllocatedType() == slot.structTy
+                    && std::any_of(pendingOwnedStructTemps.begin(), pendingOwnedStructTemps.end(),
+                        [&](const PendingOwnedStructTemp& t) { return t.Alloca == sourceStorage; }))
+                {
+                    ReleaseOwnedStructTempInPlace(sourceStorage);
+                    if (prepared.size() < params.size()) prepared.resize(params.size(), nullptr);
+                    prepared[i] = sourceStorage;
                     continue;
                 }
                 // TERNARY3: an argument copied at its position (before later arguments) is the parameter.
@@ -1163,8 +1260,8 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
             auto cxxSret = prepareCxxSret(retTV);
             const bool cxxSretReturn = cxxSret.first != nullptr;
             const AbiRecipe& cxxSretRecipe = cxxIndirectRecipe;
-            // Native aggregates in the signature: the C ABI of the signature (AAPCS / Win64 per
-            // target), the same recipe a C caller would use. Shared lowering: LowerAbiArgs.
+            // Native aggregates or register-passed classes: the C ABI of the signature (AAPCS /
+            // Win64 per target) for args AND return, as a C caller would. Shared: LowerAbiArgs.
             AbiRecipe thinCRecipe;
             const bool thinCAbi = ThinFnPtrUsesCAbi(cxxRecipeRet, cxxRecipeParams, thinCRecipe);
             std::vector<llvm::Type*> paramTypes;
@@ -1215,17 +1312,24 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
             std::vector<llvm::Value*> abiArgs;
             unsigned variadicTailParamOffset = 0;
             std::vector<std::pair<unsigned, TypeAndValue>> extParams;
-            if (cxxSretReturn) abiArgs.push_back(cxxSret.second);
+            // Under thinCAbi the thin recipe owns the return: cxxSret is only its destination.
+            if (cxxSretReturn && !thinCAbi) abiArgs.push_back(cxxSret.second);
             std::vector<llvm::Value*> cxxIndirectArgs;
-            materializeCxxIndirectArgs(funcPtrType.Rare.get().FuncPtrParams, cxxIndirectArgs);
+            materializeCxxIndirectArgs(funcPtrType.Rare.get().FuncPtrParams, cxxIndirectArgs, thinCAbi);
             size_t typeIndex = cxxSretReturn ? 1 : 0;
             for (size_t i = 0; i < args.size() && i < funcPtrType.Rare.get().FuncPtrParams.size(); i++)
             {
                 auto* destTy = paramTypes[typeIndex++];
                 if (i < cxxIndirectArgs.size() && cxxIndirectArgs[i] != nullptr)
                 {
-                    abiArgs.push_back(cxxIndirectArgs[i]);
+                    llvm::Value* prepared = cxxIndirectArgs[i];
                     TypeAndValue pTV = FuncPtrParamAsTypeAndValue(funcPtrType.Rare.get().FuncPtrParams[i], i);
+                    // A slot clang passes in registers takes the object's value, not its address.
+                    if (thinCAbi && i < thinCRecipe.paramSlots.size()
+                        && thinCRecipe.paramSlots[i].kind != AbiSlot::ByVal
+                        && thinCRecipe.paramSlots[i].kind != AbiSlot::Ignore)
+                        prepared = builder->CreateLoad(GetType(pTV), prepared, "cxx.reg.arg");
+                    abiArgs.push_back(prepared);
                     if (ParameterCarriesRawArrayCount(pTV))
                     {
                         llvm::Value* count = rawArrayCounts != nullptr && i < rawArrayCounts->size()
@@ -1331,8 +1435,10 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
                 std::vector<llvm::Value*> loweredArgs;
                 if (thinCRecipe.retSlot.kind == AbiSlot::SRetReturn)
                 {
-                    thinSretSlot = AllocaAtEntry(thinCRecipe.retSlot.structTy, nullptr, "thin.sret",
-                                                 thinCRecipe.retSlot.align);
+                    // A C++ result is built directly in its destination, never copied there.
+                    thinSretSlot = cxxSretReturn ? cxxSret.second
+                        : AllocaAtEntry(thinCRecipe.retSlot.structTy, nullptr, "thin.sret",
+                                        thinCRecipe.retSlot.align);
                     loweredArgs.push_back(thinSretSlot);
                 }
                 // Each counted parameter's count stays with it: LowerAbiArgs places it after the
@@ -1348,7 +1454,11 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
                         count = abiArgs[k++];
                     countsOnly.push_back(count);
                 }
-                LowerAbiArgs(thinCRecipe, argsOnly, nullptr, &countsOnly, loweredArgs);
+                // A prepared C++ indirect temp is passed by its own address, not stored into a new slot.
+                std::vector<llvm::Value*> indirectAddrs(cxxRecipeParams.size(), nullptr);
+                for (size_t i = 0; i < indirectAddrs.size() && i < cxxIndirectArgs.size(); ++i)
+                    indirectAddrs[i] = cxxIndirectArgs[i];
+                LowerAbiArgs(thinCRecipe, argsOnly, &indirectAddrs, &countsOnly, loweredArgs);
                 if (thinCRecipe.retCountParam)
                     loweredArgs.push_back(rawReturnCountSlot);
                 else
@@ -1402,11 +1512,19 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
             }
             // No body to prove the callee borrows: keep `?:` / `??` arm temps it may retain.
             DropRetainedJoinArmPtrTemps(result, ownershipTarget);
-            if (cxxSretRecipe.hasLowering)
+            // A C-ABI call already carries its own thinCRecipe attributes; the C++ recipe would
+            // put byval/align on slots that are register-passed here.
+            if (cxxSretRecipe.hasLowering && !thinCAbi)
                 ApplyAbiCallAttributes(result, cxxSretRecipe);
             llvm::Value* value = nullptr;
+            const bool thinRegisterReturn = thinCAbi && thinSretSlot == nullptr;
             if (cxxSretReturn)
+            {
+                // An empty result has no register: the destination object holds no bytes.
+                if (thinRegisterReturn && thinCRecipe.retSlot.kind != AbiSlot::Ignore)
+                    builder->CreateStore(DecodeAbiRegisterReturn(thinCRecipe, result), cxxSret.second);
                 value = builder->CreateLoad(cxxSret.first, cxxSret.second);
+            }
             else if (thinCAbi && thinSretSlot != nullptr)
                 value = builder->CreateLoad(thinCRecipe.retSlot.structTy, thinSretSlot);
             else if (thinCAbi)
@@ -1476,7 +1594,7 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
         // param expects a string value type.
         std::vector<llvm::Value*> userArgs;
         std::vector<llvm::Value*> cxxIndirectArgs;
-        materializeCxxIndirectArgs(funcPtrType.Rare.get().FuncPtrParams, cxxIndirectArgs);
+        materializeCxxIndirectArgs(funcPtrType.Rare.get().FuncPtrParams, cxxIndirectArgs, false);
         size_t typeIndex = cxxSretReturn ? 1 : 0;
         for (size_t i = 0; i < args.size() && i < funcPtrType.Rare.get().FuncPtrParams.size(); i++)
         {
@@ -3301,6 +3419,10 @@ void LLVMBackend::ReportUnresolvedProvisionalDeclarations()
             llvm::Function* fn = module ? module->getFunction(d.MangledName) : nullptr;
             if (fn == nullptr || (!FunctionHasDefinition(fn) && fn->materialized_use_empty())) continue;
             auto* incomplete = FindIncompleteByValueAggregate(d.ReturnType, d.Arguments, d.External);
+            // Parked only for an undecided ctor ABI: the by-value declaration stands.
+            if (incomplete == nullptr
+                && InPlacePendingAggregate(d.ReturnType, d.Arguments) != nullptr)
+                continue;
             LogError(std::format(
                 "type '{}' is never completed, so '{}' cannot take it by value. "
                 "Define the type's body, or pass it by pointer.",
@@ -3324,6 +3446,7 @@ void LLVMBackend::CreateFunctionDeclaration(const std::string& functionName, con
         if (provisional && !external && IsNativeValueConstructor(functionName, returnType, arguments))
             provisional = FindIncompleteByValueAggregate(TypeAndValue{ .TypeName = "void" }, arguments,
                 external, false) != nullptr;
+        if (!external && InPlacePendingAggregate(returnType, arguments) != nullptr) provisional = true;
 
         if (external)
         {
@@ -3670,20 +3793,43 @@ llvm::Value* LLVMBackend::RawArrayCountArgument(const NamedVariable& arg)
             && !llvm::isa<llvm::AllocaInst>(arg.Storage)
             && !llvm::isa<llvm::GlobalVariable>(arg.Storage))
             return builder->getInt64(-1);
-        llvm::Value* count = LoadRawArrayLength(arg);
-        llvm::Value* pointeeCount = arg.TypeAndValue.PointerDepth > 1
-            && !arg.TypeAndValue.IsArrayView
-            ? LoadPointeeRawArrayLength(arg) : nullptr;
-        if (count == nullptr)
-            count = pointeeCount;
-        else if (pointeeCount != nullptr)
+        if (arg.TypeAndValue.PointerDepth > 1 && !arg.TypeAndValue.IsArrayView)
         {
-            auto* known = builder->CreateICmpSGE(count, builder->getInt64(0),
-                "raw_array_count_known");
-            count = builder->CreateSelect(known, count, pointeeCount,
-                "raw_array_abi_count");
+            llvm::Value* own = LoadRawArrayLength(arg);
+            llvm::Value* pointee = LoadPointeeRawArrayLength(arg);
+            return EncodeRawArrayAbiCount(
+                own != nullptr ? Upconvert(own, builder->getInt64Ty()) : nullptr,
+                pointee != nullptr ? Upconvert(pointee, builder->getInt64Ty()) : nullptr);
         }
+        llvm::Value* count = LoadRawArrayLength(arg);
         return count != nullptr ? Upconvert(count, builder->getInt64Ty()) : builder->getInt64(-1);
+    }
+
+llvm::Value* LLVMBackend::EncodeRawArrayAbiCount(llvm::Value* own, llvm::Value* pointee)
+{
+        auto* i64Ty = builder->getInt64Ty();
+        llvm::Value* ownV = own != nullptr ? Upconvert(own, i64Ty) : builder->getInt64(-1);
+        llvm::Value* pointeeV = pointee != nullptr ? Upconvert(pointee, i64Ty) : builder->getInt64(-1);
+        llvm::Value* pointeeCode = builder->CreateSub(builder->getInt64(-2), pointeeV, "pointee_abi_code");
+        llvm::Value* pointeeOrNone = builder->CreateSelect(
+            builder->CreateICmpSGE(pointeeV, builder->getInt64(0)), pointeeCode,
+            builder->getInt64(-1), "pointee_abi_or_none");
+        // A `move void*` hop keeps the tagged value undecoded in its own slot: pass any known code on.
+        return builder->CreateSelect(builder->CreateICmpNE(ownV, builder->getInt64(-1)), ownV,
+            pointeeOrNone, "raw_array_abi_count");
+    }
+
+llvm::Value* LLVMBackend::RawArrayAbiOwnCount(llvm::Value* abiCount)
+{
+        return builder->CreateSelect(builder->CreateICmpSGE(abiCount, builder->getInt64(0)),
+            abiCount, builder->getInt64(-1), "raw_array_own_count");
+    }
+
+llvm::Value* LLVMBackend::RawArrayAbiPointeeCount(llvm::Value* abiCount)
+{
+        llvm::Value* pointee = builder->CreateSub(builder->getInt64(-2), abiCount, "raw_array_pointee_code");
+        return builder->CreateSelect(builder->CreateICmpSLE(abiCount, builder->getInt64(-2)),
+            pointee, builder->getInt64(-1), "raw_array_pointee_count");
     }
 
 llvm::Value* LLVMBackend::CreateRawArrayReturnCountSlot()
@@ -3695,15 +3841,20 @@ llvm::Value* LLVMBackend::CreateRawArrayReturnCountSlot()
 
 void LLVMBackend::RegisterRawArrayCallResult(llvm::Value* result, llvm::Value* countSlot,
                                              uint64_t allocAlign, bool isArrayView, bool owns,
-                                             bool countIsPointee)
+                                             bool countIsAbiPair)
 {
         if (result == nullptr || countSlot == nullptr) return;
-        RegisterRawArrayResult(result,
-            builder->CreateLoad(builder->getInt64Ty(), countSlot, "raw_array_return_count"),
-            allocAlign, owns, nullptr, isArrayView);
-        if (countIsPointee)
-            if (auto* raw = const_cast<RawArrayResult*>(FindRawArrayResult(result)))
-                raw->CountIsPointee = true;
+        llvm::Value* abiCount = builder->CreateLoad(builder->getInt64Ty(), countSlot,
+            "raw_array_return_count");
+        if (!countIsAbiPair)
+        {
+            RegisterRawArrayResult(result, abiCount, allocAlign, owns, nullptr, isArrayView);
+            return;
+        }
+        RegisterRawArrayResult(result, RawArrayAbiOwnCount(abiCount), allocAlign, owns, nullptr,
+            isArrayView);
+        if (auto* raw = const_cast<RawArrayResult*>(FindRawArrayResult(result)))
+            raw->PointeeCount = RawArrayAbiPointeeCount(abiCount);
     }
 
 llvm::Argument* LLVMBackend::CurrentRawArrayReturnCountArgument() const
@@ -3835,7 +3986,10 @@ bool LLVMBackend::PendingDeclarationIsBlocked(PendingFunctionDeclaration& declar
         for (declaration.Blocker = 0; declaration.Blocker < declaration.Arguments.size(); ++declaration.Blocker)
             if (blocks(declaration.Blocker)) return true;
         declaration.Blocker = PendingFunctionDeclaration::kBlockerUnknown;
-        return false;
+        if (!externC)
+            declaration.BlockingType =
+                InPlacePendingAggregate(declaration.ReturnType, declaration.Arguments);
+        return !externC && declaration.BlockingType != nullptr;
     }
 
 llvm::FunctionType* LLVMBackend::GetFunctionType(const LLVMBackend::TypeAndValue& returnType, const std::vector<LLVMBackend::TypeAndValue>& arguments, bool varargs, bool externC, bool allowIncomplete)

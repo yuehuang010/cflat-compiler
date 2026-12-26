@@ -69,9 +69,12 @@ import "library/c_variadic_fnptr.h";
 import "library/c_fnabi2_long.h";
 import package "cinterop/mathlib.h" lib "cinterop/mathlib.lib" define "ML_EXTRA";
 import "library/c_macro_helpers.h";
+import "library/c_macro_pointer_helpers.h";
 import "library/cbf_mixed_storage.h";
 import "library/cbf_mixed_storage.c";
 import "library/c_macro_drop.h";
+import cpp "library/c_macro_drop.h";
+import cpp "library/c_macro_cpponly.h";
 int c_drop_hits = 0;
 int c_drop_pure = 5;
 int c_drop_side() { c_drop_hits++; return 7; }
@@ -90,6 +93,7 @@ import "library/arrfill_elision.h";
 // bound (core putn/printf, and c_add from cinterop.c above) must be a silent no-op.
 import "library/extern_agree_core.h";
 import "string.cb";
+import "unique.cb";
 
 struct ArrfillElisionCPHolder { ArrfillElisionCP cp = default; };
 struct ArrfillElisionCQHolder { ArrfillElisionCQ cq = default; };
@@ -713,6 +717,64 @@ struct NF { int a; int b; };
 // NFW has a C forward declaration: the no-forward clash rules do not apply to it.
 struct NFW { int a; int b; };
 
+// A C macro wrapper pointer result returned through plain, char* and generic T* returns (ruling C2).
+int* cdropRetPlain(int* v) { return C_DROP_PTR(1, v); }
+char* cdropRetChar(char* v) { return C_DROP_PTR(1, v); }
+T cdropRetGen<T>(T v) { return C_DROP_PTR(1, v); }
+// Ruling C2 operands: a borrowing macro pointer as a cast, `?:`, `??` and arithmetic operand.
+int* cdropOpCast(int* v) { return (int*)C_DROP_PTR(1, v); }
+int* cdropOpTern(int* v, bool c) { return c ? C_DROP_PTR(1, v) : v; }
+int* cdropOpCoal(int* v, int* w) { return C_DROP_PTR(1, v) ?? w; }
+int* cdropOpPlus(int* v) { return C_DROP_PTR(1, v) + 0; }
+int* cdropOpGlob(int a) { return C_DROP_GPTR(a); }
+
+// A temporary owner in a macro argument is not tracked through a pointer local, as for a plain call.
+int cdropLocalG = 7;
+unique<int> cdropLocalMk() { return new int(4); }
+int* cdropViaLocal() { int* z = C_DROP_PTR(cdropLocalMk().get(), &cdropLocalG); return z; }
+// A function value through a macro is a plain value in `==` and `?:`.
+int cdropInc(int x) { return x + 1; }
+int cdropDbl(int x) { return x * 2; }
+int cdropFnEq()
+{
+    function<int(int)> z = cdropInc;
+    return (C_DROP_PTR(1, z) == z && z == C_DROP_PTR(1, z)) ? 1 : 0;
+}
+int cdropFnTern(bool c)
+{
+    function<int(int)> z = cdropInc;
+    function<int(int)> y = cdropDbl;
+    function<int(int)> q = c ? C_DROP_PTR(1, z) : y;
+    function<int(int)> w = c ? C_DROP_PTR(1, z) : C_DROP_PTR(2, y);
+    return q(4) * 100 + w(4);
+}
+// A macro result that is the function itself (not a slot) is that function.
+function<int(int)> cdropFnDirect(function<int(int)> v, bool c) { return c ? C_DROP_PTR(1, cdropInc) : v; }
+int cdropFnCoal()
+{
+    function<int(int)> y = cdropDbl;
+    function<int(int)> z = C_DROP_PTR(1, cdropInc) ?? y;
+    function<int(int)> w = (function<int(int)>)C_DROP_PTR(1, cdropInc);
+    return z(4) * 100 + w(5) * 10 + (C_DROP_PTR(1, cdropInc) == z ? 1 : 0);
+}
+// A pointer to a function pointer keeps its star.
+int cdropFnSlot()
+{
+    function<int(int)> z = cdropInc;
+    function<int(int)>* pz = &z;
+    return C_DROP_PTR(1, pz) == pz ? 1 : 0;
+}
+// Reading through a macro's pointer-to-pointer result returns the plain inner pointer.
+int* cdropDeref(int** v) { return *C_DROP_PTR(1, v); }
+int* cdropIndex(int** v) { return C_DROP_PTR(1, v)[0]; }
+// The `import cpp` route on its own.
+int* cdropCppOnly(int* v) { return C_CPPONLY_PTR(1, v); }
+int* cdropCppOnlyCast(int* v) { int* z = C_CPPONLY_PTR(1, (int*)C_CPPONLY_PTR(1, v)); return v == z ? v : nullptr; }
+// A literal argument binds the wrapper under its own name.
+int* cdropLiteralArg(int* v) { return C_DROP_PTR("x", v); }
+// A static member of a C struct type without an initializer keeps the per-instance field.
+struct StaticCRecordOwner { static T38CRecord record; int x = 1; };
+
 extern int main()
 {
     ArrfillElisionBF directBitfield = {a = 13};
@@ -741,6 +803,9 @@ extern int main()
     int fnabi2Result = testFnabi2LongFnAbi();
     if (fnabi2Result != 0) return 8320 + fnabi2Result;
     if (offsetof(T38CRecord, value) != 8) return 7990;
+    StaticCRecordOwner staticRecord;
+    staticRecord.record.offsetof = 5;
+    if (staticRecord.record.offsetof * 10 + staticRecord.x != 51) return 7992;
     T38CRecord namedOffset;
     namedOffset.offsetof = 41;
     if (namedOffset.offsetof != 41) return 7991;
@@ -1151,6 +1216,36 @@ extern int main()
         || C_DROP_PTR(cmBorrowS, cmBorrowS + 1) != cmBorrowS + 1) return 34931;
     int* cmBorrowNext = C_DROP_PTR(cmBorrowS, cmBorrowS + 1);
     if (cmBorrowNext != cmBorrowS + 1 || cmBorrowS != cdropPtrArray) return 34932;
+    // A macro pointer result returned from a plain and a generic T* return is a plain borrow, not an alias.
+    int[4] cdropRetArr;
+    cdropRetArr[1] = 17;
+    int* cdropRetP = cdropRetPlain(&cdropRetArr[1]);
+    if (*cdropRetP != 17) return 34933;
+    char[8] cdropRetBuf;
+    cdropRetBuf[0] = 'q';
+    cdropRetBuf[1] = 0;
+    char* cdropRetC = cdropRetChar(cdropRetBuf);
+    if (cdropRetC[0] != 'q') return 34934;
+    int* cdropRetG = cdropRetGen<int*>(cdropRetP);
+    if (*cdropRetG != 17) return 34935;
+    char* cdropRetGC = cdropRetGen<char*>(cdropRetC);
+    if (cdropRetGC[0] != 'q') return 34936;
+    int cdOpA = 17;
+    int cdOpB = 23;
+    if (*cdropOpCast(&cdOpA) != 17) return 34937;
+    if (*cdropOpTern(&cdOpA, true) != 17) return 34938;
+    if (*cdropOpCoal(&cdOpA, &cdOpB) != 17) return 34939;
+    if (*cdropOpPlus(&cdOpA) != 17 || *cdropOpGlob(1) != 41) return 34940;
+    if (*cdropViaLocal() != 7) return 34971;
+    if (cdropFnEq() != 1) return 34972;
+    if (cdropFnTern(true) != 505 || cdropFnTern(false) != 808) return 34973;
+    int* cdropInner = &cdOpA;
+    if (*cdropDeref(&cdropInner) != 17 || *cdropIndex(&cdropInner) != 17) return 34974;
+    if (*cdropCppOnly(&cdOpA) != 17 || *cdropCppOnlyCast(&cdOpA) != 17) return 34975;
+    if (*cdropLiteralArg(&cdOpA) != 17) return 34976;
+    if (cdropFnDirect(cdropDbl, true)(4) != 5 || cdropFnDirect(cdropDbl, false)(4) != 8) return 34977;
+    if (cdropFnCoal() != 561) return 34978;
+    if (cdropFnSlot() != 1) return 34979;
     if ((u32)CB_CAST_HRESULT_FROM_WIN32(5) != 0x80070005) return 219;
     if ((i64)CB_CAST_MAKEINTRESOURCEA(65) != 65) return 220;
 
@@ -2075,6 +2170,8 @@ extern int main()
     if (tdcast != 0) return tdcast;
     int tdcastCpp = cTdCastCppLegs();
     if (tdcastCpp != 0) return tdcastCpp;
+    int macroPtr = cMacroPointerLegs();
+    if (macroPtr != 0) return macroPtr;
 
     int cet = cEnumConstantIntLegs();
     if (cet != 0) return cet;
@@ -2264,5 +2361,26 @@ int cTdCastCppLegs()
     int castValue = (C_TDCAST_CppInt)(x);
     int overload = c_tdcast_pick((C_TDCAST_CppInt)x);
     if (castValue != 7 || overload != 101) return 34961;
+    return 0;
+}
+
+// AUTOPTR: pointer-valued function-like macros (`(p)`, `(p) + 1`, `(c) ? a : b`) keep the pointee.
+int cMacroPointerLegs()
+{
+    int apA = 300;
+    int apB = 400;
+    int* apP = &apA;
+    int* apQ = &apB;
+    if (*AP_RAW(apP) != 300)                       return 34962;
+    int* apR = AP_RAW(apP);
+    *apR = 5;
+    if (apA != 5)                                  return 34963;
+    int[2] apArr = {7, 8};
+    int* apArrP = &apArr[0];
+    if (*AP_NXT(apArrP) != 8)                      return 34964;
+    if (*AP_SEL(apA > 0, apP, apQ) != 5)           return 34965;
+    if (AP_SEL(apA < 0, apP, apQ) != apQ)          return 34966;
+    if (*AP_PICK_NEXT(apA > 0, apArrP) != 8)       return 34967;
+    if (*AP_PICK_NEXT(apA < 0, apArrP) != 7)       return 34968;
     return 0;
 }

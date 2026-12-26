@@ -656,16 +656,13 @@ the block came from the C++ family is the user's contract until internal/plan/cp
 family. Rejected: refusing it like `delete p`. No leg moves. Measured: `h8.Opaque* p = h8.mkOpaque(); delete[_] p;` rc 0, runs
 (macOS); `delete p;` rc 1 "cannot 'delete' 'h8.Opaque': its type is incomplete here ..."; clang++ accepts `delete p` (warning).
 
-C2 `gen<T>` returning `CM(1, v)`. RULED 2026-12-16 (Fable, delegated by the maintainer; PRECEDENT 2026-08-22 (maintainer) "raw
-borrowed-pointer lifetimes are untracked" + 2026-09-04 "extern C calls follow CFlat rules"; veto open): a function-like header
-macro that yields a raw pointer is a C call result like any other - a plain borrow, NOT an `alias` value - so `return CM(1, v);`
-through a `T*` return is ACCEPTED, generic or not, exactly as `return cf(1, v);` is. The direct `return (1, v);` STAYS REFUSED:
-`(a, b)` is a tuple in CFlat, not C's comma operator, and clang is not the oracle for a native expression. Rejected: keeping the
-macro refusal (it tells the user to `.copy()` a `char*`). Test consequence: with `#define CM(a, v) ((a), (v))` and
-`static inline char* cf(int a, char* v) { return v; }`, `T gen<T>(T v) { return CM(1, v); }` prints `a 4` for `gen<char*>(s)`,
-`gen<int>(4)`. NOT decided: MACBOR's owning-argument case. Measured: `char* plain(char* v) { return CM(1, v); }` rc 1 "cannot
-return an 'alias' value 'char*' ..."; the same body with `cf(1, v)` rc 0 prints `a`; `int k = (2, 3);` rc 1 "... from unrelated
-struct type 'tuple<int, int>'"; clang++ accepts all three and prints `abc abc 4`.
+C2 `gen<T>` returning `CM(1, v)`. LANDED 161c7bcc1 (CMRET): a function-like header macro's pointer result is a plain borrow in
+returns, operands, casts, `?:`, `??`, `*`, `[]`, `->`. `return (1, v);` stays refused (tuple). MACBOR (owning argument) not decided.
+Open, all as master before it: `#define CMF(a, v) ((a), (v))` with a `fnp*` argument (`int (*)(int)` pointer to pointer) - the
+argument is spelled to C++ with one star too few and the header boundary has no type for `fnp*` (`static inline fnp* t(int, fnp*)`
+finds no overload either): `#define DFP(a, v) ((a), (*(v))(4))` over `fnp* pz` crashes; `CMF(1, pz)` before `CMF(1, z)` in one
+file is refused, the reverse order works; nested `CMF(1, CMF(2, fn))` refused; a macro yielding an array of function pointers
+crashes as a `?:` arm. `return CM(1, std.move(v))` refused though the inline twin is accepted.
 
 C3 ALIASDBL. RULED 2026-12-16 (Fable, delegated by the maintainer; PRECEDENT doc/LANGUAGE.md "`alias` Parameter": "a literal, a
 converted value or a call result has no storage to borrow, so the caller spills it into a slot ... like binding a C++ `const&` to a
@@ -703,7 +700,3 @@ resolve silently to the C++ one (prints 2). RULED 2026-12-16 (Fable, delegated b
 (maintainer) "CFlat owns its name" + 2026-09-30 "a user program may define a C library name and it must win"; veto open): the
 NATIVE definition wins in CFlat code; C++ code keeps calling its own. Rejected: a redefinition error (header-only libraries define
 common names). Test consequence: the `hq((long)5)` probe prints 1. Changes a runtime result.
-
-Attempt 2026-12-16 on C2 (box 22 CXXLIST, dropped): exempting a macro's pointer result from the alias-return check also accepts
-`return CM(1, &local)`, a frame pointer escape that is refused today. The macro wrapper's result has to carry the frame provenance of its pointer
-arguments first.

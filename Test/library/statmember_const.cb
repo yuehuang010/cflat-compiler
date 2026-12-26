@@ -1,0 +1,3 @@
+// Imported constants a static member initializer may name.
+const int SmlLimit = 12;
+const float SmlLimitF = 1.5;

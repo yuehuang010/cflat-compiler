@@ -1555,8 +1555,33 @@ int WideIdNativeLegs()
     return 0;
 }
 
+// Dynamic file-scope initializers against C++ (dyn_cxx.h): class globals keep declaration order with
+// them, and conversions / pointers behave as in a local declaration. Values checked against clang.
+import cpp "library/dyn_cxx.h";
+int dynCxxA = dyncxx.tick();
+dyncxx.Ticked dynCxxFirst;
+int dynCxxB = dyncxx.tick();
+dyncxx.Ticked[2] dynCxxPair;
+int dynCxxRead = dynCxxFirst.get();
+dyncxx.Pointed dynCxxPointed;
+int dynCxxThroughPointer = dynCxxPointed.read();
+int dynCxxConverted = dyncxx.makeDoubling();
+dyncxx.Dying* dynCxxDying = dyncxx.sharedDying();
+
+int DynCxxGlobalLegs()
+{
+    if (dynCxxA != 1 || dynCxxFirst.v != 2 || dynCxxB != 3) return 9701;
+    if (dynCxxPair[0].v != 4 || dynCxxPair[1].v != 5 || dynCxxRead != 2) return 9702;
+    if (dynCxxThroughPointer != 42) return 9703;
+    if (dynCxxConverted != 84) return 9704;
+    if (dynCxxDying->v != 5) return 9705;
+    return 0;
+}
+
 extern int main()
 {
+    int dynCxxCode = DynCxxGlobalLegs();
+    if (dynCxxCode != 0) return dynCxxCode;
     int wideidCode = WideIdNativeLegs();
     if (wideidCode != 0) return wideidCode;
     int wideidAddCode = WideIdNativeAddLegs(0);

@@ -1,11 +1,56 @@
 import "c_macro_drop.h";
 import "stdio.h";
+import "unique.cb";
+import cpp "utility";
+import cpp "c_macro_cpponly.h";
 
 int c_drop_hits = 0;
 int c_drop_side() { c_drop_hits++; return 7; }
 
+// A native tuple is not a C comma operator: `return (1, v);` and `int k = (2, 3);` stay refused.
+expect_error("cannot return this value") {
+    int* tupleRetRefused(int* v) { return (1, v); }
+}
+
+// A macro over an owning argument keeps its alias result: the return is refused as before (ruling C2 open).
+expect_error("cannot return an 'alias' value 'int*'") {
+    int* ownedMacroRet(int* p) { return C_DROP_PTR(1, new int(3)); }
+}
+
+// Ruling C2 pointee, depth and temporary-owner refusals match a plain pointer return.
+expect_error("cannot convert 'int*' to 'i64*' implicitly") {
+    i64* cdropRetPointee(int* v) { return C_DROP_PTR(1, v); }
+}
+expect_error("the pointer depths differ") {
+    int** cdropRetDepth(int* v) { return C_DROP_PTR(1, v); }
+}
+unique<int> cdropMk() { return new int(4); }
+expect_error("cannot return the address of") {
+    int* cdropRetTemp() { return C_DROP_PTR(1, cdropMk().get()); }
+}
+
+// A free-function template shares the macro wrappers' symbols but is not a macro.
+expect_error("cannot return an 'alias' value 'int*'") {
+    int* cdropStdMoveTemp() { return std.move(cdropMk().get()); }
+}
+expect_error("cannot return an 'alias' value 'int*'") {
+    int* cdropStdAsConst(int* v) { return std.as_const(v); }
+}
+// The `import cpp` route on its own refuses a temporary owner too.
+expect_error("cannot return the address of") {
+    int* cdropCppOnlyTemp() { return C_CPPONLY_PTR(1, cdropMk().get()); }
+}
+
+void moveSinkMacro(move int* q) { }
+expect_error("cannot move the borrowed result of a C macro") {
+    void macroSinkRefused(int* p) { moveSinkMacro(C_DROP_PTR(1, p)); }
+}
+
 extern int main()
 {
+    expect_error("cannot cast an aggregate value") {
+        int tupleStmtK = (2, 3);
+    }
     expect_error("macro 'C_DROP_FIRST' drops argument 'b'") {
         int v = C_DROP_FIRST(1, c_drop_side());
     }

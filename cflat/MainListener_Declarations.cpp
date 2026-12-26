@@ -4080,7 +4080,7 @@ void MainListener::EmitPendingGlobalCxxConstructions(
         pendingGlobalCxxConstructions_.clear();
         pending.erase(std::remove_if(pending.begin(), pending.end(), [&](const auto& item) {
             if (item.Global == nullptr || item.Global->isDeclaration()) return true;
-            if (item.StoreValue != nullptr) return false;
+            if (item.StoreValue != nullptr || item.InitFunction != nullptr) return false;
             if (compilerLLVM->IsCxxRecord(item.TypeValue.TypeName)) return false;
             return !HasGlobalCxxFieldDefaultConstruction(item.TypeValue);
         }), pending.end());
@@ -4098,6 +4098,11 @@ void MainListener::EmitPendingGlobalCxxConstructions(
         auto emitConstruction = [&](const RuntimeConstruction& construction)
         {
             const auto& item = construction.Item;
+            if (item.InitFunction != nullptr)
+            {
+                compiler->builder->CreateCall(item.InitFunction->getFunctionType(), item.InitFunction);
+                return;
+            }
             if (item.StoreValue != nullptr)
             {
                 compiler->builder->CreateStore(item.StoreValue, item.Global);
@@ -4122,6 +4127,7 @@ void MainListener::EmitPendingGlobalCxxConstructions(
             const std::string& typeName = item.TypeValue.TypeName;
             if (item.BraceInitializer != nullptr)
             {
+                llvm::SaveAndRestore bindFields(bindCxxBraceFieldClasses_, !item.TypeValue.threadLocal);
                 if (item.TypeValue.ConstArraySize > 0
                     || !item.TypeValue.Rare.get().ConstInnerDimensions.empty())
                     EmitPositionalFixedArrayIntoSlot(typeName, item.TypeValue,
@@ -4263,6 +4269,85 @@ void MainListener::EmitPendingGlobalCxxConstructions(
         // collapses the whole list to one driver so AOT and --run construct in the same order.
         compiler->cflatGlobalCxxInitFns_.push_back(initFn);
     }
+
+MainListener::DynamicGlobalInit MainListener::LowerDynamicGlobalInitializer(
+        CFlatParser::DeclarationSpecifiersContext* declSpec, CFlatParser::InitDeclaratorListContext* initList,
+        CFlatParser::InitDeclaratorContext* declarator, const std::string& namespaceName,
+        const std::string& name)
+{
+        auto* compiler = Compiler(declarator);
+        LLVMBackend::BuilderStateGuard savedState(compiler);
+        struct StackPark
+        {
+            LLVMBackend* compiler;
+            decltype(LLVMBackend::stackNamedVariable) saved;
+            LspSymbolIndex* sink;
+            ~StackPark()
+            {
+                compiler->stackNamedVariable = std::move(saved);
+                compiler->SetSymbolSink(sink);
+            }
+        } park{ compiler, std::move(compiler->stackNamedVariable), compiler->GetSymbolSink() };
+        compiler->stackNamedVariable.clear();
+        // The local is this initializer's scaffolding, not a symbol of the program.
+        compiler->SetSymbolSink(nullptr);
+
+        auto* initFn = llvm::Function::Create(
+            llvm::FunctionType::get(compiler->builder->getVoidTy(), false),
+            llvm::Function::InternalLinkage, "__cflat_global_init." + name, compiler->module.get());
+        compiler->ClearCurrentSubprogram();
+        compiler->currentFunction = initFn;
+        compiler->createFunctionBlock(initFn, initFn->getName().str(), {}, false, false, "void");
+
+        DynamicGlobalInit result;
+        result.Function = initFn;
+        try
+        {
+            // Function-body state: conversions, refusals, ++ and temporaries are a local's.
+            GlobalScopeGuard bodyScope(global_scope);
+            ReturnFlagGuard returnFlagGuard(&straightLineReturned_);
+            straightLineReturned_ = false;
+            NamedReturnElisionScope elisionScope(*this, {});
+            LLVMBackend::AliasScopeGuard aliasScope(compiler);
+            // The init function takes no `...`, whatever the last walked body did.
+            currentFunctionIsVariadic = false;
+            dynamicGlobalDeclarator_ = declarator;
+            struct LoweredScope
+            {
+                antlr4::tree::ParseTree*& slot;
+                antlr4::tree::ParseTree* saved;
+                ~LoweredScope() { slot = saved; }
+            } lowered{ loweredGlobalInitializer_, std::exchange(loweredGlobalInitializer_, declarator) };
+            const auto locals = ParseDeclarationLandingBraceBorrows(declSpec, initList, namespaceName);
+
+            llvm::AllocaInst* slot = locals.empty() ? nullptr : locals.back().second;
+            // The global outlives this function: its local takes no scope-exit cleanup.
+            auto& variables = compiler->stackNamedVariable.back().namedVariable;
+            for (auto it = variables.begin(); it != variables.end();)
+                if (slot != nullptr && it->second.Storage == slot) it = variables.erase(it);
+                else ++it;
+            if (slot == nullptr)
+                LogErrorContext(declarator, "global variable initializer must be a compile-time constant");
+            const bool unreachable = compiler->IsCurrentBlockUnreachable();
+            compiler->CreateReturnCall(nullptr);
+            compiler->CreateBlockBreak(nullptr, true);
+            if (!compiler->IsBlockTerminated() && unreachable)
+                compiler->builder->CreateUnreachable();
+            compiler->RunDeferredEndOfBodyChecks(initFn);
+            result.Slot = slot;
+        }
+        catch (...)
+        {
+            // LogError THROWS and expect_error resumes the walk, so the half-built initializer goes.
+            compiler->DiscardNullDerefEvents(initFn);
+            compiler->DiscardPendingReturnDangleChecks(initFn);
+            compiler->DiscardPendingNullIfaceDispatch(initFn);
+            dynamicGlobalDeclarator_ = nullptr;
+            initFn->eraseFromParent();
+            throw;
+        }
+        return result;
+}
 
 // Replicates one element constant across a fixed-array type, recursing through every inner
 // dimension. Returns null when the shapes do not line up, so the caller falls back to seeding.
@@ -5837,6 +5922,8 @@ void MainListener::enterExternalDeclaration(CFlatParser::ExternalDeclarationCont
 
 void MainListener::ParseFunctionDefinition(CFlatParser::FunctionDefinitionContext* func, const std::string& structName, const std::string& namespaceName, const std::string& nameOverride, std::optional<std::string> bodyNamespace) {
         auto* compiler = Compiler(func);
+        // A generic instantiated from a file-scope initializer: its body's locals are still locals.
+        GlobalScopeGuard functionScope(global_scope);
         ScanNamedLambdaLeaves(func);
         if (!namespaceName.empty() && structName.empty() && func->compoundStatement() != nullptr)
         {
@@ -6477,15 +6564,24 @@ void MainListener::ParseFunctionDefinition(CFlatParser::FunctionDefinitionContex
 
         currentFunctionIsVariadic = varargs;
 
+        // An 'auto' body instantiated inside another one keeps its own returns; the outer resume after.
+        struct AutoReturnScope
+        {
+            LLVMBackend* backend;
+            bool active;
+            decltype(backend->autoReturnCapture) saved;
+            ~AutoReturnScope() { if (active) backend->autoReturnCapture = std::move(saved); }
+        } autoReturnScope{ compiler, isAutoReturn, std::nullopt };
         if (isAutoReturn)
         {
+            autoReturnScope.saved = std::move(compiler->autoReturnCapture);
             // The placeholder mangled name encodes the placeholder return type, which
             // may happen to collide with the eventual post-inference mangled name
             // (e.g. if T=i64, both placeholder and inferred return are i64). Rename
             // the LLVM function to a guaranteed-unique pending name so finalization
             // can freely create the real function under the inferred mangled name.
             fn->setName(fn->getName().str() + "$auto_pending");
-            compiler->BeginAutoReturnCapture();
+            compiler->BeginAutoReturnCapture(fn);
         }
 
         // Seed the lock-set from the function's RequiredLocks (covers both lock clauses and
@@ -8165,7 +8261,7 @@ static bool IsSameClassFunctionalCast(LLVMBackend* compiler,
         if (callee.empty()) return false;
         const auto dot = callee.find('.');
         const std::string rootName = callee.substr(0, dot);
-        if (NamesVisibleVariable(compiler, rootName)) return false;
+        if (NamesVisibleVariable(compiler, rootName, postfix)) return false;
         const std::string qualified = compiler->ResolveQualifiedName(callee);
         for (const std::string& candidate : {callee, qualified})
             if (compiler->GetFunction(candidate) != nullptr
@@ -8185,7 +8281,7 @@ bool SpelledCallShadowedByFunction(LLVMBackend* compiler,
 {
         const std::string callee = DirectPostfixTypeCallName(postfix);
         if (callee.empty()) return false;
-        if (NamesVisibleVariable(compiler, callee.substr(0, callee.find('.')))) return false;
+        if (NamesVisibleVariable(compiler, callee.substr(0, callee.find('.')), postfix)) return false;
         const std::string qualified = compiler->ResolveQualifiedName(callee);
         const std::string resolvedCallee = compiler->ResolveTypeAlias(qualified);
         if (resolvedCallee != compiler->ResolveTypeAlias(targetName)
@@ -8756,7 +8852,7 @@ bool MainListener::ResolveBareFunctionArmSignature(antlr4::ParserRuleContext* ar
         }
         // A field (implicit 'this') or global variable shadows a same-named function, as at the
         // codegen name lookup: the arm is a value, not a function.
-        if (NamesVisibleVariable(compiler, text)) return false;
+        if (NamesVisibleVariable(compiler, text, arm)) return false;
         // An overloaded name has no single signature to infer from: leave it to the existing refusal.
         auto overloads = compiler->functionTable.find(text);
         if (overloads == compiler->functionTable.end() || overloads->second.size() != 1) return false;
@@ -8847,7 +8943,7 @@ bool MainListener::HasForeignCxxAggregateReferenceMember(
 {
         auto* compiler = Compiler(context);
         if (!compiler->IsForeignCxxAggregateClass(ownerTypeName)) return false;
-        const auto record = compiler->GetDataStructure(ownerTypeName);
+        const auto record = CxxBraceRecord(ownerTypeName, context);
         for (const auto& field : record.StructFields)
         {
             std::string spelling;
@@ -8860,6 +8956,54 @@ bool MainListener::HasForeignCxxAggregateReferenceMember(
             if (!field.Pointer && !field.ElemPointer
                 && compiler->IsForeignCxxAggregateClass(fieldTypeName)
                 && HasForeignCxxAggregateReferenceMember(fieldTypeName, context))
+                return true;
+        }
+        return false;
+}
+
+bool MainListener::CxxScalarReferent(const std::string& spelling,
+        LLVMBackend::TypeAndValue& referent, antlr4::ParserRuleContext* context)
+{
+        auto* compiler = Compiler(context);
+        std::string value = spelling;
+        while (!value.empty() && (value.back() == '&' || value.back() == ' ')) value.pop_back();
+        if (value.ends_with("const")) value.resize(value.size() - 5);
+        while (!value.empty() && value.back() == ' ') value.pop_back();
+        if (value.empty() || value == spelling || IsCxxArrayReferenceSpelling(spelling)
+            || value.find_first_of("([<") != std::string::npos
+            || !compiler->MapCTypeToTypeAndValue(value, referent, true)
+            || referent.IsFunctionPointer)
+            return false;
+        auto* type = compiler->GetType(referent);
+        return type != nullptr
+            && (type->isIntegerTy() || type->isFloatingPointTy() || type->isPointerTy());
+}
+
+LLVMBackend::StructData MainListener::CxxBraceRecord(const std::string& typeName,
+        antlr4::ParserRuleContext* context)
+{
+        auto* compiler = Compiler(context);
+        return bindCxxBraceFieldClasses_ ? compiler->CxxRecordWithFieldClasses(typeName)
+                                         : compiler->GetDataStructure(typeName);
+}
+
+bool MainListener::HoldsForeignCxxInitializerList(const std::string& typeName,
+        antlr4::ParserRuleContext* context)
+{
+        auto* compiler = Compiler(context);
+        if (typeName.starts_with("std.initializer_list")) return true;
+        if (!compiler->IsForeignCxxAggregateClass(typeName)) return false;
+        const auto record = CxxBraceRecord(typeName, context);
+        for (const auto& field : record.StructFields)
+        {
+            if (field.Pointer || field.ElemPointer) continue;
+            // An initializer_list member (or array of them) may still be opaque storage.
+            std::string spelling;
+            if (compiler->CxxRecordFieldTypeSpelling(typeName, field.VariableName, spelling)
+                && CxxMemberValueSpelling(spelling).starts_with("std::initializer_list<")
+                && !spelling.ends_with("*") && !spelling.ends_with("&"))
+                return true;
+            if (HoldsForeignCxxInitializerList(compiler->ResolveTypeAlias(field.TypeName), context))
                 return true;
         }
         return false;
@@ -8921,7 +9065,7 @@ void MainListener::PrepareCxxBraceElement(LLVMBackend::NamedVariable& element,
         if (namedLvalue && llvm::isa<llvm::Constant>(value))
         {
             auto* global = llvm::cast<llvm::GlobalVariable>(element.Storage);
-            auto* init = global->hasInitializer() ? llvm::dyn_cast<llvm::ConstantInt>(global->getInitializer()) : nullptr;
+            auto* init = llvm::dyn_cast_or_null<llvm::ConstantInt>(LLVMBackend::GlobalConstantValue(global));
             if (init != nullptr && element.TypeAndValue.IsConstObject() && element.TypeAndValue.IsInteger() != -1
                 && compiler->ResolveEnumTypeName(element.TypeAndValue.TypeName).empty())
                 element.ConstFoldInt = element.TypeAndValue.IsUnsignedInteger() != -1
@@ -9147,7 +9291,7 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                 auto collectTargetTypes = [&](auto&& self,
                     const std::vector<CFlatParser::FieldInitContext*>& list,
                     const std::string& ownerType) -> void {
-                    const auto owner = compiler->GetDataStructure(ownerType);
+                    const auto owner = CxxBraceRecord(ownerType, errorContext);
                     size_t fieldIndex = 0;
                     for (auto* element : list)
                     {
@@ -9177,7 +9321,7 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                 auto collectValueMembers = [&](auto&& self,
                     const std::vector<CFlatParser::FieldInitContext*>& list,
                     const std::string& ownerType) -> void {
-                    const auto owner = compiler->GetDataStructure(ownerType);
+                    const auto owner = CxxBraceRecord(ownerType, errorContext);
                     size_t fieldIndex = 0;
                     for (auto* element : list)
                     {
@@ -9476,7 +9620,7 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                             compiler->ResolveQualifiedName(calleeName));
                         return compiler->IsCxxConstructorParameterByValue(record, argumentIndex, arity);
                     }
-                    if (NamesVisibleVariable(compiler, generic->Identifier()->getText())) return false;
+                    if (NamesVisibleVariable(compiler, generic->Identifier()->getText(), generic)) return false;
                     auto* overloads = compiler->FindCFlatCallCandidates(calleeName);
                     if (overloads == nullptr || overloads->empty()) return false;
                     return std::all_of(overloads->begin(), overloads->end(), [&](const auto& symbol) {
@@ -9995,7 +10139,7 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                             || !postfix->Arrow().empty() || !postfix->QuestionDot().empty()
                             || !postfix->LeftBracket().empty())
                             return {};
-                        const auto receiver = VisibleVariableType(compiler, generic->Identifier()->getText());
+                        const auto receiver = VisibleVariableType(compiler, generic->Identifier()->getText(), generic);
                         const std::string owner = compiler->ResolveTypeAlias(receiver.TypeName);
                         const std::string method = postfix->memberNameToken(0)->getText();
                         if (receiver.PointerDepth > 1 || receiver.IsArrayView || receiver.IsFunctionPointer
@@ -10507,6 +10651,37 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                     prefetchBraceLeaves(prefetchBraceLeaves, fields[i]);
                 return prefetchBraceElement(fields[elementIndex]);
             };
+            using BraceFields = std::vector<CFlatParser::FieldInitContext*>;
+            std::function<void(const BraceFields&, std::string&, bool, const std::string&, size_t)>
+                appendFields;
+            // The clauses an unbraced C array member takes (brace elision); emits them when 'out' is set.
+            std::function<size_t(const BraceFields&, size_t, const LLVMBackend::DeclTypeAndValue&,
+                std::string*, size_t)> walkElidedArray;
+            // A global's reference member takes only what can live as long as the program.
+            auto refuseGlobalReference = [&](antlr4::ParserRuleContext* at, const std::string& member) {
+                LogErrorContext(at, std::format(
+                    "cannot initialize global C++ aggregate '{}': reference member '{}' "
+                    "cannot bind to a non-program-lifetime source because its storage "
+                    "cannot preserve that source's lifetime",
+                    SpellType(*compiler, LLVMBackend::TypeAndValue{ .TypeName = typeName }), member));
+                valid = false;
+            };
+            // A real C array member; opaque class storage is also typed as an array.
+            auto isCArrayMember = [&](const std::string& ownerTypeName,
+                                      const LLVMBackend::DeclTypeAndValue& member) {
+                std::string spelling;
+                if (member.ConstArraySize == 0
+                    || !compiler->CxxRecordFieldTypeSpelling(ownerTypeName, member.VariableName, spelling))
+                    return false;
+                int angleDepth = 0;
+                for (char ch : spelling)
+                {
+                    if (ch == '<') ++angleDepth;
+                    else if (ch == '>' && angleDepth > 0) --angleDepth;
+                    else if (ch == '[' && angleDepth == 0) return true;
+                }
+                return false;
+            };
             auto countElidedAggregateElements = [&](auto&& self,
                 const std::string& ownerTypeName,
                 const std::vector<CFlatParser::FieldInitContext*>& fields,
@@ -10558,7 +10733,7 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                     fieldCursor += baseFieldCount;
                 }
 
-                const auto ownerData = compiler->GetDataStructure(ownerTypeName);
+                const auto ownerData = CxxBraceRecord(ownerTypeName, errorContext);
                 while (true)
                 {
                     const std::string fieldName = compiler->CxxAggregateFlattenedFieldNameAt(
@@ -10569,6 +10744,18 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                             return value.VariableName == fieldName;
                         });
                     auto* element = fields[firstElement + consumed];
+                    // A global's reference brace pairs each clause with its member, arrays included.
+                    if (bindCxxBraceFieldClasses_ && field != ownerData.StructFields.end()
+                        && element->LeftBrace() == nullptr && isCArrayMember(ownerTypeName, *field))
+                    {
+                        prefetchBraceElementInOrder(fields, firstElement, firstElement + consumed);
+                        const size_t arrayElements = walkElidedArray(
+                            fields, firstElement + consumed, *field, nullptr, 0);
+                        if (arrayElements == 0) return 0;
+                        consumed += arrayElements;
+                        ++fieldCursor;
+                        continue;
+                    }
                     if (field != ownerData.StructFields.end()
                         && element->LeftBrace() == nullptr
                         && !field->Pointer && !field->ElemPointer
@@ -10601,11 +10788,105 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                 }
                 return consumed;
             };
-            using BraceFields = std::vector<CFlatParser::FieldInitContext*>;
-            std::function<void(const BraceFields&, std::string&, bool, const std::string&, size_t)>
-                appendFields;
             std::function<size_t(const BraceFields&, size_t,
                 const LLVMBackend::DeclTypeAndValue&, std::string&)> appendCxxArray;
+            walkElidedArray = [&](const BraceFields& fields, size_t firstElement,
+                                  const LLVMBackend::DeclTypeAndValue& member, std::string* out,
+                                  size_t sourceParameterIndex) -> size_t {
+                std::vector<size_t> dimensions{ (size_t)member.ConstArraySize };
+                for (uint64_t dimension : member.Rare.get().ConstInnerDimensions)
+                    dimensions.push_back((size_t)dimension);
+                const bool pointerElement = member.Pointer || member.ElemPointer;
+                const std::string elementType = pointerElement
+                    ? std::string() : compiler->ResolveTypeAlias(member.TypeName);
+                const bool aggregateElement = !pointerElement
+                    && compiler->IsForeignCxxAggregateClass(elementType);
+                auto isStringLiteral = [](CFlatParser::FieldInitContext* field) {
+                    auto* shape = field->assignmentExpression().size() == 1
+                        ? SolePostfixExpressionShape(field->assignmentExpression(0)) : nullptr;
+                    return shape != nullptr && shape->children.size() == 1
+                        && shape->primaryExpression() != nullptr
+                        && !shape->primaryExpression()->StringLiteral().empty();
+                };
+                // A string literal initializes a whole char array.
+                if (!pointerElement && dimensions.size() == 1
+                    && (elementType == "char" || elementType == "i8" || elementType == "u8"))
+                    if (auto* candidate = prefetchBraceElementInOrder(fields, firstElement, firstElement);
+                        candidate != nullptr && (candidate->TypeAndValue.Pointer || isStringLiteral(fields[firstElement])))
+                    {
+                        if (out != nullptr)
+                            appendFields({ fields[firstElement] }, *out, false, std::string(),
+                                sourceParameterIndex);
+                        return 1;
+                    }
+                std::function<size_t(const BraceFields&, size_t, size_t)> level;
+                level = [&](const BraceFields& list, size_t first, size_t depth) -> size_t {
+                    size_t position = first;
+                    for (size_t index = 0; index < dimensions[depth] && position < list.size(); ++index)
+                    {
+                        auto* element = list[position];
+                        if (out != nullptr && position != first) *out += ", ";
+                        if (element->LeftBrace() != nullptr)
+                        {
+                            if (out != nullptr)
+                            {
+                                *out += "{";
+                                if (element->initializerList() != nullptr)
+                                {
+                                    const auto inner = element->initializerList()->fieldInit();
+                                    if (depth + 1 < dimensions.size()) level(inner, 0, depth + 1);
+                                    else appendFields(inner, *out, false, elementType,
+                                        sourceParameterIndex);
+                                }
+                                *out += "}";
+                            }
+                            ++position;
+                            continue;
+                        }
+                        if (depth + 1 < dimensions.size())
+                        {
+                            if (out != nullptr) *out += "{";
+                            const size_t row = level(list, position, depth + 1);
+                            if (out != nullptr) *out += "}";
+                            if (row == 0) return 0;
+                            position += row;
+                            continue;
+                        }
+                        size_t count = 1;
+                        if (aggregateElement)
+                        {
+                            // While emitting, earlier clauses are already consumed: never redo them.
+                            auto* candidate = prefetchBraceElementInOrder(
+                                list, out != nullptr ? position : first, position);
+                            const bool defaultElement = element->assignmentExpression().size() == 1
+                                && (IsDefaultOnlyExpression(element->assignmentExpression(0))
+                                    || HasDefaultOnlyTernaryArm(element->assignmentExpression(0)));
+                            if (!defaultElement && (candidate == nullptr
+                                || !compiler->IsCxxRecord(compiler->ResolveTypeAlias(
+                                    candidate->TypeAndValue.TypeName))))
+                                count = countElidedAggregateElements(
+                                    countElidedAggregateElements, elementType, list, position);
+                        }
+                        if (count == 0 || count > list.size() - position) return 0;
+                        if (out != nullptr)
+                        {
+                            if (count > 1) *out += "{";
+                            appendFields(BraceFields(list.begin() + static_cast<std::ptrdiff_t>(position),
+                                             list.begin() + static_cast<std::ptrdiff_t>(position + count)),
+                                *out, false, count > 1 ? elementType : std::string(),
+                                sourceParameterIndex);
+                            if (count > 1) *out += "}";
+                        }
+                        position += count;
+                    }
+                    return position - first;
+                };
+                // Fully braced output: C++ would read a braced clause as the whole array otherwise.
+                if (out != nullptr) *out += "{";
+                const size_t consumed = level(fields, firstElement, 0);
+                if (out != nullptr) *out += "}";
+                return consumed;
+            };
             auto isCxxReferenceAggregateArray = [&](const LLVMBackend::DeclTypeAndValue& field) {
                 return field.ConstArraySize > 0
                     && compiler->IsForeignCxxAggregateClass(field.TypeName)
@@ -10648,6 +10929,8 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                         }
                         if (sourceIndex >= levelFields.size())
                         {
+                            if (referenceLifetimeOwner != nullptr)
+                                refuseGlobalReference(errorContext, arrayField.VariableName);
                             levelOut += "{}";
                             continue;
                         }
@@ -10704,7 +10987,7 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                         return;
                     }
                 }
-                const auto ownerData = compiler->GetDataStructure(ownerTypeName);
+                const auto ownerData = CxxBraceRecord(ownerTypeName, errorContext);
                 size_t positionalFieldCursor = 0;
                 size_t positionalBaseIndex = 0;
                 size_t positionalBaseFieldStart = 0;
@@ -10807,8 +11090,11 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                                         std::vector<CFlatParser::FieldInitContext*> nestedFields(
                                             fields.begin() + static_cast<std::ptrdiff_t>(i),
                                             fields.begin() + static_cast<std::ptrdiff_t>(i + elidedCount));
+                                        // Restore the elided braces: a nested array is braced too.
+                                        if (bindCxxBraceFieldClasses_) out += "{";
                                         appendFields(nestedFields, out, false, fieldType,
                                             elementParameterIndex);
+                                        if (bindCxxBraceFieldClasses_) out += "}";
                                         i += elidedCount - 1;
                                         continue;
                                     }
@@ -10825,6 +11111,34 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                         LogErrorContext(element,
                             "keyed brace initializers cannot initialize a C++ class");
                         valid = false;
+                        break;
+                    }
+                    if (referenceLifetimeOwner != nullptr && targetIsReference
+                        && element->LeftBrace() != nullptr)
+                    {
+                        // '{x}' binds as 'x' does; any other braced list builds a temporary.
+                        auto* inner = element->initializerList() != nullptr
+                            && element->initializerList()->fieldInit().size() == 1
+                            ? element->initializerList()->fieldInit(0) : nullptr;
+                        LLVMBackend::TypeAndValue referent;
+                        if (inner == nullptr || inner->Identifier() != nullptr || inner->Colon() != nullptr
+                            || inner->LeftBrace() != nullptr
+                            || !CxxScalarReferent(targetSpelling, referent, errorContext))
+                        {
+                            refuseGlobalReference(element, targetField->VariableName);
+                            break;
+                        }
+                        element = inner;
+                    }
+                    else if (referenceLifetimeOwner != nullptr && targetField != nullptr
+                        && element->LeftBrace() != nullptr && element->initializerList() == nullptr
+                        && !targetField->Pointer && !targetField->ElemPointer
+                        && compiler->IsForeignCxxAggregateClass(
+                            compiler->ResolveTypeAlias(targetField->TypeName))
+                        && HasForeignCxxAggregateReferenceMember(
+                            compiler->ResolveTypeAlias(targetField->TypeName), errorContext))
+                    {
+                        refuseGlobalReference(element, targetField->VariableName);
                         break;
                     }
                     if (element->initializerList() != nullptr)
@@ -10850,6 +11164,16 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                         && isCxxReferenceAggregateArray(*targetField))
                     {
                         const size_t consumed = appendCxxArray(fields, i, *targetField, out);
+                        if (consumed == 0) { valid = false; break; }
+                        i += consumed - 1;
+                        continue;
+                    }
+                    if (bindCxxBraceFieldClasses_ && targetField != nullptr && targetBaseType.empty()
+                        && element->LeftBrace() == nullptr
+                        && isCArrayMember(ownerTypeName, *targetField))
+                    {
+                        const size_t consumed = walkElidedArray(
+                            fields, i, *targetField, &out, elementParameterIndex);
                         if (consumed == 0) { valid = false; break; }
                         i += consumed - 1;
                         continue;
@@ -11154,48 +11478,105 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                         && !deferredDefault && !elementNV.TypeAndValue.IsAlias)
                     {
                         const bool sourceIsGlobal = IsProgramLifetimeStorage(elementNV);
-                        auto* referentType = compiler->GetType(elementNV.TypeAndValue);
-                        const bool scalarReferent = referentType != nullptr
-                            && (referentType->isIntegerTy() || referentType->isFloatingPointTy()
-                                || referentType->isPointerTy());
                         const bool temporarySource = elementNV.IsRvalue
                             || elementNV.Storage == nullptr
                             || PointsIntoStackFrame(elementNV.Storage);
-                        if (!sourceIsGlobal && scalarReferent && temporarySource)
+                        const std::string fieldName = targetField != nullptr
+                            ? targetField->VariableName
+                            : targetBaseType.empty() ? std::string("<base>") : targetBaseType;
+                        LLVMBackend::TypeAndValue referent;
+                        bool scalarReferent = CxxScalarReferent(targetSpelling, referent, errorContext);
+                        // A function-pointer referent takes the source's own type.
+                        const bool functionPointerReferent = targetSpelling.find("(*") != std::string::npos;
+                        if (functionPointerReferent)
                         {
-                            std::string storageName = "__cflat_refctx_global_reference_temp";
-                            for (size_t suffix = 0;
-                                compiler->module->getNamedValue(storageName) != nullptr; ++suffix)
-                                storageName = std::format(
-                                    "__cflat_refctx_global_reference_temp_{}", suffix + 1);
-                            auto* persistent = new llvm::GlobalVariable(
-                                *compiler->module, referentType, false,
-                                llvm::GlobalValue::InternalLinkage,
-                                llvm::Constant::getNullValue(referentType), storageName,
-                                nullptr, referenceLifetimeOwner->isThreadLocal()
-                                    ? referenceLifetimeOwner->getThreadLocalMode()
-                                    : llvm::GlobalVariable::NotThreadLocal);
-                            const bool sourceUnsigned =
-                                elementNV.TypeAndValue.IsUnsignedInteger() != -1;
-                            compiler->CreateAssignment(elementValue, persistent, sourceUnsigned,
-                                referentType, sourceUnsigned);
-                            elementValue = compiler->builder->CreateLoad(
-                                referentType, persistent, "refctx.global.reference.temp");
-                            elementNV.Storage = persistent;
-                            elementNV.IsCxxPrvalueTemp = false;
+                            referent = elementNV.TypeAndValue;
+                            auto* sourceType = compiler->GetType(referent);
+                            scalarReferent = sourceType != nullptr && sourceType->isPointerTy();
                         }
-                        else if (!sourceIsGlobal)
+                        if (IsCxxArrayReferenceSpelling(targetSpelling))
                         {
-                            const std::string fieldName = targetField != nullptr
-                                ? targetField->VariableName
-                                : targetBaseType.empty() ? std::string("<base>") : targetBaseType;
-                            LogErrorContext(element, std::format(
-                                "cannot initialize global C++ aggregate '{}': reference member '{}' "
-                                "cannot bind to a non-program-lifetime source because its storage "
-                                "cannot preserve that source's lifetime",
-                                SpellType(*compiler, LLVMBackend::TypeAndValue{ .TypeName = typeName }),
-                                fieldName));
+                            if (!sourceIsGlobal) refuseGlobalReference(element, fieldName);
                         }
+                        else if (!scalarReferent)
+                        {
+                            // A class referent binds a program-lifetime object, never a converted value.
+                            if (!sourceIsGlobal
+                                || (!targetSpelling.empty()
+                                    && !compiler->IsCxxRecord(elementNV.TypeAndValue.TypeName)
+                                    && !elementNV.TypeAndValue.IsFunctionPointer))
+                                refuseGlobalReference(element, fieldName);
+                        }
+                        else
+                        {
+                            // The same representation binds the object; a converted one needs a temporary.
+                            auto* referentType = compiler->GetType(referent);
+                            const auto& source = elementNV.TypeAndValue;
+                            const bool sameType = elementValue->getType() == referentType
+                                && (!referent.Pointer || functionPointerReferent
+                                    || (compiler->ResolveTypeAlias(referent.TypeName)
+                                            == compiler->ResolveTypeAlias(source.TypeName)
+                                        && referent.ElemPointer == source.ElemPointer));
+                            const bool bindsSource = sourceIsGlobal && sameType;
+                            std::string pointee = targetSpelling.substr(0, targetSpelling.rfind('&'));
+                            while (pointee.ends_with(" ")) pointee.pop_back();
+                            const bool mutableReference = !targetSpelling.ends_with("&&")
+                                && !pointee.ends_with("const")
+                                && (pointee.ends_with("*") || !pointee.starts_with("const "));
+                            // A pointer of another pointee converts only to void* (no base offset here).
+                            const bool badPointer = referent.Pointer && !sameType && referent.TypeName != "void"
+                                && !llvm::isa<llvm::ConstantPointerNull>(elementValue);
+                            if (!bindsSource && (mutableReference || badPointer
+                                    || (!sourceIsGlobal && !temporarySource)
+                                    || (!elementValue->getType()->isIntOrPtrTy()
+                                        && !elementValue->getType()->isFloatingPointTy())))
+                                refuseGlobalReference(element, fieldName);
+                            else if (!bindsSource)
+                            {
+                                LLVMBackend::CxxBraceArgument single;
+                                single.elements.push_back(elementNV);
+                                single.firstElementNumber = i + 1;
+                                std::string narrowing;
+                                std::string wanted;
+                                if (!referent.Pointer
+                                    && compiler->CxxSpellingForCflatType(referent.TypeName, wanted)
+                                    && !compiler->CheckCxxBraceNarrowing(single, wanted,
+                                        SpellType(*compiler, LLVMBackend::TypeAndValue{ .TypeName = typeName }),
+                                        "member", narrowing, /*boolElement*/ true))
+                                {
+                                    LogErrorContext(element, narrowing);
+                                    valid = false;
+                                    break;
+                                }
+                                std::string storageName = "__cflat_refctx_global_reference_temp";
+                                for (size_t suffix = 0;
+                                    compiler->module->getNamedValue(storageName) != nullptr; ++suffix)
+                                    storageName = std::format(
+                                        "__cflat_refctx_global_reference_temp_{}", suffix + 1);
+                                auto* persistent = new llvm::GlobalVariable(
+                                    *compiler->module, referentType, false,
+                                    llvm::GlobalValue::InternalLinkage,
+                                    llvm::Constant::getNullValue(referentType), storageName,
+                                    nullptr, referenceLifetimeOwner->isThreadLocal()
+                                        ? referenceLifetimeOwner->getThreadLocalMode()
+                                        : llvm::GlobalVariable::NotThreadLocal);
+                                compiler->CreateAssignment(elementValue, persistent,
+                                    elementNV.TypeAndValue.IsUnsignedInteger() != -1,
+                                    referentType, referent.IsUnsignedInteger() != -1);
+                                elementValue = compiler->builder->CreateLoad(
+                                    referentType, persistent, "refctx.global.reference.temp");
+                                // A converted copy is spelled as the referent, not as the source.
+                                if (!sameType)
+                                {
+                                    elementNV.TypeAndValue = referent;
+                                    elementNV.LiteralIdentity = std::string();
+                                }
+                                elementNV.Storage = persistent;
+                                elementNV.IsCxxPrvalueTemp = false;
+                                if (!targetSpelling.ends_with("&&")) elementNV.IsRvalue = false;
+                            }
+                        }
+                        if (!valid) break;
                     }
                     // Every top-level element positional and plain, or no const check at all.
                     if (topLevel && !aggregateClass
@@ -11263,7 +11644,9 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                     copyListInit,
                     wrapperName, constructorError, true, &forwardedBraceElements,
                     &braceElementTargetTypes, &deferredBraceArguments,
-                    &braceElementParameterIndices, fields.size()))
+                    &braceElementParameterIndices, fields.size(),
+                    referenceLifetimeOwner != nullptr
+                        && HasForeignCxxAggregateReferenceMember(typeName, errorContext)))
             {
                 if (constructorError.empty())
                     constructorError = std::format(
@@ -11416,7 +11799,7 @@ std::string MainListener::AutoDeducedCxxFunctionalClass(CFlatParser::InitDeclara
             return {};
         const std::string callee = DirectPostfixTypeCallName(postfix);
         if (callee.empty()
-            || NamesVisibleVariable(compiler, callee.substr(0, callee.find('.')))) return {};
+            || NamesVisibleVariable(compiler, callee.substr(0, callee.find('.')), postfix)) return {};
         const std::string qualified = compiler->ResolveQualifiedName(callee);
         for (const std::string& candidate : {callee, qualified})
             if (compiler->GetFunction(candidate) != nullptr
@@ -12171,7 +12554,7 @@ bool MainListener::EmitCxxParenConstructorArgs(const std::string& typeName,
             const std::string genericBase = genericArgIdentifier != nullptr
                 ? compiler->ResolveGenericFunctionBase(genericArgIdentifier->getText()) : std::string();
             const bool genericFunctionArgument = genericArgIdentifier != nullptr
-                && !NamesVisibleVariable(compiler, genericArgIdentifier->getText())
+                && !NamesVisibleVariable(compiler, genericArgIdentifier->getText(), genericArgIdentifier->parent)
                 && genericFunctionTemplates.count(genericBase) != 0;
             bool ctorArgExpectedConflict = false;
             bool genericCtorDestinationResolved = false;
@@ -12450,6 +12833,14 @@ bool MainListener::EmitCxxParenConstructorArgs(const std::string& typeName,
             // The cast built into the slot: nothing left for the copy constructor to do.
             if (elideCastArgument && newCxxFunctionalElisionConsumed_
                 && nv.Storage == slotValue && nv.IsRvalue)
+            {
+                compiler->SetCurrentDebugLocation(line);
+                ctorArgumentPostfix.Flush();
+                return true;
+            }
+            // `T(mk())` of a register-returned class: guaranteed elision, the call temp is the object.
+            if (ctorArgs->argumentNamedExpression().size() == 1 && nv.IsRvalue && !nv.IsExplicitMove
+                && MainListener::AdoptRegisterOwnedCallTemp(compiler, nv, slotValue, typeName))
             {
                 compiler->SetCurrentDebugLocation(line);
                 ctorArgumentPostfix.Flush();
@@ -12957,6 +13348,26 @@ bool MainListener::EmitCxxParenConstructorArgs(const std::string& typeName,
         return true;
 }
 
+// A register-returned owning C++ class (trivial_abi) owns its call temp: the destination takes it over,
+// as the operator join adopts its sret slot. False when the source is not such a temp.
+bool MainListener::AdoptRegisterOwnedCallTemp(LLVMBackend* compiler, const LLVMBackend::NamedVariable& source,
+                                              llvm::Value* dest, const std::string& typeName)
+{
+        if (source.TypeAndValue.Pointer || source.Storage == nullptr
+            || source.Storage == dest || !compiler->IsRegisterReturnTemp(source.Storage)
+            || !compiler->IsImportedOwningCxxClass(typeName)
+            || compiler->ResolveTypeAlias(source.TypeAndValue.TypeName)
+                != compiler->ResolveTypeAlias(typeName))
+            return false;
+        source.Storage->replaceAllUsesWith(dest);
+        compiler->UnregisterOwnedStructTemp(source.Storage);
+        compiler->pendingCxxSretDest_ = nullptr;
+        compiler->pendingCxxSretTypeName_.clear();
+        compiler->lastCxxRetTemp_ = nullptr;
+        compiler->lastCxxRetValue_ = nullptr;
+        return true;
+}
+
 bool MainListener::TryDeclareForeignCxxLocal(CFlatParser::InitDeclaratorContext* initDeclarator,
                                              CFlatParser::DirectDeclaratorContext* direct,
                                              const LLVMBackend::DeclTypeAndValue& declType,
@@ -13053,7 +13464,7 @@ bool MainListener::TryDeclareForeignCxxLocal(CFlatParser::InitDeclaratorContext*
                         || postfix->Dot().size() != postfix->memberNameToken().size())
                         return false;
                     const std::string rootName = generic->Identifier()->getText();
-                    if (NamesVisibleVariable(compiler, rootName)) return false;
+                    if (NamesVisibleVariable(compiler, rootName, postfix)) return false;
                     std::string calleeName = rootName;
                     for (auto* member : postfix->memberNameToken())
                         calleeName += "." + member->getText();
@@ -13098,11 +13509,11 @@ bool MainListener::TryDeclareForeignCxxLocal(CFlatParser::InitDeclaratorContext*
                         return false;
                     const std::string rootName = generic->Identifier()->getText();
                     std::vector<LLVMBackend::TypeAndValue> results;
-                    if (NamesVisibleVariable(compiler, rootName))
+                    if (NamesVisibleVariable(compiler, rootName, postfix))
                     {
                         // `r.m(..)` on a CFlat struct or interface variable: the method's return types.
                         if (postfix->memberNameToken().size() != 1) return false;
-                        const auto receiver = VisibleVariableType(compiler, rootName);
+                        const auto receiver = VisibleVariableType(compiler, rootName, postfix);
                         const std::string owner = compiler->ResolveTypeAlias(receiver.TypeName);
                         const std::string method = postfix->memberNameToken(0)->getText();
                         if (receiver.PointerDepth > 1 || receiver.IsArrayView || receiver.IsFunctionPointer
@@ -14021,7 +14432,7 @@ cxx_dtor_ready:
                     || pf->Dot().size() != pf->memberNameToken().size())
                     return false;
                 const std::string rootName = generic->Identifier()->getText();
-                if (NamesVisibleVariable(compiler, rootName)) return false;
+                if (NamesVisibleVariable(compiler, rootName, generic)) return false;
                 std::string calleeName = rootName;
                 for (auto* member : pf->memberNameToken())
                     calleeName += "." + member->getText();
@@ -14111,6 +14522,8 @@ cxx_dtor_ready:
                 compiler->pendingCxxSretTypeName_.clear();
             }
             if (consumed) return true;
+            if (!scopedCallSret && MainListener::AdoptRegisterOwnedCallTemp(compiler, rightNV, slot, typeName))
+                return true;
             if (braceCallElement != nullptr) return emitBraceCallFallback(rightNV);
             LLVMBackend::NamedVariable cvCheckSource = rightNV;
             cvCheckSource.CxxLvalueKind = CxxArgumentLvalueKind(assign);
@@ -14269,6 +14682,8 @@ cxx_dtor_ready:
             compiler->lastCxxRetValue_ = nullptr;
             return true;
         }
+        if (armedOperator && MainListener::AdoptRegisterOwnedCallTemp(compiler, rightNV, slot, typeName))
+            return true;
         const bool consumed = armedOperator && compiler->pendingCxxSretDest_ == nullptr;
         const bool ternaryConsumed = ternaryInit && compiler->pendingCxxTernaryDeclConsumed_;
         const bool ternaryFailed = ternaryInit && compiler->pendingCxxTernaryDeclFailed_;
@@ -14307,6 +14722,8 @@ cxx_dtor_ready:
             }
             return true;
         }
+        if (MainListener::AdoptRegisterOwnedCallTemp(compiler, rightNV, slot, typeName))
+            return true;
         // A trivially copyable class reaches here only for its converting-ctor template; a
         // same-class source is a plain copy from its storage.
         if (!compiler->IsForeignNontrivialCxxClass(typeName)
@@ -15127,6 +15544,8 @@ static bool IdentityHasNativeIntegerType(LLVMBackend* compiler, const std::strin
 std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclaration(CFlatParser::DeclarationSpecifiersContext* declSpec, CFlatParser::InitDeclaratorListContext* initDecl, const std::string& namespaceName) {
         auto* compiler = Compiler(declSpec);
         std::vector<std::pair<std::string, llvm::AllocaInst*>> allocList;
+        // Consumed here so declarations nested in the initializer (lambda bodies) are unaffected.
+        auto* const dynamicDeclarator = std::exchange(dynamicGlobalDeclarator_, nullptr);
 
         bool isTypedef = false;
         for (auto* spec : declSpec->declarationSpecifier())
@@ -15209,9 +15628,15 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
         const bool spelledBuiltinUnique = HasSoftDeclarationSpecifier(declSpec, "unique");
         auto typeAndValue = [&]() {
             LocalDeclGuard localDecl(inLocalDecl_,
-                !global_scope && IsFunctionBodyDeclaration(declSpec));
+                !global_scope && (dynamicDeclarator != nullptr || IsFunctionBodyDeclaration(declSpec)));
             return ParseDeclarationSpecifiers(declSpec);
         }();
+        // File-scope storage classes mean something else on the local that lowers the initializer.
+        if (dynamicDeclarator != nullptr)
+        {
+            typeAndValue.staticStorage = false;
+            typeAndValue.external = false;
+        }
         // A tuple alias used in a body above its own `using` line: the pre-pass named the shell,
         // but only the main pass queues its instantiation. Instantiate it here, as destructuring does.
         if (!typeAndValue.Pointer && !global_scope && MangledBase(typeAndValue.TypeName) == "tuple")
@@ -15386,6 +15811,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
             compiler->RestoreBuilderState(savedState);
         }
 
+        auto* const declaratorList = initDecl;
         auto initDeclarVec = initDecl->initDeclarator();
 
         if (typeAndValue.TypeName.empty() && !typeAndValue.IsFunctionPointer)
@@ -15465,6 +15891,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
 
         for (auto initDecl : initDeclarVec)
         {
+            if (dynamicDeclarator != nullptr && initDecl != dynamicDeclarator) continue;
             // Outlives the temp flush below: a pad from that flush must not destroy this local.
             LLVMBackend::UnwindInitScope unwindInit(*compiler);
             // Each local init-declarator is one full-expression. Bound/adopted temps have
@@ -15785,7 +16212,8 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                 // mirroring namespace functions and enum members: qualified access
                 // (Cfg.W) resolves through the global table, and two namespaces can
                 // each declare the same global name without colliding in the IR.
-                if (!namespaceName.empty())
+                // The lowering local keeps the bare name, so a self-read is refused as a local's is.
+                if (!namespaceName.empty() && dynamicDeclarator == nullptr)
                     name = namespaceName + "." + name;
                 // Fixed-size array local - two forms:
                 //   C-style:    T arr[N]  - size in directDeclarator
@@ -15925,6 +16353,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                 }
 
                 llvm::Value* right = nullptr;
+                bool dynamicGlobalInitializer = false;
                 bool freshBraceInit = false;
                 bool pendingGlobalDefaultConstruction = false;
                 LLVMBackend::NamedVariable interfaceSourceNV;
@@ -16300,7 +16729,47 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                 bool probeGlobalIntegerCppOperator = false;
                 FileScopeIntegerCppOperatorProbe cppOperatorProbe(
                     fileScopeIntegerCppOperatorSelected_);
-                if (global_scope && initializer != nullptr && initializer->assignmentExpression() != nullptr)
+                // A by-value C++ class global with an expression initializer is never a constant
+                // (plan global-dynamic-initializers.md, phase 2): no fold attempt, so its diagnostics
+                // are the local declaration's, and it runs as a dynamic initializer.
+                // A positional brace list (`T g{1, 2};` / `T g = {1, 2};`) runs the local's constructor too.
+                CFlatParser::InitializerListContext* cxxCandidateList = initializer != nullptr
+                    ? initializer->initializerList() : barebraceList;
+                const bool nonEmptyBraceInit = cxxCandidateList != nullptr
+                    && !cxxCandidateList->fieldInit().empty();
+                const bool cxxClassGlobal = global_scope
+                    && ((initializer != nullptr && initializer->assignmentExpression() != nullptr)
+                        || nonEmptyBraceInit)
+                    && !typeAndValue.Pointer && !typeAndValue.IsArrayView && !typeAndValue.IsAlias
+                    && !typeAndValue.IsInterface && !typeAndValue.IsSimd && !typeAndValue.IsFunctionPointer
+                    && !typeAndValue.threadLocal && !typeAndValue.external
+                    && typeAndValue.TypeName != "auto" && typeAndValue.ConstArraySize == 0
+                    && typeAndValue.Rare.get().ConstInnerDimensions.empty()
+                    && compiler->IsCxxRecord(typeAndValue.TypeName);
+                // Only such a global asks what a brace list reaches: a reference member keeps its own
+                // path (static temporaries), an initializer_list backing array is refused.
+                bool refAggregateBrace = false;
+                bool initializerListBrace = false;
+                if (cxxClassGlobal && nonEmptyBraceInit
+                    && compiler->IsForeignCxxAggregateClass(typeAndValue.TypeName))
+                {
+                    llvm::SaveAndRestore bindFields(bindCxxBraceFieldClasses_, true);
+                    refAggregateBrace = HasForeignCxxAggregateReferenceMember(typeAndValue.TypeName, direct);
+                    initializerListBrace = HoldsForeignCxxInitializerList(typeAndValue.TypeName, direct);
+                }
+                else if (cxxClassGlobal && nonEmptyBraceInit)
+                    initializerListBrace = HoldsForeignCxxInitializerList(typeAndValue.TypeName, direct);
+                const bool cxxDynamicCandidate = cxxClassGlobal
+                    && !refAggregateBrace && !initializerListBrace;
+                // A reference-member brace of a foreign aggregate. thread_local, extern and alias globals
+                // keep the answer from the eagerly typed fields only.
+                auto globalReferenceBrace = [&]() {
+                    return typeAndValue.threadLocal || typeAndValue.external || typeAndValue.IsAlias
+                        ? HasForeignCxxAggregateReferenceMember(typeAndValue.TypeName, direct)
+                        : refAggregateBrace;
+                };
+                if (global_scope && initializer != nullptr && initializer->assignmentExpression() != nullptr
+                    && !cxxDynamicCandidate)
                 {
                     globalInitSavedState = compiler->SaveBuilderState();
                     auto* voidTy = llvm::FunctionType::get(compiler->builder->getVoidTy(), false);
@@ -16308,6 +16777,8 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                         voidTy, llvm::Function::PrivateLinkage, "__global_init_tmp", compiler->module.get());
                     auto* tmpBB = llvm::BasicBlock::Create(*compiler->context, "entry", globalInitTempFn);
                     compiler->builder->SetInsertPoint(tmpBB);
+                    // Blocks made by && / || (CreateBasicBlock) belong to currentFunction: the init fn.
+                    compiler->currentFunction = globalInitTempFn;
                     globalInitTempCleanup.Attach(compiler, globalInitTempFn, globalInitSavedState);
                 }
 
@@ -16317,7 +16788,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                     // initializes every omitted field and leaves the named slots unconstructed.
                     right = llvm::Constant::getNullValue(declaredValueType);
                 }
-                else if (initializer != nullptr)
+                else if (initializer != nullptr && !cxxDynamicCandidate)
                 {
                     auto assignmentExpression = initializer->assignmentExpression();
                     if (assignmentExpression != nullptr)
@@ -18659,7 +19130,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                         }
                     }
                 }
-                else if (barebraceInit)
+                else if (barebraceInit && !cxxDynamicCandidate)
                 {
                     // Bare-brace scalar form ('S ls {1,2};' / 'S ls {a=1,b=2};', no '='). A
                     // fixed-array or array-view target already consumed barebraceInit above and
@@ -18691,6 +19162,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                         right = llvm::Constant::getNullValue(declaredValueType);
                 }
 
+                if (cxxDynamicCandidate) dynamicGlobalInitializer = true;
                 if (globalInitTempFn != nullptr)
                 {
                     const bool cppOperatorSelected = cppOperatorProbe.Selected;
@@ -18739,7 +19211,17 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                     right = constant;
                         }
                     }
-                    if (right != nullptr && llvm::dyn_cast_or_null<llvm::Constant>(right) == nullptr)
+                    // `S g = 6;` folds to a bare scalar: a local runs S's converting constructor there.
+                    const bool constantNeedsCtor = global_scope && right != nullptr && !typeAndValue.Pointer
+                        && typeAndValue.ConstArraySize == 0 && !right->getType()->isAggregateType()
+                        && !compiler->TypeHasDestructor(typeAndValue.TypeName)
+                        && !compiler->IsOwningValueOrClosureType(typeAndValue.TypeName)
+                        && compiler->HasNativeConvertingCtorCandidate(typeAndValue.TypeName)
+                        // A zero constant keeps the constant path's diagnostic.
+                        && !(llvm::isa<llvm::Constant>(right)
+                            && llvm::cast<llvm::Constant>(right)->isNullValue());
+                    if (right != nullptr && (llvm::dyn_cast_or_null<llvm::Constant>(right) == nullptr
+                        || constantNeedsCtor))
                     {
                         // A CFlat-declared by-value C++ class global is a native global (T422 ruling).
                         const bool isCxxClassGlobal = compiler->IsCxxRecord(declaredTypeAndValue.TypeName)
@@ -18750,13 +19232,30 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                 "native global '{}' of type '{}' has an initializer that could not be "
                                 "reduced to a compile-time constant; initialize it in main or hold a pointer",
                                 { name, declaredTypeAndValue.TypeName }));
+                        // Phase 1 scope (plan global-dynamic-initializers.md): scalars, pointers to any
+                        // type and CFlat structs without a destructor. Everything else keeps the refusal.
+                        else if (global_scope && !typeAndValue.threadLocal && !typeAndValue.IsAlias
+                            && !typeAndValue.IsArrayView && typeAndValue.ConstArraySize == 0
+                            && typeAndValue.Rare.get().ConstInnerDimensions.empty()
+                            && typeAndValue.TypeName != "auto"
+                            && (typeAndValue.Pointer
+                                || (!typeAndValue.IsInterface && !typeAndValue.IsSimd
+                                    && !typeAndValue.IsFunctionPointer
+                                    && !compiler->IsInterfaceType(typeAndValue.TypeName)
+                                    && !compiler->IsOwningValueOrClosureType(typeAndValue.TypeName)
+                                    && !compiler->TypeHasDestructor(typeAndValue.TypeName)
+                                    && !compiler->IsCxxRecord(typeAndValue.TypeName))))
+                            dynamicGlobalInitializer = true;
                         else
+                        {
                             LogErrorContext(initializer->assignmentExpression(),
                                 "global variable initializer must be a compile-time constant");
-                        right = nullptr;
+                            right = nullptr;
+                        }
                     }
                     // Discard the temp function (and all IR emitted into it) then restore the builder.
-                    globalInitTempCleanup.Cleanup();
+                    if (!dynamicGlobalInitializer)
+                        globalInitTempCleanup.Cleanup();
                 }
 
                 if (right == nullptr && typeAndValue.IsNullable)
@@ -18785,7 +19284,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                 }
 
                 if (right == nullptr && !freshBraceInit && !typeAndValue.Pointer
-                    && typeAndValue.ConstArraySize == 0 && !externDeclOnly)
+                    && typeAndValue.ConstArraySize == 0 && !externDeclOnly && !cxxDynamicCandidate)
                 {
                     auto structData = compiler->GetDataStructure(typeAndValue.TypeName);
                     if (structData.StructType != nullptr)
@@ -19057,24 +19556,28 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                     // mirroring the local check. An `extern` declaration may legitimately precede a
                     // definition (or repeat), so only flag when a prior real DEFINITION already exists
                     // and this declaration is not itself an extern declaration. A re-registration at
-                    // the SAME source line is benign (a core file analyzed as a root - via a temp-copy
+                    // the SAME source position is benign (a core file analyzed as a root - via a temp-copy
                     // path, as the LSP does - is also pulled in via the auto-import graph, so its
-                    // globals register twice from the same line); only the same name at a DIFFERENT
-                    // line is a true in-source redeclaration.
+                    // globals register twice from the same position); only the same name at a DIFFERENT
+                    // position is a true in-source redeclaration.
                     if (!externDeclOnly)
                     {
-                        int curLine = (int)direct->getStart()->getLine();
+                        const LLVMBackend::GlobalDeclSite curSite{ (int)direct->getStart()->getLine(),
+                            (int)direct->getStart()->getCharPositionInLine(),
+                            direct->getStart()->getInputStream() };
                         auto prevSite = compiler->globalDeclSite.find(name);
-                        bool sameLine = prevSite != compiler->globalDeclSite.end()
-                            && prevSite->second == curLine;
+                        bool sameSite = prevSite != compiler->globalDeclSite.end()
+                            && prevSite->second.Line == curSite.Line
+                            && (prevSite->second.Column == curSite.Column
+                                || prevSite->second.Stream != curSite.Stream);
                         auto existingGlobal = compiler->globalNamedVariable.find(name);
-                        if (!sameLine
+                        if (!sameSite
                             && existingGlobal != compiler->globalNamedVariable.end()
                             && existingGlobal->second != nullptr
                             && !existingGlobal->second->isDeclaration())
                             LogErrorContext(direct, std::format(
                                 "redeclaration of global '{}' in the same scope; use a different name or assign to the existing variable", name));
-                        compiler->globalDeclSite[name] = curLine;
+                        compiler->globalDeclSite[name] = curSite;
                     }
                     auto constant = llvm::dyn_cast_or_null<llvm::Constant>(right);
 
@@ -19109,7 +19612,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                      * would silently zero exactly like the filed bug, one character away.
                      */
                     auto* scalarInitList = (initializer != nullptr) ? initializer->initializerList() : barebraceList;
-                    if (!externDeclOnly && scalarInitList != nullptr)
+                    if (!externDeclOnly && scalarInitList != nullptr && !cxxDynamicCandidate)
                     {
                         auto scalarElements = scalarInitList->fieldInit();
                         const std::string& scalarTypeName = typeAndValue.TypeName;
@@ -19121,7 +19624,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                         const bool cxxReferenceAggregate = !typeAndValue.Pointer
                             && !typeAndValue.ElemPointer && !typeAndValue.IsArrayView
                             && compiler->IsForeignCxxAggregateClass(scalarTypeName)
-                            && HasForeignCxxAggregateReferenceMember(scalarTypeName, direct);
+                            && globalReferenceBrace();
                         if (!scalarElements.empty() && scalarIsAggregate && !cxxReferenceAggregate)
                         {
                             bool hasPositional = false;
@@ -19139,11 +19642,33 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                     "global's compile-time constant cannot hold; declare it '= default' "
                                     "and populate it in a function", scalarTypeSpelling));
                             else if (hasPositional && !typeAndValue.Pointer && compiler->IsCxxRecord(scalarTypeName))
-                                LogErrorContext(direct, std::format(
-                                    "brace initializers are not supported for a global of C++ class '{}' - "
-                                    "cflat runs only the default constructor of a global at startup, so a "
-                                    "constructor with arguments cannot be called there; declare it without "
-                                    "the list and construct it in a function", scalarTypeSpelling));
+                            {
+                                // Why this shape is not constructed at startup (one literal per shape).
+                                if (typeAndValue.threadLocal)
+                                    LogErrorContext(direct, std::format(
+                                        "brace initializers are not supported for a global of C++ class '{}' - "
+                                        "a thread_local global is not constructed at startup; "
+                                        "declare it without the list and construct it in a function",
+                                        scalarTypeSpelling));
+                                else if (typeAndValue.external)
+                                    LogErrorContext(direct, std::format(
+                                        "brace initializers are not supported for a global of C++ class '{}' - "
+                                        "an extern declaration is constructed by the file that defines it; "
+                                        "declare it without the list and construct it in a function",
+                                        scalarTypeSpelling));
+                                else if (initializerListBrace)
+                                    LogErrorContext(direct, std::format(
+                                        "brace initializers are not supported for a global of C++ class '{}' - "
+                                        "an initializer_list backing array would not outlive startup; "
+                                        "declare it without the list and construct it in a function",
+                                        scalarTypeSpelling));
+                                else
+                                    LogErrorContext(direct, std::format(
+                                        "brace initializers are not supported for a global of C++ class '{}' - "
+                                        "this shape is not constructed at startup; "
+                                        "declare it without the list and construct it in a function",
+                                        scalarTypeSpelling));
+                            }
                             else if (hasPositional)
                                 LogErrorContext(direct, std::format(
                                     "positional initializers are not supported for {} '{}'; use 'field = value'",
@@ -19257,9 +19782,46 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                             tls, name));
                         constant = nullptr;
                     }
+                    DynamicGlobalInit dynamicInit;
+                    if (dynamicGlobalInitializer)
+                    {
+                        // Drop the fold attempt (IR, temporaries, ++ queue) and lower the value again.
+                        globalInitTempCleanup.Cleanup();
+                        PlusPlus.clear();
+                        right = nullptr;
+                        constant = nullptr;
+                        // A dynamic const has no compile-time value, whatever the pre-pass seeded.
+                        compiler->EraseConstGlobalInt(name);
+                        dynamicInit = LowerDynamicGlobalInitializer(declSpec, declaratorList, initDecl,
+                            namespaceName, name);
+                    }
                     auto* global = compiler->CreateGlobalVariable(typeAndValue, constant,
                         typeAndValue.threadLocal, typeAndValue.UserAlignValue, externDeclOnly,
                         srcIsUnsigned);
+                    if (dynamicInit.Slot != nullptr)
+                    {
+                        if (global == nullptr
+                            || dynamicInit.Slot->getAllocatedType() != global->getValueType())
+                        {
+                            LogErrorContext(initializer->assignmentExpression(),
+                                "global variable initializer must be a compile-time constant");
+                        }
+                        else
+                        {
+                            // The zero placeholder is NOT the value: consumers must see the marker.
+                            global->setInitializer(llvm::Constant::getNullValue(global->getValueType()));
+                            global->setMetadata(LLVMBackend::kDynamicInitMetadata,
+                                llvm::MDNode::get(*compiler->context, {}));
+                            // The global IS the local's storage, so an in-place constructor built into it.
+                            global->setAlignment(std::max(global->getAlign().valueOrOne(),
+                                dynamicInit.Slot->getAlign()));
+                            dynamicInit.Slot->replaceAllUsesWith(global);
+                            dynamicInit.Slot->eraseFromParent();
+                            PendingGlobalDefaultConstruction item{global, typeAndValue, direct};
+                            item.InitFunction = dynamicInit.Function;
+                            QueuePendingGlobalConstruction(pendingGlobalCxxConstructions_, std::move(item));
+                        }
+                    }
                     if (global_scope)
                         compiler->ApplyGlobalArrayViewFieldUnknownLengthStores(name);
                     auto* globalBraceList = initializer != nullptr
@@ -19272,7 +19834,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                         && typeAndValue.Rare.get().ConstInnerDimensions.empty()
                         && globalBraceList != nullptr && !globalBraceList->fieldInit().empty()
                         && compiler->IsForeignCxxAggregateClass(typeAndValue.TypeName)
-                        && HasForeignCxxAggregateReferenceMember(typeAndValue.TypeName, direct);
+                        && globalReferenceBrace();
                     if (globalReferenceBraceInitializer)
                     {
                         global->setInitializer(llvm::Constant::getNullValue(global->getValueType()));
@@ -19350,7 +19912,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                         && !typeAndValue.IsInterface && !typeAndValue.IsAlias
                         && global != nullptr && !global->isDeclaration()
                         && compiler->CxxElementNeedsDefaultConstruction(typeAndValue.TypeName)
-                        && !globalReferenceBraceInitializer)
+                        && !globalReferenceBraceInitializer && !cxxDynamicCandidate)
                     {
                         // The module initializer runs on ONE thread, so a 'thread_local' object
                         // would be constructed only in the launching thread and zeroed in others.

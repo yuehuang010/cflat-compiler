@@ -1,4 +1,4 @@
-import "test_helper.cb"; import "list.cb"; import "application.cb"; import "library/arralias_typedef.h";
+import "test_helper.cb"; import "list.cb"; import "application.cb"; import "library/arralias_typedef.h"; import "library/dyn_left.cb"; import "library/dyn_right.cb";
 
 // =============================================================
 // Union types
@@ -11793,6 +11793,117 @@ bool testWidefoldGlobalConsts()
     return result;
 }
 
+// Dynamic file-scope initializers (ruling 2026-12-05, phase 1): not compile-time constants, so each
+// runs once before main, in declaration order, imports first (dyn_seq.cb once for the diamond).
+int dynA = 5;
+int dynB = dynA;
+i64 dynWide = 3000000000;
+i64 dynWide2 = dynWide + 1;
+double dynDbl = 1.5;
+double dynDbl2 = dynDbl * 2;
+double dynConv = dynA;
+const int dynConstG = dynA + 1;
+int dynRootVal = dynSeqNext();
+
+// Each initializer below accepts and converts exactly as the same local declaration does.
+int dynMkFour() { return 4; }
+struct DynConv { int v = 0; DynConv(int a) { v = a * 100; } DynConv* self = nullptr; };
+DynConv dynConvG = dynMkFour();
+DynConv dynConvLit = 6;
+struct DynSelf { int v = 0; DynSelf* self = nullptr; DynSelf(int a) { v = a; self = this; } };
+DynSelf dynSelfG = DynSelf(dynMkFour());
+
+// Postfix ++/-- in an initializer lands inside it.
+int dynPostA = dynMkFour();
+int dynPostB = dynPostA++;
+int dynPostC = dynPostA-- + 1;
+int dynPostM = dynMkFour(), dynPostN = dynPostM++;
+int[3] dynPostSrc = { 7, 8, 9 };
+int* dynPostPtr = &dynPostSrc[0];
+int dynPostDeref = *dynPostPtr++;
+
+// A body first compiled from inside an initializer keeps its locals local.
+T dynTw<T>(T a) { T b = 3; b = b + a; return b; }
+int dynTwA = dynTw(4);
+int dynTwB = dynTw(4);
+struct DynGenBox { int v = 4; T conv<T>(T k) { T b = k; b = b + v; return b; } };
+DynGenBox dynGenBox = default;
+int dynGenMethod = dynGenBox.conv<int>(5);
+struct DynTplMember<T> { T v = default; T twice(T k) { T b = k; b = b + k; return b; } };
+int dynTplUse() { DynTplMember<int> box = default; return box.twice(6); }
+int dynTplVal = dynTplUse();
+int dynApply(function<int(int)> f) { return f(4); }
+int dynLamArg = dynApply((int x) => { int y = x; y = y * 2; return y; });
+int dynLamIife = ((int x) => { int y = x; y = y + dynMkFour(); return y; })(4);
+function<int(int)> dynLamGlobal = (int x) => { int y = 1; y = y + x; return y; };
+
+// Pointers to any type: a destructor on the pointee changes nothing.
+struct DynPtee { int v = 5; ~DynPtee() { } };
+DynPtee dynPteeObj = default;
+DynPtee* dynMkPtee() { return &dynPteeObj; }
+DynPtee* dynPteePtr = dynMkPtee();
+string dynStrObj = default;
+string* dynMkStr() { return &dynStrObj; }
+string* dynStrPtr = dynMkStr();
+list<int> dynListObj = default;
+list<int>* dynMkList() { return &dynListObj; }
+list<int>* dynListPtr = dynMkList();
+
+// A namespace global hides the outer const of its name from its declaration on.
+const int dynNsBase = 7;
+namespace DynNsInner { const int dynNsBase = dynMkFour(); const int two = dynNsBase * 2; int rd() { return two; } }
+namespace DynNsMut { int dynNsBase = 4; const int three = dynNsBase * 3; }
+namespace DynNsMulti { const int dynNsBase = dynMkFour(), two = dynNsBase * 2; }
+namespace DynNsOpen { const int dynNsBase = dynMkFour(); }
+namespace DynNsOpen { const int two = dynNsBase * 2; }
+int dynNsOuter = 7;
+namespace DynNsLater { int two = dynNsOuter; int dynNsOuter = 4; }
+
+int testDynamicGlobalInit()
+{
+    int passed = 0;
+    passed += Test("dyn_seq_once", dynSeqInit, 1);
+    passed += Test("dyn_import_left", dynLeftVal, 2);
+    passed += Test("dyn_import_right", dynRightVal, 3);
+    passed += Test("dyn_same_line_two_files", dynLeftSame() == 1 && dynRightSame() == 2.0, true);
+    passed += Test("dyn_importer", dynRootVal, 4);
+    passed += Test("dyn_seq_count", dynSeqCount, 4);
+    passed += Test("dyn_read_global", dynB, 5);
+    passed += Test("dyn_const", dynConstG, 6);
+    passed += Test("dyn_wide", dynWide2, (i64)3000000001);
+    passed += Test("dyn_double", dynDbl2 == 3.0, true);
+    passed += Test("dyn_int_to_double", dynConv == 5.0, true);
+    passed += Test("dyn_converting_ctor", dynConvG.v, 400);
+    passed += Test("dyn_converting_ctor_literal", dynConvLit.v, 600);
+    passed += Test("dyn_in_place_self", dynSelfG.self == &dynSelfG, true);
+    passed += Test("dyn_postinc_value", dynPostB, 4);
+    passed += Test("dyn_postdec_value", dynPostC, 6);
+    passed += Test("dyn_postinc_operand", dynPostA, 4);
+    passed += Test("dyn_postinc_multi_value", dynPostN, 4);
+    passed += Test("dyn_postinc_multi_operand", dynPostM, 5);
+    passed += Test("dyn_postinc_deref", dynPostDeref, 7);
+    passed += Test("dyn_postinc_pointer", *dynPostPtr, 8);
+    passed += Test("dyn_generic_first", dynTwA, 7);
+    passed += Test("dyn_generic_second", dynTwB, 7);
+    passed += Test("dyn_generic_later_call", dynTw(4), 7);
+    passed += Test("dyn_generic_method", dynGenMethod, 9);
+    passed += Test("dyn_template_member", dynTplVal, 12);
+    passed += Test("dyn_lambda_argument", dynLamArg, 8);
+    passed += Test("dyn_lambda_iife", dynLamIife, 8);
+    passed += Test("dyn_lambda_global_first", dynLamGlobal(4), 5);
+    passed += Test("dyn_lambda_global_again", dynLamGlobal(4), 5);
+    passed += Test("dyn_pointer_to_dtor", dynPteePtr->v, 5);
+    passed += Test("dyn_pointer_to_string", dynStrPtr == &dynStrObj, true);
+    passed += Test("dyn_pointer_to_list", dynListPtr == &dynListObj, true);
+    passed += Test("dyn_ns_inner_const", DynNsInner.two, 8);
+    passed += Test("dyn_ns_inner_const_read", DynNsInner.rd(), 8);
+    passed += Test("dyn_ns_inner_mutable", DynNsMut.three, 12);
+    passed += Test("dyn_ns_multi_declarator", DynNsMulti.two, 8);
+    passed += Test("dyn_ns_reopened", DynNsOpen.two, 8);
+    passed += Test("dyn_ns_later_member", DynNsLater.two, 7);
+    return passed;
+}
+
 extern int main()
 {
     MyStruct my = MyStruct();
@@ -11801,6 +11912,7 @@ extern int main()
 
     int passed = 0;
     int total  = 0;
+    total += 39; passed += testDynamicGlobalInit();
     total++; passed += testNovrvAliasRvalueRank() ? 1 : 0;
     total++; passed += testAliasWideRvalueRank() ? 1 : 0;
     total++; passed += testAliasScalarDoubleRank() ? 1 : 0;
@@ -11992,6 +12104,9 @@ extern int main()
     total++; passed += testCountofNameResolution() ? 1 : 0;
     total++; passed += testCountofSemantics() ? 1 : 0;
     total++; passed += testCountofNamespaceResolution() ? 1 : 0;
+    total++; passed += testStaticMemberStorage() ? 1 : 0;
+    total++; passed += testStaticMemberLookup() ? 1 : 0;
+    total++; passed += testStaticMemberGeneric() ? 1 : 0;
     printf("%d/%d tests passed.\n", passed, total);
     return passed == total ? 0 : 1;
 }
@@ -13505,6 +13620,148 @@ struct FieldInitPerson { int age = 0; int score = 0; };
 
 int sumFieldInitPoint(FieldInitPoint p = { x=1, y=2 }) { return p.x + p.y; }
 
+// FLDINCR: a postfix ++/-- in a field or parameter default runs once per object, in declaration
+// order, and only when the field is not given. Values match clang++ -std=c++20.
+int fldincrG = 1;
+struct FldincrI { int id = fldincrG++; int z = 0; };
+struct FldincrD { int id = fldincrG--; };
+struct FldincrO { FldincrI i; };
+struct FldincrA { static int next = 1; int id = next++; };
+struct FldincrW<T> { int id = fldincrG++; int z = 0; };
+struct FldincrM { int f(int a = fldincrG++) { return a; } int z = 0; };
+FldincrI fldincrMake() { return default; }
+int fldincrTake(FldincrI v) { return v.id; }
+int fldincrPrm(int a = fldincrG++) { return a; }
+int fldincrPrmX(int x, int a = fldincrG++ + x) { return a; }
+
+// FLDINCR r2: fields are initialized once, in declaration order; a given field's default never
+// runs; an omitted default sees the earlier fields. Values match clang++ -std=c++20.
+int fldOrdG = 1;
+int fldOrdNext() { fldOrdG += 1; return fldOrdG; }
+struct FldOrdBuf { int id = fldOrdG++; int cap = 16; int half = cap / 2; };
+struct FldOrdN { int id = fldOrdG++; int v = 0; };
+struct FldOrdP { FldOrdN a; FldOrdN b; };
+struct FldOrdB { FldOrdN i = {.id = fldOrdG++}; };
+struct FldOrdBA { int[2] i = {fldOrdG++, 5}; };
+struct FldOrdSib { int a = 1; int b = a; };
+struct FldOrdC { int id = fldOrdNext(); int j = 0; };
+struct FldOrdO { FldOrdC i; int z = fldOrdNext(); };
+struct FldOrdO3 { int a = fldOrdNext(); FldOrdC i; int z = fldOrdNext(); };
+struct FldOrdH { int id = fldOrdNext(); FldOrdH() { id += 100; } };
+struct FldOrdHO { FldOrdH i; int z = fldOrdNext(); };
+struct FldOrdZ { int k = 0; int z = fldOrdNext(); };
+interface IFldOrdShape { int Area(); };
+class FldOrdSquare : IFldOrdShape { int s = 3; int Area() { return s * s; } };
+struct FldOrdHolder { IFldOrdShape shape = default; int twice = shape.Area() * 2; };
+struct FldOrdG2<T> { int cap = 16; T half = cap / 2; int id = fldOrdG++; };
+namespace FldOrdSpace { int scale() { return 10; } struct S { int a = 2; int b = a * scale(); }; }
+struct FldOrdLam { Lambda<int(int)> fn = (int x) => { return x; }; int a = 4; int b = a + 1; };
+struct FldOrdStr { string s = "lit"; int n = s.length(); };
+[cpp] struct FldOrdCpp { int id = fldOrdG++; int k = 0; int twice = id * 2; };
+// A default that reads an owning sibling copies it; a default temporary is handed to the field.
+int fldOwnDtors = 0;
+string fldOwnMake() { return "heap-" + "val"; }
+struct FldOwnD { string s = fldOwnMake(); int v = 3; ~FldOwnD() { fldOwnDtors += 1; } };
+FldOwnD fldOwnD(int v) { FldOwnD x = default; x.v = v; return x; }
+Lambda<int(int)> fldOwnLam(int c) { Lambda<int(int)> r = (int q) => { return q + c; }; return r; }
+struct FldOwnCat { int k = 1; int j = k; string s = "ab" + "cd"; };
+struct FldOwnStr { string first = "a"; string shown = first; string last = shown; };
+struct FldOwnSib { FldOwnD a; FldOwnD b = a; };
+struct FldOwnLamS { int k = 2; Lambda<int(int)> f = fldOwnLam(3); Lambda<int(int)> h = f; };
+FldOrdBuf fldOrdMake() { return {.id = 4}; }
+int fldOrdTake(FldOrdBuf b) { return b.id * 10000 + b.cap * 100 + b.half; }
+int fldOrdPrm(FldOrdN a = {.id = 9}) { return a.id; }
+
+bool testFieldInitOrder()
+{
+    bool result = true;
+    fldOrdG = 1;
+    FldOrdBuf r1a = {.id = 4};
+    result &= Test("fldord omitted sibling default", r1a.id * 10000 + r1a.cap * 100 + r1a.half, 41608);
+    result &= Test("fldord sibling default after return", fldOrdTake(fldOrdMake()), 41608);
+    result &= Test("fldord sibling default in argument", fldOrdTake({.cap = 6}), 10603);
+    FldOrdBuf* r1n = new FldOrdBuf{.cap = 8};
+    result &= Test("fldord sibling default with new", r1n->id * 100 + r1n->half, 204);
+    delete r1n;
+    FldOrdBuf[2] r1v = {{.id = 4}, {.cap = 4}};
+    result &= Test("fldord sibling default in array element", r1v[0].half * 100 + r1v[1].half, 802);
+    result &= Test("fldord sibling defaults global", fldOrdG, 4);
+    fldOrdG = 1;
+    FldOrdP r2p = {.a = {.id = 50}, .b = {.id = 60}};
+    FldOrdN r2w = default;
+    result &= Test("fldord given nested structs run no default", r2w.id, 1);
+    result &= Test("fldord given nested values", r2p.a.id * 100 + r2p.b.id, 5060);
+    fldOrdG = 1;
+    result &= Test("fldord parameter brace default value", fldOrdPrm(), 9);
+    result &= Test("fldord parameter brace default again", fldOrdPrm(), 9);
+    result &= Test("fldord parameter brace default global", fldOrdG, 1);
+    fldOrdG = 1;
+    FldOrdB r4a = default;
+    FldOrdB r4b = default;
+    result &= Test("fldord brace field default increments", r4a.i.id * 100 + r4b.i.id * 10 + fldOrdG, 123);
+    fldOrdG = 1;
+    FldOrdBA r4c = default;
+    FldOrdBA r4d = default;
+    result &= Test("fldord brace array default increments", r4c.i[0] * 100 + r4d.i[0] * 10 + fldOrdG, 123);
+    FldOrdSib r5 = {.a = 7};
+    result &= Test("fldord omitted default reads the given value", r5.b, 7);
+    fldOrdG = 1;
+    FldOrdO o1 = default;
+    result &= Test("fldord member struct before later default", o1.i.id * 10 + o1.z, 23);
+    fldOrdG = 1;
+    FldOrdO3 o2 = default;
+    result &= Test("fldord member struct between defaults", o2.a * 100 + o2.i.id * 10 + o2.z, 234);
+    fldOrdG = 1;
+    FldOrdHO o3 = default;
+    result &= Test("fldord member ctor before later default", o3.i.id * 10 + o3.z, 1023);
+    fldOrdG = 1;
+    FldOrdO o5 = {.z = 5};
+    FldOrdO o5q = {.i = {.j = 4}};
+    result &= Test("fldord given field skips its call default", o5.i.id * 100 + o5.z, 205);
+    result &= Test("fldord given member keeps omitted nested default", o5q.i.id * 10 + o5q.z, 34);
+    result &= Test("fldord given call defaults global", fldOrdG, 4);
+    fldOrdG = 1;
+    FldOrdZ o6 = {.z = 5};
+    result &= Test("fldord given call default does not run", fldOrdG, 1);
+    FldOrdZ o6q = {.k = 5};
+    result &= Test("fldord omitted call default runs", o6q.z * 10 + o6.z, 25);
+    FldOrdSquare square = default;
+    FldOrdHolder d27 = {.shape = square};
+    result &= Test("fldord default reads given interface", d27.twice, 18);
+    fldOrdG = 1;
+    FldOrdG2<int> gen = {.cap = 6};
+    result &= Test("fldord generic struct sibling default", gen.half * 10 + gen.id, 31);
+    FldOrdSpace.S ns = {.a = 3};
+    result &= Test("fldord namespaced default under brace list", ns.b, 30);
+    FldOrdLam lam = default;
+    FldOrdLam lamb = {.a = 7};
+    result &= Test("fldord sibling after lambda default", lam.b * 10 + lamb.b, 58);
+    FldOrdStr str = {.s = "four"};
+    result &= Test("fldord default reads given string", str.n, 4);
+    fldOrdG = 1;
+    FldOrdCpp cp = {.id = 9};
+    result &= Test("fldord cpp struct given field skips default", fldOrdG, 1);
+    result &= Test("fldord cpp struct default reads given value", cp.twice, 18);
+    FldOwnCat ownCat = {.k = 4};
+    result &= Test("fldown literal concatenation default", ownCat.s, "abcd");
+    {
+        string given = "Ann" + "e";
+        FldOwnStr ownStr = {.first = given};
+        FldOwnStr ownStrD = default;
+        given = "changed";
+        ownStr.first = "x" + "y";
+        result &= Test("fldown string sibling is a copy", ownStr.shown, "Anne");
+        result &= Test("fldown string sibling chain", ownStr.last, "Anne");
+        result &= Test("fldown string sibling default", ownStrD.last, "a");
+    }
+    fldOwnDtors = 0;
+    { FldOwnSib sib = {.a = fldOwnD(4)}; result &= Test("fldown struct sibling is a copy", sib.b.v, 4); }
+    result &= Test("fldown struct sibling destroyed once each", fldOwnDtors, 2);
+    FldOwnLamS ownLam = {.k = 3};
+    result &= Test("fldown lambda sibling is a copy", ownLam.h(4) + ownLam.f(1), 11);
+    return result;
+}
+
 bool testFieldInit()
 {
     bool result = true;
@@ -13539,6 +13796,75 @@ bool testFieldInit()
     result &= Test("field_init_positional_arg",  sumFieldInitPoint({ x=3, y=4 }), 7);
     result &= Test("field_init_named_arg",       sumFieldInitPoint(p: { x=5, y=6 }), 11);
 
+    // FLDINCR: postfix ++/-- in each default site runs once per object, in order.
+    fldincrG = 1;
+    FldincrI fa;
+    FldincrI fb;
+    result &= Test("fldincr field default first object", fa.id, 1);
+    result &= Test("fldincr field default second object", fb.id, 2);
+    result &= Test("fldincr field default global advanced per object", fldincrG, 3);
+    fldincrG = 1;
+    FldincrI fbr = { z = 2 };
+    FldincrI fbg = { id = 9 };
+    FldincrI fbh;
+    result &= Test("fldincr brace list default runs for omitted field", fbr.id, 1);
+    result &= Test("fldincr brace list given field skips its default", fbg.id, 9);
+    result &= Test("fldincr brace list later default follows skipped run", fbh.id, 2);
+    result &= Test("fldincr brace list global", fldincrG, 3);
+    fldincrG = 1;
+    FldincrI[3] fArr = default;
+    result &= Test("fldincr fixed array element 0", fArr[0].id, 1);
+    result &= Test("fldincr fixed array element 2", fArr[2].id, 3);
+    result &= Test("fldincr fixed array global", fldincrG, 4);
+    fldincrG = 1;
+    FldincrO fo1;
+    FldincrO fo2;
+    result &= Test("fldincr nested field 1", fo1.i.id, 1);
+    result &= Test("fldincr nested field 2", fo2.i.id, 2);
+    fldincrG = 1;
+    FldincrI fr1 = fldincrMake();
+    FldincrI fr2 = fldincrMake();
+    result &= Test("fldincr return value 1", fr1.id, 1);
+    result &= Test("fldincr return value 2", fr2.id, 2);
+    fldincrG = 1;
+    int ta = fldincrTake(FldincrI());
+    int tb = fldincrTake(FldincrI());
+    result &= Test("fldincr by-value argument 1", ta, 1);
+    result &= Test("fldincr by-value argument 2", tb, 2);
+    fldincrG = 1;
+    FldincrW<int> gw1;
+    FldincrW<char> gw2;
+    result &= Test("fldincr generic field 1", gw1.id, 1);
+    result &= Test("fldincr generic field 2", gw2.id, 2);
+    fldincrG = 5;
+    FldincrD dd1;
+    FldincrD dd2;
+    result &= Test("fldincr decrement field 1", dd1.id, 5);
+    result &= Test("fldincr decrement field 2", dd2.id, 4);
+    result &= Test("fldincr decrement global", fldincrG, 3);
+    FldincrA sa1;
+    FldincrA sa2;
+    result &= Test("fldincr static member default 1", sa1.id, 1);
+    result &= Test("fldincr static member default 2", sa2.id, 2);
+    fldincrG = 1;
+    int pa = fldincrPrm();
+    int pb = fldincrPrm();
+    result &= Test("fldincr parameter default 1", pa, 1);
+    result &= Test("fldincr parameter default 2", pb, 2);
+    result &= Test("fldincr parameter default global", fldincrG, 3);
+    fldincrG = 1;
+    int px1 = fldincrPrmX(10);
+    int px2 = fldincrPrmX(20);
+    result &= Test("fldincr parameter default reads earlier formal 1", px1, 11);
+    result &= Test("fldincr parameter default reads earlier formal 2", px2, 22);
+    fldincrG = 1;
+    FldincrM fm;
+    int pm1 = fm.f();
+    int pm2 = fm.f();
+    result &= Test("fldincr method parameter default 1", pm1, 1);
+    result &= Test("fldincr method parameter default 2", pm2, 2);
+
+    result &= testFieldInitOrder();
     return result;
 }
 
@@ -17287,6 +17613,65 @@ class Nest6GenericLiteralDefaultImpl<T> : Nest6GenericLiteralDefaultInterface<T>
     int h(int a, int b) { return 10 + b; }
 };
 
+// SELFNEST: a struct with a ctor is built in its final place inside an outer struct (synthesized, written, field-init).
+struct SnstD { int v = 0; int* p = nullptr; SnstD() { p = &v; } };
+struct SnstB { SnstD d; };
+struct SnstA { SnstB b; int z = 2; };
+struct SnstA3 { SnstA a; };
+struct SnstW { SnstB b; int z = 2; SnstW() { z = 3; } };
+struct SnstP { SnstB b; int z = 2; SnstP(int q) { z = q; } };
+struct SnstF { SnstB b = default; int z = 2; };
+struct SnstC { SnstB b; SnstC() { b.d.v = 5; } };
+struct SnstG<T> { T v = default; int* p = nullptr; SnstG() { p = &v; } };
+struct SnstGO { SnstG<int> g; };
+int snstOkA(SnstA* a) { return a.b.d.p == &a.b.d.v ? 1 : 0; }
+SnstA snstMkA() { return default; }
+// SELFNEST r2: member-naming default, generic member, later type, [cpp] struct, brace default.
+struct SnstQ { SnstQ* me; int v = 5; SnstQ() { me = this; } };
+int snstSelf(SnstQ* q) { return q.me == q ? 1 : 0; }
+struct SnstSib { int a = 3; SnstQ q; int b = a + 1; };
+struct SnstSibGen<T> { int a = 3; SnstQ q; T b = a + 1; };
+struct SnstGD<T> { T* p; T v; SnstGD() { p = &v; } };
+struct SnstGU<T> { SnstGD<T> g; int z = 1; };
+struct SnstGQ<T> { SnstQ q; T t; };
+struct SnstGQU<T> { SnstGQ<T> g; int z = 1; };
+struct SnstLH { SnstLate l; int z = 1; };
+struct SnstLate { SnstQ q; int y = 2; };
+struct SnstLGH { SnstLateG l; int z = 1; };
+struct SnstLateG { SnstGD<int> g; };
+// Declared outer first, the ctor type last; also through an alias and inside a namespace.
+struct SnstTopA { SnstTopB b; int z = 1; };
+struct SnstTopB { SnstTopC c; int k = 3; };
+struct SnstTopC { SnstTopC* me = nullptr; int n = 0; SnstTopC() { me = this; } void click() { me.n += 1; } };
+using SnstQAlias = SnstQ;
+struct SnstAliasH { SnstAliasL l; int z = 1; };
+struct SnstAliasL { SnstQAlias q; int y = 2; };
+namespace SnstNs
+{
+    struct H { Late l; int z = 1; };
+    struct Late { Low q; int y = 2; };
+    struct Low { Low* me = nullptr; Low() { me = this; } };
+}
+[cpp] struct SnstCP { SnstQ q; int z = 3; };
+struct SnstCH { SnstCP c; };
+[cpp] struct SnstCPN { SnstQ q; int z; SnstCPN() { z = 1; } SnstCPN(int n) { z = n; } };
+struct SnstCHN { SnstCPN c = SnstCPN(7); };
+struct SnstM { SnstQ q; int k = 1; };
+struct SnstBr { int z = 2; SnstM m = {.k = 9}; };
+struct SnstBrW { int z = 2; SnstM m = {.k = 9}; SnstBrW() { z = 4; } };
+struct SnstAnon { struct { SnstQ q; int z; }; int k = 2; };
+int snstCtors = 0;
+int snstDtors = 0;
+int snstMoved = 0;
+struct SnstCQ
+{
+    SnstCQ* me;
+    SnstCQ() { me = this; snstCtors += 1; }
+    ~SnstCQ() { snstDtors += 1; if (me != this) { snstMoved += 1; } }
+};
+struct SnstCS { int a = 3; SnstCQ q; int b = a + 1; };
+void snstCount() { SnstCS h; SnstCS* p = new SnstCS(); delete p; SnstCS[2] w; }
+
 bool testT471BareCalls()
 {
     bool result = true;
@@ -17483,6 +17868,73 @@ bool testT471BareCalls()
     int inPlaceParamDtorsBefore = tInPlaceDtors;
     result &= Test("in-place param dtor type self", tInPlaceParamDtor(TInPlaceDtorAddr()), 3);
     result &= Test("in-place param dtor type destroyed once", tInPlaceDtors - inPlaceParamDtorsBefore, 1);
+    // SELFNEST legs: nested ctor-bearing struct in its final place (value legs equal clang).
+    SnstA snstLocal = default;
+    result &= Test("selfnest synth outer local nested self", snstOkA(&snstLocal), 1);
+    SnstA* snstNew = new SnstA();
+    result &= Test("selfnest synth outer new nested self", snstOkA(snstNew), 1);
+    delete snstNew;
+    SnstA[2] snstArr = default;
+    result &= Test("selfnest synth outer array elements", snstOkA(&snstArr[0]) * 10 + snstOkA(&snstArr[1]), 11);
+    SnstA snstRet = snstMkA();
+    result &= Test("selfnest synth outer return nested self", snstOkA(&snstRet), 1);
+    SnstA3 snstDepth3 = default;
+    result &= Test("selfnest synth depth 3 nested self", snstOkA(&snstDepth3.a), 1);
+    SnstW snstWritten = default;
+    result &= Test("selfnest written ctor nested self", snstWritten.b.d.p == &snstWritten.b.d.v ? 1 : 0, 1);
+    SnstP snstParams = SnstP(7);
+    result &= Test("selfnest written ctor params nested self", (snstParams.b.d.p == &snstParams.b.d.v ? 10 : 0) + snstParams.z, 17);
+    SnstF snstFieldInit = default;
+    result &= Test("selfnest field initializer nested self", snstFieldInit.b.d.p == &snstFieldInit.b.d.v ? 1 : 0, 1);
+    SnstC snstWrittenBody = default;
+    result &= Test("selfnest written ctor body nested value", *snstWrittenBody.b.d.p, 5);
+    SnstGO snstGeneric = default;
+    result &= Test("selfnest generic nested self", snstGeneric.g.p == &snstGeneric.g.v ? 1 : 0, 1);
+    SnstSib snstSib;
+    result &= Test("selfnest sibling default local", snstSelf(&snstSib.q) * 10 + snstSib.b, 14);
+    SnstSib* snstSibNew = new SnstSib();
+    result &= Test("selfnest sibling default new", snstSelf(&snstSibNew.q) * 10 + snstSibNew.b, 14);
+    delete snstSibNew;
+    SnstSibGen<int> snstSibGen;
+    result &= Test("selfnest sibling default generic", snstSelf(&snstSibGen.q) * 10 + snstSibGen.b, 14);
+    snstCount();
+    result &= Test("selfnest sibling default one ctor and dtor each, in place",
+                   snstCtors * 100 + snstDtors * 10 + snstMoved, 440);
+    SnstGU<int> snstGU;
+    result &= Test("selfnest generic member of generic outer", snstGU.g.p == &snstGU.g.v ? 1 : 0, 1);
+    SnstGQU<int> snstGQU;
+    result &= Test("selfnest generic member holding a ctor struct", snstSelf(&snstGQU.g.q), 1);
+    SnstLH snstLate;
+    result &= Test("selfnest later-declared member", snstSelf(&snstLate.l.q) * 10 + snstLate.l.y, 12);
+    SnstLGH snstLateGen;
+    result &= Test("selfnest later-declared generic member",
+                   snstLateGen.l.g.p == &snstLateGen.l.g.v ? 1 : 0, 1);
+    SnstTopA snstTop;
+    snstTop.b.c.click();
+    SnstTopA* snstTopNew = new SnstTopA();
+    snstTopNew.b.c.click();
+    result &= Test("selfnest declared outer first, ctor type last",
+                   snstTop.b.c.n * 100 + snstTopNew.b.c.n * 10 + snstTop.b.k, 113);
+    delete snstTopNew;
+    SnstAliasH snstAliased;
+    result &= Test("selfnest later-declared member through an alias", snstSelf(&snstAliased.l.q), 1);
+    SnstNs.H snstNamespaced;
+    result &= Test("selfnest later-declared chain in a namespace",
+                   snstNamespaced.l.q.me == &snstNamespaced.l.q ? 1 : 0, 1);
+    SnstCP snstCp;
+    result &= Test("selfnest cpp struct outer", snstSelf(&snstCp.q) * 10 + snstCp.z, 13);
+    SnstCH snstCh;
+    result &= Test("selfnest cpp struct member", snstSelf(&snstCh.c.q), 1);
+    SnstCHN snstChInit;
+    result &= Test("selfnest cpp struct member with a ctor default",
+                   snstSelf(&snstChInit.c.q) * 10 + snstChInit.c.z, 17);
+    SnstBr snstBrace;
+    result &= Test("selfnest brace field default", snstSelf(&snstBrace.m.q) * 10 + snstBrace.m.k, 19);
+    SnstBrW snstBraceW;
+    result &= Test("selfnest brace field default, written ctor",
+                   snstSelf(&snstBraceW.m.q) * 10 + snstBraceW.m.k, 19);
+    SnstAnon snstAnon;
+    result &= Test("selfnest anonymous member struct", snstSelf(&snstAnon.q) * 10 + snstAnon.k, 12);
     int inPlaceMoveDtorsBefore = tInPlaceDtors;
     {
         TInPlaceDtorAddr inPlaceParamMoved = tInPlaceParamMove(TInPlaceDtorAddr());
@@ -18227,6 +18679,427 @@ bool testCountofNamespaceResolution()
     result &= Test("countof explicitly qualified generic value", CountofQualifiedNs.verifyQualified(), 55);
     CountofMethodNamespace.Counter counter = default;
     result &= Test("countof namespace struct method", counter.verify(), 66);
+    return result;
+}
+
+import "library/statmember_owner.cb";
+import "library/statmember_user.cb";
+import "library/statmember_const.cb";
+
+struct StaticMemberSpec { static int value = 7; int x = 0; int get() { return value; } void set(int v) { value = v; } };
+struct StaticMemberBlock { int a = 1; static int s = 5; int b = 2; };
+struct StaticMemberFolded { static int value = 2 * 3; int x = 0; };
+struct StaticMemberNegative { static int value = -7; };
+struct StaticMemberShadow { static int staticMemberGlobal = 7; int get() { return staticMemberGlobal; } };
+namespace StaticMemberNS { struct Spec { static int value = 3; int x = 0; }; }
+int staticMemberGlobal = 100;
+
+bool testStaticMemberStorage()
+{
+    bool result = true;
+    StaticMemberSpec a;
+    StaticMemberSpec b;
+    a.value = 9;
+    result &= Test("static member via owner", StaticMemberSpec.value, 9);
+    result &= Test("static member via other instance", b.value, 9);
+    result &= Test("static member is not in sizeof", (int)sizeof(StaticMemberSpec), 4);
+    b.set(4);
+    result &= Test("static member bare write in method", a.get(), 4);
+    StaticMemberSpec* p = &a;
+    p->value = 6;
+    result &= Test("static member through pointer", StaticMemberSpec.value, 6);
+    StaticMemberSpec.value++;
+    StaticMemberSpec.value += 3;
+    result &= Test("static member compound and increment", StaticMemberSpec.value, 10);
+    int* pv = &StaticMemberSpec.value;
+    *pv = 11;
+    result &= Test("static member address-of", a.value, 11);
+    StaticMemberBlock blk;
+    blk.b = 6;
+    result &= Test("static between instance fields size", (int)sizeof(StaticMemberBlock), 8);
+    result &= Test("static between instance fields static", StaticMemberBlock.s, 5);
+    result &= Test("static between instance fields tail", blk.b, 6);
+    StaticMemberNS.Spec n;
+    n.value = 8;
+    result &= Test("namespaced owner static", StaticMemberNS.Spec.value, 8);
+    result &= Test("constant expression initializer", StaticMemberFolded.value, 6);
+    result &= Test("negative literal initializer", StaticMemberNegative.value, -7);
+    StaticMemberShadow sh;
+    result &= Test("static shadows same-named global in method", sh.get(), 7);
+    result &= Test("global behind a shadowing static", staticMemberGlobal, 100);
+    StatMemberOwner o;
+    result &= Test("imported owner initial value", o.total, 3);
+    statMemberUserSet(12);
+    result &= Test("imported owner written by a second importer", StatMemberOwner.total, 12);
+    result &= Test("imported owner read through instance", o.total, 12);
+    return result;
+}
+
+// Bare use of a static member wins over every outer name, wherever the owner is the context.
+int smlValue = 100;
+const int smlConst = 100;
+i64 smlWide = 100;
+int smlIdentity(int a) { return a; }
+struct smlTypeName { int q = 1; };
+namespace smlSpaceName { int q = 1; }
+struct SmlQ { int q = 5; };
+struct SmlNames
+{
+    static int smlTypeName = 7;
+    static SmlQ smlSpaceName;
+    static const int smlConst = 7;
+    static char smlWide = 'a';
+    int x = 0;
+    int typeName() { smlTypeName += 2; return smlTypeName; }
+    int spaceName() { return smlSpaceName.q; }
+    int caseValue(int a) { switch (a) { case smlConst: return 1; default: return 2; } }
+    int ifConst() { if const (smlConst > 50) { return 1; } else { return 2; } }
+    int wideSize() { return (int)sizeof(smlWide); }
+    int byValue() { return smlIdentity(smlConst); }
+    int byAddress() { const int* p = &smlConst; return *p; }
+};
+struct SmlOuterNames
+{
+    static int smlValue = 7;
+    int x = 0;
+    int y = smlValue;
+    int defaulted(int a = smlValue) { return a; }
+    int inLambda() { function<int(int)> f = (int a) => { return smlValue + a; }; return f(1); }
+    int inCapture() { Lambda<int()> f = () => { return smlValue + x; }; return f(); }
+    static int inStatic() { return smlValue; }
+};
+namespace SmlNS
+{
+    int value = 100;
+    const int limit = 100;
+    int name() { return 1; }
+    i64 wide = 100;
+    struct Owner
+    {
+        static int value = 7;
+        static const int limit = 4;
+        static int name = 7;
+        static char wide = 'a';
+        int x = 0;
+        int get() { return value; }
+        void set(int v) { value = v; }
+        int bound() { int[limit] a; return (int)countof(a); }
+        int readName() { return name; }
+        int wideSize() { return (int)sizeof(wide); }
+    };
+}
+
+int smlDtors = 0;
+struct SmlTemp { static int value = 7; string x = "abc"; ~SmlTemp() { smlDtors++; } };
+SmlTemp smlMakeTemp() { SmlTemp s; return s; }
+
+struct SmlNode { int v = 3; ~SmlNode() { } };
+struct SmlPointers { static SmlNode* head = nullptr; static string* text = nullptr; int x = 0; };
+struct SmlChain { static const int k = 4; static int bare = k * 2; static int qualified = SmlChain.k * 3; int x = 0; };
+struct SmlForward { static SmlLater value; int x = 0; };
+struct SmlLater { int a = 3; int b = 4; };
+struct SmlArray { static int[3] arr = { 1, 2, 3 }; int x = 0; };
+if const (__WINDOWS__) { struct SmlBranch { static int value = 7; int x = 0; }; }
+else { struct SmlBranch { static int value = 7; int x = 0; }; }
+
+// A static member takes no part in its owner's layout, alignment or by-value graph.
+struct SmlN<int N> { int get() { return N; } };
+struct SmlAlignHolder { int y = 0; SmlAligned s; int z = 0; };
+struct SmlAligned { alignas(32) static int value = 7; int x = 0; };
+struct SmlBig { alignas(64) int q = 0; };
+struct SmlBigHolder { char c = 0; SmlBigStatic s; char d = 0; };
+struct SmlBigStatic { static SmlBig value; int x = 0; };
+class SmlOffsetOuter { SmlChars s; SmlAl16 t; };
+class SmlChars { static char[20] value; int x = 4; };
+class SmlAl16 { alignas(16) int q = 9; };
+struct SmlHolder { SmlHeld s; int y = 0; };
+struct SmlHeld { static i64 value = 7; int x = 0; };
+
+// An owner used before its definition is laid out from the same shared/per-instance answer codegen
+// uses, whatever the static's initializer is.
+struct SmlAl16v { alignas(16) int q = 9; };
+struct SmlW1 { int y = 1; SmlI1 s; SmlAl16v t; };
+struct SmlI1 { static const int k = 4; static int b = k * 2; int x = 2; };
+struct SmlW2 { int y = 1; SmlI2 s; SmlAl16v t; };
+struct SmlI2 { static int k = 4; static int b = k; int x = 2; };
+const float smlGlobalF = 1.5;
+struct SmlW3 { int y = 1; SmlI3 s; SmlAl16v t; };
+struct SmlI3 { static float f = smlGlobalF * 2; int x = 2; };
+struct SmlPair { int a = 0; int b = 0; };
+struct SmlW4 { int y = 1; SmlI4 s; SmlAl16v t; };
+struct SmlI4 { static int n = offsetof(SmlPair, b); int x = 2; };
+struct SmlW5 { int y = 1; SmlI5 s; SmlAl16v t; };
+struct SmlI5 { static SmlOwn5 m; int x = 2; };
+struct SmlOwn5 { string v = "a"; };
+struct SmlW6 { int y = 1; SmlI6 s; SmlAl16v t; };
+struct SmlI6 { static SmlWrap6 m; int x = 2; };
+struct SmlWrap6 { SmlOwn6 n; };
+struct SmlOwn6 { int v = 1; ~SmlOwn6() { } };
+int smlFold1() { SmlF1 s; SmlN<sizeof(s)> v = default; return v.get(); }
+struct SmlF1 { static const int k = 4; static int b = k * 2; int x = 2; };
+struct SmlFH { SmlF2 s; int y = 0; };
+int smlFold2(SmlFH h) { SmlN<sizeof(h)> v = default; return v.get(); }
+struct SmlF2 { static const int k = 4; static int b = k * 2; int x = 2; };
+int smlFold3() { SmlF3 s; SmlN<sizeof(s)> v = default; return v.get() == (int)sizeof(SmlF3) ? 1 : 0; }
+struct SmlW7 { SmlF3 s; SmlAl16v t; };
+struct SmlF3 { static SmlOwn7 m; int x = 2; };
+struct SmlOwn7 { string v = "a"; };
+struct SmlF4 { static int n = offsetof(SmlPair, b); int x = 0; };
+int smlFold4() { SmlF4 s; SmlN<sizeof(s)> v = default; return v.get(); }
+struct SmlW8 { int y = 1; SmlI8 s; SmlAl16v t; };
+struct SmlI8 { static int n = SmlLimit * 2; static int[2] a = { SmlLimit, 1 }; static const float f = SmlLimitF; int x = 1; };
+int smlFold5() { SmlI8 s; SmlN<sizeof(s)> v = default; return v.get(); }
+
+// Every postfix step on a static reached through an object binds as on a field.
+interface SmlShape { int area(int k); };
+class SmlSquare : SmlShape { int side = 3; int area(int k) { return side * k; } };
+SmlSquare smlSquare;
+struct SmlCallable { int v = 3; int operator[](int i) { return v * i; } int operator()(int i) { return v + i; } };
+struct SmlSteps
+{
+    static SmlCallable p; static SmlShape shape; int x = 0;
+    int viaThis() { return this->p[5] * 100 + this->p(5); }
+};
+int smlCalls = 0;
+SmlSteps smlMakeSteps() { SmlSteps s; smlCalls++; return s; }
+
+// Forms a file-scope global does not build the same way keep the per-instance field and its value.
+struct SmlCtor { int a = 0; int b = 1; SmlCtor() { a = 5; b = a + 2; } };
+struct SmlInstCtor { static SmlCtor i; int x = 1; };
+struct SmlInstConst { static const SmlQ q; int x = 1; };
+struct SmlInstSplat { static simd<float,4> v = 2.0; int x = 1; };
+struct SmlInstZero { static int* p = 0; int x = 1; };
+struct SmlInstCount { int[4] arr; static int n = countof(arr); int x = 1; };
+struct SmlNamedDefault { int a = smlConst; };
+struct SmlInstNamed { static SmlNamedDefault m; int x = 1; };
+struct SmlGuarded
+{
+    static int n = 6; static const int k = 5; static int* p = nullptr; static SmlQ q; static int[2] arr = { 1, 2 };
+    SmlGuarded* next = nullptr;
+};
+SmlGuarded? smlFind(SmlGuarded* found) { smlCalls++; return found; }
+// A static that implements an interface field stays in the object, whatever the declaration order.
+class SmlTagged : SmlTag { static int tag = 3; int pad = 1; };
+class SmlTaggedDeep : SmlTagMore { static int tag = 3; static int more = 5; int pad = 1; };
+interface SmlTagMore : SmlTag { int more; };
+interface SmlTag { int tag; };
+interface SmlTagOf<T> { T val; };
+class SmlTaggedOf : SmlTagOf<int> { static int val = 6; int pad = 2; };
+struct SmlNested { static int Part = 3; class Part { int a = 5; }; int x = 2; int read() { return Part; } };
+annotation SmlMax { int value; };
+struct SmlAnnotated { [SmlMax(5)] static int n = 7; int x = 2; };
+
+bool testStaticMemberLookup()
+{
+    bool result = true;
+    SmlNames n;
+    result &= Test("static beats a type name", n.typeName(), 9);
+    result &= Test("static beats a namespace name", n.spaceName(), 5);
+    result &= Test("static const is the case value", n.caseValue(7) * 10 + n.caseValue(100), 12);
+    result &= Test("static const in if const", n.ifConst(), 2);
+    result &= Test("sizeof bare static over a global", n.wideSize(), 1);
+    result &= Test("bare static as an argument", n.byValue(), 7);
+    result &= Test("address of a bare static", n.byAddress(), 7);
+    SmlNS.Owner o;
+    o.set(9);
+    result &= Test("bare static write over a namespace global", o.get() * 1000 + SmlNS.value, 9100);
+    result &= Test("static bounds an array over a namespace const", o.bound(), 4);
+    result &= Test("static beats a namespace function", o.readName(), 7);
+    result &= Test("sizeof bare static over a namespace global", o.wideSize(), 1);
+
+    SmlOuterNames w;
+    result &= Test("field default names a static", w.y, 7);
+    result &= Test("default argument names a static", w.defaulted(), 7);
+    result &= Test("thin lambda in a method names a static", w.inLambda(), 8);
+    result &= Test("capturing lambda in a method names a static", w.inCapture(), 7);
+    result &= Test("static member function names a static", SmlOuterNames.inStatic(), 7);
+
+    smlDtors = 0;
+    int got = smlIdentity(smlMakeTemp().value);
+    result &= Test("call result read for its static", got * 10 + smlDtors, 71);
+    smlDtors = 0;
+    smlMakeTemp().value++;
+    result &= Test("call result written through its static", SmlTemp.value * 10 + smlDtors, 81);
+    smlDtors = 0;
+    got = (new SmlTemp())->value;
+    result &= Test("new result read through its static is freed", smlDtors, 1);
+
+    SmlNode node;
+    SmlPointers first;
+    SmlPointers second;
+    first.head = &node;
+    result &= Test("static pointer to an owning type is shared", second.head == &node, true);
+    result &= Test("static pointers are not in sizeof", (int)sizeof(SmlPointers), 4);
+    result &= Test("static initialized from an earlier static", SmlChain.bare * 100 + SmlChain.qualified, 812);
+    result &= Test("initializer chain sizeof", (int)sizeof(SmlChain), 4);
+    SmlForward f;
+    SmlForward g;
+    f.value.a = 9;
+    result &= Test("static of a later type", g.value.a * 10 + g.value.b, 94);
+    result &= Test("static of a later type sizeof", (int)sizeof(SmlForward), 4);
+    SmlArray p;
+    SmlArray q;
+    p.arr[0] = 9;
+    result &= Test("static brace-initialized array", q.arr[0] * 10 + q.arr[2], 93);
+    result &= Test("static array sizeof", (int)sizeof(SmlArray), 4);
+    SmlBranch b;
+    SmlBranch c;
+    b.value = 9;
+    result &= Test("static in an if const struct", c.value * 10 + (int)sizeof(SmlBranch), 94);
+
+    result &= Test("alignas static does not align the owner", (int)sizeof(SmlAligned), 4);
+    result &= Test("alignas static does not pad the holder", (int)sizeof(SmlAlignHolder), 12);
+    result &= Test("static of an aligned type", (int)sizeof(SmlBigStatic), 4);
+    result &= Test("static of an aligned type holder", (int)sizeof(SmlBigHolder), 12);
+    result &= Test("offset after an owner with a static array", (int)offsetof(SmlOffsetOuter, t), 16);
+    SmlHolder h;
+    SmlHeld[3] many;
+    SmlN<sizeof(h)> hs = default;
+    SmlN<sizeof(many)> ms = default;
+    SmlN<sizeof(h.s.value)> vs = default;
+    result &= Test("value argument of a holder size", hs.get(), 8);
+    result &= Test("value argument of an owner array size", ms.get(), 12);
+    result &= Test("value argument of a static's size", vs.get(), 8);
+    SmlW1 w1;
+    result &= Test("earlier static const initializer keeps the later alignment", (int)offsetof(SmlW1, t), 16);
+    result &= Test("earlier static const initializer keeps the values", (int)sizeof(SmlI1) * 100 + w1.s.b * 10 + w1.t.q, 489);
+    SmlW2 w2;
+    result &= Test("earlier non-const static keeps the later alignment", (int)offsetof(SmlW2, t), 16);
+    result &= Test("earlier non-const static stays per instance", (int)sizeof(SmlI2) * 100 + w2.s.b, 804);
+    SmlW3 w3;
+    result &= Test("global float initializer keeps the later alignment", (int)offsetof(SmlW3, t), 16);
+    result &= Test("global float initializer value", (int)w3.s.f * 10 + (int)sizeof(SmlI3), 34);
+    SmlW4 w4;
+    result &= Test("offsetof initializer keeps the later alignment", (int)offsetof(SmlW4, t), 16);
+    result &= Test("offsetof initializer is shared", w4.s.n * 10 + (int)sizeof(SmlI4), 44);
+    result &= Test("owning static of a later type keeps the later alignment", (int)offsetof(SmlW5, t) % 16, 0);
+    result &= Test("wrapped owning static of a later type keeps the later alignment", (int)offsetof(SmlW6, t) % 16, 0);
+    result &= Test("sizeof value argument, earlier static initializer", smlFold1(), 4);
+    SmlFH fh;
+    result &= Test("sizeof value argument of a holder", smlFold2(fh), 8);
+    result &= Test("sizeof value argument, owning static of a later type", smlFold3(), 1);
+    result &= Test("sizeof value argument, offsetof initializer", smlFold4(), 4);
+    SmlW8 w8;
+    result &= Test("imported const initializers keep the later alignment", (int)offsetof(SmlW8, t), 16);
+    result &= Test("imported const initializers", w8.s.n * 100 + w8.s.a[0] * 10 + (int)(w8.s.f * 2), 2523);
+    result &= Test("imported const initializers in a value argument", smlFold5(), 4);
+    SmlSteps steps;
+    SmlSteps* stepsPtr = &steps;
+    result &= Test("static operator[] and operator() through an instance", steps.p[5] * 100 + steps.p(5), 1508);
+    result &= Test("static operator[] and operator() through a pointer", stepsPtr->p[5] * 100 + stepsPtr->p(5), 1508);
+    result &= Test("static operator[] and operator() through this", steps.viaThis(), 1508);
+    result &= Test("static operator[] through a call result", smlMakeSteps().p[5] * 10 + smlCalls, 151);
+    steps.shape = &smlSquare;
+    result &= Test("interface static dispatches through an instance", steps.shape.area(4), 12);
+    result &= Test("interface static dispatches through a pointer", stepsPtr->shape.area(5), 15);
+    SmlInstCtor instCtor;
+    result &= Test("static with a constructor runs it", instCtor.i.a * 100 + instCtor.i.b * 10 + instCtor.x, 571);
+    SmlInstConst instConst;
+    result &= Test("const struct static without initializer", instConst.q.q * 10 + instConst.x, 51);
+    SmlInstSplat instSplat;
+    result &= Test("simd static from a scalar", (int)instSplat.v[1] * 10 + instSplat.x, 21);
+    SmlInstZero instZero;
+    result &= Test("pointer static from 0", (instZero.p == nullptr ? 10 : 0) + instZero.x, 11);
+    SmlInstCount instCount;
+    result &= Test("countof an instance array", instCount.n * 10 + instCount.x, 41);
+    SmlInstNamed instNamed;
+    result &= Test("static of a type with a named default", instNamed.m.a * 10 + instNamed.x, 1001);
+    SmlGuarded guarded;
+    SmlGuarded* noGuarded = nullptr;
+    smlCalls = 0;
+    result &= Test("?. static of a null receiver is zero", smlFind(noGuarded)?.n * 10 + smlFind(&guarded)?.n, 6);
+    result &= Test("?. static evaluates the receiver once", smlCalls, 2);
+    result &= Test("?. static falls back through ??", (noGuarded?.n ?? -1) * 10 + (noGuarded?.k ?? -2), -12);
+    result &= Test("?. const static", noGuarded?.k * 10 + (&guarded)?.k, 5);
+    guarded.p = &smlCalls;
+    result &= Test("?. pointer static", (noGuarded?.p == nullptr ? 10 : 0) + *((&guarded)?.p), 12);
+    result &= Test("?. static through a null link", guarded.next?.n * 100 + guarded.next?.q.q * 10 + guarded.next?.arr[1], 0);
+    guarded.next = &guarded;
+    result &= Test("?. static through a link", guarded.next?.n * 100 + guarded.next?.q.q * 10 + guarded.next?.arr[1], 652);
+    SmlTagged tagged;
+    SmlTag tag = &tagged;
+    tag.tag = 7;
+    result &= Test("static implements an interface field", tagged.tag * 10 + tag.tag, 77);
+    SmlTaggedDeep deep;
+    SmlTagMore deepTag = &deep;
+    deepTag.tag = 8;
+    result &= Test("static implements an inherited interface field", deep.tag * 10 + deepTag.more, 85);
+    SmlTaggedOf taggedOf;
+    SmlTagOf<int> tagOf = &taggedOf;
+    tagOf.val = 9;
+    result &= Test("static implements a generic interface field", taggedOf.val * 10 + tagOf.val, 99);
+    SmlNested nested;
+    result &= Test("static named like a nested type", nested.Part * 10 + nested.read(), 33);
+    string annotated = annotationof(SmlAnnotated, "n", "SmlMax");
+    result &= Test("annotationof a static", annotated == "5" ? 1 : 0, 1);
+    return result;
+}
+
+// Generic static members: one storage per instantiation, shared by every object of that instantiation.
+struct SgBox<T> { static int n = 7; T v; int get() { return n; } void bump() { n++; } };
+struct SgNamed<T, int K> { static int n = K * 2; T v; };
+struct SgLast<T> { static T last = default; T v; void set(T x) { last = x; } };
+struct SgOuter<T> { void up() { SgBox<T>.n += 2; } };
+struct SgPtr<T> { static T* p = nullptr; int x = 0; };
+struct SgArr<T> { static int[3] arr = { 1, 2, 3 }; int x = 0; };
+struct SgBlock<T> { int a = 1; static int s = 5; int b = 2; };
+int sgGlobal = 4;
+int sgShadow = 100;
+struct SgMethod<T>
+{
+    static int sgShadow = 4;
+    T v = default;
+    int plus<U>(U x) { return sgShadow + (int)x; }
+    int scaled<U>(U x, int by = sgShadow) { return (int)x * by; }
+    int bumpBy<U>(U x) { sgShadow += (int)x; return sgShadow; }
+    static int sum<U>(U x) { return sgShadow + (int)x; }
+    int other(T x) { SgMethod<char> c = default; c.sgShadow = 1; return c.plus(x) + 11; }
+};
+bool testStaticMemberGeneric()
+{
+    bool result = true;
+    SgBox<int> a;
+    SgBox<int> b;
+    result &= Test("generic static via owner", SgBox<int>.n, 7);
+    a.n = 9;
+    result &= Test("generic static shared by objects", b.n, 9);
+    result &= Test("generic static other instantiation", SgBox<i64>.n, 7);
+    result &= Test("generic static not in sizeof", (int)sizeof(SgBox<int>), 4);
+    a.bump();
+    result &= Test("generic static bare write in method", SgBox<int>.n, 10);
+    SgOuter<int> o;
+    o.up();
+    result &= Test("generic static through outer generic", SgBox<int>.n, 12);
+    SgNamed<int, 3> n3;
+    SgNamed<int, 4> n4;
+    n3.n = 1;
+    result &= Test("value-parameter static per instantiation", SgNamed<int, 3>.n, 1);
+    result &= Test("value-parameter static other value", SgNamed<int, 4>.n, 8);
+    result &= Test("value-parameter static from K * 2", n4.n, 8);
+    SgLast<int> p;
+    SgLast<int> q;
+    p.set(5);
+    result &= Test("static T takes the instance type", q.last, 5);
+    result &= Test("static T other instantiation", SgLast<i64>.last, 0);
+    SgPtr<int>.p = &sgGlobal;
+    SgPtr<int> pp;
+    result &= Test("static pointer shared", *pp.p, 4);
+    SgArr<int>.arr[1] = 9;
+    result &= Test("static array element shared", SgArr<int>.arr[1], 9);
+    result &= Test("static array other instantiation", SgArr<i64>.arr[1], 2);
+    SgBlock<int> blk;
+    result &= Test("static between instance fields size", (int)sizeof(SgBlock<int>), 8);
+    result &= Test("static between instance fields static", SgBlock<int>.s, 5);
+    // A generic method reads the static of its own instance, never a global of the same name.
+    SgMethod<int> m;
+    SgMethod<int>.sgShadow = 6;
+    result &= Test("generic method reads instance static", m.plus(3), 9);
+    result &= Test("generic method default argument", m.scaled(3), 18);
+    result &= Test("generic method writes instance static", m.bumpBy(2), 8);
+    result &= Test("generic method leaves the global", sgShadow, 100);
+    result &= Test("generic method of another instance", m.other(2), 14);
+    result &= Test("static generic method", SgMethod<int>.sum(3), 11);
+    result &= Test("static generic method other instance", SgMethod<char>.sum(3), 4);
     return result;
 }
 

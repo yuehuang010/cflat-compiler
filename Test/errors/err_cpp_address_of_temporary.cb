@@ -1,4 +1,5 @@
 import cpp "cpp_address_temporary.hpp";
+import cpp "cpp_globcxx_rv.hpp";
 
 extern int main()
 {
@@ -59,3 +60,8 @@ extern int main()
     }
     return 0;
 }
+
+// A reference member of a global cannot bind a base-class pointer temporary. Deferred to startup emission: keep last.
+globcxx3.PD gerrRefDerived;
+expect_error("reference member 'r' cannot bind to a non-program-lifetime source");
+globcxx3.RPb gerrRefBase = {&gerrRefDerived, 1};

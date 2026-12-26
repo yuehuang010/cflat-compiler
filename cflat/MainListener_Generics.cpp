@@ -711,6 +711,17 @@ std::string MainListener::InstantiateGenericFunction(const std::string& baseName
         llvm::Function* lastBefore = functionList.empty() ? nullptr : &functionList.back();
         try
         {
+            // A bare static field in the body is the owner instance's, in a static method too.
+            antlr4::ParserRuleContext* ownerDefinition = nullptr;
+            for (antlr4::tree::ParseTree* node = tmplCtx; node != nullptr && ownerDefinition == nullptr;
+                 node = node->parent)
+                if (RuleAs<CFlatParser::StructDefinitionContext>(node) != nullptr
+                    || RuleAs<CFlatParser::ClassDefinitionContext>(node) != nullptr)
+                    ownerDefinition = TreeAs<antlr4::ParserRuleContext>(node);
+            const size_t methodDot = baseName.rfind('.');
+            LLVMBackend::ActiveAggregateInstanceScope instanceScope(*instCompiler, ownerDefinition,
+                !ownerStruct.empty() || methodDot == std::string::npos
+                    ? ownerStruct : baseName.substr(0, methodDot));
             if (!ownerStruct.empty())
             {
                 LLVMBackend::AliasScopeGuard aggregateAliasScope(instCompiler, ownerStruct);
@@ -1098,37 +1109,21 @@ bool MainListener::DeduceStructuralBindings(const std::string& funcName,
         CFlatParser::FunctionDefinitionContext* funcCtx, const std::vector<std::string>& typeParams,
         CFlatParser::TypeSpecifierContext* pattern, int paramStars, bool paramView,
         const LLVMBackend::NamedVariable& argument,
-        std::vector<std::pair<std::string, std::string>>& bindings)
+        std::vector<std::pair<std::string, std::string>>& bindings,
+        std::vector<std::pair<std::string, std::string>>& qualifiedBindings, bool& functionValue)
 {
         const auto& tv = argument.TypeAndValue;
         const auto& sourceTV = argument.HasOriginalArgumentType ? argument.OriginalArgumentType.get() : tv;
         std::string mangled;
+        LLVMBackend::TypeAndValue namedSignature;
         if (paramStars == 0 && !paramView && !sourceTV.Pointer && sourceTV.IsFunctionPointer
             && !sourceTV.Rare.get().FuncPtrReturnTypeName.empty())
             mangled = EncodeClosureFromSig(compilerLLVM, sourceTV);
         else if (paramStars == 0 && !paramView && !sourceTV.Pointer
             && compilerLLVM->GetEncodedClosureType(sourceTV.TypeName) != nullptr)
             mangled = sourceTV.TypeName;
-        else if (const auto* fn = argument.Primary != nullptr && paramStars == 0 && !paramView
-                     ? llvm::dyn_cast<llvm::Function>(argument.Primary->stripPointerCasts()) : nullptr)
-        {
-            // A named function argument: its one free-function signature (an overload set
-            // deduces nothing, as in C++).
-            for (const auto& [name, symbols] : compilerLLVM->functionTable)
-            {
-                const LLVMBackend::FunctionSymbol* named = nullptr;
-                size_t freeFunctions = 0;
-                for (const auto& symbol : symbols)
-                {
-                    if (!symbol.IsMethod) ++freeFunctions;
-                    if (symbol.Function == fn) named = &symbol;
-                }
-                if (named == nullptr) continue;
-                if (freeFunctions == 1 && !named->IsMethod)
-                    mangled = EncodeClosureFromSig(compilerLLVM, compilerLLVM->FuncPtrSigOfSymbol(*named));
-                break;
-            }
-        }
+        else if (paramStars == 0 && !paramView && NamedFreeFunctionSignature(argument, namedSignature))
+            mangled = EncodeClosureFromSig(compilerLLVM, namedSignature);
         else
             mangled = tv.TypeName.empty() ? argument.InferSourceTypeName.get() : tv.TypeName;
         TypeSpelling argumentSpelling;
@@ -1138,6 +1133,7 @@ bool MainListener::DeduceStructuralBindings(const std::string& funcName,
         argumentSpelling.pointerDepth = 0;
         argumentSpelling.view = false;
 
+        functionValue = compilerLLVM->IsThinFunctionValue(argument);
         const std::string declaringNamespace = DeclaringNamespaceOf(compilerLLVM, funcName);
         auto resolvePatternBase = [&](const std::string& spelled)
         {
@@ -1206,9 +1202,19 @@ bool MainListener::DeduceStructuralBindings(const std::string& funcName,
             {
                 if (callable->typeSpecifier() == nullptr) return true;
                 if (!stripped.closure) return false;
-                return matchSignature(callable->functionReturnQualifier() != nullptr
-                    || callable->multiWordTypeSuffix() != nullptr ? nullptr : callable->typeSpecifier(),
-                    callable->pointer(), callable->functionPointerParamList(), stripped);
+                auto* returnType = callable->multiWordTypeSuffix() != nullptr ? nullptr : callable->typeSpecifier();
+                auto* qualifier = callable->functionReturnQualifier();
+                if (qualifier == nullptr || returnType == nullptr)
+                    return matchSignature(returnType, callable->pointer(), callable->functionPointerParamList(), stripped);
+                // A `move` / `alias` return is ownership, not a type: the pointee binds, but late.
+                // A `function<>` value does not convert to a `Lambda<move ..>` slot, so none there.
+                if (!matchSignature(nullptr, nullptr, callable->functionPointerParamList(), stripped)) return false;
+                if (functionValue && qualifier->Move() != nullptr && callable->Lambda() != nullptr) return true;
+                const size_t mark = bindings.size();
+                if (!match(returnType, PointerDepthOf(callable->pointer()), false, stripped.args.front())) return false;
+                qualifiedBindings.insert(qualifiedBindings.end(), bindings.begin() + mark, bindings.end());
+                bindings.erase(bindings.begin() + mark, bindings.end());
+                return true;
             }
             std::string spelledBase;
             auto* spec = GenericSpecOf(type, spelledBase);
@@ -1244,6 +1250,7 @@ bool MainListener::DeduceStructuralBindings(const std::string& funcName,
         if (!match(pattern, 0, false, argumentSpelling))
         {
             bindings.clear();
+            qualifiedBindings.clear();
             return false;
         }
         return true;
@@ -1260,6 +1267,32 @@ static std::string StringLiteralDeductionType(const LLVMBackend& compiler, const
         return JoinConstTypeArgument("char*", 1);
 }
 
+bool MainListener::NamedFreeFunctionSignature(const LLVMBackend::NamedVariable& argument,
+        LLVMBackend::TypeAndValue& signature, std::string* severalSignatures)
+{
+        const auto* fn = argument.Primary != nullptr
+            ? llvm::dyn_cast<llvm::Function>(argument.Primary->stripPointerCasts()) : nullptr;
+        if (fn == nullptr) return false;
+        for (const auto& [name, symbols] : compilerLLVM->functionTable)
+        {
+            const LLVMBackend::FunctionSymbol* named = nullptr;
+            size_t freeFunctions = 0;
+            for (const auto& symbol : symbols)
+            {
+                if (!symbol.IsMethod) ++freeFunctions;
+                if (symbol.Function == fn) named = &symbol;
+            }
+            if (named == nullptr) continue;
+            // An overload set deduces nothing, as in C++; default parameters register as one too.
+            if (severalSignatures != nullptr && freeFunctions > 1 && !named->IsMethod)
+                *severalSignatures = name;
+            if (freeFunctions != 1 || named->IsMethod) return false;
+            signature = compilerLLVM->FuncPtrSigOfSymbol(*named);
+            return true;
+        }
+        return false;
+}
+
 // One argument's binding for a parameter `T`, `T*` or `T[]` (paramStars / paramView are the
 // parameter's own decoration). Generic calls, constructor guides and designated braces share it.
 MainListener::ArgumentTypeDeduction MainListener::DeduceArgumentTypeSpelling(
@@ -1267,6 +1300,7 @@ MainListener::ArgumentTypeDeduction MainListener::DeduceArgumentTypeSpelling(
         int paramStars, bool paramView, bool implicitArgument)
 {
         ArgumentTypeDeduction result;
+        LLVMBackend::TypeAndValue namedSignature;
         std::string& argType = result.type;
         bool& declared = result.declared;
         bool& fromLiteral = result.fromLiteral;
@@ -1298,6 +1332,16 @@ MainListener::ArgumentTypeDeduction MainListener::DeduceArgumentTypeSpelling(
             argType = EncodeClosureFromSig(compilerLLVM, sourceTV);
             declared = true;
         }
+        // A named free function (`call(dbl)`, `call(&dbl)`) offers its signature's closure for T;
+        // weak, so a T another argument binds keeps that type.
+        else if (paramStars == 0 && !paramView
+            && NamedFreeFunctionSignature(argument, namedSignature, &result.severalSignatures))
+        {
+            argType = EncodeClosureFromSig(compilerLLVM, namedSignature);
+            result.weak = true;
+        }
+        else if (!result.severalSignatures.empty())
+            return result;
         else if (paramStars == 0 && !paramView && !sourceTV.Pointer
             && !sourceTV.IsFunctionPointer)
         {
@@ -1427,6 +1471,353 @@ MainListener::ArgumentTypeDeduction MainListener::DeduceArgumentTypeSpelling(
         return result;
 }
 
+// The pointer type the arms of a `?:` / `??` join agree on (`nullptr` arms aside); empty when
+// they do not.
+LLVMBackend::TypeAndValue MainListener::JoinedPointeeType(llvm::Value* value)
+{
+        std::unordered_set<const llvm::Value*> seen;
+        std::vector<llvm::Value*> pending{ value };
+        LLVMBackend::TypeAndValue joined;
+        while (!pending.empty())
+        {
+            llvm::Value* arm = pending.back();
+            pending.pop_back();
+            if (arm == nullptr || llvm::isa<llvm::ConstantPointerNull>(arm) || !seen.insert(arm).second)
+                continue;
+            if (const auto* coalesce = compilerLLVM->FindNullCoalesceJoin(arm))
+            {
+                for (const auto& side : coalesce->Arms) pending.push_back(side.Value);
+                if (!coalesce->Arms.empty()) continue;
+            }
+            if (auto* phi = llvm::dyn_cast<llvm::PHINode>(arm))
+            {
+                for (auto& incoming : phi->incoming_values()) pending.push_back(incoming.get());
+                continue;
+            }
+            if (auto* select = llvm::dyn_cast<llvm::SelectInst>(arm))
+            {
+                pending.push_back(select->getTrueValue());
+                pending.push_back(select->getFalseValue());
+                continue;
+            }
+            LLVMBackend::TypeAndValue leaf;
+            const auto* instruction = llvm::dyn_cast<llvm::Instruction>(arm);
+            // `(T*)p`: the type it was cast to, not that of the slot it was read from.
+            if (const auto* cast = instruction != nullptr ? instruction->getMetadata("cflat.cast.type") : nullptr)
+            {
+                leaf.TypeName = llvm::cast<llvm::MDString>(cast->getOperand(0))->getString().str();
+                leaf.PointerDepth = (int)llvm::mdconst::extract<llvm::ConstantInt>(cast->getOperand(1))->getZExtValue();
+            }
+            // `p + n` (one index of the pointee's own type, unlike a field address) keeps the base's pointee.
+            else if (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(arm);
+                gep != nullptr && gep->getNumIndices() == 1 && compilerLLVM->ResolvePointerElementTypeName(arm).empty())
+            {
+                const LLVMBackend::TypeAndValue base = JoinedPointeeType(gep->getPointerOperand());
+                if (base.TypeName.empty()) return {};
+                LLVMBackend::TypeAndValue element = base;
+                element.PointerDepth = base.PointerDepth - 1;
+                element.Pointer = element.PointerDepth > 0;
+                element.ElemPointer = element.PointerDepth >= 2;
+                llvm::Type* elementType = compilerLLVM->GetType(element);
+                bool sameElement = elementType == gep->getSourceElementType();
+                // A constant offset into a global scalar array folds to an i8 GEP.
+                if (auto* global = llvm::dyn_cast<llvm::GlobalVariable>(gep->getPointerOperand());
+                    !sameElement && global != nullptr && llvm::isa<llvm::ConstantExpr>(arm)
+                    && !elementType->isAggregateType())
+                    if (auto* array = llvm::dyn_cast<llvm::ArrayType>(global->getValueType()))
+                        sameElement = array->getElementType() == elementType;
+                if (!sameElement) return {};
+                leaf = base;
+            }
+            else if (compilerLLVM->IsStringLiteralGlobal(arm))
+            {
+                leaf.TypeName = "char";
+                leaf.PointerDepth = 1;
+                leaf.ConstMask = 1;
+            }
+            // `&x`: the arm is a variable's own slot (an alloca, or a captured reference).
+            else if (const auto* variable = compilerLLVM->FindVariableByStorage(arm))
+            {
+                leaf.TypeName = variable->TypeAndValue.TypeName;
+                leaf.PointerDepth = variable->TypeAndValue.ValuePointerDepth() + 1;
+            }
+            else if (auto* load = llvm::dyn_cast<llvm::LoadInst>(arm))
+            {
+                const auto* declared = compilerLLVM->FindDeclaredTypeAndValueForStorage(load->getPointerOperand());
+                if (declared == nullptr)
+                    declared = compilerLLVM->FindDeclaredFieldTypeAndValueForStorage(load->getPointerOperand());
+                if (declared != nullptr && declared->Pointer)
+                {
+                    leaf.TypeName = declared->TypeName;
+                    leaf.PointerDepth = declared->ValuePointerDepth();
+                }
+                // `tab[n]`: an element of a fixed array of pointers.
+                else if (auto* element = llvm::dyn_cast<llvm::GEPOperator>(load->getPointerOperand()))
+                {
+                    const auto* table = compilerLLVM->FindDeclaredTypeAndValueForStorage(element->getPointerOperand());
+                    if (table == nullptr)
+                        table = compilerLLVM->FindDeclaredFieldTypeAndValueForStorage(element->getPointerOperand());
+                    if (table != nullptr && table->ConstArraySize > 0 && table->Pointer && !table->IsArrayView)
+                    {
+                        leaf.TypeName = table->TypeName;
+                        leaf.PointerDepth = table->ValuePointerDepth();
+                    }
+                }
+            }
+            if (leaf.TypeName.empty())
+                leaf.TypeName = compilerLLVM->ResolvePointerElementTypeName(arm);
+            // A `T**` call result has no element name of its own: take its declared type and depth.
+            if (const auto* call = llvm::dyn_cast<llvm::CallBase>(arm); call != nullptr && leaf.TypeName.empty())
+                if (const auto* symbol = compilerLLVM->FindSymbolForFunction(call->getCalledFunction());
+                    symbol != nullptr && symbol->ReturnType.ElemPointer && !symbol->ReturnType.IsArrayView)
+                {
+                    leaf.TypeName = symbol->ReturnType.TypeName;
+                    leaf.PointerDepth = symbol->ReturnType.ValuePointerDepth();
+                }
+            // `a[i]`, `*a` of a `T**`: one level below the pointer it is read through.
+            if (auto* load = llvm::dyn_cast<llvm::LoadInst>(arm); load != nullptr && leaf.TypeName.empty())
+                if (const LLVMBackend::TypeAndValue row = JoinedPointeeType(load->getPointerOperand());
+                    row.PointerDepth >= 2)
+                {
+                    leaf.TypeName = row.TypeName;
+                    leaf.PointerDepth = row.PointerDepth - 1;
+                }
+            // A global's address, or a one-dimensional global array decayed to its element.
+            if (leaf.TypeName.empty() && llvm::isa<llvm::GlobalVariable>(arm))
+                if (const auto* global = compilerLLVM->FindDeclaredTypeAndValueForStorage(arm);
+                    global != nullptr && global->Rare.get().ConstInnerDimensions.empty())
+                {
+                    leaf.TypeName = global->TypeName;
+                    leaf.PointerDepth = global->ValuePointerDepth() + 1;
+                }
+            if (leaf.TypeName.empty()) return {};
+            leaf.Pointer = true;
+            leaf.PointerDepth = std::max(leaf.PointerDepth, 1);
+            leaf.ElemPointer = leaf.PointerDepth >= 2;
+            // A const pointee in any arm is const in the join, as `auto p = c ? a + 1 : a;` says.
+            const uint32_t constLevels = leaf.ConstMask | joined.ConstMask
+                | compilerLLVM->DeducedPointeeConstMask(arm, leaf, leaf);
+            if (!joined.TypeName.empty()
+                && (joined.TypeName != leaf.TypeName || joined.PointerDepth != leaf.PointerDepth))
+                return {};
+            joined = leaf;
+            joined.ConstMask = constLevels;
+        }
+        return joined;
+}
+
+// Who owns a pointer value, or the non-null arms of a `?:` / `??` join: one kind, both, or neither.
+MainListener::ProbedOwners MainListener::ProbedValueOwners(llvm::Value* value)
+{
+        if (value == nullptr || !value->getType()->isPointerTy()) return {};
+        const auto arms = compilerLLVM->JoinArmValues(value);
+        if (arms.empty())
+        {
+            const bool fresh = !llvm::isa<llvm::Constant>(value)
+                && (compilerLLVM->IsOwnedNewTemp(value) || compilerLLVM->TernaryArmJoinsOwning(value));
+            return { fresh, !fresh };
+        }
+        ProbedOwners owners;
+        for (auto* arm : arms)
+        {
+            if (auto* constant = llvm::dyn_cast_or_null<llvm::Constant>(arm);
+                constant != nullptr && constant->isNullValue())
+                continue;
+            const ProbedOwners part = ProbedValueOwners(arm);
+            owners.Fresh |= part.Fresh;
+            owners.Borrowed |= part.Borrowed;
+        }
+        return owners;
+}
+
+LLVMBackend::TypeAndValue MainListener::ReturnedFunctionValueType(llvm::Value* value)
+{
+        if (value == nullptr || !value->getType()->isPointerTy()) return {};
+        auto arms = compilerLLVM->JoinArmValues(value);
+        if (arms.empty()) arms.push_back(value);
+        LLVMBackend::TypeAndValue signature;
+        bool sawFunction = false;
+        bool typed = true;
+        for (llvm::Value* arm : arms)
+        {
+            if (arm == nullptr || llvm::isa<llvm::ConstantPointerNull>(arm)) continue;
+            LLVMBackend::TypeAndValue leaf;
+            if (auto* function = llvm::dyn_cast<llvm::Function>(arm))
+            {
+                sawFunction = true;
+                if (const auto* symbol = compilerLLVM->FindSymbolForFunction(function))
+                    leaf = compilerLLVM->FuncPtrSigOfSymbol(*symbol);
+            }
+            else if (auto* load = llvm::dyn_cast<llvm::LoadInst>(arm))
+            {
+                const auto* declared = compilerLLVM->FindDeclaredTypeAndValueForStorage(load->getPointerOperand());
+                if (declared == nullptr)
+                    declared = compilerLLVM->FindDeclaredFieldTypeAndValueForStorage(load->getPointerOperand());
+                if (declared != nullptr && declared->IsFunctionPointer && !declared->Pointer) leaf = *declared;
+            }
+            if (leaf.IsFunctionPointer) sawFunction = true;
+            leaf.VariableName.clear();
+            if (leaf.Rare.get().FuncPtrReturnTypeName.empty()
+                || (!signature.TypeName.empty() && !compilerLLVM->SameInferredReturnType(signature, leaf)))
+                typed = false;
+            else
+                signature = leaf;
+        }
+        if (!sawFunction) return {};
+        if (!typed) signature = {};
+        signature.IsFunctionPointer = true;
+        if (signature.TypeName.empty()) signature.TypeName = "__c_fn_ptr";
+        return signature;
+}
+
+llvm::Value* MainListener::ReturnedRawArrayCount(const LLVMBackend::NamedVariable& returned, llvm::Value* value)
+{
+        auto* compiler = compilerLLVM;
+        llvm::Value* count = compiler->LoadRawArrayLength(returned);
+        if (returned.TypeAndValue.PointerDepth > 1 && !returned.TypeAndValue.IsArrayView)
+        {
+            llvm::Value* pointeeCount = compiler->LoadPointeeRawArrayLength(returned);
+            if (count != nullptr || pointeeCount != nullptr)
+                count = compiler->EncodeRawArrayAbiCount(count, pointeeCount);
+        }
+        if (count == nullptr) count = compiler->RawArrayCountOf(value);
+        if (count == nullptr && returned.TypeAndValue.ConstArraySize > 0 && !returned.TypeAndValue.IsArrayView)
+            count = compiler->builder->getInt64(returned.TypeAndValue.ConstArraySize);
+        return count != nullptr ? compiler->Upconvert(count, compiler->builder->getInt64Ty()) : nullptr;
+}
+
+// LAMRET: the type a probed `return expr` gives, typed as a bare generic parameter deduces it (the
+// literal and arithmetic rules), spelled with what a closure signature carries. A value type, as
+// C++ auto: no alias, reference or top-level const. An owner is handed out as 'move T*'.
+LLVMBackend::TypeAndValue MainListener::ProbedReturnType(const LLVMBackend::NamedVariable& returned,
+        llvm::Value* value, CFlatParser::AssignmentExpressionContext* expr)
+{
+        LLVMBackend::TypeAndValue type = returned.TypeAndValue;
+        const bool borrowed = type.IsAlias;
+        type.DropCxxRef();
+        type.IsAlias = false;
+        type.IsRvalueRef = false;
+        type.CxxTopLevelConst = false;
+        // `return m[1];` of a 2-D array: the row decays to a pointer to its first element.
+        if (type.IsFixedArrayRow() && !type.TypeName.empty() && value != nullptr && value->getType()->isPointerTy())
+        {
+            type.PointerDepth = type.ValuePointerDepth() + 1;
+            type.Pointer = true;
+            type.ElemPointer = type.PointerDepth >= 2;
+            type.Rare.mut().ConstInnerDimensions.clear();
+            return type;
+        }
+        if (!type.Pointer && !type.IsArrayView && type.ConstArraySize == 0) type.ConstMask = 0;
+        // `new T[n]` is a heap pointer its receiver frees, as the written `move T*` says.
+        if (type.IsArrayView && ((expr != nullptr && AsDirectNew(expr) != nullptr)
+                || ProbedValueOwners(value).AllFresh()))
+        {
+            type.PointerDepth = type.ValuePointerDepth();
+            type.ElemPointer = type.PointerDepth >= 2;
+            type.IsArrayView = false;
+            type.Pointer = true;
+            type.IsMove = true;
+            return type;
+        }
+        if (type.IsArrayView || type.ConstArraySize > 0) return type;   // refused by the caller
+        // `return foo;`, `return c ? foo : bar;`: a function value, not a data pointer.
+        if (value != nullptr && value->getType()->isPointerTy() && !type.Pointer
+            && type.Rare.get().FuncPtrReturnTypeName.empty()
+            && (type.TypeName.empty() || llvm::isa<llvm::Function>(value)))
+        {
+            LLVMBackend::TypeAndValue function = ReturnedFunctionValueType(value);
+            if (function.IsFunctionPointer) return function;
+        }
+        if (type.IsFunctionPointer) return type;
+        if (value != nullptr && type.TypeName.empty())
+        {
+            if (llvm::isa<llvm::ConstantPointerNull>(value))
+            {
+                type = {};
+                type.TypeName = "nullptr";
+                return type;
+            }
+            // `"x"` is `(const char)*`, as `auto s = "x";` deduces it.
+            if (compilerLLVM->IsStringLiteralGlobal(value)
+                || (compilerLLVM->JoinIsAllStringLiterals(value) && compilerLLVM->JoinIsCharPointer(value, true)))
+            {
+                type.TypeName = "char";
+                type.Pointer = true;
+                type.PointerDepth = 1;
+                type.ConstMask = 1;
+                return type;
+            }
+            // `c ? p : q`, `p ?? q`: a pointer or interface join is named by what it points at.
+            if (!type.Pointer && (value->getType()->isPointerTy()
+                    || value->getType() == compilerLLVM->GetFatPtrType()))
+            {
+                auto joined = value->getType()->isPointerTy()
+                    ? JoinedPointeeType(value) : InferTernaryArmType(value);
+                if (!joined.TypeName.empty() && joined.TypeName != LLVMBackend::kAmbiguousFatInterface)
+                {
+                    if (joined.Pointer && ProbedValueOwners(value).AllFresh()) joined.IsMove = true;
+                    return joined;
+                }
+                // An unnamed pointer has no name: never spell it by its IR type ('i8').
+                if (value->getType()->isPointerTy()) return {};
+            }
+        }
+        if (type.IsSimd)
+        {
+            type.TypeName = std::format("simd<{},{}>", type.TypeName, type.SimdLanes);
+            type.IsSimd = false;
+            return type;
+        }
+        // `return u;` of a unique<T> local: the wrapper's pointer, owned by the caller.
+        if (!borrowed && !type.Pointer && compilerLLVM->IsCoreUniqueType(type.TypeName))
+        {
+            const auto* local = compilerLLVM->FindLiveNamedVariable(returned.CallerName);
+            if (returned.IsExplicitMove
+                || (local != nullptr && returned.Storage != nullptr && local->Storage == returned.Storage))
+                for (const auto& field : compilerLLVM->GetDataStructure(type.TypeName).StructFields)
+                    if (field.VariableName == "_p" && field.Pointer && field.UserAlignValue == 0)
+                    {
+                        LLVMBackend::TypeAndValue owner = field;
+                        owner.VariableName.clear();
+                        owner.IsUnique = false;
+                        owner.IsMove = true;
+                        return owner;
+                    }
+        }
+        // A fresh allocation or an all-owning join owns: the caller must see it, as 'move T*' says.
+        if (type.Pointer && ((expr != nullptr && AsDirectNew(expr) != nullptr) || ProbedValueOwners(value).AllFresh()))
+            type.IsMove = true;
+        if (type.Pointer)
+        {
+            // `return a.next;` through a const `a` keeps the const, as `auto q = a.next;` does.
+            if (value != nullptr) type.ConstMask |= compilerLLVM->DeducedPointeeConstMask(value, type, type);
+            return type;
+        }
+        auto argument = returned;
+        argument.TypeAndValue = type;
+        argument.Primary = value;
+        argument.BaseType = value != nullptr ? value->getType() : returned.BaseType;
+        // A vector from arithmetic carries no name of its own.
+        if (auto* vector = llvm::dyn_cast_or_null<llvm::FixedVectorType>(argument.BaseType);
+            vector != nullptr && type.TypeName.empty())
+        {
+            type = {};
+            type.TypeName = std::format("simd<{},{}>",
+                compilerLLVM->LlvmTypeToTypeName(vector->getElementType()), vector->getNumElements());
+            return type;
+        }
+        std::string literal = argument.LiteralIdentity;
+        if (argument.LiteralIdentityWideDecimal && LLVMBackend::longBits_ == 64) literal = "ulong";
+        if (literal.empty() && expr != nullptr)
+            literal = GenericLiteralExpressionIdentity(expr, type.TypeName);
+        const auto deduced = DeduceArgumentTypeSpelling(argument, literal, 0, false, false);
+        if (deduced.fromLiteral) type = {};
+        // Only a plain name: a spelled pointer or tuple keeps the operand's own type.
+        if (!deduced.type.empty() && deduced.type.find_first_of("*[(") == std::string::npos)
+            type.TypeName = deduced.type;
+        return type;
+}
+
 std::string MainListener::TryInferAndInstantiateFromArgsCandidate(const std::string& funcName,
                                                size_t candidateIndex,
                                                const std::vector<LLVMBackend::NamedVariable>& args,
@@ -1435,7 +1826,8 @@ std::string MainListener::TryInferAndInstantiateFromArgsCandidate(const std::str
                                                std::vector<std::string>* deducedTypeArgs,
                                                bool instantiate,
                                                std::vector<LLVMBackend::TypeAndValue>* deducedParameterValues,
-                                               bool rejectDeductionConflicts, bool literalsAdapt) {
+                                               bool rejectDeductionConflicts, bool literalsAdapt,
+                                               std::string* severalSignatures, int* lateBinding) {
         auto templateIt = genericFunctionTemplates.find(funcName);
         if (templateIt == genericFunctionTemplates.end()
             || candidateIndex >= templateIt->second.size()) return {};
@@ -1463,6 +1855,11 @@ std::string MainListener::TryInferAndInstantiateFromArgsCandidate(const std::str
         std::unordered_map<std::string, bool> literalBinding;
         // True while a binding came from a structural match (`Pair<K, V>`, `function<U(T)>`).
         std::unordered_map<std::string, bool> structuralBinding;
+        // Named-function offers (empty when two disagree) and functions that offer none.
+        std::unordered_map<std::string, std::string> namedBinding;
+        std::unordered_map<std::string, std::string> severalBinding;
+        // Pointees bound through a `move` / `alias` return: type, and 2 when a `function<>` value did.
+        std::unordered_map<std::string, std::pair<std::string, int>> qualifiedBinding;
         std::vector<CFlatParser::ArgumentNamedExpressionContext*> argumentExpressions;
         bool deductionConflict = false;
         if (argList != nullptr) argumentExpressions = argList->argumentNamedExpression();
@@ -1570,10 +1967,14 @@ std::string MainListener::TryInferAndInstantiateFromArgsCandidate(const std::str
             }
             if (structuralPattern != nullptr)
             {
-                std::vector<std::pair<std::string, std::string>> bindings;
+                std::vector<std::pair<std::string, std::string>> bindings, qualifiedBindings;
+                bool functionValue = false;
                 if (!DeduceStructuralBindings(funcName, funcCtx, typeParams, structuralPattern,
-                                              paramStars, paramView, argument, bindings))
+                                              paramStars, paramView, argument, bindings,
+                                              qualifiedBindings, functionValue))
                     continue;
+                for (const auto& [tp, argType] : qualifiedBindings)
+                    qualifiedBinding.emplace(tp, std::make_pair(argType, functionValue ? 2 : 1));
                 for (const auto& [tp, argType] : bindings)
                 {
                     auto prev = inferred.find(tp);
@@ -1652,6 +2053,14 @@ std::string MainListener::TryInferAndInstantiateFromArgsCandidate(const std::str
                 {
                     auto deduced = DeduceArgumentTypeSpelling(argument, literalIdentity, paramStars,
                         paramView, argumentIndex < implicitArgumentPrefix);
+                    if (!deduced.severalSignatures.empty())
+                        severalBinding[tp] = deduced.severalSignatures;
+                    if (deduced.weak)
+                    {
+                        auto [offer, inserted] = namedBinding.emplace(tp, deduced.type);
+                        if (!inserted && offer->second != deduced.type) offer->second.clear();
+                        break;
+                    }
                     argType = std::move(deduced.type);
                     declared = deduced.declared;
                     fromLiteral = deduced.fromLiteral;
@@ -1721,6 +2130,14 @@ std::string MainListener::TryInferAndInstantiateFromArgsCandidate(const std::str
             }
         }
 
+        for (const auto& [tp, offer] : qualifiedBinding)
+            if (inferred.emplace(tp, offer.first).second && lateBinding != nullptr)
+                *lateBinding = std::max(*lateBinding, offer.second);
+        for (const auto& [tp, offer] : namedBinding)
+            if (!offer.empty()) inferred.emplace(tp, offer);
+        if (severalSignatures != nullptr)
+            for (const auto& [tp, functionName] : severalBinding)
+                if (!inferred.count(tp)) *severalSignatures = functionName;
         if (deductionConflict || inferred.size() != typeParams.size()) return {};
 
         std::vector<std::string> typeArgs;
@@ -1863,8 +2280,7 @@ static GenericTemplateTypePattern GenericTemplatePatternOfType(
             if (tuple->tupleTypePackEntry() != nullptr) pattern.valid = false;
         }
         else if (auto* callable = type->functionPointerSpecifier(); callable != nullptr
-                 && callable->typeSpecifier() != nullptr && callable->functionReturnQualifier() == nullptr
-                 && callable->multiWordTypeSuffix() == nullptr)
+                 && callable->typeSpecifier() != nullptr && callable->multiWordTypeSuffix() == nullptr)
         {
             // `function<R(A)>` / `Lambda<R(A)>` order like a generic instance over { R, A... }.
             pattern.base = callable->Lambda() != nullptr ? "@Lambda" : "@function";
@@ -2025,17 +2441,27 @@ std::string MainListener::TryInferAndInstantiateFromArgs(const std::string& func
         if (ambiguous != nullptr) *ambiguous = false;
         auto templates = genericFunctionTemplates.find(funcName);
         if (templates == genericFunctionTemplates.end()) return {};
+        std::string severalSignatures;
+        auto severalSignaturesRefusal = [&]()
+        {
+            return std::format("cannot deduce a type from function '{}': it has more than one "
+                "signature (an overload set or default parameters); declare a 'function<...>' "
+                "variable with the signature you mean and pass that", severalSignatures);
+        };
         // A deduction-guide query (selectedTypeArgs) always ranks, so a lone guide is still
         // checked for viability against every argument.
         if (templates->second.size() == 1 && selectedTypeArgs == nullptr)
         {
             std::vector<std::string> typeArgs;
             std::string mangled = TryInferAndInstantiateFromArgsCandidate(funcName, 0, args,
-                argList, deducedParameterTypes, &typeArgs, instantiate);
+                argList, deducedParameterTypes, &typeArgs, instantiate, nullptr, false, false,
+                &severalSignatures);
             if (instantiate && mangled.empty() && refusal != nullptr)
-                *refusal = std::format("no overload of '{}' matches the given arguments; candidates: '{}'",
-                    funcName, GenericFunctionCandidateDescription(funcName,
-                        compilerLLVM->MaterializeGenericFunction(funcName, 0)));
+                *refusal = !severalSignatures.empty() ? severalSignaturesRefusal()
+                    : std::format("no overload of '{}' matches the given arguments; candidates: '{}'",
+                        funcName, GenericFunctionCandidateDescription(funcName,
+                            compilerLLVM->MaterializeGenericFunction(funcName, 0)));
+            if (!mangled.empty()) RecordOwnershipRemedies(mangled, funcName, 0, args, argList);
             return mangled;
         }
         struct Candidate
@@ -2046,6 +2472,9 @@ std::string MainListener::TryInferAndInstantiateFromArgs(const std::string& func
             std::vector<LLVMBackend::TypeAndValue> parameterValues;
             std::vector<LLVMBackend::CxxConversionRank> conversionRanks;
             CFlatParser::FunctionDefinitionContext* context;
+            bool wrongReturnOwnership = false;
+            int lateBinding = 0;
+            bool crashingConversion = false;
         };
         std::vector<Candidate> viable;
         std::vector<std::string> allCandidates;
@@ -2072,7 +2501,8 @@ std::string MainListener::TryInferAndInstantiateFromArgs(const std::string& func
             // and a literal adapts to a declared binding; two declared bindings still conflict.
             TryInferAndInstantiateFromArgsCandidate(funcName, index, args, argList,
                 &candidate.parameterTypes, &candidate.typeArgs, false,
-                &candidate.parameterValues, true, selectedTypeArgs != nullptr);
+                &candidate.parameterValues, true, selectedTypeArgs != nullptr, &severalSignatures,
+                &candidate.lateBinding);
             if (candidate.typeArgs.empty()) continue;
             const auto argumentMap = GenericParameterArgumentMap(
                 declarations, args, argList, variadic);
@@ -2124,6 +2554,13 @@ std::string MainListener::TryInferAndInstantiateFromArgs(const std::string& func
             auto matched = compilerLLVM->MatchFunction(args, rankCandidate.Parameters,
                 rankCandidate.Variadic, true);
             if (matched.size() != args.size()) continue;
+            for (size_t i = 0; i < matched.size() && i < rankCandidate.Parameters.size(); ++i)
+            {
+                candidate.wrongReturnOwnership |= compilerLLVM->FuncPtrReturnOwnershipDiffers(
+                    matched[i], rankCandidate.Parameters[i]);
+                candidate.crashingConversion |= compilerLLVM->IsOwningFunctionValueToClosure(
+                    matched[i], rankCandidate.Parameters[i]);
+            }
             candidate.conversionRanks = compilerLLVM->RankCxxConversionSequences(matched, rankCandidate);
             candidate.conversionRanks.resize(args.size());
             bool conversionViable = true;
@@ -2176,10 +2613,22 @@ std::string MainListener::TryInferAndInstantiateFromArgs(const std::string& func
         if (viable.empty())
         {
             if (refusal != nullptr)
-                *refusal = std::format("no overload of '{}' matches the given arguments; candidates: {}",
-                    funcName, candidateList(allCandidates));
+                *refusal = !severalSignatures.empty() ? severalSignaturesRefusal()
+                    : std::format("no overload of '{}' matches the given arguments; candidates: {}",
+                        funcName, candidateList(allCandidates));
             return {};
         }
+        // A callable slot with the wrong return ownership ('move' / 'alias') cannot bind: it loses to
+        // any candidate without one, and stays only to print its located refusal.
+        auto preferOthers = [&](auto yields) {
+            if (!std::all_of(viable.begin(), viable.end(), yields)) std::erase_if(viable, yields);
+        };
+        preferOthers([](const Candidate& c) { return c.crashingConversion; });
+        preferOthers([](const Candidate& c) { return c.wrongReturnOwnership; });
+        // A pointee bound only through a 'move' / 'alias' return yields too: among wrong ones, and
+        // for a `function<>` value, whose exact-type candidate keeps the call.
+        preferOthers([](const Candidate& c) {
+            return c.lateBinding == 2 || (c.lateBinding == 1 && c.wrongReturnOwnership); });
         std::vector<bool> dominated(viable.size(), false);
         for (size_t i = 0; i < viable.size(); ++i)
             for (size_t j = 0; j < viable.size(); ++j)
@@ -2227,7 +2676,59 @@ std::string MainListener::TryInferAndInstantiateFromArgs(const std::string& func
             *deducedParameterTypes = selected.parameterTypes;
         if (selectedTypeArgs != nullptr) *selectedTypeArgs = selected.typeArgs;
         if (!instantiate) return {};
-        return InstantiateGenericFunction(funcName, selected.typeArgs, selected.index);
+        std::string instance = InstantiateGenericFunction(funcName, selected.typeArgs, selected.index);
+        if (!instance.empty())
+            RecordOwnershipRemedies(instance, funcName, selected.index, args, argList);
+        return instance;
+}
+
+void MainListener::RecordOwnershipRemedies(const std::string& instance, const std::string& funcName,
+        size_t candidateIndex, const std::vector<LLVMBackend::NamedVariable>& args,
+        CFlatParser::ArgumentExpressionListContext* argList)
+{
+        auto* funcCtx = compilerLLVM->MaterializeGenericFunction(funcName, candidateIndex);
+        auto* list = funcCtx != nullptr ? funcCtx->parameterTypeList() : nullptr;
+        if (list == nullptr || list->parameterList() == nullptr) return;
+        const auto declarations = list->parameterList()->parameterDeclaration();
+        const auto typeParams = GenericFunctionTypeParameterNames(funcCtx);
+        const auto argumentMap = GenericParameterArgumentMap(declarations, args, argList,
+            list->Ellipsis() != nullptr);
+        for (size_t i = 0; i < declarations.size(); ++i)
+        {
+            if (argumentMap[i] == std::numeric_limits<size_t>::max()
+                || !compilerLLVM->FuncPtrReturnsOwnedPointer(args[argumentMap[i]])) continue;
+            CFlatParser::FunctionPointerSpecifierContext* callable = nullptr;
+            for (auto* specifier : declarations[i]->declarationSpecifiers()->declarationSpecifier())
+                if (callable == nullptr && specifier->typeSpecifier() != nullptr)
+                    callable = specifier->typeSpecifier()->functionPointerSpecifier();
+            auto* declarator = declarations[i]->declarator();
+            if (callable == nullptr || declarator == nullptr || callable->functionReturnQualifier() != nullptr
+                || callable->typeSpecifier() == nullptr) continue;
+            auto* returned = callable->typeSpecifier()->genericIdentifier();
+            if (returned == nullptr || returned->Identifier() == nullptr
+                || returned->genericTypeParameters() != nullptr) continue;
+            const std::string name = returned->Identifier()->getText();
+            if (std::find(typeParams.begin(), typeParams.end(), name) == typeParams.end()) continue;
+            std::string parameters;
+            bool namedAgain = false;
+            if (auto* params = callable->functionPointerParamList(); params != nullptr)
+            {
+                parameters = params->getStart()->getInputStream()->getText(antlr4::misc::Interval(
+                    params->getStart()->getStartIndex(), params->getStop()->getStopIndex()));
+                for (auto* parameter : params->functionPointerParam())
+                    if (auto* type = parameter->typeSpecifier(); type != nullptr
+                        && type->genericIdentifier() != nullptr
+                        && type->genericIdentifier()->Identifier() != nullptr)
+                        namedAgain |= type->genericIdentifier()->Identifier()->getText() == name;
+            }
+            // A bare U deduced as a pointer re-spells as U*, which a second use of U would not follow.
+            const int depth = PointerDepthOf(callable->pointer());
+            if (depth == 0 && namedAgain) continue;
+            compilerLLVM->ownershipRemedies_[instance + " "
+                + getDirectDeclName(declarator->directDeclarator())] = std::format("{}<move {}{}({})>",
+                    callable->Lambda() != nullptr ? "Lambda" : "function", name,
+                    std::string(std::max(depth, 1), '*'), parameters);
+        }
 }
 
 std::string MainListener::DeduceNativeConstructorTemplate(const std::string& base,
@@ -2541,6 +3042,7 @@ std::string MainListener::DeduceDesignatedAggregateTemplate(const std::string& b
         {
             std::string type;
             bool declared = false;
+            bool weak = false;
         };
         std::unordered_map<std::string, Binding> bound;
         for (auto* field : list->fieldInit())
@@ -2564,10 +3066,16 @@ std::string MainListener::DeduceDesignatedAggregateTemplate(const std::string& b
             auto prev = bound.find(param->second);
             if (prev == bound.end())
             {
-                bound[param->second] = { type, declared };
+                bound[param->second] = { type, declared, deduced.weak };
                 continue;
             }
             Binding& current = prev->second;
+            // A named function never overrides another field's binding, in either order.
+            if (current.weak != deduced.weak)
+            {
+                if (current.weak) current = { type, declared, false };
+                continue;
+            }
             if (current.declared && declared && current.type != type)
             {
                 LogErrorContext(site, std::format("cannot deduce the type arguments of generic type '{}' "
@@ -3501,6 +4009,11 @@ void MainListener::ProcessPendingInstantiations() {
                 if (auto parent = aggregateParentScopes_.find(pending.templateName);
                     parent != aggregateParentScopes_.end())
                     aggregateParentScopes_[pending.mangledName] = parent->second;
+                const antlr4::ParserRuleContext* templateDefinition = isStruct
+                    ? static_cast<const antlr4::ParserRuleContext*>(structCtx)
+                    : static_cast<const antlr4::ParserRuleContext*>(classCtx);
+                LLVMBackend::ActiveAggregateInstanceScope instanceScope(*compilerLLVM, templateDefinition,
+                    pending.mangledName);
                 auto failedBodies = failedAggregateMethodBodies_.find(pending.mangledName);
                 if (failedBodies != failedAggregateMethodBodies_.end())
                 {

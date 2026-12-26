@@ -44,6 +44,7 @@
   - [`alias` Return Type (borrow)](#alias-return-type-borrow)
   - [`alias` Parameter (borrow of the caller's object)](#alias-parameter-borrow-of-the-callers-object)
   - [`bond` Lifetime Keyword](#bond-lifetime-keyword)
+  - [File-Scope Global Initializers](#file-scope-global-initializers)
   - [Ownership at Global and `static` Scope](#ownership-at-global-and-static-scope)
 - [Namespaces & Modules](#namespaces--modules)
   - [Namespaces](#namespaces)
@@ -428,6 +429,37 @@ user no-argument constructor. Use a direct `MyStruct()` call when that body is w
 Every struct is default-constructible from its field initializers. A declared constructor with
 arguments is an additional initializer and never removes default construction (unlike C++), so
 `T x;`, `T x = { f = 1 };` and an array `T[3] a;` compile and skip every constructor body.
+
+Fields are initialized once each, in declaration order, as in C++ aggregate initialization: a field given in a
+brace list takes that value and its default does not run; an omitted field runs its default, which sees the
+earlier fields already initialized. Each default is a full expression (`int id = next++;` increments once).
+A given member whose struct has a written constructor, or a field whose default is `new T()`, may still be
+constructed first and then replaced.
+
+A `static` data member is one storage shared by every instance, as in C++: `Spec.value`, `a.value` and a bare
+`value` inside the struct name the same object, and it takes no slot in `sizeof` or alignment. A bare name means
+the member before any namespace, global, type or function of the same name. It is shared when a file-scope global
+of the same type and initializer is a compile-time constant:
+
+- a scalar: none (zero), `default`, or a constant expression over literals, enumerators, `sizeof` / `alignof` /
+  `offsetof` / `countof`, const globals and earlier const statics;
+- a pointer: none, `default`, `nullptr`, a string literal, the address or array name of a global, or a cast of one;
+- a fixed array of those, written type-first (`static int[3] values;`): none, `default` or a brace list;
+- `simd` and interface types: none or `default`;
+- a non-generic CFlat struct, class or union of the same file with no constructor and only literal field
+  defaults: none or `default`.
+
+A generic struct or class has one storage per instantiation: `Box<int>.n` and `Box<long>.n` are distinct, and every
+object of one instantiation shares it. Its type and value parameters are substituted before the test, so
+`static T last = default;` is an `int` in `Box<int>`, and `static int n = K * 2;` is a constant for each `K`. A
+`static` member of an owning type (`string`, `unique`, a struct with a constructor or destructor) stays per instance.
+
+Refused for now: a struct field initializer list (`{ a = 5 }`), a `const` scalar without an initializer and a
+`static` member inside a `lock` clause. Every other `static` member - a different initializer, a member of a
+`[cpp]` or winrt type, an owning type, a type spelled with generic arguments or through a `using` alias of
+the same file, a function pointer, a `const` struct without an initializer - is not shared yet and keeps its
+per-instance meaning. So does a `static` member that implements an interface field, or is named like a type nested
+in the same struct.
 
 ### Unions
 
@@ -916,6 +948,38 @@ function<int(int)> sign = (int x) => {
     if (x < 0) return -1;
     return 0;
 };
+```
+
+**Return type from the body** - a lambda with no `Lambda<...>` or `function<...>` target takes its return type from its body. Every `return` must give the same type. An unsuffixed literal counts as its generic type (`int`, `long` for an `L` suffix, `double` for a decimal literal), so `return 1;` and `return 2;` agree, and a constant expression such as `-1` or `100 + 100` is typed the same way. `return 1;` with `return 2L;` or `return 2.5;` is refused at the `return` that differs, and so is a value `return` mixed with a bare `return;`. A body with no value return is `void`, and an expression body is its one value. A lambda that returns a lambda, an array view or a fixed array needs a `Lambda<...>` target, and so does one that returns only `nullptr`. A literal with a target is typed by that target, and a literal with no target takes its return type from its own body, even when written inside a targeted literal. The inferred type is a value type, as C++ `auto`: `return l[0];` copies the element and gives no alias. An expression body whose value cannot be returned that way, such as `() => l[0]` for an element with a destructor or a fluent `() => b.with(4)` that returns an `alias`, is `void` and runs as a statement; a block body with `return` refuses it. A body that gives a fresh allocation, or a `?:` / `??` whose every non-null arm owns, returns `move T*`.
+
+```c
+auto add1 = (int x) => { return x + 1; };                     // Lambda<int(int)>
+auto twice = (int x) => x * 2;                               // Lambda<int(int)>
+auto bad = (int x) => { if (x > 0) return 1; return 2.5; };  // error: 'double' vs 'int'
+```
+
+**Generic callables** - a generic function takes a lambda through `Lambda<U(...)>`, a bare `F` (a named function works too), or `Lambda<move U*(...)>` for an owning pointer return, which binds `U` to the pointee. A named function offers its signature only when no other argument declares `F`; an overloaded or defaulted function needs a `function<>` variable. Between overloads, the callable's `move` / `alias` return picks the slot that matches it:
+
+```c
+U apply<U>(Lambda<U(int)> f) { return f(3); }
+int call<F>(F f) { return f(4); }
+U takeOwned<U>(Lambda<move U*()> f) { move U* p = f(); U r = *p; delete p; return r; }
+
+int a = apply((int x) => x * 2);        // 6
+int b = call(dbl);                      // dbl: a named int(int) function
+int c = takeOwned(() => new int(7));         // 7; `Lambda<U()>` with a `new` body is refused: write `move U*`
+```
+
+**C++ algorithms** - a C++ template that takes a lambda and returns it (`std.for_each`) can be called as a statement, bound with `_ =`, or bound to `auto` or a `Lambda<...>`:
+
+```c
+std.vector<int> v = default;
+v.push_back(3); v.push_back(1);
+int total = 0;
+int* sum = &total;
+std.for_each(v.begin(), v.end(), (int a) => { *sum += a; });   // total == 4
+std.sort(v.begin(), v.end(), (int a, int b) => a > b);         // 3, 1
+int n = std.count_if(v.begin(), v.end(), (int a) => a > 2);    // 1
 ```
 
 **Value capture** - primitives, pointer types, and `string` are copied into the closure at lambda creation time. Writes to that captured copy persist across calls, while changes to the outer variable do not affect it and writes inside the lambda do not change the outer variable. A capturing lambda is a `Lambda<T>`:
@@ -2200,6 +2264,34 @@ assigns to an already-live object. `construct_at` is reserved and cannot be rede
 Plain assignment is not a substitute: `h[1].name = h[0].name` releases the old value of `h[1].name` first, so on raw `malloc` memory it
 releases garbage.
 
+### File-Scope Global Initializers
+
+A file-scope global initializer that folds at compile time (literals, constant arithmetic, `const`
+integers, the address of another global) is a constant. One that does not fold is a **dynamic
+initializer**: the global is zero-filled, then assigned once before `main` runs (`main()`,
+`main(int, char**)`, and `--run`). Dynamic initializers run in declaration order, C++ class globals
+taking their turn among them, and an imported file's globals run before its importer's, so a diamond
+import runs the shared file once. Scalars, pointers to any type, CFlat structs without a destructor,
+and by-value imported C++ class globals (`RvR gr = &ga;`, `RvI gi = 5;`, `std.function<int(int)> gf = f;`,
+`std.string s = "abc";`, a brace list `T g{1, 2};`) are in scope. The initializer converts, refuses and
+constructs in place exactly as the same declaration in a function body does, so a C++ object is built
+once, at its own address, before `main`. A temporary that a brace list binds to a reference member of the
+global, at any depth, lives as long as the program when the member refers to a number, an enum, a
+pointer or a function pointer (`{x}` there is `x`); it takes the referent's type, and a mutable reference
+takes only a global of that type. A reference member to a class or an array takes only a global object,
+so a braced list, a converting value (`"abc"` for `const std::string&`) and a pointer of another pointee
+(other than to `void*`) are refused. An omitted reference member takes its default initializer, which is
+refused only when it binds a temporary (`const int& r = 5`). Two shapes a local
+accepts are also refused at file scope:
+a brace list on an `std.initializer_list` (or on a C++ aggregate holding one), whose backing array would
+die with the startup frame; and a brace list on a `thread_local` or `extern` C++ class global. A constant zero
+into a struct stays refused. An owning type (`unique T*` included), a struct with a destructor, an interface,
+a closure or a function-typed global, and a fixed array with a non-constant element keep the constant-only rule.
+A dynamic global is not a compile-time constant: `if const`, an array bound and a value argument
+refuse it. A direct reference to a later-declared global is still an error, and an initializer cannot
+name its own global. Inside a namespace a member hides an outer name from its declaration on; above
+it, the outer name is what an initializer reads. Nothing is destroyed at exit.
+
 ### Ownership at Global and `static` Scope
 
 Storage whose lifetime outlives the frame - a file-scope global, or a `static` local -
@@ -2776,6 +2868,8 @@ int readValue(Node* node)
     return node?.value;   // 0 if node is null
 }
 ```
+
+A shared `static` member follows the same rule: `node?.count` is zero when `node` is null.
 
 ### Null-Coalescing (`??`)
 

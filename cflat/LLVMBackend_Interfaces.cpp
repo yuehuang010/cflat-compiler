@@ -1755,18 +1755,38 @@ llvm::Function* LLVMBackend::GetOrCreateReverseAbiFunctionThunk(
             return pieces;
         };
 
+        // CFlat returns this class through a natural sret slot (index 0) that C++ may not use
+        // (trivial_abi returns in a register): a temporary takes that slot, params shift by one.
+        const bool naturalSretTemp = !cxxSretReturn
+            && original->getReturnType()->isVoidTy()
+            && original->hasParamAttribute(0, llvm::Attribute::StructRet);
+        llvm::Type* naturalSretTy = naturalSretTemp ? original->getParamStructRetType(0) : nullptr;
+        if (naturalSretTemp && naturalSretTy == nullptr)
+        {
+            LogError("callback return of this class has no hidden result slot to lower");
+            builder->restoreIP(savedIP);
+            return nullptr;
+        }
+        // The temporary takes the natural sret slot at argument 0, at the C++ alignment of the class.
+        auto naturalSretSlot = [&]() {
+            auto* slot = b.CreateAlloca(naturalSretTy, nullptr, "callback.natret");
+            RaiseAllocaAlignment(slot, GetEffectiveAlignmentForType(plan.ret.TypeName, naturalSretTy));
+            naturalArgs.insert(naturalArgs.begin(), slot);
+            return slot;
+        };
         for (size_t i = 0; i < plan.params.size(); ++i)
         {
             if (cxxSretReturn && i == 1 && SRetArgIndex(plan.recipe) == 1) ++loweredIndex;
             const AbiSlot& slot = plan.recipe.paramSlots[i];
-            if (slot.kind == AbiSlot::Ignore)
+            if (slot.kind == AbiSlot::Ignore && !IsEmptyRegisterPassedCxxClass(plan.params[i].TypeName))
             {
                 LogError("callback parameter has an ABI slot omitted by the natural C++ "
                          "signature; this callback shape is not supported");
                 return nullptr;
             }
             const size_t naturalParamIndex = naturalArgs.size()
-                + (cxxSretReturn && SRetArgIndex(plan.recipe) <= naturalArgs.size() ? 1 : 0);
+                + (cxxSretReturn && SRetArgIndex(plan.recipe) <= naturalArgs.size() ? 1 : 0)
+                + (naturalSretTemp ? 1 : 0);
             if (naturalParamIndex >= original->arg_size())
             {
                 LogError("reverse ABI thunk parameter does not match its natural "
@@ -1776,7 +1796,21 @@ llvm::Function* LLVMBackend::GetOrCreateReverseAbiFunctionThunk(
             const bool naturalParamIsPointer = original->getFunctionType()->getParamType(
                 static_cast<unsigned>(naturalParamIndex))->isPointerTy();
             llvm::Value* value = nullptr;
-            if (slot.kind == AbiSlot::Direct)
+            if (slot.kind == AbiSlot::Ignore)
+            {
+                // An empty class has no register: the natural body still gets an object of its own.
+                auto eit = dataStructures.find(plan.params[i].TypeName);
+                if (eit == dataStructures.end() || eit->second.StructType == nullptr)
+                {
+                    LogError("callback parameter of an empty C++ class has no CFlat layout");
+                    return nullptr;
+                }
+                value = naturalParamIsPointer
+                    ? static_cast<llvm::Value*>(b.CreateAlloca(eit->second.StructType, nullptr, "callback.empty"))
+                    : static_cast<llvm::Value*>(llvm::UndefValue::get(
+                          original->getFunctionType()->getParamType(static_cast<unsigned>(naturalParamIndex))));
+            }
+            else if (slot.kind == AbiSlot::Direct)
             {
                 value = thunk->getArg(loweredIndex++);
                 // A [cpp] override wrapper binds a trivially copyable by-value class by reference;
@@ -1791,6 +1825,9 @@ llvm::Function* LLVMBackend::GetOrCreateReverseAbiFunctionThunk(
                 if (naturalParamIsPointer && !value->getType()->isPointerTy())
                 {
                     auto* inPlaceSlot = b.CreateAlloca(value->getType(), nullptr, "callback.inplace");
+                    if (value->getType()->isStructTy())
+                        RaiseAllocaAlignment(inPlaceSlot, GetEffectiveAlignmentForType(
+                            plan.params[i].TypeName, value->getType()));
                     b.CreateStore(value, inPlaceSlot);
                     value = inPlaceSlot;
                 }
@@ -1845,6 +1882,8 @@ llvm::Function* LLVMBackend::GetOrCreateReverseAbiFunctionThunk(
         {
             // The natural body call follows its own CFlat signature; the lowered recipe only
             // describes the C-side thunk, so no call attributes come from it here.
+            if (naturalSretTemp)
+                naturalSretSlot();
             b.CreateCall(original->getFunctionType(), original, naturalArgs);
             b.CreateRetVoid();
             builder->restoreIP(savedIP);
@@ -1860,7 +1899,16 @@ llvm::Function* LLVMBackend::GetOrCreateReverseAbiFunctionThunk(
         }
         else
         {
-            auto* call = b.CreateCall(original->getFunctionType(), original, naturalArgs);
+            llvm::Value* call = nullptr;
+            if (naturalSretTemp)
+            {
+                // The body fills a temporary for its sret slot; its value goes to the C++ side.
+                auto* naturalRet = naturalSretSlot();
+                b.CreateCall(original->getFunctionType(), original, naturalArgs);
+                call = b.CreateLoad(naturalSretTy, naturalRet, "callback.natval");
+            }
+            else
+                call = b.CreateCall(original->getFunctionType(), original, naturalArgs);
             if (plan.recipe.retSlot.kind == AbiSlot::SRetReturn)
             {
                 b.CreateStore(call, sret);
@@ -1984,9 +2032,67 @@ bool LLVMBackend::ThinFnPtrUsesCAbi(const TypeAndValue& ret, const std::vector<T
             && returnBits > 0 && returnBits < 32
             && (extPolicy == NarrowIntExtPolicy::All
                 || (extPolicy == NarrowIntExtPolicy::BoolOnly && ret.TypeName == "bool"));
-        if (!cRecipe.hasLowering && !narrowReturnNeedsExt && !hasInPlaceParam) return false;
-        // A signature touching a C++ class keeps its own convention (cxxIndirectRecipe).
-        if (ComputeCxxReturnAbiRecipe(ret, params).hasLowering) return false;
+        // Decided per slot. A class clang passes by the C rules (canPassInRegisters) takes the C
+        // classification in its own slot; any other C++ class keeps the natural indirect convention.
+        auto registerPassedValue = [&](const TypeAndValue& tv) {
+            return !tv.Pointer && !tv.IsAlias && IsRegisterPassedCxxClass(tv.TypeName);
+        };
+        const bool anyRegisterPassed = registerPassedValue(ret)
+            || std::any_of(params.begin(), params.end(), registerPassedValue);
+        if (!cRecipe.hasLowering && !narrowReturnNeedsExt && !hasInPlaceParam && !anyRegisterPassed)
+            return false;
+        const AbiRecipe cxxRecipe = ComputeCxxReturnAbiRecipe(ret, params);
+        if (!anyRegisterPassed)
+        {
+            // Only ordinary C++ classes: the natural body already matches clang's convention.
+            if (cxxRecipe.hasLowering) return false;
+        }
+        else
+        {
+            const AbiSlot kNoSlot;
+            auto slotFor = [&](const TypeAndValue& tv, const AbiSlot& cxxSlot, const AbiSlot& cSlot,
+                               bool isReturn) {
+                if (!registerPassedValue(tv))
+                    return cxxSlot.kind != AbiSlot::Direct ? cxxSlot : cSlot;
+                // MS ABI returns such a class through sret, though it passes it by the C rules.
+                if (targetWindows_) return isReturn ? cxxSlot : cSlot;
+                // Itanium passes an empty class in no register at all.
+                if (IsEmptyRegisterPassedCxxClass(tv.TypeName))
+                {
+                    AbiSlot ignored;
+                    ignored.kind = AbiSlot::Ignore;
+                    return ignored;
+                }
+                return cSlot;
+            };
+            AbiRecipe desired = cRecipe;
+            bool differs = false;
+            auto noteSlot = [&](const AbiSlot& want, const AbiSlot& natural) {
+                // SysV byval (bytes on the stack) is not the natural body's plain pointer; MS x64 is.
+                if (want.kind != natural.kind || (!targetWindows_ && want.kind == AbiSlot::ByVal
+                        && want.indirectByVal != natural.indirectByVal))
+                    differs = true;
+            };
+            const AbiSlot& cxxRet = cxxRecipe.retSlot;
+            desired.retSlot = slotFor(ret, cxxRet, cRecipe.retSlot, true);
+            noteSlot(desired.retSlot, cxxRet.kind != AbiSlot::Direct ? cxxRet : kNoSlot);
+            for (size_t i = 0; i < params.size() && i < cRecipe.paramSlots.size(); ++i)
+            {
+                const AbiSlot cxxSlot = i < cxxRecipe.paramSlots.size() ? cxxRecipe.paramSlots[i] : kNoSlot;
+                desired.paramSlots[i] = slotFor(params[i], cxxSlot, cRecipe.paramSlots[i], false);
+                noteSlot(desired.paramSlots[i], cxxSlot.kind != AbiSlot::Direct ? cxxSlot : kNoSlot);
+            }
+            if (!differs && !narrowReturnNeedsExt && !hasInPlaceParam) return false;
+            desired.hasLowering = desired.retSlot.kind != AbiSlot::Direct;
+            for (const auto& slot : desired.paramSlots)
+                if (slot.kind != AbiSlot::Direct) desired.hasLowering = true;
+            outRecipe = desired;
+            for (size_t i = 0; i < params.size() && i < outRecipe.paramSlots.size(); ++i)
+                if (ParameterCarriesRawArrayCount(params[i]))
+                    outRecipe.paramSlots[i].countAfter = true;
+            outRecipe.retCountParam = ReturnCarriesRawArrayCount(ret);
+            return true;
+        }
         outRecipe = ComputeAbiRecipe(ret, pointerParams);
         // Raw-array counts are part of this signature: an explicit i64 after each counted
         // parameter, and a trailing pointer for a counted return (caller and thunk both read it).
@@ -2633,7 +2739,27 @@ llvm::Function* LLVMBackend::GetOrCreateThinToFatForwarder(const TypeAndValue& r
         fwdParams.push_back(i8PtrTy);   // env: the C pointer
         if (retCount)
             fwdParams.push_back(natural->getParamType(naturalCount - 1));
-        auto* fwdTy = llvm::FunctionType::get(natural->getReturnType(), fwdParams, false);
+        // The fat convention takes a C++ class by address and returns it through a leading sret.
+        std::vector<bool> classByAddress(params.size(), false);
+        for (size_t i = 0, at = 0; i < params.size(); ++i)
+        {
+            const TypeAndValue& p = params[i];
+            if (!p.Pointer && !p.IsAlias
+                && (IsForeignNontrivialCxxClass(p.TypeName) || HasForeignNontrivialCxxField(p.TypeName)))
+            {
+                classByAddress[i] = true;
+                fwdParams[at] = cflat_llvm::PointerTo(GetType(p));
+            }
+            at += ParameterCarriesRawArrayCount(p) ? 2 : 1;
+        }
+        const bool classSret = !ret.Pointer && !ret.IsAlias && ReturnsViaSretAbi(ret.TypeName);
+        llvm::Type* fwdRetTy = natural->getReturnType();
+        if (classSret)
+        {
+            fwdParams.insert(fwdParams.begin(), cflat_llvm::PointerTo(GetType(ret)));
+            fwdRetTy = builder->getVoidTy();
+        }
+        auto* fwdTy = llvm::FunctionType::get(fwdRetTy, fwdParams, false);
         // Reuse only an entry of the SAME type: a key collision must never hand back a forwarder
         // whose hidden counts differ from the caller's.
         if (llvm::Function* existing = module->getFunction(key))
@@ -2647,6 +2773,12 @@ llvm::Function* LLVMBackend::GetOrCreateThinToFatForwarder(const TypeAndValue& r
             return existing;
         }
         auto* fwd = llvm::Function::Create(fwdTy, llvm::Function::InternalLinkage, key, *module);
+        if (classSret)
+        {
+            // The fat caller passes the class result slot as sret (x8 on AArch64).
+            AbiRecipe resultOnly = ComputeCxxReturnAbiRecipe(ret, {});
+            ApplyAbiAttributes(fwd, resultOnly);
+        }
 
         auto savedIP = builder->saveIP();
         auto* entry = llvm::BasicBlock::Create(*context, "entry", fwd);
@@ -2655,12 +2787,23 @@ llvm::Function* LLVMBackend::GetOrCreateThinToFatForwarder(const TypeAndValue& r
 
         std::vector<llvm::Value*> values;
         std::vector<llvm::Value*> counts;
+        std::vector<llvm::Value*> addresses(params.size(), nullptr);
         unsigned argIdx = 0;
+        llvm::Value* classDest = classSret ? fwd->getArg(argIdx++) : nullptr;
         for (size_t i = 0; i < params.size(); ++i)
         {
             llvm::Value* value = fwd->getArg(argIdx++);
+            // A class the C side takes indirectly keeps its address; a register slot takes its
+            // bytes (the caller gave the object up: the callee destroys it).
+            if (classByAddress[i])
+            {
+                if (i < cAbi.paramSlots.size() && cAbi.paramSlots[i].kind == AbiSlot::ByVal)
+                    addresses[i] = value;
+                else if (i < cAbi.paramSlots.size() && cAbi.paramSlots[i].kind != AbiSlot::Ignore)
+                    value = b.CreateLoad(GetType(params[i]), value, "fwd.class");
+            }
             // The natural signature passes an in-place param by address; the C side takes its value.
-            if (ParameterUsesInPlaceStorage(params[i]) && value->getType()->isPointerTy())
+            else if (ParameterUsesInPlaceStorage(params[i]) && value->getType()->isPointerTy())
                 value = b.CreateLoad(GetType(params[i]), value, "fwd.inplace");
             values.push_back(value);
             counts.push_back(ParameterCarriesRawArrayCount(params[i]) ? fwd->getArg(argIdx++) : nullptr);
@@ -2674,7 +2817,9 @@ llvm::Function* LLVMBackend::GetOrCreateThinToFatForwarder(const TypeAndValue& r
         auto* fnPtr = b.CreateBitCast(cPtr, cflat_llvm::PointerTo(cFnTy), "fwd_cfn");
         std::vector<llvm::Value*> loweredArgs;
         llvm::Value* sretSlot = nullptr;
-        if (cAbi.retSlot.kind == AbiSlot::SRetReturn)
+        if (cAbi.retSlot.kind == AbiSlot::SRetReturn && classDest != nullptr)
+            loweredArgs.push_back(sretSlot = classDest);
+        else if (cAbi.retSlot.kind == AbiSlot::SRetReturn)
         {
             auto* slot = b.CreateAlloca(cAbi.retSlot.structTy, nullptr, "fwd.sret");
             RaiseAllocaAlignment(slot, (GetEffectiveAlignmentForType(
@@ -2683,7 +2828,7 @@ llvm::Function* LLVMBackend::GetOrCreateThinToFatForwarder(const TypeAndValue& r
             sretSlot = slot;
             loweredArgs.push_back(sretSlot);
         }
-        LowerAbiArgs(cAbi, values, nullptr, &counts, loweredArgs);
+        LowerAbiArgs(cAbi, values, &addresses, &counts, loweredArgs);
         if (cAbi.retCountParam)
             loweredArgs.push_back(rcount);
         auto* call = b.CreateCall(cFnTy, fnPtr, loweredArgs);
@@ -2699,10 +2844,20 @@ llvm::Function* LLVMBackend::GetOrCreateThinToFatForwarder(const TypeAndValue& r
             lowIdx += SlotLLVMParamCount(s);
         }
         ApplyNarrowIntExtCallAttrs(call, loweredExt, &ret);
-        if (natural->getReturnType()->isVoidTy())
+        if (classSret)
+        {
+            if (sretSlot == nullptr && cAbi.retSlot.kind != AbiSlot::Ignore)
+                b.CreateStore(DecodeAbiRegisterReturn(cAbi, call), classDest);
+            b.CreateRetVoid();
+        }
+        else if (natural->getReturnType()->isVoidTy())
             b.CreateRetVoid();
         else if (sretSlot != nullptr)
             b.CreateRet(b.CreateLoad(cAbi.retSlot.structTy, sretSlot));
+        else if (cAbi.retSlot.kind == AbiSlot::Ignore)
+            // An empty result has no register (clang): the C++ caller owns the object, so the
+            // natural side receives an undef value of its empty type.
+            b.CreateRet(llvm::UndefValue::get(natural->getReturnType()));
         else
             b.CreateRet(DecodeAbiRegisterReturn(cAbi, call));
         builder->restoreIP(savedIP);

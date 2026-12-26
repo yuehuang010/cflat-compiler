@@ -120,6 +120,12 @@
       "main",
       "int main(int argc, char** argv)"
     ],
+    "arg0returnthisreturn...esarg2infunctionarg33f42c125a79e28e2": [
+      "auto",
+      "int",
+      "int*",
+      "apMixed<int*>"
+    ],
     "arg0returntypeisonly...nericfunctionsegarg1a313355ae3c2250d": [
       "auto",
       "auto f<T>(T x)"
@@ -2424,6 +2430,7 @@
     "arg0returnfunctionar...iredfortypeinference0a009aac7b17b00f": "'{0}' return: function '{1}' has no return statement; explicit return required for type inference",
     "arg0returnrecursivec...returntypeexplicitlyc7029320f8dff132": "'{0}' return: recursive call in function '{1}' is not yet supported - declare the return type explicitly",
     "arg0returnrecursivec...rg1isnotyetsupportede5ac685786916a4a": "'{0}' return: recursive call in function '{1}' is not yet supported",
+    "arg0returnthisreturn...esarg2infunctionarg33f42c125a79e28e2": "'{0}' return: this return gives '{1}' but an earlier return gives '{2}' in function '{3}'",
     "arg0returntypeisonly...nericfunctionsegarg1a313355ae3c2250d": "'{0}' return type is only supported on generic functions (e.g. {1})",
     "arg0staticinitializerexecutionfailedarg1": "{0}: static initializer execution failed: {1}",
     "arg0thecdefinitionse...atchthisprogramsarg2fe983492054cadfc": "{0}: the C++ definitions emitted for an imported header were built for data layout '{1}', which does not match this program's '{2}'.",

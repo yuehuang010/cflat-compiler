@@ -23,3 +23,7 @@
 #define C_DROP_MIX(a, b) ((a), (b))
 #define C_DROP_REUSE(a, b) ((a), (b))
 #define C_DROP_PTR(a, b) ((a), (b))
+/* A borrowing macro over no pointer argument: its result is a global pointer (ruling C2). */
+static int cdrop_gval = 41;
+static int* cdrop_gptr = &cdrop_gval;
+#define C_DROP_GPTR(a) ((void)(a), cdrop_gptr)

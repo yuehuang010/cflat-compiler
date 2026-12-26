@@ -1025,9 +1025,12 @@ bool LLVMBackend::EmitCxxStructorCall(const std::string& typeName,
         if (recipe.hasLowering && callArgVars != nullptr)
             for (size_t i = 1; i < recipe.paramSlots.size() && i < st.params.size(); ++i)
             {
-                if (recipe.paramSlots[i].kind != AbiSlot::ByVal) continue;
+                const bool registerOwned = IsCxxRegisterCalleeOwnedSlot(sym, i);
+                if (recipe.paramSlots[i].kind != AbiSlot::ByVal && !registerOwned) continue;
                 const std::string& pn = st.params[i].TypeName;
                 if (!IsForeignNontrivialCxxClass(pn)) continue;
+                llvm::Type* objectTy = registerOwned ? GetType(TypeAndValue{ .TypeName = pn })
+                                                     : recipe.paramSlots[i].structTy;
                 if (i < directDefaultSlots.size() && directDefaultSlots[i] != nullptr)
                 {
                     indirectArgAddrs.resize(recipe.paramSlots.size(), nullptr);
@@ -1046,15 +1049,15 @@ bool LLVMBackend::EmitCxxStructorCall(const std::string& typeName,
                     continue;
                 }
                 // A prvalue argument is the parameter object itself (C++17 elision), as for calls.
-                if (IsOwnedCxxPrvalueArgument((*callArgVars)[argIndex], recipe.paramSlots[i].structTy))
+                if (IsOwnedCxxPrvalueArgument((*callArgVars)[argIndex], objectTy))
                 {
-                    if (IsCxxParamDestroyedInCallee(pn))
+                    if (IsCxxParamDestroyedInCallee(pn) && !registerOwned)
                         UnregisterOwnedStructTemp((*callArgVars)[argIndex].Storage);
                     indirectArgAddrs.resize(recipe.paramSlots.size(), nullptr);
                     indirectArgAddrs[i] = (*callArgVars)[argIndex].Storage;
                     continue;
                 }
-                auto* temp = AllocaAtEntry(recipe.paramSlots[i].structTy, nullptr, "cxx.argtemp",
+                auto* temp = AllocaAtEntry(objectTy, nullptr, "cxx.argtemp",
                                            recipe.paramSlots[i].align);
                 const bool useMove = (*callArgVars)[argIndex].IsExplicitMove
                     || (*callArgVars)[argIndex].CxxParamLastUse;
@@ -1071,7 +1074,7 @@ bool LLVMBackend::EmitCxxStructorCall(const std::string& typeName,
                                                 "into a by-value constructor parameter", {},
                                                 CxxConstReceiverKind((*callArgVars)[argIndex]) != 0))
                     continue;
-                if (!IsCxxParamDestroyedInCallee(pn))
+                if (!IsCxxParamDestroyedInCallee(pn) || registerOwned)
                 {
                     size_t index = pendingOwnedStructTemps.size();
                     if ((*callArgVars)[argIndex].HasOwnedStructTempRange)
@@ -1098,7 +1101,7 @@ bool LLVMBackend::EmitCxxStructorCall(const std::string& typeName,
             {
                 auto* defaultValue = constructDirectDefault(i);
                 if (recipe.hasLowering && i < recipe.paramSlots.size()
-                    && recipe.paramSlots[i].kind == AbiSlot::ByVal
+                    && (recipe.paramSlots[i].kind == AbiSlot::ByVal || IsCxxRegisterCalleeOwnedSlot(sym, i))
                     && IsForeignNontrivialCxxClass(st.params[i].TypeName))
                 {
                     indirectArgAddrs.resize(recipe.paramSlots.size(), nullptr);
@@ -1112,6 +1115,7 @@ bool LLVMBackend::EmitCxxStructorCall(const std::string& typeName,
                 NullExplicitFunctionMoveToValue(st.params[i + 1], (*callArgVars)[i]);
         // A constructor or assignment without noexcept can throw into this frame's cleanup.
         const bool mayUnwind = CalleeMayUnwind(sym);
+        HandOverCxxRegisterArguments(sym, indirectArgAddrs, args);
         if (recipe.hasLowering)
             EmitAbiLoweredCall(sym, args, assignmentResultTemp,
                                indirectArgAddrs.empty() ? nullptr : &indirectArgAddrs,

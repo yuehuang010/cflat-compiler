@@ -6,6 +6,7 @@
 // basic_ofstream<char> knows its copy constructor is deleted. A declaration-only arrival fails
 // earlier, with the type-not-found wording, which is the discriminator for the original defect.
 import cpp "fstream";
+import cpp "cpp_globcxx_rv.hpp";
 
 extern int main()
 {
@@ -15,3 +16,7 @@ extern int main()
     }
     return 0;
 }
+
+// A reference member of a global cannot bind a converted class temporary. Deferred to startup emission: keep last.
+expect_error("reference member 's' cannot bind to a non-program-lifetime source");
+globcxx3.RSr gerrRefConverted = {"abc", 1};

@@ -3030,37 +3030,44 @@ void ForwardRefScanner::SeedConstIntGlobals(CFlatParser::TranslationUnitContext*
         if (decl == nullptr) return;
         std::vector<CFlatParser::InitDeclaratorContext*> declarators;
         std::string declaredType;
-        if (isConstIntDeclaration(decl, declarators, declaredType))
-        {
-            for (auto* init : declarators)
+        const bool constInt = isConstIntDeclaration(decl, declarators, declaredType);
+        auto seedOne = [&](CFlatParser::InitDeclaratorContext* init) {
+            auto* direct = init->declarator() != nullptr ? init->declarator()->directDeclarator() : nullptr;
+            auto* initializer = init->initializer();
+            if (direct == nullptr || direct->assignmentExpression() != nullptr || initializer == nullptr
+                || initializer->assignmentExpression() == nullptr)
+                return;
+            const std::string bare = getDirectDeclName(direct);
+            // Keyed by the qualified name ("N.K" inside namespace N), the same key the main pass
+            // resolves the global under; a bare name inside N reaches it through FoldCompileTimeIdentifier.
+            const std::string ns = compilerLLVM->GetCurrentNamespace();
+            const std::string name = ns.empty() || bare.empty() ? bare : ns + "." + bare;
+            int64_t already = 0;
+            // A -D define and the platform builtins own the name; never shadow one, and never
+            // re-seed a name already recorded (that is what makes the fixpoint monotone).
+            if (bare.empty() || compilerLLVM->IsReservedMacroName(bare)
+                || compilerLLVM->GetCompileTimeMacro(bare).value != nullptr
+                || compilerLLVM->TryGetConstGlobalInt(name, already))
+                return;
+            // The C-typed fold converted to the declared type, exactly as the emitted initializer
+            // stores it: codegen substitutes this value for every read of the global.
+            auto folded = FoldCompileTimeIntWide(compilerLLVM, initializer->assignmentExpression());
+            int64_t converted = 0;
+            if (!folded || !compilerLLVM->TryGetScanTimeIntegerCast(declaredType, *folded, converted))
+                return;
+            compilerLLVM->SetConstGlobalInt(name, converted, declaredType);
+            changed = true;
+        };
+        if (auto* list = decl->initDeclaratorList())
+            for (auto* init : list->initDeclarator())
             {
+                if (constInt) seedOne(init);
+                // Recorded after its own fold: `const int k = k * 2;` still reads the outer k.
                 auto* direct = init->declarator() != nullptr ? init->declarator()->directDeclarator() : nullptr;
-                auto* initializer = init->initializer();
-                if (direct == nullptr || direct->assignmentExpression() != nullptr || initializer == nullptr
-                    || initializer->assignmentExpression() == nullptr)
-                    continue;
-                const std::string bare = getDirectDeclName(direct);
-                // Keyed by the qualified name ("N.K" inside namespace N), the same key the main pass
-                // resolves the global under; a bare name inside N reaches it through FoldCompileTimeIdentifier.
                 const std::string ns = compilerLLVM->GetCurrentNamespace();
-                const std::string name = ns.empty() || bare.empty() ? bare : ns + "." + bare;
-                int64_t already = 0;
-                // A -D define and the platform builtins own the name; never shadow one, and never
-                // re-seed a name already recorded (that is what makes the fixpoint monotone).
-                if (bare.empty() || compilerLLVM->IsReservedMacroName(bare)
-                    || compilerLLVM->GetCompileTimeMacro(bare).value != nullptr
-                    || compilerLLVM->TryGetConstGlobalInt(name, already))
-                    continue;
-                // The C-typed fold converted to the declared type, exactly as the emitted initializer
-                // stores it: codegen substitutes this value for every read of the global.
-                auto folded = FoldCompileTimeIntWide(compilerLLVM, initializer->assignmentExpression());
-                int64_t converted = 0;
-                if (!folded || !compilerLLVM->TryGetScanTimeIntegerCast(declaredType, *folded, converted))
-                    continue;
-                compilerLLVM->SetConstGlobalInt(name, converted, declaredType);
-                changed = true;
+                if (direct != nullptr && !ns.empty() && direct->LeftParen() == nullptr)
+                    compilerLLVM->RecordNamespaceGlobalSite(ns + "." + getDirectDeclName(direct), init);
             }
-        }
 
         auto* specs = decl->declarationSpecifiers();
         auto* initList = decl->initDeclaratorList();
@@ -5223,6 +5230,15 @@ void ForwardRefScanner::PreRegisterAggregateTypeShells(
                 forwardDeclaredStructTypeSourceOrder_[name] = str->getStart()->getStartIndex();
                 compilerLLVM->CreateStructType(name, {});
                 RecordScannedAggregateLayout(str, name);
+            }
+            else
+            {
+                auto& scanned = compilerLLVM->scannedTemplates_[name];
+                scanned.NeedsInPlace = TemplateStructNeedsInPlace(str);
+                scanned.ValueTypes = ByValueMemberTypeNames(str);
+                for (auto* entry : str->genericTypeParameters()->typeParameterList()->typeParameterEntry())
+                    if (auto* param = entry->typeSpecifier())
+                        std::erase(scanned.ValueTypes, param->getText());
             }
             for (auto* nested : MemberStructDefinitions(str)) visitStruct(nested, name);
             for (auto* nested : MemberClassDefinitions(str)) visitClass(nested, name);

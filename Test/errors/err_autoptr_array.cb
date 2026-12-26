@@ -1,0 +1,32 @@
+// A fixed array returned from an 'auto' or 'T*' function decays to its address: a local one dangles.
+struct ApRow { int[3] v = {1, 2, 3}; };
+int[2][2] apGrid = {{1, 2}, {3, 4}};
+auto apArrayRet<T>(T v) { int[3] a = {1, 2, 3}; return a; }
+auto apLocalField<T>(T v) { ApRow l = default; return l.v; }
+auto apGridRet<T>(T v) { return apGrid; }
+// The count slot of a variadic function is not where its callers put it.
+auto apVariadicArray<T>(T v, ...) { return new T[3]; }
+
+expect_error("cannot return the address of 'a': it points into this function's own frame") {
+    int* apWritten() { int[3] a = {1, 2, 3}; return a; }
+}
+expect_error("it points into this function's own frame and would dangle once the function returns") {
+    int* apWrittenRow() { int[2][3] m = {{1, 2, 3}, {4, 5, 6}}; return m[1]; }
+}
+
+extern int main()
+{
+    expect_error("cannot return the address of 'a': it points into this function's own frame") {
+        int r = apArrayRet(1)[0];
+    }
+    expect_error("it points into this function's own frame and would dangle once the function returns") {
+        int r = apLocalField(1)[0];
+    }
+    expect_error("a fixed array cannot be returned by value") {
+        apGridRet(1);
+    }
+    expect_error("a variadic function cannot return a counted array") {
+        move int* p = apVariadicArray(3, 1);
+    }
+    return 0;
+}

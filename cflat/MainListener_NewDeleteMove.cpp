@@ -693,8 +693,24 @@ LLVMBackend::NamedVariable MainListener::ParseNewExpression(CFlatParser::NewExpr
                                 || functionalElision.Consumed();
                         llvm::Value* retTemp = compiler->lastCxxRetTemp_;
                         llvm::Value* retValue = compiler->lastCxxRetValue_;
-                        if (retTemp != nullptr
-                            && (parsed.Storage == retTemp || parsed.Primary == retValue))
+                        const bool isRetResult = retTemp != nullptr
+                            && (parsed.Storage == retTemp || parsed.Primary == retValue);
+                        // `new T(mk())` stores a register-returned prvalue as bits (no copy), so its temp
+                        // gives up ownership here. A constructor argument keeps it for the call.
+                        llvm::Value* registerSource = compiler->IsRegisterReturnTemp(parsed.Storage)
+                            ? parsed.Storage
+                            : (isRetResult && compiler->IsRegisterReturnTemp(retTemp) ? retTemp : nullptr);
+                        if (selfElisionArm && registerSource != nullptr && !parsed.IsExplicitMove
+                            && !parsed.TypeAndValue.Pointer && (parsed.Primary != nullptr || retValue != nullptr)
+                            && compiler->ResolveTypeAlias(parsed.TypeAndValue.TypeName) == resolvedNewCxxType)
+                        {
+                            compiler->UnregisterOwnedStructTemp(registerSource);
+                            if (parsed.Primary == nullptr) parsed.Primary = retValue;
+                            parsed.Storage = nullptr;
+                            parsed.IsCxxPrvalueTemp = false;
+                            return parsed;
+                        }
+                        if (isRetResult)
                         {
                             parsed.Storage = retTemp;
                             parsed.IsRvalue = true;
@@ -1572,10 +1588,20 @@ LLVMBackend::NamedVariable MainListener::ParseNewExpression(CFlatParser::NewExpr
                     llvm::Value* argVal = argNV.Primary != nullptr
                         ? argNV.Primary : LoadNamedVariable(argNV);
                     compiler->EndCastOccurrence(savedCastOcc);
-                    if (!argVal) break;
+                    if (!argVal)
+                    {
+                        // Never call with a shorter argument list.
+                        LogErrorContext(namedArg, std::format(
+                            "cannot evaluate argument {} for the constructor of '{}'", argIndex + 1, typeName));
+                        break;
+                    }
                     LLVMBackend::NamedVariable argVar;
                     if ((compiler->IsCoreUniqueType(argNV.TypeAndValue.TypeName)
-                        && !argNV.TypeAndValue.Pointer) || keepObjectStorage)
+                        && !argNV.TypeAndValue.Pointer) || keepObjectStorage
+                        // A C++ class temporary (or prvalue join) keeps its storage for the call.
+                        || (argNV.Storage != nullptr && !argNV.TypeAndValue.Pointer
+                            && (argNV.IsRvalue || argNV.IsCxxPrvalueTemp) && !argNV.IsExplicitMove
+                            && compiler->IsForeignNontrivialCxxClass(argClass)))
                         argVar = argNV;
                     else
                         argVar.TypeAndValue = argNV.TypeAndValue;
@@ -3582,7 +3608,7 @@ static bool ViewMoveFeedsNonMoveArgument(LLVMBackend* compiler, antlr4::ParserRu
     if (prepassParams == nullptr
         && (compiler->ScopedLocalOrArgumentStorage(calleeName) != nullptr
             || compiler->GlobalVariableStorage(calleeName) != nullptr
-            || compiler->HasMemberVariable(calleeName)))
+            || compiler->HasMemberVariable(calleeName, SharedStaticOwnerAt(compiler, argument))))
         return false;
     const auto& arguments = list->argumentNamedExpression();
     const auto position = std::find(arguments.begin(), arguments.end(), argument) - arguments.begin();
@@ -3675,7 +3701,7 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
         // A method or a lambda that captures `this` (the lambda is not itself a method) reads the member.
         const bool namesImplicitThisField = IsBareIdentifierText(moveOperandText)
             && compiler->ScopedLocalOrArgumentStorage(moveOperandText) == nullptr
-            && compiler->HasMemberVariable(moveOperandText)
+            && compiler->HasImplicitThisField(moveOperandText)
             && compiler->FunctionArgumentValue("this") != nullptr;
         // Implicit-this `data` names the same member as `this->data`: same refusal, decided before the copy path.
         if (!wholeArrayMove && namesImplicitThisField && (argNV.TypeAndValue.ConstArraySize > 0

@@ -77,7 +77,7 @@ Run the Windows gate on the master tip once per box.
 
 ## In flight
 
-Box 23 (opened 2026-12-21 22:55, runs until 2026-12-26 22:55; log scratch/resume_box23.md): STATFLD (static struct fields, plan phase 1), GLOBDYN (dynamic global initializers, plan phase 1), LAMRET (lambda return type inference, plan phase 1). Box 22 closed with 47 fixes; its Windows gate is still owed (host not available).
+Box 23 (opened 2026-12-21 22:55, runs until 2026-12-26 22:55; log scratch/resume_box23.md): Landed: OVRGIVE 6a02fd0e8, DELPPABI ce82efd5a, GLOBDYN c12d29f7b (plan phase 1), IFACETRIP 886a69584, LAMRET d673825f4 (plan phase 1), CLOABI d0f3b84ea, DISCMOVE 1dac841c8, CMRET 161c7bcc1, STATFLD ac2818e5f (static struct fields, plan phase 1), AUTOPTR 0534b163d (`auto` generics returning a pointer), LAMGEN f294cd9b3 (lambdas to generics, plan phases 2-3), GLOBCXX fac74be99 (C++ class globals, plan phase 2), STATGEN 36214d1f5 (static fields of generic structs, plan phase 2), VIRTBRACE 85497eaa3 (virtual C++ calls and derived pointer arguments in a brace list), SELFNEST eae2af028 (nested struct fields with a constructor are built in their slot, any declaration order), TRITEMP 090a0354b (a register-passed C++ class value has one owner), FLDINCR 72238a5c4 (each struct field initialized once, in order; defaults copy owning siblings; `{.a = f()}` string leak). In flight: CPPCTORARG (`[cpp] struct` constructor with a by-value C++ class parameter reads a dead object), CACHEPOIS (one program's C++ request cache makes another valid program fail: `rs.gv.size()` then `std.vector<int> p = rs.gv;`), NCDBL (a `?.` call returning an ordinary C++ class: destroyed twice, or refused), REFMEM (compiler crash reading a C++ class through a reference member), DESIGBRACE (designated nested braces into an imported aggregate: use-after-free). Box 22 closed with 47 fixes; its Windows gate is still owed (host not available).
 
 ## Ruled 2026-12-16 (Fable, delegated by the maintainer; veto open on every row, text in each issue file)
 
@@ -139,7 +139,6 @@ the IFERES leg flip.
 | p2/expect-error-substring-source-check-loose | end placeholder absorbs one atom | run LINTRATCH (2026-12-16) |
 | p3/function-slot-null-zero-spellings (`T{...}` value expression) | brace value expression accepted | plan first: internal/plan/brace-value-expression.md |
 | p3/cpp-forwarded-closure-refusals-after-t525 + p3/cpp-capturing-closure-to-std-function | refusals stay; lambda returns inferred; globals initialize dynamically | plan first: lambda-return-type-inference.md, global-dynamic-initializers.md |
-| p3/cpp-class-converting-ctor-global-init-and-interface-copy (item 1) | dynamic global initializers before main | plan first: global-dynamic-initializers.md |
 | p4/localize-relayed-clang-diagnostics | no translation, prefix only | closed as a question; the unprefixed-sink audit stays |
 
 Already ruled by the maintainer before this run (rows were stale): p4/three-way-comparison-operator (2026-10-02, landed 2026-11-07),
@@ -208,7 +207,7 @@ ruling); STRJOIN bare all-move join statement keeps both arms.
 |-----|----------|------|------|
 | - | p3/cpp-static-local-derived-to-base-and-lvalue-ternary-copies | C++ class ternary + static init leftovers | residue: global move init; explicit `return move d` |
 | - | p3/function-slot-null-zero-spellings | grammar | OPEN residue: `rv.G{0}` expression form does not parse (data-pointer null casts landed e1c9f2121) |
-| - | p3/cpp-class-converting-ctor-global-init-and-interface-copy | converting-ctor path | CFlat global dynamic init (global/static storage design question); interface holder prvalue landed 2c561d55b (GLOBINIT); CONVPTR 8de9bcd37 / CONVREST 8de9bcd37 landed the rest |
+| - | p3/cpp-class-converting-ctor-global-init-and-interface-copy | converting-ctor path | CFlat global dynamic init landed fac74be99; interface holder prvalue landed 2c561d55b (GLOBINIT); CONVPTR 8de9bcd37 / CONVREST 8de9bcd37 landed the rest |
 | - | p3/cpp-virtual-base-layout-gaps | virtual inheritance in imported classes | with P4 virtual-base layout |
 
 ### E - temporary lifetime, leak, dangle (one issue per run, opus-tier area)
@@ -221,7 +220,7 @@ ruling); STRJOIN bare all-move join statement keeps both arms.
 | E8 | p3/nrvo-leftovers-after-t130 + p3/cpp-paren-aggregate-prvalue-member-move | return / NRVO / paren-aggregate elision vs clang; brace-element in-place build landed c5c01f6e0 (BRACEELIDE: unreachable local reads, call/temp args, char* const* params, field/array call slots); residue: see "Still open" in the nrvo file |
 | E9 | p3/cpp-unbound-wrapper-later-write-overloaded-byvalue | residue: same-arity overload sets, later C++ default param, mixed template arity (bound-wrapper divergences recorded) |
 | E11 | p3/lowered-cxx-field-structs-leftovers-after-t528 | with P2 (cflat-struct-nontrivial-cxx-fields) |
-| E12 | p3/cpp-override-callee-destroyed-byvalue-param-double-move | override half fixed (OVRDBL 5d2843616); left: CFlat caller relocates into a C++ callee-destroyed by-value param without the move ctor (7 0 0 1 vs clang 107 1 0 1); `return r` override ICE |
+| E12 | p3/cpp-override-callee-destroyed-byvalue-param-double-move | override and caller side fixed (OVRDBL, TRITEMP 090a0354b); left: `[cpp] struct` constructor with a by-value class parameter, capturing closure into std::function |
 
 ### F - diagnostics only
 

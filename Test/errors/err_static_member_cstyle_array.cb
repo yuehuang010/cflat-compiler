@@ -1,0 +1,5 @@
+// A 'static' member array takes the type-first form, as a file-scope global array does.
+expect_error("a 'static' member array must be written type-first") {
+    struct StaticCStyleArray { static int values[3]; int x = 0; };
+}
+extern int main() { return 0; }

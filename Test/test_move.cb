@@ -9206,6 +9206,56 @@ int testT362OwningViewTernaryMixedArm()
     return passed;
 }
 
+// FLDINCR r3: a brace field copies a string call result; an owned original is freed once.
+string fldCallHeap() { return "heap-" + "val"; }
+string fldCallEcho(string s) { return s; }
+struct FldCallIn { string a = "q"; int n = 1; string get() { return a; } };
+struct FldCallOut { FldCallIn p; string z = "z"; int k = 1; int j = k; };
+FldCallIn fldCallMake() { return {.a = fldCallHeap()}; }
+struct FldTmpD { string s = fldCallHeap(); int v = 3; string get() { return s; } };
+FldTmpD fldTmpMake(int v) { FldTmpD x = default; x.v = v; return x; }
+struct FldTmpE { FldTmpD d; int k = 2; };
+FldTmpE fldTmpOuter() { FldTmpE e = default; return e; }
+struct FldTmpF
+{
+    string field = fldTmpMake(2).s;
+    string view = fldTmpMake(2).get();
+    FldTmpD whole = fldTmpOuter().d;
+    FldCallIn list = {.a = fldCallHeap()};
+    function<string()> fn = fldCallHeap;
+    string viaFn = fn();
+    string[2] arr = {fldTmpMake(1).s, fldTmpMake(1).get()};
+};
+int testFldCallResultLeaks()
+{
+    int passed = 0;
+    i64 baseline = (i64)HeapAudit.reportLeaks();
+    int chars = 0;
+    {
+        string t = fldCallHeap();
+        FldCallIn x = {.a = fldCallHeap()};
+        FldCallIn y = fldCallMake();
+        FldCallIn z = {.a = fldCallEcho(t)};
+        FldCallIn w = {.a = x.get()};
+        FldCallOut o = {.z = fldCallHeap(), .p = {.a = fldCallHeap()}};
+        chars = x.a.length() + y.a.length() + z.a.length() + w.a.length()
+            + o.p.a.length() + o.z.length() + t.length();
+    }
+    passed += Test("fldcall values", chars, 56);
+    {
+        FldTmpF f = default;
+        function<string()> r = fldCallHeap;
+        FldCallIn q = {.a = r()};
+        chars = f.field.length() + f.view.length() + f.whole.s.length() + f.list.a.length()
+            + f.viaFn.length() + q.a.length();
+        string[2] local = {fldTmpMake(1).s, fldCallHeap()};
+        chars += f.arr[0].length() + f.arr[1].length() + local[0].length() + local[1].length();
+    }
+    passed += Test("fldcall defaults from temporaries", chars, 80);
+    passed += Test("fldcall no leaks", (i64)HeapAudit.reportLeaks() - baseline, 0);
+    return passed;
+}
+
 int testT362MovedViewReturns()
 {
     int passed = 0;
@@ -23130,6 +23180,8 @@ extern int main()
     total += 4;
     passed += testReinitptPointeeStore();
     total += 19;
+    passed += testFldCallResultLeaks();
+    total += 3;
     printf("\n%d / %d tests passed.\n", passed, total);
     return passed == total ? 0 : 1;
 }

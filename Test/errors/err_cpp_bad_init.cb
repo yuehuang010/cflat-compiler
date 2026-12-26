@@ -2,6 +2,7 @@
 // accepted as initializers. An arbitrary expression has no constructor to bind and must not fall
 // back to a byte-wise store.
 import cpp "cpp_interop_basic.h";
+import cpp "cpp_globcxx_rv.hpp";
 
 // ETARG: a CFlat callee's by-value C++ class parameter copy-initializes like clang does.
 double EtargExplicitTake(cppi_expr.ExplicitVec3 v) { return v.sum(); }
@@ -51,3 +52,7 @@ extern int main()
     }
     return 0;
 }
+
+// A reference member of a global cannot bind a braced class temporary. Deferred to startup emission: keep last.
+expect_error("reference member 'r' cannot bind to a non-program-lifetime source");
+globcxx3.RB gerrRefClass = {{1, 2}, 3};

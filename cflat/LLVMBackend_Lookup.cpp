@@ -1781,6 +1781,70 @@ std::string LLVMBackend::FuncPtrBindReason(const LLVMBackend::TypeAndValue& fn,
         return why;
     }
 
+// The signature a callable argument carries: a named function's own, else the value's closure type.
+bool LLVMBackend::CallableArgumentSignature(const LLVMBackend::NamedVariable& value,
+        LLVMBackend::TypeAndValue& signature) const
+{
+        signature = value.TypeAndValue;
+        // A lambda literal is a Function with no symbol: its value's type carries the signature.
+        if (auto* fn = llvm::dyn_cast_or_null<llvm::Function>(value.Primary))
+            if (const auto* symbol = FindSymbolForFunction(fn))
+            {
+                // An overload set resolves against the slot later; it has no return ownership yet.
+                auto overloads = functionTable.find(value.CallerName.get());
+                if (overloads != functionTable.end() && overloads->second.size() > 1) return false;
+                signature = FuncPtrSigOfSymbol(*symbol);
+                return true;
+            }
+        if (signature.Rare.get().FuncPtrReturnTypeName.empty() && !signature.Pointer)
+            if (const auto* encoded = GetEncodedClosureType(signature.TypeName))
+                signature = *encoded;
+        return signature.IsFunctionPointer || !signature.Rare.get().FuncPtrReturnTypeName.empty();
+}
+
+bool LLVMBackend::FuncPtrReturnOwnershipDiffers(const LLVMBackend::NamedVariable& value,
+        const LLVMBackend::TypeAndValue& slot) const
+{
+        TypeAndValue source, destination = slot;
+        if (destination.Rare.get().FuncPtrReturnTypeName.empty() && !destination.Pointer)
+            if (const auto* encoded = GetEncodedClosureType(destination.TypeName))
+                destination = *encoded;
+        if (!destination.IsFunctionPointer || !CallableArgumentSignature(value, source))
+            return false;
+        return source.FuncPtrReturnAlias != destination.FuncPtrReturnAlias
+            || (source.FuncPtrReturnPointer && destination.FuncPtrReturnPointer
+                && source.FuncPtrReturnOwned != destination.FuncPtrReturnOwned);
+}
+
+bool LLVMBackend::IsThinFunctionValue(const LLVMBackend::NamedVariable& value) const
+{
+        const TypeAndValue& declared = value.HasOriginalArgumentType
+            ? value.OriginalArgumentType.get() : value.TypeAndValue;
+        if (declared.Pointer || (value.Primary != nullptr && llvm::isa<llvm::Function>(value.Primary)))
+            return false;
+        const auto* encoded = GetEncodedClosureType(declared.TypeName);
+        return declared.IsThinFnPtr() || (encoded != nullptr && encoded->IsThinFnPtr());
+}
+
+bool LLVMBackend::IsOwningFunctionValueToClosure(const LLVMBackend::NamedVariable& value,
+        const LLVMBackend::TypeAndValue& slot) const
+{
+        TypeAndValue source, destination = slot;
+        if (destination.Rare.get().FuncPtrReturnTypeName.empty() && !destination.Pointer)
+            if (const auto* encoded = GetEncodedClosureType(destination.TypeName))
+                destination = *encoded;
+        return IsThinFunctionValue(value) && CallableArgumentSignature(value, source)
+            && destination.IsFunctionPointer && !destination.IsThinFnPtr()
+            && source.FuncPtrReturnOwned && destination.FuncPtrReturnPointer && destination.FuncPtrReturnOwned;
+}
+
+bool LLVMBackend::FuncPtrReturnsOwnedPointer(const LLVMBackend::NamedVariable& value) const
+{
+        TypeAndValue source;
+        return CallableArgumentSignature(value, source)
+            && source.FuncPtrReturnPointer && source.FuncPtrReturnOwned;
+}
+
 // T287: the ownership half of the bind rule, for a function-pointer VALUE. A named function gets
 // the same two facts from FuncPtrBindReason; a lambda literal or variable carries them on its type.
 std::string LLVMBackend::FuncPtrValueOwnershipReason(const LLVMBackend::TypeAndValue& source,

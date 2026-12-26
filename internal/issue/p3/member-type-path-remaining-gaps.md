@@ -1,4 +1,4 @@
-# Member type paths (`Spec.name`): CFlat `static` field ignored, unsigned `if const` statics
+# Member type paths (`Spec.name`): CFlat `static` fields (phases 2-3), unsigned `if const` statics
 
 T37 (5837c4fa, 2026-10-05) made `Spec.name` name C++ member typedefs / nested types and CFlat struct `using`
 members in every type position. MEMTYPE fixed the member-template path and non-generic closure aliases;
@@ -7,23 +7,10 @@ arguments. Items 1 and 2 remain; item 3 moved to p4.
 Member-template and closure-alias coverage: `Test/test_generics.cb`, `Test/test_cpp_interop_template.cb`,
 and `Test/library/cpp_t37_member_types.hpp`.
 
-## 1. `static` on a CFlat struct field is silently ignored
+## 1. `static` on a CFlat struct field - phase 1 LANDED ac2818e5f (STATFLD)
 
-The `static int value = 7;` declaration is accepted inside a CFlat struct, but it is stored as an
-ordinary per-instance field: assigning `a.value` does not change `b.value`. The owner-qualified
-read `Spec.value` is refused with `'value' does not name a value here. If it is a method, call it: 'value()'.`
-The Structs section of `doc/LANGUAGE.md` documents fields and member functions but no static data
-storage. CFlat static data members are therefore a feature, not a remaining value-resolution gap;
-they are out of scope for this fix.
-RULED 2026-11-18 (maintainer): IMPLEMENT shared storage with the C++ / C# meaning - one storage per struct (per
-instantiation of a generic struct), read and written as `Spec.value` and through an instance, initializer run once.
-No interim refusal: the spelling parses and both parents give it this meaning, so the fix is the feature, not an
-error. Rejected: refuse-until-designed (the main session's pick) and keep-per-instance. Storage follows the globals
-ruling (owning types legal, no exit-time destruction). Test consequence: `struct Spec { static int value = 7; int x = 0; }`
-with `a.value = 9` reads `b.value == 9` and `Spec.value == 9`, `sizeof(Spec) == 4` (master: 7, refused, 8); any
-new StructData field goes through the `--init` cache round-trip in the same change.
-Plan: `internal/plan/cflat-static-fields.md` (phases, open questions). Until phase 1 lands the silent
-per-instance storage stays.
+Shared storage for non-generic structs with constant initializers. What still stays per instance (generic structs, owning
+types, dynamic initializers) is phases 2 and 3 of `internal/plan/cflat-static-fields.md`.
 
 ## 2. `if const` on a C++ static above the int32 range - FIXED by IFC64 (stack71)
 

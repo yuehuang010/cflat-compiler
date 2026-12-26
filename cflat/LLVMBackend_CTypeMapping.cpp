@@ -3613,6 +3613,17 @@ std::string LLVMBackend::CxxClosureArgumentRefusal(NamedVariable& arg, const std
             auto supported = [&](const TypeAndValue& t, bool isReturn) {
                 if (t.IsAlias || t.IsRvalueRef) return true;
                 if (t.Pointer) return true;
+                // The wrapper calls the capturing body with clang's C++ types: refuse a class
+                // clang passes in registers where the body takes an address or an sret slot.
+                if (IsRegisterPassedCxxClass(t.TypeName))
+                {
+                    TypeAndValue nothing;
+                    nothing.TypeName = "void";
+                    AbiRecipe unused;
+                    if (ThinFnPtrUsesCAbi(isReturn ? t : nothing,
+                            isReturn ? std::vector<TypeAndValue>{} : std::vector<TypeAndValue>{ t }, unused))
+                        return false;
+                }
                 if (isReturn && (t.TypeName.empty() || t.TypeName == "void")) return true;
                 return (t.IsPrimitive() && t.TypeName != "void")
                     || t.TypeName == "string" || IsCxxRecord(t.TypeName);

@@ -3796,6 +3796,256 @@ auto abs_val<T>(T v)
     return v;
 }
 
+// AUTOPTR: a pointer result keeps the pointee its returned expression names, as a written return does.
+// Pre-fix every pointer result came back as 'i8*': each leg below failed to compile or read a wrong byte.
+struct ApBox { int x = 7; int y = 8; };
+auto apRaw<T>(T v) { return v; }
+auto apNxt<T>(T v) { return v + 1; }
+auto apSel<T>(bool c, T a, T b) { return c ? a : b; }
+auto apOr<T>(T a, T b) { return a ?? b; }
+auto apMaybe<T>(T v, bool b) { if (b) return v; return nullptr; }
+auto apFld<T>(T v) { return &v->y; }
+auto apNew<T>(T v) { return new T(v); }
+auto apUniq<T>(T v) { unique<T> u = unique<T>(new T(v)); return u; }
+auto apEl<T>(T* a, int i) { return a[i]; }
+
+bool testAutoPointerReturn()
+{
+    bool result = true;
+    int pi = 300;
+    int* pip = &pi;
+    result &= Test("autoptr_int_deref",       *apRaw(pip), 300);
+    int* pw = apRaw(pip);
+    *pw = 5;
+    result &= Test("autoptr_int_write",       pi, 5);
+    i64 big = 5000000000;
+    result &= Test("autoptr_i64_deref",       (int)(*apRaw(&big) / 1000000000), 5);
+    double dv = 2.5;
+    result &= Test("autoptr_double_deref",    (int)(*apRaw(&dv) * 2.0), 5);
+    char cv = 'x';
+    result &= Test("autoptr_char_deref",      *apRaw(&cv) == 'x', true);
+    ApBox bx;
+    ApBox* bp = &bx;
+    apRaw(bp)->y = 9;
+    result &= Test("autoptr_struct_field",    bx.y, 9);
+    result &= Test("autoptr_field_address",   *apFld(bp), 9);
+    int pa = 1;
+    int* pap = &pa;
+    int** ppa = &pap;
+    **apRaw(ppa) = 4;
+    result &= Test("autoptr_pointer_to_ptr",  pa, 4);
+    const int ca = 300;
+    const int* cap = &ca;
+    result &= Test("autoptr_const_pointee",   *apRaw(cap), 300);
+    int px = 1;
+    int py = 2;
+    result &= Test("autoptr_ternary_join",    *apSel(false, &px, &py), 2);
+    int* np = nullptr;
+    result &= Test("autoptr_coalesce_join",   *apOr(np, &px), 1);
+    int[3] arr = {4, 5, 6};
+    result &= Test("autoptr_pointer_plus_one", *apNxt(&arr[0]), 5);
+    int* mn = apMaybe(&px, true);
+    result &= Test("autoptr_nullptr_arm",     *mn, 1);
+    result &= Test("autoptr_nullptr_result",  apMaybe(&px, false) == nullptr, true);
+    int*[2] ptrs = { &px, &py };
+    result &= Test("autoptr_element_return",  *apEl(&ptrs[0], 1), 2);
+    move int* nw = apNew(7);
+    result &= Test("autoptr_new_owned",       *nw, 7);
+    delete nw;
+    unique<int> ur = apUniq(5);
+    result &= Test("autoptr_unique_local",    *ur, 5);
+    return result;
+}
+
+// AUTOPTR r2: nested bodies, offset joins, one type under two spellings, raw arrays, views, function values.
+int apDtors = 0;
+struct ApElem { int v = 3; ~ApElem() { apDtors++; } };
+int apGlobal = 0;
+int[3] apGlobalArr = {300, 301, 302};
+int apDouble(int x) { return x * 2; }
+int apTriple(int x) { return x * 3; }
+int* apOtherPtr<T>(T* v) { return &apGlobal; }
+auto apCallsOther<T>(T* v) { int* z = apOtherPtr(v); *z = 6; return v; }
+auto apTypedLambdaInside<T>(T* a) { Lambda<int*(int*)> g = (int* q) => { return q; }; int k = 3; int* z = g(&k); return a; }
+auto apInnerAuto<T>(T v) { return v + 1; }
+auto apOuterAuto<T>(T* v) { T* w = apInnerAuto(v); return w - 1; }
+auto apPickNext<T>(T* a, bool b) { return b ? a + 1 : a; }
+auto apOrNext<T>(T* a, T* b) { return a ?? b + 1; }
+auto apGlobalNext<T>(T* q, bool c) { return c ? apGlobalArr + 1 : q; }
+auto apSpellInt<T>(T* a, i32* b, bool c) { if (c) return b; return a; }
+using ApShort = i16;
+auto apSpellAlias<T>(ApShort* a, short* b, T c) { if (c) return a; return b; }
+auto apNewArray<T>(int n) { return new T[n]; }
+auto apNewArrayLocal<T>(int n) { move T* a = new T[n]; return a; }
+auto apArrayOrNull<T>(int n) { if (n == 0) return nullptr; return new T[n]; }
+auto apArrayJoin<T>(int n, bool b) { return b ? new T[n] : new T[n + 1]; }
+auto apArrayChain<T>(int n) { return apNewArray<T>(n); }
+auto apView<T>(T[] v) { return v; }
+auto apViewNew<T>(int n) { T[] v = new T[n]; return v; }
+auto apFn<T>(T a) { return apDouble; }
+auto apFnTwo<T>(T a) { if (a > 1) return apDouble; return apTriple; }
+auto apFnJoin<T>(T a) { return a > 1 ? apDouble : apTriple; }
+auto apFnLocal<T>(T a) { function<int(int)> q = apTriple; return q; }
+
+bool testAutoPointerNested()
+{
+    bool result = true;
+    double dv = 2.5;
+    double* dp = apCallsOther(&dv);
+    result &= Test("autoptr_nested_generic",       (int)(*dp * 2.0), 5);
+    result &= Test("autoptr_nested_generic_store", apGlobal, 6);
+    result &= Test("autoptr_typed_lambda_inside",  (int)(*apTypedLambdaInside(&dv) * 2.0), 5);
+    int pi = 300;
+    result &= Test("autoptr_calls_uninstantiated", *apOuterAuto(&pi), 300);
+    int[3] arr = {2, 300, 301};
+    result &= Test("autoptr_join_offset",          *apPickNext(&arr[0], true), 300);
+    result &= Test("autoptr_join_base",            *apPickNext(&arr[0], false), 2);
+    i8[2] small = {2, 3};
+    result &= Test("autoptr_join_offset_i8",       (int)*apPickNext(&small[0], true), 3);
+    int* none = nullptr;
+    result &= Test("autoptr_coalesce_offset",      *apOrNext(none, &arr[0]), 300);
+    result &= Test("autoptr_global_array_offset",  *apGlobalNext(&pi, true), 301);
+    auto lamPick = (int* a, bool b) => { return b ? a + 1 : a; };
+    result &= Test("autoptr_lambda_join_offset",   *lamPick(&arr[0], true), 300);
+    result &= Test("autoptr_i32_and_int",          *apSpellInt(&pi, &pi, true), 300);
+    auto lamSpell = (int* a, i32* b, bool c) => { if (c) { return b; } return a; };
+    result &= Test("autoptr_lambda_i32_and_int",   *lamSpell(&pi, &pi, false), 300);
+    short sv = 300;
+    result &= Test("autoptr_alias_spelling",       (int)*apSpellAlias(&sv, &sv, 1), 300);
+    return result;
+}
+
+bool testAutoPointerArrays()
+{
+    bool result = true;
+    apDtors = 0;
+    move ApElem* a = apNewArray<ApElem>(3);
+    result &= Test("autoptr_new_array_value", a[2].v, 3);
+    delete a;
+    result &= Test("autoptr_new_array_dtors", apDtors, 3);
+    apDtors = 0;
+    move ApElem* b = apNewArrayLocal<ApElem>(2);
+    delete b;
+    result &= Test("autoptr_local_array_dtors", apDtors, 2);
+    apDtors = 0;
+    move ApElem* c = apArrayOrNull<ApElem>(2);
+    delete c;
+    move ApElem* d = apArrayOrNull<ApElem>(0);
+    result &= Test("autoptr_array_or_null",       d == nullptr, true);
+    result &= Test("autoptr_array_or_null_dtors", apDtors, 2);
+    apDtors = 0;
+    move ApElem* e = apArrayJoin<ApElem>(1, false);
+    delete e;
+    move ApElem* f = apArrayChain<ApElem>(3);
+    delete f;
+    result &= Test("autoptr_array_join_chain_dtors", apDtors, 5);
+    auto lamArray = (int n) => { return new int[3]; };
+    move int* g = lamArray(3);
+    g[2] = 9;
+    result &= Test("autoptr_lambda_new_array", g[2], 9);
+    delete g;
+    int[3] src = {1, 2, 3};
+    int[] view = src;
+    result &= Test("autoptr_view_return",        apView(view)[1], 2);
+    result &= Test("autoptr_view_of_fixed",      apView(src)[2], 3);
+    apDtors = 0;
+    ApElem[] h = apViewNew<ApElem>(2);
+    result &= Test("autoptr_view_new_value", h[1].v, 3);
+    delete h;
+    result &= Test("autoptr_view_new_dtors", apDtors, 2);
+    return result;
+}
+
+struct ApHolder { int[3] v = {1, 2, 3}; int* row() { return v; } };
+int[3] apGlobalArr = {4, 5, 6};
+const int[2] apConstArr = {7, 8};
+auto apFieldArr<T>(T* p) { return p.v; }
+auto apGlobalArrOf<T>(T n) { return apGlobalArr; }
+auto apConstArrOf<T>(T n) { return apConstArr; }
+auto apStaticArr<T>(T n) { static int[4] t = {1, 2, 3, 4}; return t; }
+auto apArrOrPointer<T>(T* q, bool b) { if (b) return apGlobalArr; return q; }
+auto apConstOffset<T>(const T* p, int n) { if (n == 0) return p; return n > 1 ? p + 1 : p; }
+auto apConstArm<T>(T* p, const T* q, bool b) { return b ? p : q; }
+auto apConstCoalesce<T>(T n, const char* s, const char* t) { if (n > 6) return "x"; return s ?? t + 1; }
+int* apListedRow(ApHolder* p) { list<ApHolder*> hits; hits.add(p); return hits[0].v; }
+auto apListedRowOf<T>(T* p) { list<T*> hits; hits.add(p); return hits[0].v; }
+struct ApLink { ApLink* next = nullptr; const char* s = "q"; int v = 7; };
+int[2][3] apGridArr = {{1, 2, 3}, {4, 5, 6}};
+auto apNextOf<T>(T* p) { return p.next; }
+auto apNextOfConst<T>(const T* p) { return p.next; }
+auto apRowOffset<T>(T** p, bool b) { return b ? p[0] + 1 : p[0]; }
+auto apDerefOffset<T>(T** p, bool b) { return b ? *p + 1 : *p; }
+auto apCastOffset<T>(void* p, bool b) { return b ? (T*)p + 1 : (T*)p; }
+auto apFieldOrLiteral<T>(T* p) { return p != nullptr ? p.s : "none"; }
+auto apGridRow<T>(T n) { return apGridArr[n]; }
+const char*[3] apNames = {"a", "bb", "ccc"};
+struct ApTree { ApTree*[3] kid = default; int v = 7; };
+auto apNameOf<T>(T n) { return n < 3 ? apNames[n] : "?"; }
+auto apKidOf<T>(T* p, int i) { return i > 0 ? p.kid[i] : nullptr; }
+auto apNextTextOr<T>(T* p) { return p?.s ?? "none"; }
+auto apFileText<T>(T n) { return __FILE__; }
+
+// A fixed array that outlives the call decays to 'T*'; a const pointee survives a join.
+bool testAutoDecayAndConst()
+{
+    bool result = true;
+    ApHolder h;
+    result &= Test("autoptr_field_array",         apFieldArr(&h)[2], 3);
+    result &= Test("autoptr_member_array",        h.row()[1], 2);
+    int* g = apGlobalArrOf(1);
+    result &= Test("autoptr_global_array",        g[2], 6);
+    const int* c = apConstArrOf(1);
+    result &= Test("autoptr_const_global_array",  c[1], 8);
+    result &= Test("autoptr_static_array",        apStaticArr(1)[3], 4);
+    int k = 9;
+    result &= Test("autoptr_array_or_pointer",    apArrOrPointer(&k, true)[0] + *apArrOrPointer(&k, false), 13);
+    const int* o = apConstOffset(c, 2);
+    result &= Test("autoptr_const_offset_join",   *o, 8);
+    const int* m = apConstArm(&k, c, true);
+    result &= Test("autoptr_const_arm_join",      *m, 9);
+    const char* s = apConstCoalesce(1, nullptr, "abc");
+    result &= Test("autoptr_const_coalesce",      (int)s[0], (int)'b');
+    ApLink one;
+    ApLink two;
+    one.next = &two;
+    apNextOf(&one).v = 300;
+    const ApLink* cn = apNextOfConst(&one);
+    result &= Test("autoptr_pointer_field",       cn.v, 300);
+    int[2] pair = {1, 300};
+    int* row = &pair[0];
+    result &= Test("autoptr_row_offset",          *apRowOffset(&row, true), 300);
+    result &= Test("autoptr_deref_offset",        *apDerefOffset(&row, true), 300);
+    result &= Test("autoptr_cast_offset",         *apCastOffset<int>((void*)row, true), 300);
+    const char* lit = apFieldOrLiteral((ApLink*)nullptr);
+    result &= Test("autoptr_field_or_literal",    (int)lit[0] + (int)apFieldOrLiteral(&one)[0], (int)'n' + (int)'q');
+    result &= Test("autoptr_grid_row",            apGridRow(1)[2], 6);
+    const char* name = apNameOf(1);
+    result &= Test("autoptr_table_or_literal",    (int)name[1] + (int)apNameOf(7)[0], (int)'b' + (int)'?');
+    ApTree root;
+    ApTree leaf;
+    leaf.v = 300;
+    root.kid[1] = &leaf;
+    result &= Test("autoptr_table_field",         apKidOf(&root, 1).v, 300);
+    // No name for these: kept as a raw pointer, as before, not refused.
+    result &= Test("autoptr_unnamed_kept",        apNextTextOr(&one) != nullptr && apFileText(1) != nullptr, true);
+    auto lamRow = (int i) => { return apGridArr[i]; };
+    result &= Test("autoptr_lambda_grid_row",     lamRow(1)[0], 4);
+    result &= Test("autoptr_listed_array",        apListedRow(&h)[2] + apListedRowOf(&h)[1], 5);
+    return result;
+}
+
+bool testAutoFunctionValue()
+{
+    bool result = true;
+    result &= Test("autoptr_function_value",      apFn(1)(4), 8);
+    result &= Test("autoptr_function_two_sites",  apFnTwo(1)(4), 12);
+    result &= Test("autoptr_function_join",       apFnJoin(2)(4), 8);
+    result &= Test("autoptr_function_local",      apFnLocal(1)(4), 12);
+    function<int(int)> q = apFn(1);
+    result &= Test("autoptr_function_bound",      q(5), 10);
+    return result;
+}
+
 bool testAutoReturn()
 {
     bool result = true;
@@ -3810,6 +4060,11 @@ bool testAutoReturn()
     result &= Test("auto_is_pos_true",    is_positive<int>(5),    true);
     result &= Test("auto_abs_neg",        abs_val<int>(-4),       4);
     result &= Test("auto_abs_pos",        abs_val<int>(4),        4);
+    result &= testAutoPointerReturn();
+    result &= testAutoPointerNested();
+    result &= testAutoPointerArrays();
+    result &= testAutoFunctionValue();
+    result &= testAutoDecayAndConst();
     return result;
 }
 

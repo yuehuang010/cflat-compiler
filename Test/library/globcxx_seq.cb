@@ -1,0 +1,7 @@
+// Shared module for the GLOBCXX order legs in test_cpp_interop.cb. Imported twice (diamond), so its
+// dynamic initializers must run once.
+import cpp "cpp_globcxx_rv.hpp";
+int gxSeqCount = 0;
+int gxSeqNext() { gxSeqCount = gxSeqCount + 1; return gxSeqCount; }
+globcxx.I gxSeqObj = gxSeqNext();
+int gxSeqInit = gxSeqNext();

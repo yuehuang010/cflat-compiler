@@ -371,3 +371,17 @@ expect_error("it returns a borrowed pointer but the slot's return is owning") {
     }
 }
 
+
+// LAMGEN guard (the refusal predates it): U binds an owning literal's pointer (A*), refused at the call;
+// the owning return needs `Lambda<move U*()>`, which binds U to the pointee (test_function_ptr.cb).
+expect_error("it returns an owning 'move' pointer but the slot's return is borrowed") {
+    struct LamgenOwnPayload { int value = 0; };
+    U lamgenOwnApply<U>(Lambda<U()> f) { return f(); }
+    void lamgenOwnCall() { LamgenOwnPayload* p = lamgenOwnApply(() => new LamgenOwnPayload()); }
+}
+
+// LAMGEN: that refusal names the generic slot to write.
+expect_error("write the parameter type as 'Lambda<move U*(int)>'") {
+    U lamgenOwnStar<U>(Lambda<U*(int)> f) { return *f(1); }
+    void lamgenOwnStarCall() { int n = lamgenOwnStar((int x) => new int(x)); }
+}

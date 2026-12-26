@@ -2,6 +2,9 @@
 #pragma warning(disable: 4244 4267)
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/Analysis/ValueTracking.h>
+#include <llvm/Analysis/ConstantFolding.h>
+#include <llvm/ADT/PostOrderIterator.h>
+#include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/GetElementPtrTypeIterator.h>
 #include "TypeMangling.h"
 #include <llvm/IR/LLVMContext.h>
@@ -414,6 +417,7 @@ bool LLVMBackend::SealAbandonedFunction(llvm::Function* F)
         nullEventLog_.erase(F);
         DropIndirectNullSets(F);
         pendingReturnDangleChecks_.erase(F);
+        lexicalLoops_.erase(F);
         pendingNullIfaceDispatch_.erase(F);
         return sealed;
     }
@@ -746,6 +750,361 @@ static std::vector<llvm::StoreInst*> StoresReachingLoad(llvm::LoadInst* load,
         return stores;
 }
 
+namespace
+{
+/*
+ * Which loads of an interface slot can still see a frame box; asked for returns lexically inside a loop.
+ * One forward walk per slot from the function entry over (block, holds-frame) states. It carries the
+ * values of local scalars that feed branches, and skips an edge only while its condition is constant
+ * on every path walked into it: the first trip of a loop is exact, later trips widen to a fixpoint.
+ * Leaving a loop that writes a non-frame box counts as having written it.
+ */
+class InterfaceFrameWalk
+{
+public:
+    enum class StoreEffect { Keep, Frame, NonFrame };
+
+    // The branch inputs the walk tracks, shared by every slot of one function.
+    class GuardValues
+    {
+    public:
+        explicit GuardValues(llvm::Function& F)
+        {
+            std::vector<const llvm::Value*> work;
+            for (const llvm::BasicBlock& block : F)
+            {
+                const llvm::Instruction* term = block.getTerminator();
+                if (const auto* branch = llvm::dyn_cast_or_null<llvm::BranchInst>(term);
+                    branch != nullptr && branch->isConditional())
+                    work.push_back(branch->getCondition());
+                else if (const auto* sw = llvm::dyn_cast_or_null<llvm::SwitchInst>(term))
+                    work.push_back(sw->getCondition());
+            }
+            std::unordered_set<const llvm::Value*> seen;
+            while (!work.empty())
+            {
+                const auto* inst = llvm::dyn_cast<llvm::Instruction>(work.back());
+                work.pop_back();
+                if (inst == nullptr || !seen.insert(inst).second) continue;
+                if (llvm::isa<llvm::PHINode>(inst) || inst->isUsedOutsideOfBlock(inst->getParent()))
+                    carried_.insert(inst);
+                if (const auto* load = llvm::dyn_cast<llvm::LoadInst>(inst))
+                {
+                    const auto* slot = llvm::dyn_cast<llvm::AllocaInst>(load->getPointerOperand());
+                    if (slot != nullptr && seen.insert(slot).second && OnlyLoadedAndStored(*slot))
+                    {
+                        slots_.insert(slot);
+                        for (const llvm::User* user : slot->users())
+                            if (const auto* store = llvm::dyn_cast<llvm::StoreInst>(user))
+                                work.push_back(store->getValueOperand());
+                    }
+                    continue;
+                }
+                for (const llvm::Value* operand : inst->operands())
+                    work.push_back(operand);
+            }
+        }
+        bool IsSlot(const llvm::Value* value) const { return slots_.count(value) != 0; }
+        bool IsCarried(const llvm::Value* value) const { return carried_.count(value) != 0; }
+
+    private:
+        // Its address never leaves the function, so only the stores to it change it.
+        static bool OnlyLoadedAndStored(const llvm::AllocaInst& slot)
+        {
+            llvm::Type* type = slot.getAllocatedType();
+            if (!(type->isIntegerTy() || type->isPointerTy() || type->isFloatingPointTy())
+                || slot.isArrayAllocation())
+                return false;
+            for (const llvm::User* user : slot.users())
+            {
+                if (const auto* load = llvm::dyn_cast<llvm::LoadInst>(user);
+                    load && !load->isVolatile() && load->getType() == type)
+                    continue;
+                const auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
+                if (store == nullptr || store->isVolatile() || store->getValueOperand() == &slot
+                    || store->getValueOperand()->getType() != type)
+                    return false;
+            }
+            return true;
+        }
+        std::unordered_set<const llvm::Value*> slots_;
+        std::unordered_set<const llvm::Value*> carried_;
+    };
+
+    // The value a load of this global always reads, or null when it can change.
+    using GlobalReader = std::function<llvm::Constant*(llvm::GlobalVariable*)>;
+
+    InterfaceFrameWalk(llvm::Function& F, const llvm::AllocaInst& slot, const GuardValues& guards,
+                       const std::function<StoreEffect(const llvm::StoreInst&)>& storeEffect,
+                       GlobalReader readGlobal)
+        : function_(F), slot_(slot), guards_(guards), readGlobal_(std::move(readGlobal))
+    {
+        std::vector<const llvm::Value*> addresses{ &slot };
+        for (size_t i = 0; i < addresses.size(); ++i)
+            for (const llvm::User* user : addresses[i]->users())
+            {
+                if (llvm::isa<llvm::LoadInst>(user)) continue;
+                if (const auto* store = llvm::dyn_cast<llvm::StoreInst>(user))
+                {
+                    if (store->getValueOperand() == addresses[i]) { addressEscapes_ = true; return; }
+                    effects_[store] = store->getPointerOperand()->stripPointerCasts() == &slot
+                        ? storeEffect(*store) : StoreEffect::NonFrame;
+                    continue;
+                }
+                if (llvm::isa<llvm::GetElementPtrInst>(user) || llvm::isa<llvm::BitCastInst>(user))
+                {
+                    addresses.push_back(user);
+                    continue;
+                }
+                const auto* call = llvm::dyn_cast<llvm::CallBase>(user);
+                if (call == nullptr) { addressEscapes_ = true; return; }
+                if (call->isLifetimeStartOrEnd() || llvm::isa<llvm::DbgInfoIntrinsic>(call)) continue;
+                const auto* copy = llvm::dyn_cast<llvm::MemTransferInst>(call);
+                if (copy != nullptr && copy->getRawDest() != addresses[i]) continue;
+                effects_[call] = StoreEffect::NonFrame;  // a callee handed the address may write it
+            }
+    }
+
+    // The loads of the slot that some walked path reaches while it holds a frame box. None when the
+    // slot's address is kept somewhere: a write through it cannot be seen here.
+    template <class Loops>
+    std::unordered_set<const llvm::LoadInst*> Run(const Loops& loops) const
+    {
+        std::unordered_set<const llvm::LoadInst*> reached;
+        if (addressEscapes_) return reached;
+        std::unordered_set<const llvm::BasicBlock*> writerExits;
+        for (const auto& loop : loops)
+        {
+            const auto* header = llvm::cast_or_null<llvm::BasicBlock>(static_cast<llvm::Value*>(loop.Header));
+            const auto* resume = llvm::cast_or_null<llvm::BasicBlock>(static_cast<llvm::Value*>(loop.Resume));
+            if (header != nullptr && resume != nullptr && LoopWritesNonFrame(header, resume))
+                writerExits.insert(resume);
+        }
+
+        // Reverse post-order, so a state is usually complete before its block is walked.
+        std::unordered_map<const llvm::BasicBlock*, unsigned> order;
+        for (const llvm::BasicBlock* block : llvm::ReversePostOrderTraversal<llvm::Function*>(&function_))
+            order.emplace(block, static_cast<unsigned>(order.size()));
+        std::map<Key, Env> states{ { { &function_.getEntryBlock(), false }, Env() } };
+        std::map<std::pair<unsigned, bool>, Key> work{ { { 0u, false }, { &function_.getEntryBlock(), false } } };
+        while (!work.empty())
+        {
+            const Key key = work.begin()->second;
+            work.erase(work.begin());
+            const llvm::BasicBlock* block = key.first;
+            bool frame = key.second;
+            Env env = states[key];
+            Env local;
+            std::unordered_map<const llvm::Value*, const llvm::Value*> storedHere;  // slot -> last value
+            for (const llvm::Instruction& inst : *block)
+            {
+                if (auto effect = effects_.find(&inst); effect != effects_.end())
+                {
+                    if (effect->second != StoreEffect::Keep) frame = effect->second == StoreEffect::Frame;
+                    continue;
+                }
+                if (const auto* store = llvm::dyn_cast<llvm::StoreInst>(&inst))
+                {
+                    if (!guards_.IsSlot(store->getPointerOperand())) continue;
+                    Set(env, store->getPointerOperand(), Eval(store->getValueOperand(), local, env));
+                    storedHere[store->getPointerOperand()] = store->getValueOperand();
+                    continue;
+                }
+                if (llvm::isa<llvm::PHINode>(inst)) continue;  // set on the incoming edge
+                if (const auto* load = llvm::dyn_cast<llvm::LoadInst>(&inst))
+                {
+                    if (frame && load->getPointerOperand()->stripPointerCasts() == &slot_) reached.insert(load);
+                    if (guards_.IsSlot(load->getPointerOperand()))
+                        local[load] = env.lookup(load->getPointerOperand());
+                    else
+                        local[load] = ReadGlobal(*load);
+                }
+                else
+                    local[&inst] = Fold(inst, local, env);
+                if (guards_.IsCarried(&inst)) Set(env, &inst, local.lookup(&inst));
+            }
+
+            const llvm::Instruction* term = block->getTerminator();
+            if (term == nullptr) continue;
+            const llvm::Value* condition = nullptr;
+            const llvm::BasicBlock* only = nullptr;
+            if (const auto* branch = llvm::dyn_cast<llvm::BranchInst>(term); branch && branch->isConditional())
+            {
+                condition = branch->getCondition();
+                if (const auto* value = AsInt(Eval(condition, local, env)))
+                    only = branch->getSuccessor(value->isZero() ? 1 : 0);
+            }
+            else if (const auto* sw = llvm::dyn_cast<llvm::SwitchInst>(term))
+            {
+                if (const auto* value = AsInt(Eval(sw->getCondition(), local, env)))
+                    only = sw->findCaseValue(value)->getCaseSuccessor();
+            }
+            for (unsigned index = 0; index < term->getNumSuccessors(); ++index)
+            {
+                const llvm::BasicBlock* next = term->getSuccessor(index);
+                if (only != nullptr && next != only) continue;
+                Env out = env;
+                // '&&' / '||' store the first operand and then branch on it: the edge tells its value.
+                if (llvm::isa_and_nonnull<llvm::Instruction>(condition))
+                {
+                    llvm::Constant* taken = llvm::ConstantInt::getBool(condition->getContext(), index == 0);
+                    if (guards_.IsCarried(condition)) out[condition] = taken;
+                    for (const auto& [target, value] : storedHere)
+                        if (value == condition) out[target] = taken;
+                }
+                for (const llvm::PHINode& phi : next->phis())
+                    if (guards_.IsCarried(&phi))
+                        Set(out, &phi, Eval(phi.getIncomingValueForBlock(block), local, env));
+                const Key target{ next, frame && !writerExits.count(next) };
+                if (Merge(states, target, out))
+                    work.insert({ { order.at(next), target.second }, target });
+            }
+        }
+        return reached;
+    }
+
+private:
+    using Key = std::pair<const llvm::BasicBlock*, bool>;
+    // Known values only: an absent entry is an unknown value.
+    using Env = llvm::SmallDenseMap<const llvm::Value*, llvm::Constant*, 8>;
+
+    static llvm::ConstantInt* AsInt(llvm::Constant* value)
+    {
+        return llvm::dyn_cast_or_null<llvm::ConstantInt>(value);
+    }
+
+    // What the walk can compare: a number, the null pointer, or "some non-null address", spelled as
+    // the walked function itself. A call result is never known to be either.
+    llvm::Constant* Known(const llvm::Value* value) const
+    {
+        if (const auto* global = llvm::dyn_cast<llvm::GlobalValue>(value))
+            return global->hasExternalWeakLinkage() ? nullptr : &function_;
+        if (llvm::isa<llvm::AllocaInst>(value)) return &function_;
+        if (llvm::isa<llvm::ConstantInt>(value) || llvm::isa<llvm::ConstantFP>(value)
+            || llvm::isa<llvm::ConstantPointerNull>(value))
+            return const_cast<llvm::Constant*>(llvm::cast<llvm::Constant>(value));
+        return nullptr;
+    }
+
+    llvm::Constant* ReadGlobal(const llvm::LoadInst& load) const
+    {
+        auto* global = llvm::dyn_cast<llvm::GlobalVariable>(
+            const_cast<llvm::Value*>(load.getPointerOperand()->stripPointerCasts()));
+        if (global == nullptr || load.isVolatile()) return nullptr;
+        llvm::Constant* value = readGlobal_(global);
+        return value != nullptr && value->getType() == load.getType() ? Known(value) : nullptr;
+    }
+
+    static void Set(Env& env, const llvm::Value* key, llvm::Constant* value)
+    {
+        if (value != nullptr) env[key] = value;
+        else env.erase(key);
+    }
+
+    llvm::Constant* Eval(const llvm::Value* value, const Env& local, const Env& env) const
+    {
+        if (llvm::Constant* literal = Known(value)) return literal;
+        auto here = local.find(value);
+        return here != local.end() ? here->second : env.lookup(value);
+    }
+
+    llvm::Constant* Fold(const llvm::Instruction& inst, const Env& local, const Env& env) const
+    {
+        const llvm::DataLayout& layout = function_.getParent()->getDataLayout();
+        llvm::Constant* result = nullptr;
+        if (const auto* cmp = llvm::dyn_cast<llvm::CmpInst>(&inst))
+        {
+            llvm::Constant* left = Eval(cmp->getOperand(0), local, env);
+            llvm::Constant* right = Eval(cmp->getOperand(1), local, env);
+            if (left == nullptr || right == nullptr) return nullptr;
+            const auto predicate = cmp->getPredicate();
+            std::optional<bool> truth;
+            if (AsInt(left) && AsInt(right))
+                truth = llvm::ICmpInst::compare(AsInt(left)->getValue(), AsInt(right)->getValue(), predicate);
+            else if (llvm::isa<llvm::ConstantFP>(left) && llvm::isa<llvm::ConstantFP>(right))
+                truth = llvm::FCmpInst::compare(llvm::cast<llvm::ConstantFP>(left)->getValueAPF(),
+                    llvm::cast<llvm::ConstantFP>(right)->getValueAPF(), predicate);
+            else if (cmp->isEquality() && left->getType()->isPointerTy())
+            {
+                // Two non-null addresses may still differ; only a null side decides.
+                const bool leftNull = llvm::isa<llvm::ConstantPointerNull>(left);
+                const bool rightNull = llvm::isa<llvm::ConstantPointerNull>(right);
+                if (leftNull || rightNull)
+                    truth = (leftNull == rightNull) == (predicate == llvm::CmpInst::ICMP_EQ);
+            }
+            return truth ? llvm::ConstantInt::getBool(inst.getContext(), *truth) : nullptr;
+        }
+        if (const auto* binary = llvm::dyn_cast<llvm::BinaryOperator>(&inst))
+        {
+            llvm::Constant* left = Eval(binary->getOperand(0), local, env);
+            llvm::Constant* right = Eval(binary->getOperand(1), local, env);
+            if (left != nullptr && right != nullptr)
+                result = llvm::ConstantFoldBinaryOpOperands(binary->getOpcode(), left, right, layout);
+            else if (llvm::ConstantInt* known = AsInt(left != nullptr ? left : right);
+                     known != nullptr && inst.getType()->isIntegerTy(1)
+                     && ((binary->getOpcode() == llvm::Instruction::And && known->isZero())
+                         || (binary->getOpcode() == llvm::Instruction::Or && !known->isZero())))
+                return known;
+        }
+        else if (const auto* unary = llvm::dyn_cast<llvm::UnaryOperator>(&inst))
+        {
+            if (llvm::Constant* source = Eval(unary->getOperand(0), local, env))
+                result = llvm::ConstantFoldUnaryOpOperand(unary->getOpcode(), source, layout);
+        }
+        else if (const auto* cast = llvm::dyn_cast<llvm::CastInst>(&inst))
+        {
+            if (llvm::Constant* source = Eval(cast->getOperand(0), local, env))
+                result = llvm::ConstantFoldCastOperand(cast->getOpcode(), source, inst.getType(), layout);
+        }
+        else if (const auto* select = llvm::dyn_cast<llvm::SelectInst>(&inst))
+        {
+            if (const llvm::ConstantInt* chosen = AsInt(Eval(select->getCondition(), local, env)))
+                return Eval(chosen->isZero() ? select->getFalseValue() : select->getTrueValue(), local, env);
+        }
+        return result != nullptr ? Known(result) : nullptr;
+    }
+
+    // Keeps only the constants both sides agree on. True when the state is new or got weaker.
+    static bool Merge(std::map<Key, Env>& states, const Key& key, const Env& in)
+    {
+        auto [state, isNew] = states.try_emplace(key, in);
+        if (isNew) return true;
+        llvm::SmallVector<const llvm::Value*, 8> dropped;
+        for (const auto& [value, constant] : state->second)
+            if (in.lookup(value) != constant) dropped.push_back(value);
+        for (const llvm::Value* value : dropped)
+            state->second.erase(value);
+        return !dropped.empty();
+    }
+
+    // Does the loop's body (from its header, short of its 'break' target) write a non-frame box?
+    bool LoopWritesNonFrame(const llvm::BasicBlock* header, const llvm::BasicBlock* resume) const
+    {
+        std::unordered_set<const llvm::BasicBlock*> seen{ header, resume };
+        std::vector<const llvm::BasicBlock*> work{ header };
+        while (!work.empty())
+        {
+            const llvm::BasicBlock* block = work.back();
+            work.pop_back();
+            for (const llvm::Instruction& inst : *block)
+                if (auto effect = effects_.find(&inst);
+                    effect != effects_.end() && effect->second == StoreEffect::NonFrame)
+                    return true;
+            for (const llvm::BasicBlock* next : llvm::successors(block))
+                if (seen.insert(next).second) work.push_back(next);
+        }
+        return false;
+    }
+
+    llvm::Function& function_;
+    const llvm::AllocaInst& slot_;
+    const GuardValues& guards_;
+    GlobalReader readGlobal_;
+    std::unordered_map<const llvm::Instruction*, StoreEffect> effects_;
+    bool addressEscapes_ = false;
+};
+}
+
 void LLVMBackend::RunInterfaceReturnDangleCheck(llvm::Function* F)
 {
         if (!F) return;
@@ -753,6 +1112,8 @@ void LLVMBackend::RunInterfaceReturnDangleCheck(llvm::Function* F)
         if (it == pendingReturnDangleChecks_.end()) return;
         std::vector<PendingReturnDangleCheck> pending = std::move(it->second);
         pendingReturnDangleChecks_.erase(it);
+        const std::vector<LexicalLoop> lexicalLoops = std::move(lexicalLoops_[F]);
+        lexicalLoops_.erase(F);
         // Reaching-slot rechecks first: a box they mark FrameStorage feeds the fat-slot checks below.
         std::set<std::pair<int, int>> recheckLogged;
         for (const auto& rec : pending)
@@ -787,6 +1148,8 @@ void LLVMBackend::RunInterfaceReturnDangleCheck(llvm::Function* F)
         llvm::DominatorTree dominatorTree(*F);
         llvm::LoopInfo loopInfo(dominatorTree);
         llvm::PostDominatorTree postDominatorTree(*F);
+        std::optional<InterfaceFrameWalk::GuardValues> guardValues;
+        std::map<const llvm::AllocaInst*, std::unordered_set<const llvm::LoadInst*>> frameWalks;
 
         for (const auto& rec : pending)
         {
@@ -1155,10 +1518,36 @@ void LLVMBackend::RunInterfaceReturnDangleCheck(llvm::Function* F)
                         break;
                     }
                 }
-                // Frame stores that are all pre-loop keep the old leniency (a loop writer is present);
-                // in-loop frame writers must each be killed by a post-dominating non-frame writer.
+                // Pre-loop frame stores with a loop writer, or every in-loop frame writer killed, clear the
+                // verdict. A return lexically inside a loop must also pass the walk (it only adds refusals).
                 const bool onlyPreLoopFrame = frameLoopWriters.empty() && !nonFrameLoopWriters.empty();
-                if (onlyPreLoopFrame || everyFrameWriterKilled)
+                auto frameReachesLoopReturn = [&]() {
+                    if (!rec.InLoop) return false;
+                    // One walk serves every in-loop return of this slot.
+                    auto [walk, isNew] = frameWalks.try_emplace(rec.Slot);
+                    if (isNew)
+                    {
+                        if (!guardValues) guardValues.emplace(*F);
+                        // A store outside every natural loop brings a frame box; one inside a loop was
+                        // already judged by the kill analysis above, so it only counts as a kill.
+                        auto storeEffect = [&](const llvm::StoreInst& store) {
+                            const llvm::Value* value = store.getValueOperand();
+                            if (loopInfo.getLoopFor(store.getParent()) == nullptr && mayWriteFrame(value, 0))
+                                return InterfaceFrameWalk::StoreEffect::Frame;
+                            return mayWriteNonFrame(value, 0) ? InterfaceFrameWalk::StoreEffect::NonFrame
+                                : InterfaceFrameWalk::StoreEffect::Keep;
+                        };
+                        // An enum member or a const global cannot change; other globals can.
+                        auto readGlobal = [&](llvm::GlobalVariable* global) -> llvm::Constant* {
+                            if (!global->isConstant() && !IsEnumMemberStorage(global)) return nullptr;
+                            return GlobalConstantValue(global);
+                        };
+                        walk->second = InterfaceFrameWalk(*F, *rec.Slot, *guardValues, storeEffect, readGlobal)
+                            .Run(lexicalLoops);
+                    }
+                    return walk->second.count(rec.ReturnedLoad) != 0;
+                };
+                if ((onlyPreLoopFrame || everyFrameWriterKilled) && !frameReachesLoopReturn())
                     frameStorageClassName.clear();
             }
 
@@ -1783,8 +2172,7 @@ void LLVMBackend::RunNullIfaceGlobalCheck()
             // sub-object receiver, walk the constant path into the initializer the same way
             // SameBlockProvesNullIface walks a store's constant - anything that does not
             // resolve (a non-constant-aggregate initializer, an out-of-range index) accepts.
-            if (!gv->hasInitializer()) continue;
-            const llvm::Constant* init = gv->getInitializer();
+            const llvm::Constant* init = GlobalConstantValue(gv);
             for (size_t i = 0; init != nullptr && i < rec.Path.size(); ++i)
                 init = init->getAggregateElement(static_cast<unsigned>(rec.Path[i]));
             if (init == nullptr || !init->isNullValue()) continue;
@@ -1846,6 +2234,7 @@ void LLVMBackend::RunMoveDataflow()
         // that function (it is cleared/parked per-function), so the ledger lookups the check
         // depends on would be answering for the WRONG function. Drop them unanalyzed (accept).
         pendingReturnDangleChecks_.clear();
+        lexicalLoops_.clear();
 
         // Leftover null-interface dispatch records belong to a body that never reached the
         // end-of-body hook (a lambda, a synthesized body, or an erased global-init temp
@@ -2300,6 +2689,29 @@ void LLVMBackend::SetConstGlobalInt(const std::string& name, int64_t value, cons
         else constGlobalIntTypes_[name] = typeName;
     }
 
+void LLVMBackend::EraseConstGlobalInt(const std::string& name)
+{
+        constGlobalInts_.erase(name);
+        constGlobalIntTypes_.erase(name);
+    }
+
+void LLVMBackend::RecordNamespaceGlobalSite(const std::string& key, antlr4::ParserRuleContext* declarator)
+{
+        const auto* source = declarator->getStart()->getTokenSource();
+        const size_t index = declarator->getStop()->getTokenIndex();
+        auto [it, added] = namespaceGlobalSites_.try_emplace(key, source, index);
+        // A reopened namespace keeps the first declaration of this file.
+        if (!added && (it->second.first != source || index < it->second.second))
+            it->second = { source, index };
+    }
+
+bool LLVMBackend::NamespaceGlobalHidesAt(const std::string& key, antlr4::ParserRuleContext* use) const
+{
+        auto it = namespaceGlobalSites_.find(key);
+        return it != namespaceGlobalSites_.end() && it->second.first == use->getStart()->getTokenSource()
+            && use->getStart()->getTokenIndex() > it->second.second;
+    }
+
 std::string LLVMBackend::GetConstGlobalIntType(const std::string& name) const
 {
         auto it = constGlobalIntTypes_.find(name);
@@ -2706,12 +3118,19 @@ void LLVMBackend::LowerAbiArgs(const AbiRecipe& recipe, const std::vector<llvm::
  */
 llvm::Value* LLVMBackend::DecodeAbiRegisterReturn(const AbiRecipe& recipe, llvm::Value* ci)
 {
+        // Marked so a consumer can tell the decoded result from a load of a named slot.
+        auto loadResult = [&](llvm::Type* type, llvm::Value* slot)
+        {
+            auto* load = builder->CreateLoad(type, slot);
+            load->setMetadata("cflat.abi.call.result", llvm::MDNode::get(*context, {}));
+            return load;
+        };
         if (recipe.retSlot.kind == AbiSlot::CoerceToInt)
         {
             auto* slot = AllocaForCoerce(recipe.retSlot.structTy, recipe.retSlot.coerceTy,
                                          recipe.retSlot.align, "abi.ret");
             StoreCoerceAt(slot, ci, 0);
-            return builder->CreateLoad(recipe.retSlot.structTy, slot);
+            return loadResult(recipe.retSlot.structTy, slot);
         }
         if (recipe.retSlot.kind == AbiSlot::CoerceFlat)
         {
@@ -2720,7 +3139,7 @@ llvm::Value* LLVMBackend::DecodeAbiRegisterReturn(const AbiRecipe& recipe, llvm:
             const llvm::StructLayout* sl = module->getDataLayout().getStructLayout(rs.coerceStructTy);
             for (unsigned e = 0; e < rs.coerceStructTy->getNumElements(); ++e)
                 StoreCoerceAt(slot, builder->CreateExtractValue(ci, e), sl->getElementOffset(e));
-            return builder->CreateLoad(rs.structTy, slot);
+            return loadResult(rs.structTy, slot);
         }
         if (recipe.retSlot.kind == AbiSlot::CoercePair)
         {
@@ -2729,7 +3148,7 @@ llvm::Value* LLVMBackend::DecodeAbiRegisterReturn(const AbiRecipe& recipe, llvm:
             auto* slot = AllocaAtEntry(recipe.retSlot.structTy, nullptr, "abi.ret", recipe.retSlot.align);
             StoreCoerceAt(slot, builder->CreateExtractValue(ci, 0), 0);
             StoreCoerceAt(slot, builder->CreateExtractValue(ci, 1), 8);
-            return builder->CreateLoad(recipe.retSlot.structTy, slot);
+            return loadResult(recipe.retSlot.structTy, slot);
         }
         return ci; // Direct return
 }
@@ -4053,7 +4472,8 @@ void LLVMBackend::CreateReturnCall(llvm::Value* value, llvm::Value* returnedLoca
                                    const std::string& interfaceReturnStructName,
                                    bool srcIsUnsigned,
                                    const std::string& sourceTypeName,
-                                   bool sourceZeroFilled)
+                                   bool sourceZeroFilled,
+                                   const TypeAndValue* autoType, llvm::Value* autoCount)
 {
         if (!IsInsertBlockLive())
             return;
@@ -4207,11 +4627,18 @@ void LLVMBackend::CreateReturnCall(llvm::Value* value, llvm::Value* returnedLoca
         // unify types after body emission. Terminate the BB with a placeholder
         // 'unreachable' that will be replaced with a real 'ret' once the inferred
         // signature is known and BBs are spliced onto the new function.
-        if (autoReturnCapture)
+        if (IsAutoReturnCaptureActive())
         {
             auto* placeholder = builder->CreateUnreachable();
-            autoReturnCapture->push_back(
-                { builder->GetInsertBlock(), value, placeholder, sourceTypeName });
+            autoReturnCapture->Sites.push_back(
+                { builder->GetInsertBlock(), value, placeholder, sourceTypeName,
+                  autoType != nullptr ? *autoType : TypeAndValue{}, autoCount });
+            return;
+        }
+        // LAMRET probe: a return of the probed lambda is never a real `ret` (its type is not known yet).
+        if (lambdaInferProbeFn != nullptr && currentFunction == lambdaInferProbeFn)
+        {
+            builder->CreateUnreachable();
             return;
         }
 
@@ -4331,19 +4758,59 @@ void LLVMBackend::CreateReturnCall(llvm::Value* value, llvm::Value* returnedLoca
         }
     }
 
-void LLVMBackend::BeginAutoReturnCapture()
-{ autoReturnCapture.emplace(); }
+void LLVMBackend::BeginAutoReturnCapture(llvm::Function* function)
+{ autoReturnCapture.emplace(AutoReturnCapture{ function, {} }); }
 
 std::vector<LLVMBackend::AutoReturnSite> LLVMBackend::EndAutoReturnCapture()
 {
         std::vector<AutoReturnSite> sites;
-        if (autoReturnCapture) sites = std::move(*autoReturnCapture);
+        if (autoReturnCapture) sites = std::move(autoReturnCapture->Sites);
         autoReturnCapture.reset();
         return sites;
     }
 
 bool LLVMBackend::IsAutoReturnCaptureActive() const
-{ return autoReturnCapture.has_value(); }
+{ return autoReturnCapture.has_value() && autoReturnCapture->Function == currentFunction; }
+
+bool LLVMBackend::SameInferredReturnType(const TypeAndValue& a, const TypeAndValue& b) const
+{
+        // `i32*` and `int*`, `long*` and `i64*`, an alias and its target are one type.
+        const auto canonical = [&](const std::string& name) {
+            return CanonicalPointeeTypeName(ResolveTypeAlias(name));
+        };
+        if (a.IsFunctionPointer != b.IsFunctionPointer) return false;
+        if (a.IsFunctionPointer && !a.Rare.get().FuncPtrReturnTypeName.empty()
+            && FuncPtrSpellingOf(a) != FuncPtrSpellingOf(b))
+            return false;
+        return canonical(a.TypeName) == canonical(b.TypeName) && a.ValuePointerDepth() == b.ValuePointerDepth()
+            && a.IsMove == b.IsMove && a.IsAlias == b.IsAlias && a.IsArrayView == b.IsArrayView
+            && a.FunctionReturnConstMask() == b.FunctionReturnConstMask();
+}
+
+std::string LLVMBackend::SpellInferredReturnType(const TypeAndValue& type) const
+{
+        if (type.IsFunctionPointer && !type.Pointer && !type.Rare.get().FuncPtrReturnTypeName.empty())
+            return (type.IsThinFnPtr() ? "function<" : "Lambda<") + FuncPtrSpellingOf(type) + ">";
+        std::string name = SpellType(*this, type);
+        if (type.Pointer && (type.ConstMask & 1) != 0 && name.find("const") == std::string::npos)
+            name = "const " + name;
+        return type.IsMove && !name.starts_with("move ") ? "move " + name : name;
+}
+
+std::string LLVMBackend::InferredReturnMismatch(const std::string& site, const std::string& first) const
+{
+        return std::format("this return gives '{}' but an earlier return gives '{}'", site, first);
+}
+
+const LLVMBackend::AutoReturnSite* LLVMBackend::FirstAutoNamedPointerSite() const
+{
+        if (!autoReturnCapture) return nullptr;
+        for (const auto& site : autoReturnCapture->Sites)
+            if (site.Value != nullptr && site.Value->getType()->isPointerTy()
+                && !site.Type.TypeName.empty() && site.Type.TypeName != "nullptr")
+                return &site;
+        return nullptr;
+}
 
 namespace
 {

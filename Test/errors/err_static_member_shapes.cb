@@ -1,0 +1,17 @@
+// Static member shapes phase 1 refuses, and names declared twice in one struct.
+import "mutex.cb";
+
+expect_error("redeclaration of field 'value' in 'SmeFieldStatic'") {
+    struct SmeFieldStatic { int value = 0; static int value = 7; };
+}
+expect_error("redeclaration of field 'value' in 'SmeTwice'") {
+    struct SmeTwice { static int value = 7; static int value = 8; int x = 0; };
+}
+expect_error("a 'static' member with a field initializer list is not supported here yet") {
+    struct SmePair { int a = 0; int b = 0; };
+    struct SmeFieldInit { static SmePair p = { a = 5 }; int x = 0; };
+}
+expect_error("a 'static' member inside a lock clause is not supported here yet") {
+    struct SmeGuarded { mutex m; lock (m) { static int v = 4; int w = 1; } int x = 0; };
+}
+extern int main() { return 0; }

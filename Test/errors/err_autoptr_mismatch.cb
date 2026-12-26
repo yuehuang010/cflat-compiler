@@ -1,0 +1,47 @@
+// An 'auto' function whose returns disagree (a pointer here, an int there) is refused, and the
+// diagnostic names both types: no return type can serve both.
+auto apMixed<T>(T v, bool b) { if (b) return v; return 0; }
+auto apTwoPointees<T>(T* v, double* w, bool b) { if (b) return v; return w; }
+auto apFreshOrBorrowed<T>(T* v, bool b) { if (b) return v; return new T(); }
+auto apConstChar<T>(T p, char* c) { if (p > 1) return c; return "de"; }
+int apOne(int a) { return a; }
+int apTwo(int a, int b) { return a + b; }
+auto apSignatures<T>(T a) { if (a > 0) return apOne; return apTwo; }
+auto apConstJoin<T>(T n, const char* s) { return n > 1 ? s + 1 : s; }
+auto apConstCoalesce<T>(const T* p, const T* q) { return p ?? q + 1; }
+struct ApChain { ApChain* next = nullptr; };
+auto apConstNext<T>(const T* p) { return p.next; }
+
+extern int main()
+{
+    int a = 3;
+    expect_error("this return gives 'int' but an earlier return gives 'int*'") {
+        int r = apMixed(&a, true);
+    }
+    double d = 1.0;
+    expect_error("this return gives 'double*' but an earlier return gives 'int*'") {
+        apTwoPointees(&a, &d, true);
+    }
+    expect_error("this return gives 'move int*' but an earlier return gives 'int*'") {
+        apFreshOrBorrowed(&a, true);
+    }
+    char c = 'q';
+    expect_error("this return gives 'const char*' but an earlier return gives 'char*'") {
+        apConstChar(1, &c);
+    }
+    expect_error("this return gives 'function<int(int, int)>' but an earlier return gives 'function<int(int)>'") {
+        apSignatures(1);
+    }
+    // The join keeps the pointee's const, so a mutable target is refused.
+    expect_error("cannot convert '(const char)*' to 'char*': the conversion discards const") {
+        char* w = apConstJoin(2, "abc");
+    }
+    expect_error("cannot convert '(const int)*' to 'int*': the conversion discards const") {
+        int* w = apConstCoalesce(&a, &a);
+    }
+    ApChain link;
+    expect_error("cannot convert '(const ApChain)*' to 'ApChain*': the conversion discards const") {
+        ApChain* w = apConstNext(&link);
+    }
+    return 0;
+}

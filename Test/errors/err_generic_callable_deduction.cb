@@ -1,0 +1,23 @@
+import cpp "lamgen_pick.hpp";
+// A function with several signatures offers no type for a bare F: one message names it.
+expect_error("cannot deduce a type from function 'lgcOver': it has more than one signature") {
+    int lgcCall<F>(F f) { return f(4); }
+    int lgcOver(int x) { return x; }
+    float lgcOver(float x) { return x; }
+    void lgcUseOverload() { int n = lgcCall(lgcOver); }
+}
+
+expect_error("cannot deduce a type from function 'lgcDefaulted': it has more than one signature") {
+    int lgcCallOne<F>(F f) { return 1; }
+    int lgcDefaulted(int x = 5) { return x; }
+    void lgcUseDefaulted() { int n = lgcCallOne(lgcDefaulted); }
+}
+
+extern int main()
+{
+    // Two closure classes: the message is about the template, not about the check of its result.
+    expect_error("returns a new C++ closure; CFlat has no type for it") {
+        auto both = lamgen_pick.compose((int x) => x + 1, (int y) => y * 2.5f);
+    }
+    return 0;
+}

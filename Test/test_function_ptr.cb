@@ -9590,6 +9590,425 @@ int cloretNestedTupleUnpackCopy() {
     return result(0) + innerTag + tag;
 }
 
+// LAMRET: a literal with no Lambda<...> / function<...> target takes its return type from its body.
+// Every value return must give one type; a bare `return;` is void (see err_lambda_return_mismatch.cb).
+int lamretHits = 0;
+void lamretBump() { lamretHits++; }
+struct LamretPair { int a = 0; int b = 0; };
+struct LamretMv { int v = 0; };
+int lamretLater(int v) { return v * 10; }
+int lamretApply(Lambda<int(int)> fn, int v) { return fn(v); }
+int lamretGen<T>(T v) { auto f = (int x) => { return x + 1; }; return f(1) + (int)v; }
+namespace lamretNs { int run() { auto f = (int x) => { return x + 1; }; return f(1); } }
+
+// LAMRET: generics whose own bodies hold lambdas, each first instantiated inside an untargeted literal.
+int lamretInstSum = 0;
+int lamretInstVoidArm<T>(T v) { Lambda<int(int)> add = (int x) => { return x + 1; }; Lambda<int(int)> twice = (int x) => x * 2; return add((int)v) + twice((int)v); }
+int lamretInstValueArm<T>(T v) { Lambda<int(int)> add = (int x) => { return x + 2; }; auto twice = (int x) => x * 2; return add((int)v) + twice((int)v); }
+int lamretInstSelf<T>(int n) { auto f = () => { if (n > 0) return lamretInstSelf<i64>(0) + 1; return 1; }; return f(); }
+interface ILamretVal { int lamretVal(); };
+class LamretImpl : ILamretVal { int v = 7; int lamretVal() { return v; } };
+struct LamretCtorArg { int v = 0; LamretCtorArg(int x) { v = x; } };
+auto lamretInAuto<T>(T x) { auto g = () => { return 1.5; }; return x + (int)(g() * 2.0); }
+
+int lamretVoidLiteralFirstUse()
+{
+    lamretInstSum = 0;
+    auto f = () => { lamretInstSum = lamretInstVoidArm<int>(4); };
+    f();
+    return lamretInstSum;
+}
+
+int lamretVoidLiteralSort()
+{
+    list<i16> items = list<i16>();
+    items.add((i16)3);
+    items.add((i16)1);
+    items.add((i16)2);
+    auto f = () => { items.sort((i16 a, i16 b) => a < b); lamretInstSum = items.get(0) * 100 + items.get(2); };
+    f();
+    return lamretInstSum;
+}
+
+int lamretValueLiteralSort()
+{
+    auto f = () => {
+        list<u16> items = list<u16>();
+        items.add((u16)3);
+        items.add((u16)1);
+        items.sort((u16 a, u16 b) => a < b);
+        return (int)items.get(0) * 100 + (int)items.get(1);
+    };
+    return f();
+}
+
+bool testLamretReviewLegs()
+{
+    bool result = Test("lamret_void_literal_first_generic", lamretVoidLiteralFirstUse(), 13) != 0;
+    result &= Test("lamret_void_literal_list_sort", lamretVoidLiteralSort(), 103) != 0;
+    auto first = () => { return lamretInstValueArm<int>(4); };
+    result &= Test("lamret_value_literal_first_generic", first(), 14) != 0;
+    result &= Test("lamret_value_literal_list_sort", lamretValueLiteralSort(), 103) != 0;
+    result &= Test("lamret_generic_self_instance", lamretInstSelf<int>(1), 2) != 0;
+
+    // Constant expressions are typed as generic deduction types them, not by the folded width.
+    int four = 4;
+    auto negative = (int v) => { if (v > 0) return 1; return -1; };
+    auto mixedNeg = (int v) => { if (v > 0) return four; return -1; };
+    auto onlyNeg = (int v) => { return -1; };
+    auto paren = (int v) => { return (1); };
+    auto sum = (int v) => 100 + 100;
+    result &= Test("lamret_negative_literal", negative(0) + mixedNeg(0), -2) != 0;
+    result &= Test("lamret_negative_as_int", lamretApply(onlyNeg, 0), -1) != 0;
+    result &= Test("lamret_paren_literal", lamretApply(paren, 0), 1) != 0;
+    result &= Test("lamret_folded_sum", lamretApply(sum, 0), 200) != 0;
+
+    LamretImpl impl = LamretImpl();
+    ILamretVal face = impl;
+    auto faceRet = () => { return face; };
+    ILamretVal back = faceRet();
+    result &= Test("lamret_interface", back.lamretVal(), 7) != 0;
+    simd<float,4> vec = 2.0f;
+    auto squared = () => { return vec * vec; };
+    auto doubled = () => vec + vec;
+    simd<float,4> sq = squared();
+    simd<float,4> db = doubled();
+    result &= Test("lamret_simd_expr", (int)(sq[1] + db[2]), 8) != 0;
+    simd<u32,4> uvec = 3;
+    auto usquared = () => uvec * uvec;
+    simd<u32,4> usq = usquared();
+    result &= Test("lamret_simd_unsigned", (int)usq[3], 9) != 0;
+    int* pointee = &four;
+    int** level2 = &pointee;
+    auto stars = () => { return level2; };
+    result &= Test("lamret_pointer_pointer", **stars(), 4) != 0;
+    result &= Test("lamret_in_auto_function", lamretInAuto<int>(2), 5) != 0;
+
+    // A literal with no target inside a written target's body infers its own type, not the outer one.
+    Lambda<int(int)> outerTarget = (int x) => { auto inner = () => { return 37; }; return inner() + x; };
+    result &= Test("lamret_literal_in_targeted_body", outerTarget(1), 38) != 0;
+
+    // Operand positions, refused before a literal inferred its return from its body.
+    result &= Test("lamret_iife_block_operand", 1 + ((int x) => { return x * 2; })(4), 9) != 0;
+    bool negated = !((() => { return true; })());
+    result &= Test("lamret_iife_not_operand", negated ? 1 : 0, 0) != 0;
+    LamretCtorArg* built = new LamretCtorArg((() => { return 1; })());
+    result &= Test("lamret_iife_ctor_argument", built->v, 1) != 0;
+    delete built;
+
+    // Each nesting level is probed once: this finishes only while the cost stays linear.
+    auto deep0 = () => { auto deep1 = () => { auto deep2 = () => { auto deep3 = () => { auto deep4 = () => { auto deep5 = () => { auto deep6 = () => { auto deep7 = () => { auto deep8 = () => { auto deep9 = () => { auto deep10 = () => { auto deep11 = () => { auto deep12 = () => { auto deep13 = () => { auto deep14 = () => { auto deep15 = () => { auto deep16 = () => { auto deep17 = () => { auto deep18 = () => { auto deep19 = () => { auto deep20 = () => { auto deep21 = () => { auto deep22 = () => { auto deep23 = () => { return 1; }; return deep23() + 1; }; return deep22() + 1; }; return deep21() + 1; }; return deep20() + 1; }; return deep19() + 1; }; return deep18() + 1; }; return deep17() + 1; }; return deep16() + 1; }; return deep15() + 1; }; return deep14() + 1; }; return deep13() + 1; }; return deep12() + 1; }; return deep11() + 1; }; return deep10() + 1; }; return deep9() + 1; }; return deep8() + 1; }; return deep7() + 1; }; return deep6() + 1; }; return deep5() + 1; }; return deep4() + 1; }; return deep3() + 1; }; return deep2() + 1; }; return deep1() + 1; };
+    result &= Test("lamret_nested_depth", deep0(), 24) != 0;
+    return result;
+}
+
+// LAMRET: what an inferred body returns or yields; destructors run once, at the receiver's scope.
+int lamretDrops = 0;
+class LamretOwned { int v = 3; ~LamretOwned() { lamretDrops = lamretDrops * 10 + v; } };
+struct LamretNode { int v = 3; };
+int lamretVoidHits = 0;
+void lamretHitOne() { lamretVoidHits += 1; }
+void lamretHitTen() { lamretVoidHits += 10; }
+class LamretGoer { int v = 2; void go() { lamretVoidHits += 100; } };
+int lamretCallInt(Lambda<int()> fn) { return fn(); }
+
+int lamretUniqueLocalReturns()
+{
+    lamretDrops = 0;
+    int seen = 0;
+    {
+        Lambda<move LamretOwned*()> named = () => {
+            auto g = () => { unique LamretOwned* q = new LamretOwned(); q.v = 4; return q; };
+            return g();
+        };
+        Lambda<move LamretOwned*()> moved = () => {
+            auto g = () => { unique LamretOwned* q = new LamretOwned(); q.v = 5; return move q; };
+            return g();
+        };
+        unique LamretOwned* a = named();
+        unique LamretOwned* b = moved();
+        seen = lamretDrops == 0 ? a.v * 10 + b.v : -1;
+    }
+    return seen * 100 + lamretDrops;
+}
+
+int lamretFreshReturns()
+{
+    lamretDrops = 0;
+    int seen = 0;
+    {
+        auto block = () => { return new LamretOwned(); };
+        auto expr = () => new LamretOwned();
+        LamretOwned* a = block();
+        unique LamretOwned* b = expr();
+        seen = lamretDrops == 0 ? a.v + b.v : -1;
+    }
+    return seen * 100 + lamretDrops;
+}
+
+int lamretVoidExpressionBodies()
+{
+    lamretVoidHits = 0;
+    int c = 1;
+    LamretGoer goer = LamretGoer();
+    LamretGoer* p = &goer;
+    auto pick = () => c > 0 ? lamretHitOne() : lamretHitTen();
+    auto safe = () => p?.go();
+    pick();
+    safe();
+    return lamretVoidHits;
+}
+
+int lamretPointerJoins()
+{
+    LamretNode a;
+    LamretNode b;
+    b.v = 5;
+    LamretNode* pa = &a;
+    LamretNode* pb = &b;
+    LamretNode? none = nullptr;
+    int c = 0;
+    auto two = () => c > 0 ? pa : pb;
+    auto orNull = () => c > 0 ? nullptr : pa;
+    auto coalesce = () => none ?? pb;
+    return two().v * 100 + orNull().v * 10 + coalesce().v;
+}
+
+int lamretElementValues()
+{
+    auto local = () => { list<int> l; l.add(3); return l[0]; };
+    list<int> held;
+    held.add(7);
+    auto element = () => held[0];
+    auto mixed = (int x) => { if (x > 0) return held[0]; return x; };
+    auto text = () => { list<string> l; l.add("ab"); return l[0]; };
+    string got = text();
+    int copy = element();
+    held[0] = 9;
+    return local() * 10000 + copy * 1000 + lamretCallInt(element) * 100 + mixed(1) * 10
+        + (got == "ab" ? 1 : 0);
+}
+
+// An expression body whose value cannot be returned by value is void, and runs once per call.
+struct LamretFluent { int k = 0; ~LamretFluent() {} alias LamretFluent with(int n) { k += n; return *this; } };
+void lamretRunIt<F>(F f) { f(); }
+move LamretOwned* lamretMake() { return new LamretOwned(); }
+
+int lamretBorrowedBodies()
+{
+    LamretFluent b = LamretFluent();
+    LamretFluent other = LamretFluent();
+    int c = 1;
+    auto call = () => b.with(4);
+    call();
+    lamretRunIt(() => b.with(4).with(5));
+    auto pick = () => c > 0 ? b : other;
+    pick();
+    int[3] cells = {1, 2, 3};
+    auto whole = () => cells;
+    whole();
+    return b.k;
+}
+
+// A `?:` whose non-null arms all own, and a parenthesized `new`, hand the owner to the caller.
+int lamretOwningJoins()
+{
+    lamretDrops = 0;
+    {
+        int c = 1;
+        auto orNull = () => c > 0 ? lamretMake() : nullptr;
+        auto parens = () => (new LamretOwned());
+        auto either = () => c > 0 ? new LamretOwned() : lamretMake();
+        LamretOwned* p = orNull();
+        LamretOwned* q = parens();
+        LamretOwned* r = either();
+    }
+    return lamretDrops;
+}
+
+int lamretAddressJoins()
+{
+    LamretNode a;
+    LamretNode b;
+    a.v = 4;
+    b.v = 5;
+    int c = 0;
+    auto f = () => c > 0 ? &a : &b;
+    return f().v;
+}
+
+// LAMGEN: generic callables. U / F / T + U parameters deduce from a Lambda<> literal, a named
+// function (`lgenCall(lgenDbl)`, `&lgenDbl`) and a move-pointer return (`Lambda<move U*()>`).
+struct LgenNode { int v = 9; };
+struct LgenBox { int v = 0; int use<U>(Lambda<U(int)> f) { return f(v); } };
+struct LgenHold<F> { F f; int go() { return f(5); } };
+int lgenDbl(int x) { return x * 2; }
+U lgenApply<U>(Lambda<U(int)> f) { return f(3); }
+int lgenCall<F>(F f) { return f(4); }
+U lgenMap<T, U>(T v, Lambda<U(T)> f) { return f(v); }
+U lgenTake<U>(Lambda<move U*()> f) { move U* p = f(); U r = *p; delete p; return r; }
+U lgenTakeArg<U>(Lambda<move U*(int)> f) { move U* p = f(4); U r = *p; delete p; return r; }
+int lgenRun<F>(F f, int x) { return f(x); }
+void lgenPush<T>(list<T>* l, T v) { l->add(v); }
+int lgenBoth<F>(F f, F g) { return f(4) + g(5); }
+struct LgenTwo<F> { F f; F g; };
+int lgenGi = 5;
+int* lgenBorrow(int x) { return &lgenGi; }
+move int* lgenOwn(int x) { return new int(x); }
+alias int lgenAlias(int x) { return lgenGi; }
+// Overloads that differ in the slot's return ownership: the callable's ownership picks one.
+int lgenMoveFirst<U>(Lambda<move U*(int)> f) { move U* p = f(3); delete p; return 1; }
+int lgenMoveFirst<U>(Lambda<U(int)> f) { return 2; }
+int lgenStar<U>(Lambda<move U*(int)> f) { move U* p = f(3); delete p; return 1; }
+int lgenStar<U>(Lambda<U*(int)> f) { return 2; }
+int lgenOrF<U>(Lambda<move U*(int)> f) { move U* p = f(3); delete p; return 1; }
+int lgenOrF<F>(F f) { return 2; }
+int lgenAliasOr<U>(Lambda<alias U(int)> f) { return 4; }
+int lgenAliasOr<U>(Lambda<U(int)> f) { return 3; }
+int lgenAliasOrF<U>(Lambda<alias U(int)> f) { return 4; }
+int lgenAliasOrF<F>(F f) { return 5; }
+
+bool testLamgenOwnershipOverloads()
+{
+    int k = 10;
+    bool result = Test("lamgen_move_overload_borrowed_named", lgenMoveFirst(lgenBorrow), 2) != 0;
+    result &= Test("lamgen_move_overload_borrowed_lambda", lgenMoveFirst((int x) => &lgenGi), 2) != 0;
+    result &= Test("lamgen_move_overload_owning_lambda", lgenStar((int x) => new int(x)), 1) != 0;
+    result &= Test("lamgen_star_overload_borrowed_lambda", lgenStar((int x) => &lgenGi), 2) != 0;
+    result &= Test("lamgen_star_overload_owning_named", lgenStar(lgenOwn), 1) != 0;
+    result &= Test("lamgen_move_or_f_borrowed", lgenOrF((int x) => &lgenGi), 2) != 0;
+    // The one verdict that differs from a bare F alone: an owning lambda takes the move slot (C++).
+    result &= Test("lamgen_move_or_f_owning_lambda", lgenOrF((int x) => new int(x + k)), 1) != 0;
+    function<move int*(int)> owning = lgenOwn;
+    result &= Test("lamgen_move_or_f_function_value", lgenOrF(owning), 2) != 0;
+    result &= Test("lamgen_alias_overload_plain", lgenAliasOr((int x) => x), 3) != 0;
+    result &= Test("lamgen_alias_overload_alias", lgenAliasOr(lgenAlias), 4) != 0;
+    function<alias int(int)> aliasing = lgenAlias;
+    result &= Test("lamgen_alias_or_f_function_value", lgenAliasOrF(aliasing), 5) != 0;
+    return result;
+}
+
+// A named function offers a type for F only when no other argument declares F, in either order.
+bool testLamgenNamedOffers()
+{
+    int k = 10;
+    Lambda<int(int)> z = (int x) => x + k;
+    list<Lambda<int(int)>> fns = list<Lambda<int(int)>>();
+    lgenPush(&fns, lgenDbl);
+    bool result = Test("lamgen_named_into_declared_t", fns[0](4), 8) != 0;
+    result &= Test("lamgen_named_after_closure", lgenBoth(z, lgenDbl), 24) != 0;
+    result &= Test("lamgen_named_before_closure", lgenBoth(lgenDbl, z), 23) != 0;
+    result &= Test("lamgen_named_after_literal", lgenBoth((int x) => x + k, lgenDbl), 24) != 0;
+    LgenTwo first{f = lgenDbl, g = z};
+    LgenTwo second{f = z, g = lgenDbl};
+    result &= Test("lamgen_named_field_before_closure", first.f(4) + first.g(1), 19) != 0;
+    result &= Test("lamgen_named_field_after_closure", second.f(4) + second.g(1), 16) != 0;
+    return result;
+}
+
+bool testLamgenCallables()
+{
+    int k = 10;
+    bool result = Test("lamgen_generic_u_block_body", lgenApply((int x) => { return x * 2; }), 6) != 0;
+    result &= Test("lamgen_generic_u_capture", lgenCall((int x) => x + k), 14) != 0;
+    result &= Test("lamgen_generic_bare_f_named", lgenCall(lgenDbl), 8) != 0;
+    result &= Test("lamgen_generic_bare_f_address", lgenCall(&lgenDbl), 8) != 0;
+    result &= Test("lamgen_generic_named_with_arg", lgenRun(lgenDbl, 5), 10) != 0;
+    result &= Test("lamgen_generic_t_plus_u", lgenMap(2, (int x) => x + 1), 3) != 0;
+    result &= Test("lamgen_move_pointer_owned_return", lgenTake(() => new LgenNode()).v, 9) != 0;
+    result &= Test("lamgen_move_pointer_arg_deduces_pointee", lgenTakeArg((int x) => new int(x)), 4) != 0;
+    LgenBox box = LgenBox();
+    box.v = 6;
+    result &= Test("lamgen_method_generic_u", box.use((int x) => x + 1), 7) != 0;
+    LgenHold<Lambda<int(int)>> hold = LgenHold<Lambda<int(int)>>{ f = (int x) => x * 3 };
+    result &= Test("lamgen_generic_struct_field_callable", hold.go(), 15) != 0;
+    return result;
+}
+
+bool testLamretValueLegs()
+{
+    bool result = Test("lamret_unique_local_returns", lamretUniqueLocalReturns(), 4554) != 0;
+    result &= Test("lamret_fresh_allocation_returns", lamretFreshReturns(), 633) != 0;
+    result &= Test("lamret_void_expression_bodies", lamretVoidExpressionBodies(), 101) != 0;
+    result &= Test("lamret_pointer_joins", lamretPointerJoins(), 535) != 0;
+    result &= Test("lamret_element_values", lamretElementValues(), 37991) != 0;
+    result &= Test("lamret_borrowed_expression_bodies", lamretBorrowedBodies(), 13) != 0;
+    result &= Test("lamret_owning_joins", lamretOwningJoins(), 333) != 0;
+    result &= Test("lamret_address_joins", lamretAddressJoins(), 5) != 0;
+    return result;
+}
+
+bool testLamretInferredReturn()
+{
+    lamretHits = 0;
+    auto blockInt = (int x) => { return x + 1; };
+    auto exprInt = (int x) => x + 1;
+    auto zero = () => { return 7; };
+    auto two = (int a, int b) => { return a * b; };
+    auto wide = (int x) => { return 5L; };
+    auto dbl = (int x) => { return 2.5; };
+    auto boolish = (int x) => x > 0;
+    auto strRet = (int x) => { return "hi"; };
+    int pv = 9;
+    auto ptrRet = (int x) => { return &pv; };
+    auto structRet = (int x) => { LamretPair p = LamretPair(); p.a = x; p.b = 2; return p; };
+    int cap = 11;
+    auto capInt = (int x) => { return cap; };
+    string capStr = "abc";
+    auto capStrLen = () => { return capStr.length(); };
+    LamretPair capPair = LamretPair();
+    capPair.a = 4;
+    auto capStruct = () => { return capPair.a + capPair.b; };
+    auto idRet = (int x) => { return x; };
+    auto callLater = (int x) => { return lamretLater(x); };
+    auto tern = (int x) => { return x > 0 ? 1 : 2; };
+    auto ctl = (int x) => { if (x > 0) return 1; while (x < 0) { return 2; } return 3; };
+    auto agree = (int x) => { if (x > 0) return 1; return 2; };
+    auto outerN = (int x) => { auto g = (int y) => { return "s"; }; return x + 1; };
+    auto vb = () => { lamretBump(); };
+    auto vr = (int x) => { if (x > 0) return; lamretBump(); };
+    LamretMv lm = LamretMv();
+    lm.v = 3;
+    auto mvL = () => { LamretMv n = move lm; return n.v; };
+    auto copied = blockInt;
+    auto moved = move copied;
+
+    bool result = Test("lamret_block_int", blockInt(2), 3) != 0;
+    result &= Test("lamret_expr_int", exprInt(2), 3) != 0;
+    result &= Test("lamret_zero_params", zero(), 7) != 0;
+    result &= Test("lamret_two_params", two(3, 4), 12) != 0;
+    result &= Test("lamret_i64", (int)wide(1), 5) != 0;
+    result &= Test("lamret_double", (int)dbl(1), 2) != 0;
+    int bv = boolish(1) ? 9 : 8;
+    result &= Test("lamret_bool_expr", bv, 9) != 0;
+    result &= Test("lamret_char_ptr", strRet(1)[0] == 'h' ? 3 : 4, 3) != 0;
+    int* pp = ptrRet(1);
+    result &= Test("lamret_pointer", *pp, 9) != 0;
+    LamretPair sp = structRet(3);
+    result &= Test("lamret_struct", sp.a + sp.b, 5) != 0;
+    result &= Test("lamret_capture_int", capInt(1), 11) != 0;
+    result &= Test("lamret_capture_string", (int)capStrLen(), 3) != 0;
+    result &= Test("lamret_capture_struct", (int)capStruct(), 4) != 0;
+    result &= Test("lamret_param", idRet(6), 6) != 0;
+    result &= Test("lamret_call_later_declared", callLater(2), 20) != 0;
+    result &= Test("lamret_ternary", tern(1), 1) != 0;
+    result &= Test("lamret_nested_control", ctl(-1) * 10 + ctl(1), 21) != 0;
+    result &= Test("lamret_agreeing_returns", agree(1), 1) != 0;
+    result &= Test("lamret_nested_not_outer", outerN(1), 2) != 0;
+    result &= Test("lamret_auto_passed", lamretApply(blockInt, 5), 6) != 0;
+    result &= Test("lamret_auto_copied_moved", moved(5), 6) != 0;
+    result &= Test("lamret_iife_operand", 1 + ((int x) => x * 2)(4), 9) != 0;
+    result &= Test("lamret_generic_inside", lamretGen<int>(4), 6) != 0;
+    result &= Test("lamret_namespace", lamretNs.run(), 2) != 0;
+    vb();
+    vb();
+    vr(1);
+    vr(0);
+    result &= Test("lamret_void_body", lamretHits, 3) != 0;
+    result &= Test("lamret_move_body", mvL(), 3) != 0;
+    return result;
+}
+
 extern int main(int argc, char** argv)
 {
     // The tooling regression harness passes one argument and calls this twice. The second call
@@ -9919,6 +10338,13 @@ extern int main(int argc, char** argv)
     total++; passed += Test("cloret_nested_tuple_unpack_copy", cloretNestedTupleUnpackCopy(), 423) ? 1 : 0;
     total++; passed += Test("cloret_tuple_param_twice", cloretTupleClosureSurvivesSourceClear()
         + cloretTupleClosureSurvivesSourceClear(), 804) ? 1 : 0;
+
+    total++; passed += testLamretInferredReturn() ? 1 : 0;
+    total++; passed += testLamretReviewLegs() ? 1 : 0;
+    total++; passed += testLamretValueLegs() ? 1 : 0;
+    total++; passed += testLamgenCallables() ? 1 : 0;
+    total++; passed += testLamgenOwnershipOverloads() ? 1 : 0;
+    total++; passed += testLamgenNamedOffers() ? 1 : 0;
 
     printf("Function pointer / lambda tests: %d/%d passed.\n", passed, total);
     return passed == total ? 0 : 1;

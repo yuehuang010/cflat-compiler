@@ -6606,6 +6606,83 @@ llvm::Value* LLVMBackend::EmitCxxVirtualCallee(const FunctionSymbol& candidate,
         return builder->CreateLoad(ptrTy, slot, "vfn");
     }
 
+void LLVMBackend::EmitCxxArgumentBaseAdjust(const FunctionSymbol& candidate,
+                                            std::vector<llvm::Value*>& argList,
+                                            std::vector<NamedVariable>& matched)
+{
+    for (size_t i = 0; i < candidate.Parameters.size() && i < matched.size()
+                    && i < argList.size(); ++i)
+    {
+        const TypeAndValue& pt = candidate.Parameters[i];
+        const TypeAndValue at = CxxArrayArgumentPointer(matched[i], argList[i]);
+        uint64_t off = 0;
+        bool inaccessible = false;
+        if ((IsCxxDerivedToBasePointer(at, pt) && !at.ElemPointer)
+            || IsCxxDerivedToClangBasePointer(at, pt))
+        {
+            argList[i] = LowerCxxPointerToBase(at.TypeName, pt.TypeName, false, argList[i],
+                                               SpellType(*this, at), SpellType(*this, pt),
+                                               "the argument");
+        }
+        else if (IsCxxDerivedToBasePointer(at, pt))
+        {
+            if (FindCxxBaseOffset(at.TypeName, pt.TypeName, off, inaccessible))
+                argList[i] = EmitCxxBaseAdjust(argList[i], off);
+        }
+        else if (!at.Pointer && pt.Pointer && !pt.ElemPointer
+                 && IsCxxDerivedToBaseReferenceBinding(at, pt, matched[i]))
+        {
+            LowerCxxReferenceToBase(at.TypeName, pt.TypeName, matched[i], argList[i]);
+        }
+        else if (std::string spelledBase; at.Pointer && pt.Pointer && pt.TypeName == "void")
+        {
+            // A class pointer bound as `void*` still needs its base subobject.
+            bool bySpelling = false;
+            if (CxxVoidParamClassRelation(candidate, i, pt, at, spelledBase, bySpelling)
+                == CxxSpelledParamRelation::Base)
+            {
+                TypeAndValue spelledParam{ .TypeName = spelledBase };
+                spelledParam.Pointer = true;
+                argList[i] = LowerCxxPointerToBase(
+                    at.TypeName, spelledBase, bySpelling, argList[i], SpellType(*this, at),
+                    bySpelling ? spelledBase + "*" : SpellType(*this, spelledParam),
+                    "the argument");
+            }
+        }
+    }
+}
+
+llvm::Value* LLVMBackend::EmitCxxMemberReceiverAdjust(const FunctionSymbol& candidate,
+                                                      std::vector<llvm::Value*>& argList,
+                                                      const std::vector<NamedVariable>& matched)
+{
+        const std::string thisKey =
+            CxxThisAdjustKey(candidate.Parameters[0].TypeName, candidate.UniqueName);
+        auto adj = cxxThisAdjust_.find(thisKey);
+        auto viaVirtual = cxxThisVirtualBase_.find(thisKey);
+        // The recorded offset of a virtual base holds only in a complete object of the
+        // receiver's class; any other receiver reaches the base through clang.
+        if (viaVirtual != cxxThisVirtualBase_.end() && !matched.empty()
+            && !IsCxxCompleteObjectValue(matched[0]))
+        {
+            TypeAndValue receiverType{ .TypeName = candidate.Parameters[0].TypeName };
+            receiverType.Pointer = true;
+            TypeAndValue ownerType{ .TypeName = viaVirtual->second.first };
+            ownerType.Pointer = true;
+            argList[0] = EmitCxxBaseAdjust(
+                LowerCxxPointerToBase(receiverType.TypeName, ownerType.TypeName, false,
+                                      argList[0], SpellType(*this, receiverType),
+                                      SpellType(*this, ownerType), "the member call"),
+                viaVirtual->second.second);
+        }
+        else if (adj != cxxThisAdjust_.end())
+            argList[0] = EmitCxxBaseAdjust(argList[0], adj->second);
+        llvm::Value* adjustedThis = argList[0];
+        llvm::Value* callee = EmitCxxVirtualCallee(candidate, argList[0], &adjustedThis);
+        if (callee != nullptr) argList[0] = adjustedThis;
+        return callee;
+}
+
 bool LLVMBackend::EmitCxxVirtualDelete(const std::string& typeName, llvm::Value* ptr)
 {
         const CxxClassInfo* info = GetCxxClassInfo(typeName);
@@ -7340,6 +7417,8 @@ void LLVMBackend::RegisterCxxClassMembers(const CRecordEntry& r, const std::stri
             info.hasTrivialDtor        = r.hasTrivialDtor;
             info.isTriviallyRelocatable = r.isTriviallyRelocatable;
             info.paramDestroyedInCallee = r.paramDestroyedInCallee;
+            info.canPassInRegisters = r.canPassInRegisters;
+            info.isEmptyRecord = r.isEmptyRecord;
             info.hasDeletedDefaultCtor = r.hasDeletedDefaultCtor;
             info.hasDeletedCopyCtor    = r.hasDeletedCopyCtor;
             info.hasDefaultCtor        = r.hasDefaultCtor;

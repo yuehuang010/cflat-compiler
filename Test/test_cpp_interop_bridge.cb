@@ -92,7 +92,10 @@ import cpp "library/cpp_interop_t520_callable.h";
 // virtual function needs a real symbol and the vtable needs a key function.
 import cpp "library/cpp_interop_poly.h";
 import cpp "library/cpp_interop_poly.cpp";
+import cpp "library/cpp_interop_virtbrace.h";
 import cpp "library/cpp_interop_override_abi.h";
+import cpp "library/cpp_interop_override_trivial_abi.h";
+import cpp "library/cpp_interop_discard_move.h";
 import cpp "library/cpp_ovrmove.hpp";
 // The CFlat-defined [cpp] structs below derive from C++ class-template specializations, and
 // the make_shared checks register them through std::shared_ptr.
@@ -394,6 +397,24 @@ import "list.cb";
         result.a = value.value;
         return result;
     }
+};
+
+// trivial_abi class with a user destructor, returned by value from [cpp] overrides. C++ takes the
+// result in a register; the CFlat body returns it through its own sret slot (the reverse thunk).
+[cpp] struct BridgeTriOverride : cppot.TriBase
+{
+    override cppot.Tri give(cppot.Tri r) { return r; }
+    override cppot.Tri make(int x) { return cppot.Tri(x + 1000); }
+};
+// alignas(32) four-double result and an empty trivial_abi result: the CFlat body fills an sret
+// temporary for each. Alignment and object counts are checked by the block after the 2110 leg.
+[cpp] struct BridgeAlignOverride : cppot.Al32Base
+{
+    override cppot.Al32 make(int x) { return cppot.Al32(x + 1000); }
+};
+[cpp] struct BridgeEmptyOverride : cppot.EmptyBase
+{
+    override cppot.Empty mk(int x) { return cppot.Empty(x); }
 };
 
 [cpp] struct OvrMoveRead : ovm.Base
@@ -2846,6 +2867,17 @@ int bridge_param_shared(std.shared_ptr<int> value) { return (int)value.use_count
 
 int bridge_checks = 0;
 int bridge_passed = 0;
+// A discarded move join of its own, run while an outer discarded join evaluates its condition.
+int bridge_discard_in_condition<U>(U x)
+{
+    cppdm.Counted q = cppdm.Counted(8);
+    cppdm.Counted r = cppdm.Counted(9);
+    _ = 0 > 1 ? move q : move r;
+    return x;
+}
+
+struct BridgeDiscardHolder { cppdm.Counted held = default; };
+
 void bridge_check(const char* name, int actual, int expected)
 {
     bridge_checks++;
@@ -2857,6 +2889,9 @@ void bridge_check(const char* name, int actual, int expected)
 int bridgeTvalApply(function<int(int)> f, int v) { return f(v); }
 function<int(int)> bridgeTvalReturn() { return proxy_twice_tpl<int>; }
 struct BridgeTvalHolder { function<int(int)> f = default; };
+
+// CLOABI r3: a named CFlat function in a function<> slot that takes a register-passed class.
+cppot.Tri bridgeCloNamed(cppot.Tri k, int add) { return cppot.Tri(k.value + add); }
 
 int sharedGlobal = 42;
 extern int strcmp(const char* a, const char* b);
@@ -4881,6 +4916,38 @@ int bracecall_throw_later(int n)
     braceprv.Thrower x = { braceprv.mkWrite(3), braceprv.BT(1), 2 };
     return x.a.value;
 }
+// VIRTBRACE fixtures (block VIRTBRACE in main): a [cpp] struct whose `n()` overrides the
+// C++ base's virtual, and holders that take a brace-list call result at each place.
+[cpp] struct VirtbraceCS : cppvirt.Wrap
+{
+    override cppvirt.N n() { return cppvirt.N(33); }
+    int viaThis() { cppvirt.HN h = {this->n(), 1}; return h.t.v; }
+    int viaBase() { cppvirt.Base* sp = this; cppvirt.HN h = {sp->n(), 2}; return h.t.v; }
+};
+struct VirtbracePlace { cppvirt.HN inner; int z; };
+struct VirtbraceCNField { cppvirt.N t; int k = 1; };
+cppvirt.HN virtbraceMake(cppvirt.Base* b) { return { .t = b->n(), .k = 9 }; }
+// TRITEMP r1: a trivial_abi class with a user destructor comes back in a register; the CFlat side owns the
+// value from the call on. Field and function shapes below are pinned to clang++ -std=c++20.
+struct TriR1BrWrap { cppot.Tri f; };
+cppot.Tri triR1CfMake(cppot.TriBase* t, int x) { return t->make(x); }
+struct TriR2Cc { int a = 0; TriR2Cc() {} TriR2Cc(cppot.Tri t, int y) { a = t.value * 10 + y; } };
+void triR2ThrowNew()
+{
+    cppot.TriBase base = default;
+    cppot.TriBase* t = &base;
+    cppot.TriPair* p = new cppot.TriPair(t->make(3), cppot.tri_throw(1));
+    delete p;
+}
+
+// The second copy throws after the first argument was copied: the first copy is destroyed.
+void triR3ThrowCopy()
+{
+    cppot.TriBomb t = cppot.TriBomb(2);
+    cppot.tri_bomb_arm(2);
+    int v = cppot.tri_bomb_take(t, cppot.tri_empty_counts(), t);
+}
+
 extern int main(int argc, char** argv)
 {
     // Win64 keeps the existing SEH trampoline and does not emit the C++ guard, so the
@@ -8461,6 +8528,295 @@ extern int main(int argc, char** argv)
     if (bridge_passed - bridgeOaStartPassed != bridge_checks - bridgeOaStartChecks)
         return 2109;
 
+    // ---- trivial_abi override return through a register (2110) --------------------------------
+    // Counts are pinned to clang++ -std=c++20 on the same statements: 0 copies, 2 moves, 6 dtors.
+    int bridgeTriStartChecks = bridge_checks;
+    int bridgeTriStartPassed = bridge_passed;
+    {
+        BridgeTriOverride triDerived = default;
+        cppot.TriBase* triBase = &triDerived;
+        cppot.reset_tri();
+        bridge_check("override trivial_abi C++ dispatch", cppot.call_tri_give(triBase, 13), 13);
+        bridge_check("override trivial_abi CFlat dispatch", triBase->give(cppot.Tri(15)).value, 15);
+        bridge_check("override trivial_abi C++ prvalue", cppot.call_tri_make(triBase, 3), 1003);
+        bridge_check("override trivial_abi CFlat prvalue", triBase->make(4).value, 1004);
+        bridge_check("override trivial_abi copies", cppot.tri_copies(), 0);
+        bridge_check("override trivial_abi moves", cppot.tri_moves(), 2);
+        bridge_check("override trivial_abi dtors", cppot.tri_dtors(), 6);
+    }
+    if (bridge_passed - bridgeTriStartPassed != bridge_checks - bridgeTriStartChecks)
+        return 2110;
+
+    // ---- trivial_abi override: alignas(32) result and empty class (2111, 2112) -----------------
+    // Pinned to clang++ -std=c++20: values 1009/1004, 0 misaligned this, empty ctors/dtors 1,1 then 2,1 then 2,2.
+    int bridgeAlStartChecks = bridge_checks;
+    int bridgeAlStartPassed = bridge_passed;
+    {
+        BridgeAlignOverride alDerived = default;
+        cppot.Al32Base* alBase = &alDerived;
+        cppot.reset_al32();
+        bridge_check("override align32 C++ dispatch", cppot.call_al32_make(alBase, 9), 1009);
+        cppot.Al32 alTemp = alBase->make(4);
+        bridge_check("override align32 CFlat dispatch", alTemp.a_int(), 1004);
+        cppot.reset_al32();
+        bridge_check("override align32 misaligned this", cppot.al32_sweep(alBase), 0);
+    }
+    if (bridge_passed - bridgeAlStartPassed != bridge_checks - bridgeAlStartChecks)
+        return 2111;
+
+    int bridgeEmStartChecks = bridge_checks;
+    int bridgeEmStartPassed = bridge_passed;
+    {
+        BridgeEmptyOverride emDerived = default;
+        cppot.EmptyBase* emBase = &emDerived;
+        cppot.reset_empty();
+        bridge_check("override empty C++ dispatch", cppot.call_empty_mk(emBase, 5), 7);
+        bridge_check("override empty C++ ctors", cppot.empty_ctors(), 1);
+        bridge_check("override empty C++ dtors", cppot.empty_dtors(), 1);
+        {
+            cppot.Empty emTemp = emBase->mk(6);
+            bridge_check("override empty CFlat ctors", cppot.empty_ctors(), 2);
+            bridge_check("override empty CFlat dtors", cppot.empty_dtors(), 1);
+        }
+        bridge_check("override empty CFlat scope dtors", cppot.empty_dtors(), 2);
+    }
+    if (bridge_passed - bridgeEmStartPassed != bridge_checks - bridgeEmStartChecks)
+        return 2112;
+
+    // ---- trivial_abi callbacks: CFlat lambda as T(*)(T), T(*)(int) and std::function (2113) ----
+    // Pinned to clang++ -std=c++20 (k1 oracle, -O0 and -O2 agree): values, then copies/moves/dtors.
+    int bridgeCbStartChecks = bridge_checks;
+    int bridgeCbStartPassed = bridge_passed;
+    {
+        cppot.reset_tri();
+        bridge_check("trivial_abi callback fp lambda value",
+                     cppot.tri_apply_fp((cppot.Tri r) => { return r; }, 7), 7);
+        bridge_check("trivial_abi callback fp lambda moves", cppot.tri_moves(), 1);
+        bridge_check("trivial_abi callback fp lambda dtors", cppot.tri_dtors(), 2);
+        bridge_check("trivial_abi callback fp lambda copies", cppot.tri_copies(), 0);
+        cppot.reset_tri();
+        bridge_check("trivial_abi callback fp int lambda value",
+                     cppot.tri_apply_fp_int((int x) => { return cppot.Tri(x + 1); }, 7), 8);
+        bridge_check("trivial_abi callback fp int lambda dtors", cppot.tri_dtors(), 1);
+        cppot.reset_tri();
+        bridge_check("trivial_abi callback std lambda value",
+                     cppot.tri_apply_std((cppot.Tri r) => { return r; }, 7), 7);
+        bridge_check("trivial_abi callback std lambda moves", cppot.tri_moves(), 2);
+        bridge_check("trivial_abi callback std lambda dtors", cppot.tri_dtors(), 3);
+        bridge_check("trivial_abi callback std lambda copies", cppot.tri_copies(), 0);
+    }
+    if (bridge_passed - bridgeCbStartPassed != bridge_checks - bridgeCbStartChecks)
+        return 2113;
+
+    // ---- trivial_abi next to an ordinary C++ class in one callback signature (2114) -----------
+    // Each slot follows clang: Tri (trivial_abi) in registers and callee-destroyed, Plain by
+    // address and caller-owned. Values and live counts pinned to clang++ -std=c++20 (-O0 = -O2).
+    int bridgeMxStartChecks = bridge_checks;
+    int bridgeMxStartPassed = bridge_passed;
+    {
+        cppot.reset_tri();
+        cppot.reset_plain();
+        bridge_check("mixed kn value", cppot.mixed_kn((cppot.Tri k, cppot.Plain n) => { return k.value * 10 + n.value; }), 34);
+        bridge_check("mixed kn tri dtors", cppot.tri_dtors(), 1);
+        bridge_check("mixed kn tri live", cppot.tri_live(), 0);
+        bridge_check("mixed kn plain dtors", cppot.plain_dtors(), 1);
+        bridge_check("mixed kn plain live", cppot.plain_live(), 0);
+        cppot.reset_tri();
+        cppot.reset_plain();
+        bridge_check("mixed nk value", cppot.mixed_nk((cppot.Plain n) => { return cppot.Tri(n.value); }), 5);
+        bridge_check("mixed nk tri dtors", cppot.tri_dtors(), 1);
+        bridge_check("mixed nk tri live", cppot.tri_live(), 0);
+        bridge_check("mixed nk plain dtors", cppot.plain_dtors(), 1);
+        bridge_check("mixed nk plain live", cppot.plain_live(), 0);
+        cppot.reset_tri();
+        cppot.reset_plain();
+        bridge_check("mixed kk value", cppot.mixed_kk((cppot.Tri k) => { return cppot.Plain(k.value); }), 6);
+        bridge_check("mixed kk tri dtors", cppot.tri_dtors(), 1);
+        bridge_check("mixed kk tri live", cppot.tri_live(), 0);
+        bridge_check("mixed kk plain dtors", cppot.plain_dtors(), 1);
+        bridge_check("mixed kk plain live", cppot.plain_live(), 0);
+        cppot.reset_tri();
+        function<int(cppot.Tri, cppot.Plain)> fcxx = cppot.mixed_get_kn();
+        bridge_check("mixed CFlat caller value", fcxx(cppot.Tri(3), cppot.Plain(4)), 34);
+        bridge_check("mixed CFlat caller tri dtors", cppot.tri_dtors(), 1);
+        bridge_check("mixed CFlat caller tri live", cppot.tri_live(), 0);
+    }
+    if (bridge_passed - bridgeMxStartPassed != bridge_checks - bridgeMxStartChecks)
+        return 2114;
+
+    // ---- CFlat calling through function<> / Lambda<> with a register-passed class (2115) ------
+    // Values and live counts pinned to clang++ -std=c++20 (-O0 = -O2).
+    int bridgeFvStartChecks = bridge_checks;
+    int bridgeFvStartPassed = bridge_passed;
+    cppot.reset_tri();
+    cppot.reset_plain();
+    {
+        function<cppot.Tri(int)> f = (int x) => { return cppot.Tri(x); };
+        cppot.Tri r = f(3);
+        bridge_check("function value result lambda", r.value, 3);
+        function<cppot.Tri(cppot.Tri, int)> g = bridgeCloNamed;
+        cppot.Tri s = g(cppot.Tri(5), 2);
+        bridge_check("function value result named", s.value, 7);
+    }
+    bridge_check("function value result live", cppot.tri_live(), 0);
+    {
+        Lambda<int(cppot.Tri)> f = (cppot.Tri k) => { return k.value + 1; };
+        bridge_check("fat value param", f(cppot.Tri(3)), 4);
+        Lambda<cppot.Tri(int)> m = (int x) => { return cppot.Tri(x + 1); };
+        bridge_check("fat value result", m(3).value, 4);
+        function<int(cppot.Big3)> big = (cppot.Big3 b) => { return b.sum(); };
+        bridge_check("function value large param", big(cppot.Big3(3)), 312);
+    }
+    bridge_check("fat value tri live", cppot.tri_live(), 0);
+    bridge_check("fat value large live", cppot.big3_live(), 0);
+    cppot.reset_tri();
+    {
+        function<int(cppot.Tri)> f = (cppot.Tri k) => { return k.value; };
+        cppot.Tri t = cppot.Tri(3);
+        bridge_check("function value named variable", f(t) + t.value, 6);
+    }
+    bridge_check("function value named variable live", cppot.tri_live(), 0);
+    cppot.reset_empty();
+    {
+        function<int(cppot.Empty)> f = (cppot.Empty e) => { return e.get(); };
+        bridge_check("function value empty param", f(cppot.Empty(1)), 7);
+    }
+    bridge_check("function value empty balance", cppot.empty_ctors() - cppot.empty_dtors(), 0);
+    cppot.reset_tri();
+    cppot.reset_plain();
+    {
+        function<cppot.Tri(cppot.Tri, cppot.Plain)> f = cppot.mixed_get_pair();
+        bridge_check("C++ pointer mixed result", f(cppot.Tri(3), cppot.Plain(4)).value, 34);
+        Lambda<cppot.Tri(cppot.Tri, cppot.Plain)> w = cppot.mixed_get_pair();
+        bridge_check("C++ pointer widened mixed result", w(cppot.Tri(5), cppot.Plain(6)).value, 56);
+        function<int(cppot.Tri)> v = cppot.tri_get_value();
+        Lambda<int(cppot.Tri)> l = cppot.tri_get_value();
+        cppot.Tri t = cppot.Tri(8);
+        bridge_check("C++ pointer variable argument", v(t), 9);
+        bridge_check("C++ pointer fat argument", l(t), 9);
+    }
+    bridge_check("C++ pointer tri live", cppot.tri_live(), 0);
+    bridge_check("C++ pointer plain live", cppot.plain_live(), 0);
+    {
+        int z = 1;
+        bridge_check("capturing std large param",
+                     cppot.big3_cap_param((cppot.Big3 b) => { return b.sum() + z; }), 413);
+        bridge_check("capturing std large result",
+                     cppot.big3_cap_result((int x) => { return cppot.Big3(x + z); }), 612);
+    }
+    bridge_check("capturing std large live", cppot.big3_live(), 0);
+    if (bridge_passed - bridgeFvStartPassed != bridge_checks - bridgeFvStartChecks)
+        return 2115;
+
+    // ---- discarded trivial_abi prvalues and moved joins (2116) ------------------------------
+    // Pinned to clang++ -std=c++20: `_ = base->make(3)` 0 copies, 0 moves, 1 dtor; the ternary of two
+    // prvalues 1 dtor; `_ = c ? move a : move b` 1 move and 1 dtor at the statement end, 3 dtors in all.
+    int bridgeDmStartChecks = bridge_checks;
+    int bridgeDmStartPassed = bridge_passed;
+    {
+        cppot.TriBase* dmBase = new cppot.TriBase();
+        bool dmC = true;
+        cppot.reset_tri();
+        _ = dmBase->make(3);
+        bridge_check("discard trivial_abi prvalue copies", cppot.tri_copies(), 0);
+        bridge_check("discard trivial_abi prvalue moves", cppot.tri_moves(), 0);
+        bridge_check("discard trivial_abi prvalue dtors", cppot.tri_dtors(), 1);
+        cppot.reset_tri();
+        _ = dmC ? dmBase->make(1) : dmBase->make(2);
+        bridge_check("discard trivial_abi prvalue join dtors", cppot.tri_dtors(), 1);
+        {
+            cppot.Tri dmA = cppot.Tri(1);
+            cppot.Tri dmB = cppot.Tri(2);
+            cppot.reset_tri();
+            _ = dmC ? move dmA : move dmB;
+            bridge_check("discard trivial_abi moved join moves", cppot.tri_moves(), 1);
+            bridge_check("discard trivial_abi moved join dtors", cppot.tri_dtors(), 1);
+        }
+        bridge_check("discard trivial_abi moved join scope dtors", cppot.tri_dtors(), 3);
+    }
+    if (bridge_passed - bridgeDmStartPassed != bridge_checks - bridgeDmStartChecks)
+        return 2116;
+
+    // Joins nested at any depth, through generics, CFlat holders, tuples, `?.` and empty classes.
+    int bridgeDjStartChecks = bridge_checks;
+    int bridgeDjStartPassed = bridge_passed;
+    {
+        bool djC = true;
+        cppdm.Counted djA = cppdm.Counted(1);
+        cppdm.Counted djB = cppdm.Counted(2);
+        cppdm.Counted djD = cppdm.Counted(3);
+        cppdm.reset();
+        _ = djC ? (!djC ? move djA : move djB) : move djD;
+        bridge_check("discard nested move join moves", cppdm.move_count(), 1);
+        bridge_check("discard nested move join dtors", cppdm.dtor_count(), 1);
+        cppdm.reset();
+        _ = !djC ? move djA : ((djC ? (move djB) : move djD));
+        bridge_check("discard nested false arm moves", cppdm.move_count(), 1);
+        cppdm.reset();
+        _ = bridge_discard_in_condition<int>(1) > 0 ? move djA : move djB;
+        bridge_check("discard join around a generic join moves", cppdm.move_count(), 2);
+        bridge_check("discard join around a generic join dtors", cppdm.dtor_count(), 4);
+
+        cppdm.Forwarding djF = cppdm.Forwarding(1);
+        cppdm.Forwarding djG = cppdm.Forwarding(2);
+        cppdm.reset();
+        _ = djC ? move djF : move djG;
+        bridge_check("discard join template ctor picks", cppdm.pick_count(), 1);
+        bridge_check("discard join template ctor copies", cppdm.copy_count(), 0);
+
+        BridgeDiscardHolder djH = default;
+        BridgeDiscardHolder djI = default;
+        cppdm.reset();
+        _ = djC ? move djH : move djI;
+        bridge_check("discard CFlat holder join moves", cppdm.move_count(), 1);
+        bridge_check("discard CFlat holder join dtors", cppdm.dtor_count(), 1);
+
+        cppdm.RegisteredMaker djMaker = cppdm.RegisteredMaker();
+        cppdm.RegisteredMaker* djSome = &djMaker;
+        cppdm.RegisteredMaker* djNull = nullptr;
+        cppdm.reset();
+        _ = (cppdm.make_registered(1), cppdm.make_registered(2));
+        bridge_check("discard tuple of trivial_abi prvalues dtors", cppdm.dtor_count(), 2);
+        cppdm.reset();
+        _ = (djC ? cppdm.make_registered(1) : cppdm.make_registered(3), cppdm.make_registered(2));
+        bridge_check("discard tuple with a prvalue join dtors", cppdm.dtor_count(), 2);
+        cppdm.reset();
+        _ = djSome?.make(1);
+        bridge_check("discard null-conditional prvalue dtors", cppdm.dtor_count(), 1);
+        cppdm.reset();
+        _ = djNull?.make(1);
+        bridge_check("discard null-conditional null path dtors", cppdm.dtor_count(), 0);
+
+        cppot.EmptyBase* djEmpty = new cppot.EmptyBase();
+        cppot.reset_empty();
+        _ = djEmpty->mk(1);
+        bridge_check("discard empty trivial_abi prvalue dtors", cppot.empty_dtors(), 1);
+        cppot.reset_empty();
+        _ = djC ? djEmpty->mk(1) : djEmpty->mk(2);
+        bridge_check("discard empty trivial_abi prvalue join dtors", cppot.empty_dtors(), 1);
+        delete djEmpty;
+        // A chain of ten arms: no depth limit on the join.
+        int djK = 11;
+        cppdm.reset();
+        _ = djK == 1 ? cppdm.make_registered(1) : djK == 2 ? cppdm.make_registered(2)
+            : djK == 3 ? cppdm.make_registered(3) : djK == 4 ? cppdm.make_registered(4)
+            : djK == 5 ? cppdm.make_registered(5) : djK == 6 ? cppdm.make_registered(6)
+            : djK == 7 ? cppdm.make_registered(7) : djK == 8 ? cppdm.make_registered(8)
+            : djK == 9 ? cppdm.make_registered(9) : cppdm.make_registered(10);
+        bridge_check("discard long prvalue join dtors", cppdm.dtor_count(), 1);
+        // A register-returned arm joined with a constructed one: the selected object only.
+        cppot.TriBase* djTri = new cppot.TriBase();
+        cppot.reset_tri();
+        _ = djC ? djTri->make(1) : cppot.Tri(2);
+        bridge_check("discard mixed join call arm dtors", cppot.tri_dtors(), 1);
+        cppot.reset_tri();
+        _ = !djC ? djTri->make(1) : cppot.Tri(2);
+        bridge_check("discard mixed join constructed arm dtors", cppot.tri_dtors(), 1);
+        delete djTri;
+    }
+    if (bridge_passed - bridgeDjStartPassed != bridge_checks - bridgeDjStartChecks)
+        return 2117;
+
     // ---- [cpp] override by-value class parameters (3660-3669) --------------------------------
     // Pre-fix the wrapper moved its parameter into a second by-value copy: one extra move and
     // destructor per class argument (C++ dispatch and CFlat base dispatch), while a trivially
@@ -9861,5 +10217,250 @@ extern int main(int argc, char** argv)
         }
         bridge_check("TERNFLD brace field copy-constructs the selected C++-holding arm", ternfldGot, 490049);
     }
+    // VIRTBRACE: a C++ member call inside a brace list reaches the callee the direct call reaches
+    // (the override through the vtable; a base subobject through its `this` offset). Expected values
+    // are clang++ -std=c++20's. Receiver x method x returned type x place, one leg per cell.
+    {
+        cppvirt.Base* vbB = cppvirt.der();
+        alias cppvirt.Base vbR = *vbB;
+        cppvirt.Der vbDv = default;
+        cppvirt.Base vbBo = default;
+        std.unique_ptr<cppvirt.Base> vbUp = cppvirt.up();
+        cppvirt.HS vbS1 = {vbB->s(), 1};
+        cppvirt.HS vbS2 = {vbR.s(), 1};
+        cppvirt.HS vbS3 = {vbDv.s(), 1};
+        cppvirt.HS vbS4 = {vbUp->s(), 1};
+        cppvirt.HS vbS5 = {vbBo.s(), 1};
+        bridge_check("VIRTBRACE string via Base* (virtual s)", (int)vbS1.t.size() * 100 + (int)vbS1.t.c_str()[0], 400);
+        bridge_check("VIRTBRACE string via Base& (virtual s)", (int)vbS2.t.size() * 100 + (int)vbS2.t.c_str()[0], 400);
+        bridge_check("VIRTBRACE string via derived object (s)", (int)vbS3.t.size() * 100 + (int)vbS3.t.c_str()[0], 400);
+        bridge_check("VIRTBRACE string via unique_ptr-> (s)", (int)vbS4.t.size() * 100 + (int)vbS4.t.c_str()[0], 400);
+        bridge_check("VIRTBRACE string via Base object (non-virtual value)", (int)vbS5.t.size() * 100 + (int)vbS5.t.c_str()[0], 498);
+        cppvirt.HN vbN1 = {vbB->n(), 1};
+        cppvirt.HN vbN2 = {vbR.n(), 1};
+        cppvirt.HN vbN3 = {vbUp->n(), 1};
+        cppvirt.HN vbN4 = {vbBo.n(), 1};
+        bridge_check("VIRTBRACE non-trivial class via Base* (virtual n)", vbN1.t.v, 4);
+        bridge_check("VIRTBRACE non-trivial class via Base& (virtual n)", vbN2.t.v, 4);
+        bridge_check("VIRTBRACE non-trivial class via unique_ptr-> (virtual n)", vbN3.t.v, 4);
+        bridge_check("VIRTBRACE non-trivial class via Base object (n)", vbN4.t.v, 3);
+        cppvirt.HT vbT1 = {vbB->t(), 1};
+        cppvirt.HT vbT2 = {vbR.t(), 1};
+        bridge_check("VIRTBRACE trivial_abi class via Base* (virtual t)", vbT1.t.v, 4);
+        bridge_check("VIRTBRACE trivial_abi class via Base& (virtual t)", vbT2.t.v, 4);
+        cppvirt.HU vbU1 = {vbB->u(), 1};
+        cppvirt.HU vbU2 = {vbUp->u(), 1};
+        bridge_check("VIRTBRACE unique_ptr result via Base* (virtual u)", *vbU1.t, 4);
+        bridge_check("VIRTBRACE unique_ptr result via unique_ptr-> (u)", *vbU2.t, 4);
+        cppvirt.HW vbW1 = {vbB->w(), 1};
+        cppvirt.HW vbW2 = {vbUp->w(), 1};
+        bridge_check("VIRTBRACE vector result via Base* (virtual w)", vbW1.t[0], 4);
+        bridge_check("VIRTBRACE vector result via unique_ptr-> (w)", vbW2.t[0], 4);
+        cppvirt.HP vbP1 = {vbB->self(), 1};
+        bridge_check("VIRTBRACE covariant self() then virtual i()", vbP1.t->i(), 4);
+        // Second base: the method's `this` is the Other subobject; a virtual one is dispatched there.
+        cppvirt.Other* vbOb = cppvirt.otherp();
+        cppvirt.Der* vbDd = cppvirt.derObj();
+        cppvirt.HN vbG1 = {vbOb->gn(), 1};
+        cppvirt.HN vbG2 = {vbOb->on(), 1};
+        cppvirt.HN vbG3 = {vbDd->gn(), 1};
+        cppvirt.HN vbG4 = {vbDd->on(), 1};
+        bridge_check("VIRTBRACE second base non-virtual method via Other* (gn)", vbG1.t.v, 42);
+        bridge_check("VIRTBRACE second base virtual method via Other* (on)", vbG2.t.v, 22);
+        bridge_check("VIRTBRACE second base non-virtual via derived* (gn)", vbG3.t.v, 42);
+        bridge_check("VIRTBRACE second base virtual via derived* (on)", vbG4.t.v, 22);
+        // Virtual base and pure virtual callee.
+        cppvirt.VBase* vbVb = cppvirt.vbase();
+        cppvirt.Abs* vbAb = cppvirt.abs();
+        cppvirt.HN vbV1 = {vbVb->vn(), 1};
+        cppvirt.HN vbV2 = {vbAb->pn(), 1};
+        cppvirt.HI vbV3 = {vbVb->vf(), 1};
+        bridge_check("VIRTBRACE virtual base method (vn)", vbV1.t.v, 10);
+        bridge_check("VIRTBRACE pure virtual method (pn)", vbV2.t.v, 7);
+        bridge_check("VIRTBRACE virtual base scalar method (vf)", vbV3.t, 2);
+        // Class and defaulted arguments, and derived-to-base argument conversions.
+        cppvirt.Arg vbTa = { .v = 2 };
+        cppvirt.HN vbA1 = {vbB->na(vbTa), 1};
+        cppvirt.HN vbA2 = {vbB->nr(vbTa), 1};
+        cppvirt.HN vbA3 = {vbB->na(vbTa, 1), 1};
+        cppvirt.HI vbA4 = {vbB->byval(vbTa), 1};
+        bridge_check("VIRTBRACE class by value with defaulted argument (na)", vbA1.t.v, 107);
+        bridge_check("VIRTBRACE class by const& (nr)", vbA2.t.v, 102);
+        bridge_check("VIRTBRACE class by value, explicit argument (na)", vbA3.t.v, 103);
+        bridge_check("VIRTBRACE scalar with defaulted argument (byval)", vbA4.t, 107);
+        cppvirt.HI vbC1 = {vbB->po(vbDd), 1};
+        cppvirt.HI vbC2 = {vbB->pro(*vbDd), 1};
+        bridge_check("VIRTBRACE derived-to-base pointer argument (po)", vbC1.t, 1042);
+        bridge_check("VIRTBRACE derived-to-base reference argument (pro)", vbC2.t, 1042);
+        // A class result is captured, so the argument reaches its base subobject there too.
+        cppvirt.ArgDer* vbAd = cppvirt.argDer();
+        cppvirt.ArgBase* vbArgB = vbAd;
+        cppvirt.ArgDer* vbAnull = nullptr;
+        cppvirt.HN vbAg1 = {vbArgB->vp(vbAd), 1};
+        cppvirt.HN vbAg2 = {vbArgB->np(vbAd), 1};
+        cppvirt.HN vbAg3 = {cppvirt.argFree(vbAd), 1};
+        cppvirt.HN vbAg4 = {cppvirt.argFree(vbAnull), 1};
+        cppvirt.HN vbAg5 = {vbArgB->vr(*vbAd), 1};
+        bridge_check("VIRTBRACE derived argument, virtual method", vbAg1.t.v, 1042);
+        bridge_check("VIRTBRACE derived argument, plain method", vbAg2.t.v, 42);
+        bridge_check("VIRTBRACE derived argument, free function", vbAg3.t.v, 42);
+        bridge_check("VIRTBRACE null derived argument stays null", vbAg4.t.v, -7);
+        bridge_check("VIRTBRACE derived reference argument, class result", vbAg5.t.v, 42);
+        // Places: nested brace, new, return, class field, array of aggregates.
+        VirtbracePlace vbPl = { .inner = { .t = vbB->n(), .k = 3 }, .z = 4 };
+        bridge_check("VIRTBRACE nested brace field (virtual n)", vbPl.inner.t.v, 4);
+        bridge_check("VIRTBRACE nested brace sibling field", vbPl.z, 4);
+        cppvirt.HN* vbPh = new cppvirt.HN{ .t = vbB->n(), .k = 5 };
+        bridge_check("VIRTBRACE new brace (virtual n)", vbPh->t.v, 4);
+        delete vbPh;
+        cppvirt.HN vbRet = virtbraceMake(vbB);
+        bridge_check("VIRTBRACE return brace (virtual n)", vbRet.t.v, 4);
+        VirtbraceCNField vbCf = { .t = vbB->n() };
+        bridge_check("VIRTBRACE CFlat struct with C++ class field (virtual n)", vbCf.t.v, 4);
+        cppvirt.HN[2] vbArr = { { .t = vbB->n(), .k = 1 }, { .t = vbB->n(), .k = 2 } };
+        bridge_check("VIRTBRACE array of aggregates, element 0 (virtual n)", vbArr[0].t.v, 4);
+        bridge_check("VIRTBRACE array of aggregates, element 1 (virtual n)", vbArr[1].t.v, 4);
+        // [cpp] struct receiver: `this` as a Base*, and a Base* converted from `&cs`.
+        VirtbraceCS vbCs = default;
+        bridge_check("VIRTBRACE this->n() in a [cpp] struct method", vbCs.viaThis(), 33);
+        bridge_check("VIRTBRACE Base* = this, then virtual n() in a [cpp] struct", vbCs.viaBase(), 33);
+        cppvirt.Base* vbBp = &vbCs;
+        cppvirt.HN vbXh = {vbBp->n(), 6};
+        bridge_check("VIRTBRACE Base* to a [cpp] struct, then virtual n()", vbXh.t.v, 33);
+    }
+    // ---- TRITEMP r1: register-returned prvalue consumers (2130) ------------------------------------
+    // clang++ -std=c++20 on the same statements: one dtor each, except L4 (one move, two dtors).
+    int triR1StartChecks = bridge_checks;
+    int triR1StartPassed = bridge_passed;
+    {
+        cppot.TriBase triR1Base = default;
+        cppot.TriBase* triR1 = &triR1Base;
+        int triR1C = argc > 0 ? 1 : 0;
+        int triR1V = 0;
+        cppot.reset_tri();
+        { cppot.Tri b = triR1C > 0 ? triR1->make(3) : triR1->make(4); triR1V = b.value; }
+        bridge_check("TRITEMP r1 ternary bind value", triR1V, 3);
+        bridge_check("TRITEMP r1 ternary bind dtors", cppot.tri_dtors(), 1);
+        cppot.reset_tri();
+        { cppot.Tri b = triR1C > 0 ? triR1->make(3) : cppot.Tri(4); triR1V = b.value; }
+        bridge_check("TRITEMP r1 mixed ternary bind value", triR1V, 3);
+        bridge_check("TRITEMP r1 mixed ternary bind dtors", cppot.tri_dtors(), 1);
+        cppot.reset_tri();
+        { _ = triR1C > 0 ? triR1->make(3) : cppot.Tri(4); }
+        bridge_check("TRITEMP r1 discarded ternary dtors", cppot.tri_dtors(), 1);
+        cppot.reset_tri();
+        { triR1V = triR1->give(triR1->make(2)).value; }
+        bridge_check("TRITEMP r1 by-value argument value", triR1V, 2);
+        bridge_check("TRITEMP r1 by-value argument moves", cppot.tri_moves(), 1);
+        bridge_check("TRITEMP r1 by-value argument dtors", cppot.tri_dtors(), 2);
+        cppot.reset_tri();
+        { cppot.Tri b = triR1CfMake(triR1, 5); triR1V = b.value; }
+        bridge_check("TRITEMP r1 CFlat return value", triR1V, 5);
+        bridge_check("TRITEMP r1 CFlat return dtors", cppot.tri_dtors(), 1);
+        cppot.reset_tri();
+        { TriR1BrWrap w = { f = triR1->make(triR1C + 2) }; triR1V = w.f.value; }
+        bridge_check("TRITEMP r1 brace field value", triR1V, 3);
+        bridge_check("TRITEMP r1 brace field dtors", cppot.tri_dtors(), 1);
+        cppot.reset_tri();
+        { cppot.Tri* np = new cppot.Tri(triR1->make(3)); triR1V = np->value; delete np; }
+        bridge_check("TRITEMP r1 new expression value", triR1V, 3);
+        bridge_check("TRITEMP r1 new expression dtors", cppot.tri_dtors(), 1);
+        cppot.reset_tri();
+        { triR1V = triR1->make(6).value; }
+        bridge_check("TRITEMP r1 member access dtors", cppot.tri_dtors(), 1);
+        bridge_check("TRITEMP r1 member access value", triR1V, 6);
+        cppot.reset_tri();
+        { _ = triR1->make(7); }
+        bridge_check("TRITEMP r1 discarded call dtors", cppot.tri_dtors(), 1);
+        bridge_check("TRITEMP r1 live after block", cppot.tri_live(), 0);
+    }
+    if (bridge_passed - triR1StartPassed != bridge_checks - triR1StartChecks)
+        return 2130;
+    // ---- TRITEMP r2: one owner for every register-passed class value (2131) ------------------------
+    // tri_counts() = copies*1000 + moves*100 + dtors*10 + live; each shape matches clang++ -std=c++20.
+    int triR2StartChecks = bridge_checks;
+    int triR2StartPassed = bridge_passed;
+    {
+        cppot.TriBase triR2Base = default;
+        cppot.TriBase* q = &triR2Base;
+        cppot.TriBase* none = nullptr;
+        int c = argc > 0 ? 1 : 0;
+        int v = 0;
+        cppot.reset_tri();
+        { v = cppot.tri_take(c > 0 ? cppot.Tri(3) : q->make(4)); }
+        bridge_check("TRITEMP r2 ternary by value", cppot.tri_counts() * 10 + v, 103);
+        cppot.reset_tri();
+        { cppot.Tri b = c > 0 ? q->make(3) : cppot.Tri(4); v = b.value; }
+        bridge_check("TRITEMP r2 ternary bind copies", cppot.tri_counts() * 10 + v, 103);
+        cppot.reset_tri();
+        int asgBefore = cppot.tri_asg_counts();
+        { cppot.TriAsgMaker m = default; cppot.TriAsg b = cppot.TriAsg(1);
+          b = c > 0 ? m.make(3) : m.make(4); v = b.value; }
+        bridge_check("TRITEMP r2 ternary assign", (cppot.tri_asg_counts() - asgBefore) * 10 + v, 203);
+        cppot.reset_tri();
+        { v = cppot.tri_read(q->make(3)) + cppot.tri_read(c > 0 ? q->make(4) : q->make(5)); }
+        bridge_check("TRITEMP r2 const reference argument", cppot.tri_counts() * 10 + v, 207);
+        cppot.reset_tri();
+        int emptyBefore = cppot.tri_empty_counts();
+        { cppot.TriEmpty e = default; v = cppot.tri_take_empty(e); }
+        bridge_check("TRITEMP r2 empty class by value", cppot.tri_empty_counts() - emptyBefore, 12);
+        cppot.reset_tri();
+        { cppot.Tri t = cppot.Tri(2); v = cppot.tri_take(t) + t.value; }
+        bridge_check("TRITEMP r2 named by value", cppot.tri_counts() * 10 + v, 10204);
+        cppot.reset_tri();
+        { cppot.Tri t = cppot.Tri(2); v = cppot.tri_take(move t); }
+        bridge_check("TRITEMP r2 moved by value", cppot.tri_counts() * 10 + v, 1202);
+        cppot.reset_tri();
+        { cppot.Tri t = cppot.Tri(2); v = q->give(t).value + t.value; }
+        bridge_check("TRITEMP r2 named method argument", cppot.tri_counts() * 10 + v, 11304);
+        cppot.reset_tri();
+        { cppot.Tri t = cppot.Tri(2); cppot.TriPair p = cppot.TriPair(t, 1); v = p.t.value + t.value; }
+        bridge_check("TRITEMP r2 named constructor argument", cppot.tri_counts() * 10 + v, 11304);
+        cppot.reset_tri();
+        { cppot.Tri t = cppot.Tri(2); auto f = cppot.tri_take_fn(); v = f(t) + t.value; }
+        bridge_check("TRITEMP r2 named std::function argument", cppot.tri_counts() * 10 + v, 11304);
+        cppot.reset_tri();
+        { cppot.TriPair p = cppot.TriPair(q->make(3), 1); v = p.t.value; }
+        bridge_check("TRITEMP r2 constructor from call", cppot.tri_counts() * 10 + v, 1203);
+        cppot.reset_tri();
+        { TriR2Cc* n = new TriR2Cc(q->make(3), 1); v = n->a; delete n; }
+        bridge_check("TRITEMP r2 new CFlat struct arguments", cppot.tri_counts() * 100 + v, 1031);
+        cppot.reset_tri();
+        { cppot.Tri t = cppot.Tri(3); TriR2Cc* n = new TriR2Cc(t, 1); v = n->a; delete n; }
+        bridge_check("TRITEMP r2 new CFlat struct named argument", cppot.tri_counts() * 100 + v, 102031);
+        cppot.reset_tri();
+        { cppot.Tri a = cppot.Tri(q->make(3)); v = a.value; }
+        bridge_check("TRITEMP r2 same class cast is elided", cppot.tri_counts() * 10 + v, 103);
+        cppot.reset_tri();
+        v = cppot.tri_guard(triR2ThrowNew);
+        bridge_check("TRITEMP r2 throw after new argument", cppot.tri_counts() * 10 + v, 101);
+        v = cppot.tri_guard(triR3ThrowCopy);
+        bridge_check("TRITEMP r3 throwing second copy", cppot.tri_bomb_counts() * 10 + v, 201);
+        cppot.reset_tri();
+        { _ = q?.make(cppot.tri_read(q->make(2))); }
+        bridge_check("TRITEMP r2 ?. argument temporary", cppot.tri_counts(), 20);
+        cppot.reset_tri();
+        { cppot.Tri a = q?.make(cppot.tri_read(q->make(2))); v = a.value; }
+        bridge_check("TRITEMP r2 ?. bound result", cppot.tri_counts() * 10 + v, 202);
+        cppot.reset_tri();
+        { v = cppot.tri_read(q?.make(3)); }
+        bridge_check("TRITEMP r2 ?. result by reference", cppot.tri_counts() * 10 + v, 103);
+        cppot.reset_tri();
+        { v = q?.make(3).value; }
+        bridge_check("TRITEMP r2 ?. result field", cppot.tri_counts() * 10 + v, 103);
+        cppot.reset_tri();
+        { v = cppot.tri_read(none?.make(3)); }
+        bridge_check("TRITEMP r2 null ?. result", cppot.tri_counts() * 10 + v, 0);
+        cppot.reset_tri();
+        asgBefore = cppot.tri_asg_counts();
+        { cppot.TriAsgMaker m = default; cppot.TriAsgMaker* am = &m;
+          cppot.TriAsg a = cppot.TriAsg(1); a = am?.make(3); v = a.value; }
+        bridge_check("TRITEMP r2 ?. result assigned", (cppot.tri_asg_counts() - asgBefore) * 10 + v, 203);
+        cppot.reset_tri();
+        { _ = c > 0 ? q?.make(3) : cppot.Tri(4); }
+        bridge_check("TRITEMP r2 ternary of ?. discarded", cppot.tri_counts(), 10);
+    }
+    if (bridge_passed - triR2StartPassed != bridge_checks - triR2StartChecks)
+        return 2131;
     return 0;
 }

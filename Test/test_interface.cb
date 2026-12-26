@@ -6409,6 +6409,96 @@ bool testFrameOverwrittenInterfaceReturns()
         && nestedLoopOverwrite.area() == 25
         && loopRetRaw->s == 4;
 }
+// IFACE1TRIP accept set: an in-loop return whose first-trip path has a store, or a guard constant there.
+IShape ft1Gt0() { Square loc = default; loc.s = 3; IShape r = loc as IShape;
+    for (int i = 0; i < 2; i++) { if (i > 0) { return r; } Square* h = new Square(); h.s = 9; r = h as IShape; } return r; }
+IShape ft1Ne0Second() { Square loc = default; loc.s = 3; IShape r = loc as IShape; int k = 0;
+    for (int i = 0; i < 2; i++) { if (k != 0) { return r; } Square* h = new Square(); h.s = 9; r = h as IShape; k++; } return r; }
+IShape ft1StoreThenReturn() { Square loc = default; loc.s = 3; IShape r = loc as IShape;
+    for (int i = 0; i < 2; i++) { Square* h = new Square(); h.s = 9; r = h as IShape; if (i == 0) { return r; } } return r; }
+IShape ft1Switch() { Square loc = default; loc.s = 3; IShape r = loc as IShape;
+    for (int i = 0; i < 2; i++) { switch (i) { case 0: { Square* h = new Square(); h.s = 9; r = h as IShape; break; } default: break; }
+        if (i == 0) { return r; } } return r; }
+IShape ft1ContinueFirst() { Square loc = default; loc.s = 3; IShape r = loc as IShape;
+    for (int i = 0; i < 2; i++) { if (i == 0) { continue; } Square* h = new Square(); h.s = 9; r = h as IShape; if (i == 1) { return r; } } return r; }
+IShape ft1While() { Square loc = default; loc.s = 3; IShape r = loc as IShape; int i = 0;
+    while (i < 3) { if (i == 1) { return r; } Square* h = new Square(); h.s = 9; r = h as IShape; i++; } return r; }
+IShape ft1UnknownStored(int n) { Square loc = default; loc.s = 3; IShape r = loc as IShape;
+    for (int i = 0; i < 2; i++) { Square* h = new Square(); h.s = 9; r = h as IShape; if (n == 0) { return r; } } return r; }
+bool testInterfaceReturnFirstTripAcceptSet()
+{
+    IShape gt0 = ft1Gt0();
+    IShape ne0 = ft1Ne0Second();
+    IShape storeFirst = ft1StoreThenReturn();
+    IShape sw = ft1Switch();
+    IShape cont = ft1ContinueFirst();
+    IShape whileLoop = ft1While();
+    IShape unknown = ft1UnknownStored(0);
+    bool ok = gt0.area() == 81 && ne0.area() == 81 && storeFirst.area() == 81 && sw.area() == 81
+        && cont.area() == 81 && whileLoop.area() == 81 && unknown.area() == 81;
+    delete gt0; delete ne0; delete storeFirst; delete sw; delete cont; delete whileLoop; delete unknown;
+    return ok;
+}
+// IFACE1TRIP accept set, loop shapes: every path to the return has stored a heap box by then.
+move IShape ft1Box9() { Square* h = new Square(); h.s = 9; return h as IShape; }
+enum Ft1State : int { Init, Ready, Done };
+IShape ft1EnumSwitch() { Square loc = default; loc.s = 3; IShape r = loc as IShape; Ft1State st = Ft1State.Init;
+    while (true) { switch (st) { case Ft1State.Init: { r = ft1Box9(); st = Ft1State.Done; break; } default: return r; } } }
+IShape ft1EnumIf() { Square loc = default; loc.s = 3; IShape r = loc as IShape; Ft1State st = Ft1State.Init;
+    while (true) { if (st == Ft1State.Done) { return r; } if (st == Ft1State.Ready) { st = Ft1State.Done; }
+        else { st = Ft1State.Ready; r = ft1Box9(); } } }
+IShape ft1NullFlag() { Square loc = default; loc.s = 3; IShape r = loc as IShape; Square* best = nullptr;
+    for (int i = 0; i < 4; i++) { if (best != nullptr) { return r; } best = &loc; r = ft1Box9(); }
+    return nullptr; }
+IShape ft1RuntimeBound(int n) { Square loc = default; loc.s = 3; IShape r = loc as IShape; int i = 0;
+    while (i < n) { Square* h = new Square(); h.s = 9; r = h as IShape; i++; } return r; }
+IShape ft1Foreach() { Square loc = default; loc.s = 3; IShape r = loc as IShape; int[3] a = {1, 2, 3};
+    for (int v in a) { Square* h = new Square(); h.s = 9; r = h as IShape; } return r; }
+IShape ft1ForBreak(int n) { Square loc = default; loc.s = 3; IShape r = loc as IShape;
+    for (int i = 0; i < n; i++) { if (i == 7) { break; } Square* h = new Square(); h.s = 9; r = h as IShape; } return r; }
+IShape ft1Search(int n) { Square loc = default; loc.s = 3; IShape r = loc as IShape; bool found = false;
+    for (int i = 0; i < 4; i++) { if (i == n) { Square* h = new Square(); h.s = 9; r = h as IShape; found = true; }
+        if (found) { break; } } return r; }
+IShape ft1TwoLoops(int n) { Square loc = default; loc.s = 3; IShape r = loc as IShape;
+    for (int i = 0; i < 2; i++) { Square* h = new Square(); h.s = 9; r = h as IShape; }
+    for (int j = 0; j < 3; j++) { if (j == n) { return r; } } return r; }
+IShape ft1InnerStoreThenReturn(int n) { Square loc = default; loc.s = 3; IShape r = loc as IShape;
+    for (int o = 0; o < 2; o++) { for (int i = 0; i < n; i++) { Square* h = new Square(); h.s = 9; r = h as IShape; }
+        if (o == 0) { return r; } } return ft1Box9(); }
+IShape ft1InnerInduction() { Square loc = default; loc.s = 3; IShape r = loc as IShape;
+    for (int i = 0; i < 2; i++) { for (int j = 0; j < 3; j++) { if (j > 0) { return r; }
+        Square* h = new Square(); h.s = 9; r = h as IShape; } } return ft1Box9(); }
+IShape ft1FlagGuard() { Square loc = default; loc.s = 3; IShape r = loc as IShape; bool have = false;
+    for (int i = 0; i < 4; i++) { if (have) { return r; } Square* h = new Square(); h.s = 9; r = h as IShape; have = true; }
+    return r; }
+IShape ft1AndGuard(int n) { Square loc = default; loc.s = 3; IShape r = loc as IShape;
+    for (int i = 0; i < 4; i++) { if (n > 0 && i > 0) { return r; } Square* h = new Square(); h.s = 9; r = h as IShape; }
+    return r; }
+IShape ft1OrAndGuard(int n) { Square loc = default; loc.s = 3; IShape r = loc as IShape;
+    for (int i = 0; i < 4; i++) { if ((n > 0 && i > 0) || (i > 1 && n > 0)) { return r; }
+        Square* h = new Square(); h.s = 9; r = h as IShape; } return r; }
+IShape ft1NotAndLocalGuard() { Square loc = default; loc.s = 3; IShape r = loc as IShape;
+    for (int i = 0; i < 4; i++) { bool g = i > 0; if (g) { return r; } if (!(i == 0)) { return r; }
+        Square* h = new Square(); h.s = 9; r = h as IShape; } return r; }
+bool ft1Is81(move IShape s) { bool ok = s.area() == 81; delete s; return ok; }
+bool testInterfaceReturnLoopShapesAcceptSet()
+{
+    bool ok = ft1Is81(ft1RuntimeBound(2));
+    ok = ft1Is81(ft1Foreach()) && ok;
+    ok = ft1Is81(ft1ForBreak(2)) && ok;
+    ok = ft1Is81(ft1Search(2)) && ok;
+    ok = ft1Is81(ft1TwoLoops(1)) && ok;
+    ok = ft1Is81(ft1InnerStoreThenReturn(2)) && ok;
+    ok = ft1Is81(ft1InnerInduction()) && ok;
+    ok = ft1Is81(ft1FlagGuard()) && ok;
+    ok = ft1Is81(ft1AndGuard(2)) && ok;
+    ok = ft1Is81(ft1OrAndGuard(2)) && ok;
+    ok = ft1Is81(ft1NotAndLocalGuard()) && ok;
+    ok = ft1Is81(ft1EnumSwitch()) && ok;
+    ok = ft1Is81(ft1EnumIf()) && ok;
+    ok = ft1Is81(ft1NullFlag()) && ok;
+    return ok;
+}
 bool testExplicitInterfaceHeapResourceRoundTrip()
 {
     int base = (int)HeapAudit.reportLeaks();
@@ -7580,6 +7670,8 @@ extern int main()
     total++; passed += testInterfaceReturnAcceptSet()                    ? 1 : 0;
     total++; passed += testInterfaceFieldZeroOwnerReturn()                 ? 1 : 0;
     total++; passed += testInterfaceReturnCallBorrowAcceptSet()          ? 1 : 0;
+    total++; passed += testInterfaceReturnFirstTripAcceptSet()           ? 1 : 0;
+    total++; passed += testInterfaceReturnLoopShapesAcceptSet()          ? 1 : 0;
 
     total++; passed += testAutoCopyInterface()                          ? 1 : 0;
     total++; passed += testInterfaceValuePointerArguments()              ? 1 : 0;

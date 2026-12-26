@@ -1,0 +1,13 @@
+// An 'auto' pointer return is checked like the written 'T*' return: a borrow of a local owner dangles.
+import "unique.cb";
+
+struct ApOwned { int v = 1; };
+auto apOwnerBorrow<T>(T v) { unique ApOwned* o = new ApOwned(); ApOwned* q = o; return q; }
+
+extern int main()
+{
+    expect_error("cannot return a borrow of a local owner as 'ApOwned*'") {
+        apOwnerBorrow(1);
+    }
+    return 0;
+}

@@ -265,14 +265,15 @@ void LLVMBackend::createFunctionBlock(llvm::Function* fn, const std::string& fri
                     itr_nameArg->VariableName + ".pointee_raw_array_count");
                 builder->CreateStore(builder->getInt64(-1),
                     namedVar.PointeeRawArrayLengthStorage);
-                builder->CreateStore(rawArrayCountArg != nullptr
+                // A depth > 1 move pointer's ABI count is an own/pointee pair (see EncodeRawArrayAbiCount).
+                llvm::Value* abiCount = rawArrayCountArg != nullptr
                     ? static_cast<llvm::Value*>(rawArrayCountArg)
-                    : static_cast<llvm::Value*>(builder->getInt64(-1)),
+                    : static_cast<llvm::Value*>(builder->getInt64(-1));
+                const bool abiPair = itr_nameArg->PointerDepth > 1 && !itr_nameArg->IsArrayView;
+                builder->CreateStore(abiPair ? RawArrayAbiOwnCount(abiCount) : abiCount,
                     namedVar.RawArrayLengthStorage);
-                if (itr_nameArg->PointerDepth > 1 && !itr_nameArg->IsArrayView)
-                    builder->CreateStore(rawArrayCountArg != nullptr
-                        ? static_cast<llvm::Value*>(rawArrayCountArg)
-                        : static_cast<llvm::Value*>(builder->getInt64(-1)),
+                if (abiPair)
+                    builder->CreateStore(RawArrayAbiPointeeCount(abiCount),
                         namedVar.PointeeRawArrayLengthStorage);
                 RawArrayLengthState lengthState{ !itr_nameArg->IsArrayView, true, {} };
                 if (itr_nameArg->IsArrayView)

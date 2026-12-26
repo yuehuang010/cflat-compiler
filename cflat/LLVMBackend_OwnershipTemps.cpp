@@ -1445,8 +1445,18 @@ void LLVMBackend::RecordPendingReturnDangleCheck(llvm::AllocaInst* slot,
         if (!slot || !returnedLoad || !builder) return;
         llvm::BasicBlock* bb = builder->GetInsertBlock();
         if (!bb || !bb->getParent()) return;
-        pendingReturnDangleChecks_[bb->getParent()].push_back(
-            { bb->getParent(), slot, returnedLoad, line, col, ifaceName });
+        PendingReturnDangleCheck check{ bb->getParent(), slot, returnedLoad, line, col, ifaceName };
+        // Only a loop's scope frame carries a continueBlock; a lambda sees the outer function's too.
+        for (const auto& frame : stackNamedVariable)
+            check.InLoop = check.InLoop
+                || (frame.continueBlock != nullptr && frame.continueBlock->getParent() == bb->getParent());
+        pendingReturnDangleChecks_[bb->getParent()].push_back(std::move(check));
+}
+
+void LLVMBackend::MarkLoopHeader(llvm::BasicBlock* header)
+{
+        if (header == nullptr || header->getParent() == nullptr || stackNamedVariable.empty()) return;
+        lexicalLoops_[header->getParent()].push_back({ header, stackNamedVariable.back().resumeBlock });
 }
 
 void LLVMBackend::RecordPendingReachingSlotCheck(PendingReturnDangleCheck check)
@@ -1460,7 +1470,9 @@ void LLVMBackend::RecordPendingReachingSlotCheck(PendingReturnDangleCheck check)
 
 void LLVMBackend::DiscardPendingReturnDangleChecks(llvm::Function* F)
 {
-        if (F) pendingReturnDangleChecks_.erase(F);
+        if (!F) return;
+        pendingReturnDangleChecks_.erase(F);
+        lexicalLoops_.erase(F);
     }
 
 llvm::Value* LLVMBackend::NullIfaceHandleValue(const llvm::WeakVH& h)
@@ -1747,6 +1759,11 @@ void LLVMBackend::EmitError(std::string message, const std::string& sourceMessag
         // is re-evaluated for real later, where the diagnostic (if any) fires normally.
         if (suppressErrors_)
             throw SpeculativeEvalAbort{};
+        if (lambdaRefusalFns_ != nullptr && lambdaRefusalFns_->contains(currentFunction))
+        {
+            lambdaRefusal_ = sourceMessage.empty() ? message : sourceMessage;
+            throw SpeculativeEvalAbort{};
+        }
         // A diagnostic located in a template body from another file names the instantiation on its
         // headline. Re-attributed diagnostics point at the user's file and get no note.
         std::string instantiationNote;
@@ -1805,6 +1822,8 @@ void LLVMBackend::EmitError(std::string message, const std::string& sourceMessag
             diagnosticSink_(sourceFileName, currentLine, currentColumn, message, 1);
             throw CompilerAbortException{ message, sourceFileName, currentLine, currentColumn };
         }
+        if (quietExpectedError_ && isExpectedMatch)
+            throw ExpectedErrorReceived{};
         NotePrintedDiagnostic(positioned ? std::format("{}({},{}): {}", sourceFileName, currentLine,
                                                        currentColumn, message) : message);
         std::cout << printedDiagnostics_.back() << "\n";
@@ -2027,9 +2046,8 @@ llvm::Value* LLVMBackend::LoadPointeeRawArrayLength(const NamedVariable& namedVa
         llvm::Value* count = namedVar.RarePtrs.get().PointeeRawArrayLength;
         if (count == nullptr && namedVar.TypeAndValue.PointerDepth > 1
             && !namedVar.TypeAndValue.IsArrayView)
-            if (const auto* result = FindRawArrayResult(namedVar.Primary);
-                result != nullptr && result->CountIsPointee)
-                count = result->Count;
+            if (const auto* result = FindRawArrayResult(namedVar.Primary); result != nullptr)
+                count = result->PointeeCount;
         return count != nullptr ? Upconvert(count, i64Ty) : nullptr;
 }
 
@@ -5350,6 +5368,35 @@ bool LLVMBackend::IsOwnedCxxPrvalueArgument(const NamedVariable& arg, llvm::Type
         return true;
 }
 
+bool LLVMBackend::IsCxxRegisterCalleeOwnedSlot(const FunctionSymbol& callee, size_t i) const
+{
+        if (!callee.IsCxx || !callee.Recipe.hasLowering || i >= callee.Recipe.paramSlots.size()
+            || i >= callee.Parameters.size() || callee.Recipe.paramSlots[i].kind == AbiSlot::ByVal)
+            return false;
+        const TypeAndValue& param = callee.Parameters[i];
+        // A reference parameter (`const X&`, `X&&`) is passed as an address, never handed over.
+        return !param.Pointer && param.PointerDepth == 0 && !param.IsAlias && !param.IsCxxRef()
+            && !param.IsRvalueRef && IsForeignNontrivialCxxClass(param.TypeName)
+            && IsCxxParamDestroyedInCallee(param.TypeName);
+}
+
+void LLVMBackend::HandOverCxxRegisterArguments(const FunctionSymbol& callee,
+                                               const std::vector<llvm::Value*>& addrs,
+                                               std::vector<llvm::Value*>& args)
+{
+        for (size_t i = 0; i < addrs.size() && i < args.size(); ++i)
+        {
+            if (addrs[i] == nullptr || !IsCxxRegisterCalleeOwnedSlot(callee, i)) continue;
+            llvm::Type* classTy = GetType(TypeAndValue{ .TypeName = callee.Parameters[i].TypeName });
+            args[i] = builder->CreateLoad(classTy, addrs[i], "cxx.reg.arg");
+            if (auto* join = llvm::dyn_cast<llvm::PHINode>(addrs[i]))
+                for (unsigned arm = 0; arm < join->getNumIncomingValues(); ++arm)
+                    UnregisterOwnedStructTemp(join->getIncomingValue(arm));
+            else
+                UnregisterOwnedStructTemp(addrs[i]);
+        }
+}
+
 void LLVMBackend::RegisterCxxDefaultTernaryStorageJoin(llvm::Value* storageJoin)
 {
         if (storageJoin != nullptr
@@ -5451,6 +5498,13 @@ bool LLVMBackend::BuildJoinedOwnedTempsInPlace(llvm::Value* storageJoin, llvm::V
         temp->replaceAllUsesWith(slotValue);
     }
     return true;
+}
+
+bool LLVMBackend::IsProducedStringCallResult(llvm::Value* value) const
+{
+        if (IsProducedTempValue(value)) return true;
+        auto* load = llvm::dyn_cast_or_null<llvm::LoadInst>(value);
+        return load != nullptr && load->getMetadata("cflat.abi.call.result") != nullptr;
 }
 
 bool LLVMBackend::IsProducedTempValue(llvm::Value* value) const
@@ -7414,7 +7468,9 @@ const llvm::Function* LLVMBackend::FunctionPointerTargetFromStorage(const llvm::
         if (llvm::isa_and_nonnull<llvm::AllocaInst>(storage))
             return FunctionPointerTargetFromLocal(storage);
         const auto* global = llvm::dyn_cast_or_null<llvm::GlobalVariable>(storage);
-        if (global == nullptr || !global->hasInitializer()) return nullptr;
+        // A dynamic global's zero placeholder names no target.
+        if (global == nullptr || !global->hasInitializer() || global->getMetadata(kDynamicInitMetadata) != nullptr)
+            return nullptr;
         for (const llvm::User* user : global->materialized_users())
         {
             const auto* load = llvm::dyn_cast<llvm::LoadInst>(user);
@@ -9292,7 +9348,11 @@ void LLVMBackend::RegisterRawArrayResult(llvm::Value* value, llvm::Value* count,
         for (auto& entry : rawArrayResults_)
             if (entry.Value == value)
             {
-                if (count != nullptr) entry.Count = count;
+                if (count != nullptr)
+                {
+                    entry.Count = count;
+                    entry.PointeeCount = nullptr;  // a re-registered own count drops a stale pair
+                }
                 entry.AllocAlign = allocAlign;
                 entry.Owns = entry.Owns || owns;
                 if (runtimeOwns != nullptr) entry.RuntimeOwns = runtimeOwns;

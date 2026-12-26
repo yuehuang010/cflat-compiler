@@ -6,12 +6,6 @@ T528 fixed array element state after explicit move (R3: `_ = move arr[i]` leaves
 
 `A() : arr() {}` on a plain CFlat struct is refused with "a base initializer is only valid in a [cpp] struct"; clang accepts this spelling. This is a syntax gap, not a crash.
 
-## Discard of a conditional move (T528 review 2, pre-existing)
-
-`_ = c ? move a[0] : move a[1];` on foreign C++ elements performs no transfer on master or after T528;
-clang moves the selected element into a materialized temporary. The conditional result loses element
-provenance before the discard gate (repros `scratch/rev_t528_sol_cases/ternary{,_false}` in the T528 review).
-
 ## Pointer-reached element discard (pre-existing)
 
 `_ = move p[i]` through a raw pointer, a user raw-buffer field or a user generic buffer keeps master's

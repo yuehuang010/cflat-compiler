@@ -1,0 +1,33 @@
+import cpp "../library/cpp_interop_discard_move.h";
+
+// `_ = c ? move a : move b;` refuses what `_ = move a[i];` and the plain conditional refuse.
+expect_error("use of moved variable 'a'") {
+    void discardJoinAfterMove(bool c)
+    {
+        cppdm.Counted a = cppdm.Counted(1);
+        cppdm.Counted b = cppdm.Counted(2);
+        _ = move a;
+        _ = c ? move a : move b;
+    }
+}
+
+expect_error("allocating an object of abstract class type 'cppdm::Shape'") {
+    void discardJoinAbstract(cppdm.Shape* p, cppdm.Shape* q, bool c)
+    {
+        _ = c ? move *p : move *q;
+    }
+}
+
+expect_error("call to deleted constructor of 'cppdm::DeletedMove'") {
+    void discardJoinDeletedMove(bool c)
+    {
+        cppdm.DeletedMove a = cppdm.DeletedMove(1);
+        cppdm.DeletedMove b = cppdm.DeletedMove(2);
+        _ = c ? move a : move b;
+    }
+}
+
+extern int main()
+{
+    return 0;
+}

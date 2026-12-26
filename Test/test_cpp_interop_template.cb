@@ -214,6 +214,7 @@ import cpp "library/cpp_interop_unique_deleter.hpp";
 import cpp "library/cpp_interop_fnptr.h";
 import cpp "library/t373_generic_fnptr.hpp";
 import cpp "library/cpp_t37_member_types.hpp";
+import cpp "library/lamgen_pick.hpp";
 // IFC64 r2: file-scope `if const` on an unsigned static over -1 (C++ gives 0, so the else arm).
 if const (t37ifc.unsig5.v / -1) { int ifcFilePick() { return 1; } } else { int ifcFilePick() { return 2; } }
 // IFC64 r3: a parenthesized group, and `!` over one, keep the same arm as C++.
@@ -653,8 +654,75 @@ int t358PassDefault(T358Gate<> value) { return t358.take(value); }
 T358Gate<> t358ReturnDefault(int value) { return t358.make_gate(value); }
 struct T358GateHolder { T358Gate<> implicit; T358Gate<int> explicitArg; T358Gate<long> wide; };
 
+// LAMGEN: C++ algorithms that take a CFlat lambda. A template returning its functor (std.for_each)
+// is bound and run when discarded, bound with `_ =`, or used as a Lambda<> / auto value; transform,
+// accumulate, count_if and sort take block and expression bodies.
+int lamgenStdAlgorithms()
+{
+    std.vector<int> values = default;
+    values.push_back(3); values.push_back(1); values.push_back(2);
+    int total = 0;
+    int* sum = &total;
+    std.for_each(values.begin(), values.end(), (int a) => { *sum += a; });
+    if (total != 6) return 91101;
+    auto again = std.for_each(values.begin(), values.end(), (int a) => { *sum += a; });
+    again(5);
+    if (total != 17) return 91102;
+    Lambda<void(int)> held = std.for_each(values.begin(), values.end(), (int a) => { *sum += a * 10; });
+    held(1);
+    if (total != 87) return 91103;
+    string tag = "abc";
+    _ = std.for_each(values.begin(), values.end(), (int a) => { *sum += a + (int)tag.length(); });
+    if (total != 102) return 91104;
+    std.transform(values.begin(), values.end(), values.begin(), (int a) => a * 2);
+    if (values[0] != 6 || values[1] != 2 || values[2] != 4) return 91105;
+    int acc = std.accumulate(values.begin(), values.end(), 0, (int s, int a) => s + a);
+    if (acc != 12) return 91106;
+    if (std.count_if(values.begin(), values.end(), (int a) => a > 3) != 2) return 91107;
+    if (std.count_if(values.begin(), values.end(), (int a) => { return a > 2; }) != 2) return 91108;
+    std.sort(values.begin(), values.end(), (int a, int b) => a > b);
+    if (values[0] != 6 || values[2] != 2) return 91109;
+    return 0;
+}
+
+// LAMGEN: two closure classes in one program. Each call binds its own wrapper (same algorithm, same
+// iterators), and a returned closure is typed by the class C++ returns, not by the first argument.
+int lamgenTwoClosures()
+{
+    std.vector<int> values = default;
+    values.push_back(1); values.push_back(3);
+    int k = 10;
+    int total = 0;
+    int* sum = &total;
+    if (std.count_if(values.begin(), values.end(), (int a) => a > 1) != 1) return 91111;
+    if (std.count_if(values.begin(), values.end(), (float a) => a > 0.0f) != 2) return 91112;
+    Lambda<bool(int)> named = (int a) => a > 2;
+    if (std.count_if(values.begin(), values.end(), named) != 1) return 91113;
+    if (std.count_if(values.begin(), values.end(), (int a) => a > 5) != 0) return 91114;
+    std.for_each(values.begin(), values.end(), (int a) => { *sum += a; });
+    std.for_each(values.begin(), values.end(), (float a) => { *sum += (int)a * 10; });
+    Lambda<void(int)> add = (int a) => { *sum += a + k; };
+    std.for_each(values.begin(), values.end(), add);
+    if (total != 68) return 91115;
+    auto text = lamgen_pick.each_two(values.begin(), values.end(), (int x) => x + 1,
+        (int x) => { string q = "ab" + "c"; return q; });
+    string s = text(3);
+    if (s.length() != 3) return 91116;
+    auto product = lamgen_pick.second((int x) => x + 1, (int x, int y) => x * y + k);
+    if (product(2, 3) != 16) return 91117;
+    auto scaled = lamgen_pick.second((float a) => a, (int a) => a * k);
+    if (scaled(2) != 20) return 91118;
+    auto composed = lamgen_pick.composed((int a) => a + 1, (int a) => a * k);
+    if (composed(2) != 30) return 91119;
+    return 0;
+}
+
 extern int main()
 {
+    int lamgenCode = lamgenStdAlgorithms();
+    if (lamgenCode != 0) return lamgenCode;
+    int lamgenTwoCode = lamgenTwoClosures();
+    if (lamgenTwoCode != 0) return lamgenTwoCode;
     CxxIncNoSig* noSig = nullptr;
     if (noSig != nullptr) return 298315;
     // T358: clang treats T358Gate<> and T358Gate<int> as the same specialization for overload selection.

@@ -1,0 +1,130 @@
+// An inferred lambda (no Lambda<...> / function<...> target) takes its return type from its body,
+// so every return must give the same type. A disagreement is refused at the return that differs.
+
+import "list.cb";
+
+expect_error("this return gives 'long' but an earlier return gives 'int'") {
+    int lamretMixLong(int n) { auto f = (int x) => { if (x > 0) return 1; return 2L; }; return f(n); }
+}
+
+expect_error("this return gives 'double' but an earlier return gives 'int'") {
+    int lamretMixDouble(int n) { auto f = (int x) => { if (x > 0) return 1; return 2.5; }; return (int)f(n); }
+}
+
+expect_error("this return gives 'void' but an earlier return gives 'int'") {
+    int lamretMixVoid(int n) { auto f = (int x) => { if (x > 0) return 1; return; }; return f(n); }
+}
+
+expect_error("it returns a lambda") {
+    int lamretReturnsLambda(int n) { auto f = (int x) => { return (int y) => { return y; }; }; return 0; }
+}
+
+// A null pointer names no pointer type: it disagrees with a typed pointer, and alone gives none.
+expect_error("this return gives 'nullptr' but an earlier return gives 'int*'") {
+    int lamretNullLater(int n) { int* p = &n; auto f = (int x) => { if (x > 0) return p; return nullptr; }; return 0; }
+}
+
+expect_error("it returns only 'nullptr'") {
+    int lamretNullOnly() { auto f = () => { return nullptr; }; return 0; }
+}
+
+// A closure type cannot spell an array, so an array view or a fixed array is refused, not decayed.
+expect_error("it returns an array, which a 'Lambda<...>' type cannot spell") {
+    int lamretView(int[] v) { auto f = () => { return v; }; return 0; }
+}
+
+expect_error("it returns an array, which a 'Lambda<...>' type cannot spell") {
+    int lamretFixed() { int[3] a = {1, 2, 3}; auto f = () => { return a; }; return 0; }
+}
+
+// An expectation inside the body of an inferred literal is met there, and the literal still infers.
+void lamretExpectInside()
+{
+    auto f = () => {
+        expect_error("Undefined variable missing.") { int x = missing; }
+        return 5;
+    };
+    int y = f();
+
+    // The same for an error only the typed return can give, and inside a nested inferred literal.
+    int* p = nullptr;
+    auto g = () => {
+        int local = 1;
+        expect_error("cannot return the address of 'local'") { return &local; }
+        auto h = () => {
+            expect_error("Undefined variable nested.") { int z = nested; }
+            return 2;
+        };
+        return p;
+    };
+    int* q = g();
+}
+
+// An error in a nested void literal is reported before a later one of the outer body.
+expect_error("Undefined variable lamretFirst.") {
+    int lamretOrder() {
+        auto f = () => {
+            auto g = () => { lamretFirst = 2; };
+            return lamretSecond;
+        };
+        return 0;
+    }
+}
+
+expect_error("'default' needs a known target type here") {
+    void lamretDefault() { auto f = () => default; }
+}
+
+// The return is a value: an element with a destructor cannot be copied out, as under a written target.
+struct LamretDropped { int v = 2; ~LamretDropped() {} };
+expect_error("cannot return an 'alias' value") {
+    void lamretElement() { list<LamretDropped> l; auto f = () => { return l[0]; }; }
+}
+
+// An expression body with such a value is void; using its result says why.
+expect_error("the lambda's expression cannot be returned by value") {
+    void lamretUsedElement() { list<LamretDropped> l; auto f = () => l[0]; LamretDropped d = f(); }
+}
+
+expect_error("this return gives 'int*' but an earlier return gives 'const int*'") {
+    void lamretConstPointee() {
+        int k = 3;
+        const int* a = &k;
+        int* b = &k;
+        auto f = (int x) => { if (x > 0) return a; return b; };
+    }
+}
+
+int lamretNamed() { return 1; }
+expect_error("it returns a lambda") {
+    void lamretNamedFunction() { auto f = () => { return lamretNamed; }; }
+}
+
+class LamretMixed { int v = 1; ~LamretMixed() { v = 0; } };
+
+// A branch that owns and one that borrows: void as an untargeted literal, and a use says why.
+expect_error("one branch of this value gives a new object and another a borrowed pointer") {
+    int lamretMixedOwners(int c)
+    {
+        LamretMixed local = LamretMixed();
+        LamretMixed* p = &local;
+        auto f = () => c > 0 ? new LamretMixed() : p;
+        LamretMixed* r = f();
+        return 0;
+    }
+}
+
+// A void literal after a refused one does not take over its reason.
+expect_error("so it produces no value to consume - call it as a statement") {
+    int lamretStaleReason(LamretMixed* p, int c)
+    {
+        int n = 0;
+        auto outer = () => { auto i = () => c > 0 ? new LamretMixed() : p; auto v = () => { n++; }; int x = v(); return 3; };
+        return 0;
+    }
+}
+
+extern int main()
+{
+    return 0;
+}

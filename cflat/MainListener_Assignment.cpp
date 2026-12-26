@@ -5404,6 +5404,78 @@ static bool AssignmentIsBlockItemStatement(CFlatParser::AssignmentExpressionCont
         return item != nullptr && RuleAs<CFlatParser::BlockItemContext>(item->parent) != nullptr;
 }
 
+bool MainListener::IsDiscardAssignment(CFlatParser::AssignmentExpressionContext* ctx) {
+        if (ctx->assignmentOperator() == nullptr) return false;
+        // With a unary target the text starts with the target's, so "_=" means it is `_`.
+        auto* target = ctx->unaryExpression();
+        return target != nullptr ? target->getText() == "_" : ctx->getText().starts_with("_=");
+    }
+
+bool MainListener::IsDiscardAssignedValue(antlr4::tree::ParseTree* node) {
+        for (; node != nullptr && node->parent != nullptr; node = node->parent)
+        {
+            auto* parent = node->parent;
+            if (auto* assign = RuleAs<CFlatParser::AssignmentExpressionContext>(parent);
+                assign != nullptr && assign->assignmentOperator() != nullptr)
+                return node == assign->assignmentExpression() && IsDiscardAssignment(assign);
+            // Parentheses and tuple-literal entries pass the discard down to their parts.
+            auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(parent);
+            if (parent->children.size() != 1
+                && !(primary != nullptr && primary->expression() != nullptr
+                    && primary->NameOf() == nullptr && primary->TypeOf() == nullptr)
+                && RuleAs<CFlatParser::TupleExpressionContext>(parent) == nullptr)
+                return false;
+        }
+        return false;
+    }
+
+void MainListener::DestroyDiscardedCxxMove(antlr4::ParserRuleContext* ctx, const std::string& typeName,
+                                           llvm::Type* type, llvm::Value* source, bool constSource,
+                                           const std::string& sourceName) {
+        // Clang's pick for the xvalue: a const source copies, a deleted move ctor is refused,
+        // as for `T x = move a[i]`.
+        auto* compiler = Compiler(ctx);
+        auto* temp = compiler->CreateAlloca(type);
+        bool constructed = false;
+        if (compiler->CxxExplicitMoveNeedsTransfer(typeName, constSource, false))
+        {
+            std::string refusal;
+            constructed = compiler->EmitCxxExplicitMoveTransfer(typeName, temp, source, constSource,
+                false, sourceName, refusal);
+            if (!constructed)
+                LogErrorContext(ctx, refusal);
+        }
+        else
+            constructed = compiler->EmitCxxCopyOrMoveConstruct(typeName, temp, source, true,
+                "discarding a moved C++ element");
+        if (constructed)
+            if (auto* dtor = compiler->GetFullDestructorForDelete(typeName))
+                compiler->builder->CreateCall(dtor->getFunctionType(), dtor, { temp });
+    }
+
+std::string MainListener::DiscardedMoveLeafClass(antlr4::tree::ParseTree* node, std::string& operandText) {
+        if (auto* nested = ArmTernaryThroughParens(node))
+        {
+            if (nested->expression() == nullptr || nested->conditionalExpression() == nullptr) return {};
+            const std::string left = DiscardedMoveLeafClass(nested->expression(), operandText);
+            return !left.empty() && DiscardedMoveLeafClass(nested->conditionalExpression(), operandText) == left
+                ? left : std::string();
+        }
+        auto* mv = TopLevelMoveExpression(node);
+        if (mv == nullptr || mv->unaryExpression() == nullptr) return {};
+        if (operandText.empty()) operandText = mv->unaryExpression()->getText();
+        auto operand = EvaluateOperandTypeOnly([&]() {
+            return ParseUnaryExpression(mv->unaryExpression(), ResultUse::Value);
+        });
+        if (!operand.HasValue || operand.Type.Pointer) return {};
+        auto* compiler = Compiler(mv);
+        const std::string name = compiler->ResolveTypeAlias(operand.Type.TypeName);
+        const bool cxxMembers = compiler->IsCxxRecord(name)
+            ? compiler->IsForeignNontrivialCxxClass(name) || compiler->IsImportedOwningCxxClass(name)
+            : compiler->IsLoweredCFlatOnlyStruct(name) && compiler->HasForeignNontrivialCxxField(name);
+        return cxxMembers ? name : std::string();
+    }
+
 llvm::Value* MainListener::ParseAssignmentExpression(
         CFlatParser::AssignmentExpressionContext* ctx,
         LLVMBackend::NamedVariable* assignmentResult) {
@@ -5550,8 +5622,7 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
             // result, and - like a bare-statement temp - destruct an owning-struct rvalue at the
             // end of the full expression. `_` is never an lvalue, so only the plain `=` form is
             // meaningful; a compound op (`_ += x`) would have to read `_` and is rejected.
-            // With a unary target the text starts with the target's, so "_=" means it is `_`.
-            if (unaryCtx != nullptr ? unaryCtx->getText() == "_" : ctx->getText().starts_with("_="))
+            if (IsDiscardAssignment(ctx))
             {
                 if (operatorText != "=")
                     LogErrorContext(unaryCtx,
@@ -5615,6 +5686,11 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                 };
                 compiler->lastCxxRetTemp_ = nullptr;
                 compiler->lastCxxRetValue_ = nullptr;
+                // `_ = c ? move a : move b;` of one class with C++ members, nested at any depth.
+                auto* moveJoin = ArmTernaryThroughParens(assignCtx);
+                std::string moveJoinSource;
+                const std::string moveJoinClass = moveJoin != nullptr
+                    ? DiscardedMoveLeafClass(assignCtx, moveJoinSource) : std::string();
                 discardMoveSite_ = discardMove;
                 auto rhsNV = ParseAssignmentExpressionNamed(assignCtx);
                 discardMoveSite_ = nullptr;
@@ -5638,6 +5714,32 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                  * and destroys it, leaving a valid moved-from slot (R3); a plain `_ = arr[i]` is
                  * clang's `(void)arr[i]`. A container's raw slot discard is the release itself.
                  */
+                // The join names the selected source: clang move-constructs one temporary from it.
+                if (!moveJoinClass.empty() && !rhsNV.TypeAndValue.Pointer && rhsNV.Storage != nullptr
+                    && rhsNV.Storage->getType()->isPointerTy()
+                    && compiler->ResolveTypeAlias(rhsNV.TypeAndValue.TypeName) == moveJoinClass)
+                    if (auto* type = compiler->GetType(LLVMBackend::TypeAndValue{ .TypeName = moveJoinClass }))
+                    {
+                        const bool constSource = compiler->CxxConstReceiverKind(rhsNV) != 0;
+                        if (compiler->IsCxxRecord(moveJoinClass))
+                            DestroyDiscardedCxxMove(assignCtx, moveJoinClass, type, rhsNV.Storage,
+                                constSource, moveJoinSource);
+                        else
+                        {
+                            auto* temp = compiler->CreateAlloca(type);
+                            const char* what = "discarding a moved lowered struct";
+                            const bool built = constSource
+                                ? compiler->EmitLoweredMemberwiseCopy(moveJoinClass, type, temp,
+                                    rhsNV.Storage, what)
+                                : compiler->EmitLoweredMemberwiseMove(moveJoinClass, type, temp,
+                                    rhsNV.Storage, what);
+                            if (auto* dtor = built
+                                    ? compiler->GetOrCreateFullDestructor(moveJoinClass) : nullptr)
+                                compiler->builder->CreateCall(dtor->getFunctionType(), dtor, { temp });
+                        }
+                        return rhsNV.Primary;
+                    }
+
                 // `_ = move s.f` / `move p->f` / `move *p` of an imported class: clang's
                 // `{ T t = std::move(s.f); }` moves into a temp and destroys it, the source stays.
                 const bool movedCxxPlace = explicitMoveDiscard && !rhsNV.IsElementAccess
@@ -5654,31 +5756,12 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                     if ((explicitMoveDiscard || rhsNV.IsExplicitMove) && elementType != nullptr
                         && (movedCxxPlace || isLiveArraySlot(rhsNV.Storage, rhsNV.IsViewElement)))
                     {
-                        // Clang's pick for the xvalue: a const element copies, a deleted move
-                        // ctor is refused, as for `T x = move a[i]`.
-                        const std::string& typeName = rhsNV.TypeAndValue.TypeName;
-                        const bool constSource = compiler->CxxConstReceiverKind(rhsNV) != 0;
-                        auto* temp = compiler->CreateAlloca(elementType);
-                        bool constructed = false;
-                        if (compiler->CxxExplicitMoveNeedsTransfer(typeName, constSource, false))
-                        {
-                            const std::string srcName = discardMove != nullptr
-                                    && discardMove->unaryExpression() != nullptr
-                                ? discardMove->unaryExpression()->getText()
-                                : assignCtx->getText();
-                            std::string refusal;
-                            constructed = compiler->EmitCxxExplicitMoveTransfer(typeName, temp,
-                                rhsNV.Storage, constSource, false, srcName, refusal);
-                            if (!constructed)
-                                LogErrorContext(assignCtx, refusal);
-                        }
-                        else
-                            constructed = compiler->EmitCxxCopyOrMoveConstruct(typeName, temp,
-                                rhsNV.Storage, true, "discarding a moved C++ element");
-                        if (constructed)
-                            if (auto* dtor = compiler->GetFullDestructorForDelete(typeName))
-                                compiler->builder->CreateCall(dtor->getFunctionType(), dtor,
-                                                              { temp });
+                        const std::string srcName = discardMove != nullptr
+                                && discardMove->unaryExpression() != nullptr
+                            ? discardMove->unaryExpression()->getText()
+                            : assignCtx->getText();
+                        DestroyDiscardedCxxMove(assignCtx, rhsNV.TypeAndValue.TypeName, elementType,
+                            rhsNV.Storage, compiler->CxxConstReceiverKind(rhsNV) != 0, srcName);
                     }
                     else if (!isLiveArraySlot(rhsNV.Storage, rhsNV.IsViewElement))
                     {

@@ -1,0 +1,5 @@
+// Shared module for the dynamic-initializer order legs in test_basic.cb. Imported twice
+// (diamond), so its dynamic initializer must run once.
+int dynSeqCount = 0;
+int dynSeqNext() { dynSeqCount = dynSeqCount + 1; return dynSeqCount; }
+int dynSeqInit = dynSeqNext();

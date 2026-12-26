@@ -2,6 +2,7 @@
 // (RULING: no exit-time destruction). Two shapes cannot be served that way and are rejected.
 import cpp "cpp_interop_arrayelem.h";
 import cpp "cpp_interop_lastuse.h";
+import cpp "cpp_globcxx_rv.hpp";
 
 // The module initializer runs on ONE thread, so a 'thread_local' object would be constructed in
 // the starting thread only. Immediate (raised at the declaration site), so a scoped block works.
@@ -23,3 +24,22 @@ expect_error("address of C++ thread_local 'cxxcall.tg' cannot initialize global 
 // initializer is emitted), so it needs the bare file-scope form, LAST in compile order.
 expect_error("has no default constructor cflat can call (it is deleted) - a global of it cannot be constructed");
 cppa.NoDef gerrNoDef = default;
+
+// A brace list whose backing array would not outlive startup is refused (the list would bind a
+// frame temporary), also behind a template with a pointer argument. thread_local and extern name
+// their own reason.
+expect_error("an initializer_list backing array would not outlive startup") {
+    std.initializer_list<int> gerrIl = {1, 2, 3};
+}
+expect_error("an initializer_list backing array would not outlive startup") {
+    globcxx3.IlPtr gerrIlPtr = {{{1, 2}, "a"}};
+}
+expect_error("a thread_local global is not constructed at startup") {
+    thread_local globcxx2.W2 gerrTlRef = {{{{42, 1}}}};
+}
+expect_error("a thread_local global is not constructed at startup") {
+    thread_local globcxx2.Tagged2 gerrTl2 = {1, 2};
+}
+expect_error("an extern declaration is constructed by the file that defines it") {
+    extern globcxx2.Tagged2 gerrEx2 = {1, 2};
+}

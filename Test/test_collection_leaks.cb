@@ -33,6 +33,20 @@ int delelemR1DtorCount = 0;
 struct DelelemR1Tracked { int v = 0; ~DelelemR1Tracked() { delelemR1DtorCount++; } };
 void delppDestroy(DelelemR1Tracked** pp) { delete *pp; }
 void delppDestroyMove(move DelelemR1Tracked** pp) { delete *pp; pp = nullptr; }
+void delppOwnDestroyMove(move DelelemR1Tracked** pp) { delete *pp; delete[_] pp; }
+void delppForwardOwnMove(move DelelemR1Tracked** pp) { delppOwnDestroyMove(move pp); }
+void delppAddrDestroyMove(move DelelemR1Tracked** pp) { delete *pp; pp = nullptr; }
+move void* delppVoidReturn(move DelelemR1Tracked** pp) { return move pp; }
+void delppVoidParam(move void* c) { delppAddrDestroyMove((DelelemR1Tracked**)c); c = nullptr; }
+void delppVoidLocal(move void* c) { DelelemR1Tracked** p = (DelelemR1Tracked**)c; c = nullptr; delppAddrDestroyMove(move p); }
+move DelelemR1Tracked** delppMakeOwned()
+{
+    DelelemR1Tracked** q = new DelelemR1Tracked*[3];
+    q[0] = new DelelemR1Tracked();
+    q[1] = nullptr;
+    q[2] = nullptr;
+    return q;
+}
 int delresR1DtorCount = 0;
 struct DelresR1Tracked { int v = 0; ~DelresR1Tracked() { delresR1DtorCount++; } };
 
@@ -8933,6 +8947,106 @@ extern int main()
         a = nullptr;
         bool ok = delelemR1DtorCount == 1 && HeapAudit.reportLeaks() == before;
         total++; passed += Test("delete_deref_addressed_array_function_unknown_count", ok, true);
+    }
+
+    {
+        u64 before = HeapAudit.reportLeaks();
+        delelemR1DtorCount = 0;
+        DelelemR1Tracked** pp = new DelelemR1Tracked*[3];
+        pp[0] = new DelelemR1Tracked();
+        pp[1] = nullptr;
+        pp[2] = nullptr;
+        delppOwnDestroyMove(move pp);
+        bool ok = delelemR1DtorCount == 1 && HeapAudit.reportLeaks() == before;
+        total++; passed += Test("delete_deref_own_array_move_param", ok, true);
+    }
+
+    {
+        u64 before = HeapAudit.reportLeaks();
+        delelemR1DtorCount = 0;
+        DelelemR1Tracked* a = new DelelemR1Tracked[3];
+        DelelemR1Tracked** pp = &a;
+        delete[_] a;
+        a = nullptr;
+        delelemR1DtorCount = 0;
+        pp = new DelelemR1Tracked*[3];
+        pp[0] = new DelelemR1Tracked();
+        pp[1] = nullptr;
+        pp[2] = nullptr;
+        delppOwnDestroyMove(move pp);
+        bool ok = delelemR1DtorCount == 1 && HeapAudit.reportLeaks() == before;
+        total++; passed += Test("delete_deref_reassigned_own_array_move_param", ok, true);
+    }
+
+    {
+        u64 before = HeapAudit.reportLeaks();
+        delelemR1DtorCount = 0;
+        DelelemR1Tracked** pp = delppMakeOwned();
+        delete *pp;
+        delete[_] pp;
+        bool ok = delelemR1DtorCount == 1 && HeapAudit.reportLeaks() == before;
+        total++; passed += Test("delete_deref_own_array_move_return", ok, true);
+    }
+
+    {
+        u64 before = HeapAudit.reportLeaks();
+        delelemR1DtorCount = 0;
+        DelelemR1Tracked** pp = new DelelemR1Tracked*[3];
+        pp[0] = new DelelemR1Tracked();
+        pp[1] = nullptr;
+        pp[2] = nullptr;
+        delppForwardOwnMove(move pp);
+        bool ok = delelemR1DtorCount == 1 && HeapAudit.reportLeaks() == before;
+        total++; passed += Test("delete_deref_own_array_move_forwarded", ok, true);
+    }
+
+    {
+        u64 before = HeapAudit.reportLeaks();
+        delelemR1DtorCount = 0;
+        function<void(move DelelemR1Tracked**)> sink = delppOwnDestroyMove;
+        DelelemR1Tracked** pp = new DelelemR1Tracked*[3];
+        pp[0] = new DelelemR1Tracked();
+        pp[1] = nullptr;
+        pp[2] = nullptr;
+        sink(move pp);
+        bool ok = delelemR1DtorCount == 1 && HeapAudit.reportLeaks() == before;
+        total++; passed += Test("delete_deref_own_array_move_function", ok, true);
+    }
+
+    {
+        u64 before = HeapAudit.reportLeaks();
+        delelemR1DtorCount = 0;
+        DelelemR1Tracked* a = new DelelemR1Tracked[3];
+        DelelemR1Tracked** pp = &a;
+        void* v = delppVoidReturn(move pp);
+        DelelemR1Tracked** q = (DelelemR1Tracked**)v;
+        v = nullptr;
+        delppAddrDestroyMove(move q);
+        a = nullptr;
+        bool ok = delelemR1DtorCount == 3 && HeapAudit.reportLeaks() == before;
+        total++; passed += Test("delete_deref_addressed_array_void_return", ok, true);
+    }
+
+    {
+        u64 before = HeapAudit.reportLeaks();
+        delelemR1DtorCount = 0;
+        DelelemR1Tracked* a = new DelelemR1Tracked[3];
+        DelelemR1Tracked** pp = &a;
+        delppVoidParam(move pp);
+        a = nullptr;
+        bool ok = delelemR1DtorCount == 3 && HeapAudit.reportLeaks() == before;
+        total++; passed += Test("delete_deref_addressed_array_void_param", ok, true);
+    }
+
+    {
+        u64 before = HeapAudit.reportLeaks();
+        delelemR1DtorCount = 0;
+        DelelemR1Tracked* a = new DelelemR1Tracked[3];
+        DelelemR1Tracked** pp = &a;
+        delppVoidLocal(move pp);
+        a = nullptr;
+        bool ok = delelemR1DtorCount == 3 && HeapAudit.reportLeaks() == before;
+        total++; passed += Test("delete_deref_addressed_array_void_local", ok, true);
     }
 
     {

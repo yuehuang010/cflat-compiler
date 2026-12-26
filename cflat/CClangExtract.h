@@ -679,6 +679,10 @@ namespace cflat_cinterop
         // MS ABI: a by-value parameter of this class is destroyed by the CALLEE, so the caller
         // must not destroy the copy it passed (Itanium: caller-destroyed).
         bool paramDestroyedInCallee = false;
+        // Clang canPassInRegisters(): trivial_abi, the class is passed and returned in registers.
+        bool canPassInRegisters = false;
+        // Clang isEmpty(): an empty class is ignored in the register ABI (no argument at all).
+        bool isEmptyRecord = false;
         bool hasDeletedDefaultCtor = false;
         bool hasDeletedCopyCtor = false;
         bool hasDefaultCtor = false;

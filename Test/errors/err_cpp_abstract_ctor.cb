@@ -2,6 +2,7 @@
 // exist. Creating one - on the stack or with 'new' - must be refused before any constructor call
 // is emitted; a pointer to it stays legal so a derived object can be used through it.
 import cpp "cpp_interop_poly.h";
+import cpp "cpp_globcxx_rv.hpp";
 
 extern int main()
 {
@@ -13,3 +14,7 @@ extern int main()
     }
     return 0;
 }
+
+// A reference member of a global cannot bind an omitted member default. Deferred to startup emission: keep last.
+expect_error("a reference member binds to a temporary object that does not live as long as the global");
+globcxx3.RDm gerrRefDefault = {.k = 2};

@@ -116,7 +116,15 @@ llvm::Function* LLVMBackend::FinalizeAutoReturnFunction(
         // pick the strictly-wider one if CompareUpconvert says it widens. No
         // bidirectional promotion (no int+long -> long folding yet); reject with
         // a clear message so the user knows to cast at the source level.
+        // AUTOPTR: a pointer return is spelled by the pointee its return site probed, not by its LLVM type.
+        const auto spellSite = [&](const AutoReturnSite& site) {
+            if (!site.Type.TypeName.empty()) return SpellInferredReturnType(site.Type);
+            if (!site.SourceTypeName.empty())
+                return SpellType(*this, TypeAndValue{ .TypeName = site.SourceTypeName });
+            return SpellType(*this, LlvmTypeToTypeAndValue(site.Value ? site.Value->getType() : builder->getVoidTy()));
+        };
         llvm::Type* unifiedTy = sites[0].Value ? sites[0].Value->getType() : builder->getVoidTy();
+        const AutoReturnSite* unifiedSite = &sites[0];
         for (size_t i = 1; i < sites.size(); i++)
         {
             llvm::Type* siteTy = sites[i].Value ? sites[i].Value->getType() : builder->getVoidTy();
@@ -131,21 +139,44 @@ llvm::Function* LLVMBackend::FinalizeAutoReturnFunction(
             int srcToCur = CompareUpconvert(siteTy, unifiedTy);   // widens to current?
             int curToSrc = CompareUpconvert(unifiedTy, siteTy);   // current widens to new?
             if (srcToCur > 0)      { /* keep unifiedTy, siteTy widens up */ }
-            else if (curToSrc > 0) { unifiedTy = siteTy; }
+            else if (curToSrc > 0) { unifiedTy = siteTy; unifiedSite = &sites[i]; }
             else
             {
-                LogErrorMessage("'{}' return: cannot unify return types in function '{}'",
-                                { "auto", SpellFunctionSymbol(*this, functionName) });
+                LogErrorMessage("'{}' return: this return gives '{}' but an earlier return gives '{}' in function '{}'",
+                                { "auto", spellSite(sites[i]), spellSite(*unifiedSite),
+                                  SpellFunctionSymbol(*this, functionName) });
                 return oldFn;
             }
         }
 
-        // Build the new function type with the same params and the unified return.
+        TypeAndValue newReturnType = LlvmTypeToTypeAndValue(unifiedTy);
+        // AUTOPTR: the pointer sites name one pointee (the return sites agreed on it); an unnamed
+        // non-null pointer keeps the LLVM view, as before.
+        if (unifiedTy->isPointerTy())
+        {
+            const AutoReturnSite* namedSite = nullptr;
+            bool allNamed = true;
+            for (const auto& site : sites)
+            {
+                if (site.Value == nullptr || !site.Value->getType()->isPointerTy()
+                    || site.Type.TypeName == "nullptr") continue;
+                if (site.Type.TypeName.empty()) { allNamed = false; break; }
+                if (namedSite == nullptr) namedSite = &site;
+            }
+            if (allNamed && namedSite != nullptr)
+            {
+                newReturnType = namedSite->Type;
+                newReturnType.VariableName.clear();
+            }
+        }
+
+        // Build the new function type with the same params and the unified return. An owning
+        // pointer return carries the raw-array count slot its callers pass (as a written one does).
         std::vector<llvm::Type*> paramTypes(oldFn->getFunctionType()->params().begin(),
                                             oldFn->getFunctionType()->params().end());
+        if (ReturnCarriesRawArrayCount(newReturnType))
+            paramTypes.push_back(cflat_llvm::PointerTo(builder->getInt64Ty()));
         auto* newFnTy = llvm::FunctionType::get(unifiedTy, paramTypes, varargs);
-
-        TypeAndValue newReturnType = LlvmTypeToTypeAndValue(unifiedTy);
         std::string inferredEnumReturn;
         bool sameEnumReturn = true;
         for (const auto& site : sites)
@@ -220,6 +251,8 @@ llvm::Function* LLVMBackend::FinalizeAutoReturnFunction(
         }
 
         // Replace each captured 'unreachable' placeholder with the real ret.
+        llvm::Argument* countOut = ReturnCarriesRawArrayCount(newReturnType)
+            ? &*std::prev(newFn->arg_end()) : nullptr;
         for (auto& site : sites)
         {
             auto* ph = site.Placeholder;
@@ -229,6 +262,10 @@ llvm::Function* LLVMBackend::FinalizeAutoReturnFunction(
                 llvm::Value* retVal = site.Value;
                 if (retVal->getType() != unifiedTy)
                     retVal = Upconvert(retVal, unifiedTy);
+                // A variadic callee cannot find the count slot (the written twin's defect): leave -1.
+                if (countOut != nullptr && (site.RawArrayCount != nullptr || !varargs))
+                    builder->CreateStore(site.RawArrayCount != nullptr ? site.RawArrayCount
+                        : builder->getInt64(-1), countOut);
                 builder->CreateRet(retVal);
             }
             else
@@ -258,7 +295,7 @@ llvm::Function* LLVMBackend::FinalizeAutoReturnFunction(
                     RecordFunctionSymbols(functionName);
                     sym.UniqueName  = newMangledName;
                     sym.ReturnType  = newReturnType;
-                    sym.ReturnsOwned = returnsOwned;
+                    sym.ReturnsOwned = returnsOwned || newReturnType.IsMove;
                     sym.ReturnsAlias = newReturnType.IsAlias; // 'alias' return: caller must not free the interior
                     sym.IsMethod    = isMethod;
                     sym.Parameters  = arguments;
@@ -3444,6 +3481,8 @@ nlohmann::json LLVMBackend::RecordToJson(const CRecordEntry& r, CCachePathTable*
         if (r.hasTrivialMoveAssign)  j["tma"] = true;
         if (!r.hasTrivialDtor)       j["ntd"] = true;
         if (r.paramDestroyedInCallee) j["pdc"] = true;
+        if (r.canPassInRegisters) j["cpr"] = true;
+        if (r.isEmptyRecord) j["emp"] = true;
         if (r.hasDeletedDefaultCtor) j["ddc"] = true;
         if (r.hasDeletedCopyCtor)    j["dcc"] = true;
         if (r.hasDefaultCtor)        j["hdc"] = true;
@@ -3639,6 +3678,8 @@ LLVMBackend::CRecordEntry LLVMBackend::RecordFromJson(const SjVal& j, const CCac
         r.hasTrivialMoveAssign  = j.value("tma", false);
         r.hasTrivialDtor        = !j.value("ntd", false);
         r.paramDestroyedInCallee = j.value("pdc", false);
+        r.canPassInRegisters = j.value("cpr", false);
+        r.isEmptyRecord = j.value("emp", false);
         r.hasDeletedDefaultCtor = j.value("ddc", false);
         r.hasDeletedCopyCtor    = j.value("dcc", false);
         r.hasDefaultCtor        = j.value("hdc", false);

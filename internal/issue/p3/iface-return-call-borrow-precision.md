@@ -79,26 +79,17 @@ pre-loop frame stores keep the old loop-writer leniency. Guard facts memoized pe
 Conservative by ruling-class (Rust NLL refuses alike, no trip-count reasoning): a constant `j < 2` loop overwriting on its last
 trip (KC3/KC8), a guard variable written in an inner loop, an overwrite inside a `for (b2 < 1)` inner loop, and an overwrite
 skipped by `continue` on the first trip are refused though safe (base accepted).
-Open, PRE-EXISTING: an early `return r;` on trip 0 with a PRE-LOOP frame store returns the dead frame (prints 9 then rc 134 on
-base and fix; the pre-loop leniency covers it). Refusing it while keeping safe pre-loop shapes needs induction-variable reasoning:
-```cflat
-import "cruntime.cb";
-interface IShape { int area(); };
-class Square : IShape { int s = 0; int area() { return s * s; } };
-move IShape dfl()
-{
-    Square loc; loc.s = 3;
-    IShape r = loc as IShape;
-    for (int i = 0; i < 2; i++)
-    {
-        if (i == 0) { return r; }
-        Square* h = new Square(); h.s = 9;
-        r = h as IShape;
-    }
-    return r;
-}
-extern int main() { IShape v = dfl(); printf("%d\n", v.area()); delete v; return 0; }
-```
+## Box 23 IFACETRIP (886a69584, 2026-12-22)
+CLOSED: an early `return r;` inside a loop that is reachable on the FIRST trip from a pre-loop frame store is refused. The walk
+(`InterfaceFrameWalk`, LLVMBackend_MoveDataflow.cpp) knows local integers, floats and null / non-null pointers, enum members and
+const globals. It only adds refusals to the older rule.
+Accepted cost (safe, refused): a first-trip guard that is a helper call, a mutable global or a struct field; code correct only by
+counting trips (Rust NLL refuses alike).
+Open, PRE-EXISTING, needs a ruling (each refusal also hits ordinary loops). All start with `Square loc; IShape r = loc as IShape;`
+and return the dead frame box when the loop stores nothing:
+- zero trips, return after the loop: `for (int i = 0; i < n; i++) { r = heap(); } return r;` with n = 0.
+- break before the store: `while (true) { if (unknown()) break; r = heap(); } return r;`, also with the outer loop returning `r`.
+- a ternary return inside the loop: `return n > 0 ? r : r;` (the plain `return r;` is refused).
 
 ## Ruling 2026-12-16 (`T* q = o; return q;`)
 

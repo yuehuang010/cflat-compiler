@@ -775,21 +775,24 @@ antlr4::tree::TerminalNode* BareGenericFunctionValueIdentifierInExpression(
     if (generic == nullptr || generic->genericTypeParameters() != nullptr) return nullptr;
     return generic->Identifier();
 }
-bool NamesVisibleVariable(LLVMBackend* compiler, const std::string& name)
+bool NamesVisibleVariable(LLVMBackend* compiler, const std::string& name, antlr4::tree::ParseTree* use)
 {
     if (compiler->FindVariableScopeDepth(name) != SIZE_MAX
-        || compiler->HasMemberVariable(name)
+        || compiler->HasMemberVariable(name, SharedStaticOwnerAt(compiler, use))
         || compiler->GlobalVariableStorage(name) != nullptr)
         return true;
     const std::string nsQualified = compiler->ResolveQualifiedName(name);
     return nsQualified != name && compiler->GlobalVariableStorage(nsQualified) != nullptr;
 }
-LLVMBackend::TypeAndValue VisibleVariableType(LLVMBackend* compiler, const std::string& name)
+LLVMBackend::TypeAndValue VisibleVariableType(LLVMBackend* compiler, const std::string& name,
+                                              antlr4::tree::ParseTree* use)
 {
     if (compiler->FindVariableScopeDepth(name) != SIZE_MAX)
         return compiler->GetScopedLocalOrArgument(name).TypeAndValue;
-    if (compiler->HasMemberVariable(name))
+    if (compiler->HasImplicitThisField(name))
         return compiler->GetMemberVariable(name).TypeAndValue;
+    if (const std::string shared = FindSharedStaticAt(compiler, use, name); !shared.empty())
+        return compiler->GetGlobalVariableNV(shared).TypeAndValue;
     // Same order as ParseIdentifier: an enclosing-namespace variable shadows the global of its name.
     if (const std::string nsQualified = compiler->ResolveQualifiedName(name);
         nsQualified != name && compiler->GlobalVariableStorage(nsQualified) != nullptr)
@@ -797,10 +800,12 @@ LLVMBackend::TypeAndValue VisibleVariableType(LLVMBackend* compiler, const std::
     return compiler->GetGlobalVariableNV(name).TypeAndValue;
 }
 // sizeof/alignof operand type for a bare name: a C++ reference global measures its referent (type only, no loads).
-LLVMBackend::TypeAndValue SizeOfBareNameType(LLVMBackend* compiler, const std::string& name)
+LLVMBackend::TypeAndValue SizeOfBareNameType(LLVMBackend* compiler, const std::string& name,
+                                             antlr4::tree::ParseTree* use)
 {
-    auto typeValue = VisibleVariableType(compiler, name);
-    if (compiler->FindVariableScopeDepth(name) != SIZE_MAX || compiler->HasMemberVariable(name))
+    auto typeValue = VisibleVariableType(compiler, name, use);
+    if (compiler->FindVariableScopeDepth(name) != SIZE_MAX
+        || compiler->HasMemberVariable(name, SharedStaticOwnerAt(compiler, use)))
         return typeValue;
     return compiler->CxxReferenceReferentType(typeValue);
 }
@@ -1619,8 +1624,7 @@ static std::optional<int64_t> FoldQualifiedConstGlobal(LLVMBackend* compiler,
     if (compiler == nullptr || qualified.empty()) return std::nullopt;
     auto global = compiler->GetGlobalVariableNV(qualified);
     auto* gv = llvm::dyn_cast_or_null<llvm::GlobalVariable>(global.Storage);
-    auto* ci = gv != nullptr && gv->hasInitializer()
-        ? llvm::dyn_cast<llvm::ConstantInt>(gv->getInitializer()) : nullptr;
+    auto* ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(LLVMBackend::GlobalConstantValue(gv));
     if (ci != nullptr && ci->getBitWidth() <= 64 && global.TypeAndValue.IsConstObject())
     {
         auto type = ScannerFoldTypeOf(compiler, global.TypeAndValue.TypeName);
@@ -2174,6 +2178,8 @@ static std::optional<LLVMBackend::TypeAndValue> ScanTimeVariableType(
             return std::nullopt;
         return static_cast<const LLVMBackend::TypeAndValue&>(owner->StructFields[fieldIndex]);
     }
+    if (auto* shared = compiler->FindSharedStatic(SharedStaticOwnerAt(compiler, node), name))
+        return static_cast<const LLVMBackend::TypeAndValue&>(*shared);
     if (auto field = ScanTimeEnclosingFieldType(compiler, node, name)) return field;
     if (auto scanType = compiler->GetScanTimeVariableType(name))
     {
@@ -2237,6 +2243,8 @@ static std::optional<LLVMBackend::TypeAndValue> ScanTimeAggregateFieldType(
     auto structure = compiler->GetDataStructure(typeName);
     for (const auto& field : structure.StructFields)
         if (field.VariableName == name) return static_cast<const LLVMBackend::TypeAndValue&>(field);
+    if (auto* shared = compiler->FindSharedStatic(typeName, name))
+        return static_cast<const LLVMBackend::TypeAndValue&>(*shared);
     auto scanned = compiler->scannedAggregates_.find(typeName);
     if (scanned == compiler->scannedAggregates_.end()) return std::nullopt;
     for (const auto& field : scanned->second.Members)
@@ -2352,7 +2360,7 @@ static std::optional<int64_t> FoldScanTimeCountof(
     auto argument = compiler->GetFunctionArgument("countof");
     if (local.Storage != nullptr || !local.TypeAndValue.TypeName.empty()
         || argument.GetValue() != nullptr || !argument.TypeAndValue.TypeName.empty()
-        || compiler->FindImplicitThisField("countof", nullptr, nullptr) != nullptr)
+        || compiler->HasMemberVariable("countof", SharedStaticOwnerAt(compiler, call)))
         return std::nullopt;
     const std::string resolvedName = compiler->ResolveQualifiedName("countof");
     auto global = compiler->GetGlobalVariableNV(resolvedName);
@@ -2660,7 +2668,7 @@ static bool QualifierNamesValue(LLVMBackend* compiler, const std::string& name,
     if (fromScanner && use == nullptr) return true;
     if (compiler->ScopedLocalOrArgumentStorage(name) != nullptr) return true;
     if (compiler->FunctionArgumentValue(name) != nullptr) return true;
-    if (compiler->FindImplicitThisField(name, nullptr, nullptr) != nullptr) return true;
+    if (compiler->HasMemberVariable(name, SharedStaticOwnerAt(compiler, use))) return true;
     if (compiler->GetMemberVariable(name).Storage != nullptr) return true;
     const std::string resolved = compiler->ResolveQualifiedName(name);
     if (compiler->GlobalVariableStorage(resolved) != nullptr) return true;
@@ -2921,6 +2929,7 @@ std::optional<int64_t> FoldCompileTimeIntLeaf(LLVMBackend* compiler, antlr4::tre
                 && compiler->ScopedLocalOrArgumentStorage("offsetof") == nullptr
                 && compiler->FunctionArgumentValue("offsetof") == nullptr
                 && compiler->GetMemberVariable("offsetof").Storage == nullptr
+                && !compiler->HasMemberVariable("offsetof", SharedStaticOwnerAt(compiler, n))
                 && compiler->GlobalVariableStorage("offsetof") == nullptr
                 && compiler->GetFunction("offsetof") == nullptr)
             {
@@ -2994,8 +3003,8 @@ std::optional<int64_t> FoldCompileTimeIntLeaf(LLVMBackend* compiler, antlr4::tre
                 if (global.Storage != nullptr && !global.TypeAndValue.Rare.get().EnumBacking.empty())
                 {
                     auto* gv = llvm::dyn_cast<llvm::GlobalVariable>(global.Storage);
-                    auto* ci = gv != nullptr && gv->hasInitializer()
-                        ? llvm::dyn_cast<llvm::ConstantInt>(gv->getInitializer()) : nullptr;
+                    auto* ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(
+                        LLVMBackend::GlobalConstantValue(gv));
                     if (ci != nullptr && ci->getBitWidth() <= 64)
                         return FoldTyped(InScannerInt32Range(ci->getSExtValue())
                             ? std::optional<int64_t>(ci->getSExtValue()) : std::nullopt);
@@ -3374,8 +3383,9 @@ std::optional<int64_t> FoldCompileTimeIdentifier(LLVMBackend* compiler,
                                              &lexicalBinding, &lexicalType);
         if (lexicalBinding) return FoldTyped(lexical, gWideFoldMode ? lexicalType : ScannerFoldType{});
     }
-    // An implicit-this field shadows a global constant of the same name.
-    if (compiler->FindImplicitThisField(name, nullptr, nullptr) != nullptr) return std::nullopt;
+    // An implicit-this field or a shared static shadows a global constant of the same name.
+    if (compiler->FindImplicitThisField(name, nullptr, nullptr) != nullptr
+        || !FindSharedStaticAt(compiler, gid, name).empty()) return std::nullopt;
     auto macro = compiler->GetCompileTimeMacro(name);
     if (auto* ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(macro.value); ci != nullptr && macro.type == "int")
     {
@@ -3408,7 +3418,8 @@ std::optional<int64_t> FoldCompileTimeIdentifier(LLVMBackend* compiler,
         int64_t nsValue = 0;
         if (compiler->TryGetConstGlobalInt(key, nsValue))
             return FoldConstGlobalValue(compiler, key, nsValue);
-        if (compiler->GlobalVariableStorage(key) != nullptr || compiler->GetFunction(key))
+        if (compiler->GlobalVariableStorage(key) != nullptr || compiler->GetFunction(key)
+            || compiler->NamespaceGlobalHidesAt(key, gid))
             return std::nullopt;
         const size_t dot = scope.rfind('.');
         scope = dot == std::string::npos ? std::string{} : scope.substr(0, dot);
@@ -3425,8 +3436,7 @@ std::optional<int64_t> FoldCompileTimeIdentifier(LLVMBackend* compiler,
         if (compiler->ResolveQualifiedName(name) != name) return std::nullopt;
         auto global = compiler->GetGlobalVariableNV(name);
         auto* gv = llvm::dyn_cast_or_null<llvm::GlobalVariable>(global.Storage);
-        auto* ci = gv != nullptr && gv->hasInitializer()
-            ? llvm::dyn_cast<llvm::ConstantInt>(gv->getInitializer()) : nullptr;
+        auto* ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(LLVMBackend::GlobalConstantValue(gv));
         if (ci == nullptr || ci->getBitWidth() > 64)
             return std::nullopt;
         const std::string gvName(gv->getName());
@@ -4116,6 +4126,36 @@ std::string ResolveContextualTypeName(LLVMBackend* compiler,
     }
     if (isKnownType(resolvedName)) return {};
     return {};
+}
+std::string SharedStaticOwnerAt(LLVMBackend* compiler, antlr4::tree::ParseTree* use)
+{
+    if (compiler == nullptr || !compiler->hasSharedStatics_) return {};
+    // An interpolation segment is parsed on its own: continue the walk from its host.
+    for (auto* start : { use, compiler->interpolationHost_ })
+    {
+        for (auto* node = start; node != nullptr; node = node->parent)
+        {
+            if (RuleAs<CFlatParser::StructDefinitionContext>(node) != nullptr
+                || RuleAs<CFlatParser::ClassDefinitionContext>(node) != nullptr)
+            {
+                // A generic template's body being parsed for an instance names that instance.
+                if (auto instance = compiler->ActiveAggregateInstance(TreeAs<antlr4::ParserRuleContext>(node));
+                    !instance.empty())
+                    return instance;
+                return EnclosingAggregateScopeFromContext(compiler, start);
+            }
+            // Outside every aggregate: only an implicit 'this' can name a member.
+            if (RuleAs<CFlatParser::CompilationUnitContext>(node) != nullptr)
+                return compiler->FrameMemberOwner();
+        }
+    }
+    return compiler->FrameMemberOwner();
+}
+std::string FindSharedStaticAt(LLVMBackend* compiler, antlr4::tree::ParseTree* use, const std::string& name)
+{
+    const std::string owner = SharedStaticOwnerAt(compiler, use);
+    return compiler != nullptr && compiler->FindSharedStatic(owner, name) != nullptr
+        ? owner + "." + name : std::string();
 }
 std::vector<EnclosingAggregateLookupScope> EnclosingAggregateScopesForCall(
     LLVMBackend* compiler, antlr4::tree::ParseTree* node)

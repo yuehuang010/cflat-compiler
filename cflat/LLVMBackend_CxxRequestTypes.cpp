@@ -1668,8 +1668,7 @@ LLVMBackend::CxxBraceConstantKind LLVMBackend::EvaluateCxxBraceFloatConstant(llv
         {
             auto* global = llvm::dyn_cast<llvm::GlobalVariable>(load->getPointerOperand());
             if (global == nullptr) return Kind::NonConstant;   // a named local or a field read
-            auto* init = global->hasInitializer() ? llvm::dyn_cast<llvm::ConstantFP>(global->getInitializer())
-                                                  : nullptr;
+            auto* init = llvm::dyn_cast_or_null<llvm::ConstantFP>(GlobalConstantValue(global));
             if (init == nullptr) return Kind::NonConstant;
             if (cxxMacroGlobalNames_.count(global->getName().str()) != 0
                 || global->getMetadata("cflat.cxx.constexpr.float") != nullptr
@@ -2155,8 +2154,7 @@ std::string LLVMBackend::CxxImportedConstantLiteral(const NamedVariable& element
         }
         const TypeAndValue& tv = element.TypeAndValue;
         auto* global = llvm::dyn_cast<llvm::GlobalVariable>(element.Storage);
-        if (global == nullptr || !global->hasInitializer()) return {};
-        auto* value = llvm::dyn_cast<llvm::ConstantInt>(global->getInitializer());
+        auto* value = llvm::dyn_cast_or_null<llvm::ConstantInt>(GlobalConstantValue(global));
         if (value == nullptr || value->getBitWidth() > 64) return {};
         const std::string enumName = ResolveEnumTypeName(tv.TypeName);
         if (!enumName.empty() || !tv.Rare.get().EnumBacking.empty() || scopedEnum)
@@ -2218,6 +2216,102 @@ bool LLVMBackend::CxxRecordFieldTypeSpelling(const std::string& typeName,
         spelling = field->ctype;
         if (isReference != nullptr) *isReference = CxxBraceFieldIsReference(spelling);
         return !spelling.empty();
+}
+
+// Drops array extents outside the template brackets into 'dims'; false when a declarator there is
+// a pointer, a reference or a function (a template ARGUMENT may be any of them).
+static bool SplitCxxClassValueSpelling(const std::string& spelling, std::string& element,
+                                       std::vector<uint64_t>& dims)
+{
+        element.clear();
+        dims.clear();
+        int angleDepth = 0;
+        for (size_t i = 0; i < spelling.size(); ++i)
+        {
+            const char ch = spelling[i];
+            if (ch == '<') ++angleDepth;
+            else if (ch == '>' && angleDepth > 0) --angleDepth;
+            else if (angleDepth == 0 && (ch == '*' || ch == '&' || ch == '(')) return false;
+            else if (angleDepth == 0 && ch == '[')
+            {
+                const size_t close = spelling.find(']', i);
+                const uint64_t extent = close == std::string::npos
+                    ? 0 : std::strtoull(spelling.c_str() + i + 1, nullptr, 10);
+                if (extent == 0) return false;
+                dims.push_back(extent);
+                i = close;
+                continue;
+            }
+            element += ch;
+        }
+        while (!element.empty() && std::isspace((unsigned char)element.back())) element.pop_back();
+        return !element.empty();
+}
+
+LLVMBackend::StructData LLVMBackend::CxxRecordWithFieldClasses(const std::string& typeName)
+{
+        StructData record = GetDataStructure(typeName);
+        const std::string ownerName = ResolveTypeAlias(typeName);
+        auto entry = cxxRecordEntries_.find(ownerName);
+        auto ownerIt = cxxTypeOwnerGroup_.find(ownerName);
+        if (entry == cxxRecordEntries_.end() || ownerIt == cxxTypeOwnerGroup_.end()) return record;
+        const size_t ownerGroup = ownerIt->second;
+        // A request can move the maps, so take the spellings first.
+        const std::vector<CRecordFieldEntry> entryFields = entry->second.fields;
+        for (auto& stored : record.StructFields)
+        {
+            // Only opaque storage: a std:: specialization is bound on first access, and a template
+            // with a pointer argument never is.
+            if (stored.ConstArraySize == 0 || stored.Pointer
+                || (stored.TypeName != "u8" && stored.TypeName != "u16" && stored.TypeName != "u32"
+                    && stored.TypeName != "u64"))
+                continue;
+            auto field = std::find_if(entryFields.begin(), entryFields.end(),
+                [&](const CRecordFieldEntry& f) { return f.name == stored.VariableName; });
+            if (field == entryFields.end() || field->isBitfield || field->sizeBytes == 0) continue;
+            std::string element;
+            std::vector<uint64_t> dims;
+            if (!SplitCxxClassValueSpelling(field->ctype, element, dims)) continue;
+            const std::string member = CxxMemberValueSpelling(element);
+            if (member.find('<') == std::string::npos) continue;
+            const std::string identity = CanonicalCxxForeignIdentity(CxxFieldIdentitySpelling(member));
+            // std::array is the one std:: template a brace list initializes as an aggregate.
+            if (identity.empty()
+                || (member.starts_with("std::") && !identity.starts_with("std.array$")))
+                continue;
+            auto requested = cxxForeignRequests_.find(identity);
+            if (requested == cxxForeignRequests_.end())
+            {
+                CxxRequestGroup group = MakeCxxClassRequestGroup(ownerGroup, ownerName);
+                if (group.headers.empty()) continue;
+                CxxRequestGroupScope groupScope(*this, &group);
+                std::string error;
+                // The layout is all a brace check needs.
+                if (!RequestCxxForeignType(identity, member, error, /*needDefinitions*/ false,
+                                           /*explicitInstantiation*/ false))
+                    continue;
+            }
+            else if (!requested->second.empty()) continue;
+            TypeAndValue bound;
+            if (!MapCTypeToTypeAndValue(member, bound, true) || bound.Pointer
+                || bound.ConstArraySize != 0)
+                continue;
+            EnsureCxxRecordProjected(bound.TypeName, true);
+            auto* classTy = cxxRecords_.count(bound.TypeName) == 0 ? nullptr : GetType(bound);
+            if (classTy == nullptr || !classTy->isSized()) continue;
+            uint64_t size = module->getDataLayout().getTypeAllocSize(classTy).getFixedValue();
+            for (uint64_t extent : dims) size *= extent;
+            if (size != field->sizeBytes) continue;
+            bound.VariableName = stored.VariableName;
+            if (!dims.empty())
+            {
+                bound.ConstArraySize = dims.front();
+                if (dims.size() > 1)
+                    bound.Rare.mut().ConstInnerDimensions.assign(dims.begin() + 1, dims.end());
+            }
+            static_cast<TypeAndValue&>(stored) = bound;
+        }
+        return record;
 }
 
 bool LLVMBackend::CxxRecordDeclaresMember(const std::string& typeName,
@@ -2848,7 +2942,8 @@ bool LLVMBackend::RequestCxxDirectBraceConstructor(
         const std::vector<std::string>* elementTargetTypes,
         std::vector<std::vector<NamedVariable>>* deferredArguments,
         const std::vector<size_t>* elementParameterIndices,
-        size_t sourceArgumentCount)
+        size_t sourceArgumentCount,
+        bool globalReferenceBrace)
 {
         error.clear();
         wrapperName.clear();
@@ -3801,16 +3896,19 @@ bool LLVMBackend::RequestCxxDirectBraceConstructor(
         const std::string copyCheck = copyListInit
             ? "(void)[&]() -> " + ownerSpelling + " { return " + init + "; }; " : std::string();
         const std::string key = typeName + "|direct-brace|"
-            + (copyListInit ? "copy|" : "direct|") + init + "|" + constDecls + "|" + narrowingChecks
+            + (copyListInit ? "copy|" : "direct|") + (globalReferenceBrace ? "global|" : "")
+            + init + "|" + constDecls + "|" + narrowingChecks
             + [&] { std::string k; for (const auto& p : parameterTypes) k += "|" + p; return k; }();
         wrapperName = std::format("__cflat_dbrace_{:016x}", HashWrapperKey(key));
         cxxDiagnosticWrappers_[wrapperName] = { DisplayCxxClassName(typeName), typeName };
         // push/pop: a group's live TU parses every later request after this one.
         std::string source = "#include <new>\n#include <utility>\n"
             "#pragma clang diagnostic push\n"
-            "#pragma clang diagnostic error \"-Wc++11-narrowing\"\n"
-            "extern \"C\" void "
-            + wrapperName + "(";
+            "#pragma clang diagnostic error \"-Wc++11-narrowing\"\n";
+        // A global outlives the wrapper: a temporary bound to its reference member dangles.
+        if (globalReferenceBrace)
+            source += "#pragma clang diagnostic error \"-Wdangling-field\"\n";
+        source += "extern \"C\" void " + wrapperName + "(";
         for (size_t i = 0; i < parameterTypes.size(); ++i)
         {
             if (i != 0) source += ", ";
@@ -3826,6 +3924,14 @@ bool LLVMBackend::RequestCxxDirectBraceConstructor(
                                         bound, wrapperError, /*persistOnSuccess*/ true,
                                         allowIncremental))
         {
+            if (globalReferenceBrace
+                && wrapperError.find("temporary bound to reference member") != std::string::npos)
+            {
+                error = std::format("cannot initialize global C++ aggregate '{}': a reference member binds "
+                                    "to a temporary object that does not live as long as the global (clang: {})",
+                                    DisplayCxxClassName(typeName), FirstCxxErrorLine(wrapperError));
+                return false;
+            }
             // A paren initializer (`T(f(args))`) is no brace call.
             error = std::format("C++ {}constructor call '{}' does not match (clang: {})",
                                 initializerList.starts_with("(") ? "" : "brace ",

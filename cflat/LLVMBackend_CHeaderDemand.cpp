@@ -3846,6 +3846,8 @@ std::string LLVMBackend::CxxRejectedOwnerProbesKey(const CxxRequestGroup& group)
         raw.hasTrivialMoveAssign = cached.hasTrivialMoveAssign;
         raw.hasTrivialDtor = cached.hasTrivialDtor;
         raw.paramDestroyedInCallee = cached.paramDestroyedInCallee;
+        raw.canPassInRegisters = cached.canPassInRegisters;
+        raw.isEmptyRecord = cached.isEmptyRecord;
         raw.hasDeletedDefaultCtor = cached.hasDeletedDefaultCtor;
         raw.hasDeletedCopyCtor = cached.hasDeletedCopyCtor;
         raw.hasDefaultCtor = cached.hasDefaultCtor;

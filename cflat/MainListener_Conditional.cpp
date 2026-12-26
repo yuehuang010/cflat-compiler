@@ -1559,7 +1559,7 @@ bool MainListener::ArgumentNamesStorageRoot(antlr4::ParserRuleContext* ctx, llvm
                     if (rootName == "this")
                         fieldPathForComparison = targetPath.path;
                     else if (Compiler()->ScopedLocalOrArgumentStorage(rootName) == nullptr
-                        && Compiler()->HasMemberVariable(rootName))
+                        && Compiler()->HasImplicitThisField(rootName))
                         fieldPathForComparison = rootName
                             + (targetPath.path.empty() || targetPath.path[0] == '[' ? "" : ".")
                             + targetPath.path;
@@ -1586,7 +1586,7 @@ bool MainListener::ArgumentNamesStorageRoot(antlr4::ParserRuleContext* ctx, llvm
                     }
                     auto local = Compiler()->GetScopedLocalOrArgument(name);
                     llvm::Value* namedStorage = local.Storage;
-                    if (namedStorage == nullptr && Compiler()->HasMemberVariable(name))
+                    if (namedStorage == nullptr && Compiler()->HasImplicitThisField(name))
                     {
                         auto member = Compiler()->GetMemberVariable(name);
                         const std::string separator = memberPath.empty() || memberPath[0] == '[' ? "" : ".";
@@ -1794,6 +1794,11 @@ bool MainListener::IsCxxSideEffectFreeScalarExpression(antlr4::tree::ParseTree* 
                         thisStruct->StructFields[static_cast<size_t>(fieldIndex)]);
                     return true;
                 }
+            }
+            if (auto* shared = compiler->FindSharedStatic(SharedStaticOwnerAt(compiler, identifier), name))
+            {
+                type = static_cast<const LLVMBackend::TypeAndValue&>(*shared);
+                return true;
             }
             auto globalType = compiler->globalVariableTypes.find(name);
             if (globalType != compiler->globalVariableTypes.end())
@@ -4574,7 +4579,7 @@ void MainListener::UnifyTernaryFunctionArms(antlr4::ParserRuleContext* ctx,
             if (identifier == nullptr) return nullptr;
             const std::string name = identifier->getText();
             if (LexicalLocalTypeShadowsValue(compiler, identifier, name)
-                || NamesVisibleVariable(compiler, name)) return nullptr;
+                || NamesVisibleVariable(compiler, name, identifier->parent)) return nullptr;
             auto overloads = findOverloads(name);
             return overloads != compiler->functionTable.end() && overloads->second.size() > 1
                 ? identifier : nullptr;
@@ -7990,8 +7995,8 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                 }
                 if (identifier == nullptr) return;
                 const std::string name = identifier->getText();
-                if (!NamesVisibleVariable(compiler, name)) return;
-                auto source = VisibleVariableType(compiler, name);
+                if (!NamesVisibleVariable(compiler, name, identifier->parent)) return;
+                auto source = VisibleVariableType(compiler, name, identifier->parent);
                 const bool fixedArray = source.ConstArraySize != 0;
                 if (addressOf)
                 {
@@ -11159,7 +11164,7 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
                 auto* identifier = BareGenericFunctionValueIdentifierInExpression(arm);
                 if (identifier == nullptr) return false;
                 const std::string name = identifier->getText();
-                if (NamesVisibleVariable(compiler, name)) return false;
+                if (NamesVisibleVariable(compiler, name, identifier->parent)) return false;
                 const std::string genericBase = compiler->ResolveGenericFunctionBase(name);
                 if (!genericFunctionTemplates.count(genericBase)) return false;
                 const std::string qualified = compiler->ResolveQualifiedName(name);
@@ -11182,7 +11187,7 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
                 if (identifier == nullptr) return false;
                 const std::string name = identifier->getText();
                 if (LexicalLocalTypeShadowsValue(compiler, identifier, name)
-                    || NamesVisibleVariable(compiler, name))
+                    || NamesVisibleVariable(compiler, name, identifier->parent))
                     return false;
                 const std::string genericBase = compiler->ResolveGenericFunctionBase(name);
                 if (!genericFunctionTemplates.count(genericBase)) return false;

@@ -120,8 +120,6 @@ value (owned-return, launder, produced-temp) seeing the slot instead. The box-22
 ReturnsViaInPlaceSret (the C++ route) crashed new/nested/return shapes (rc 139/133), so a native recipe is the way in.
 Generic instances (unique<T>, list<T> elements) also keep the by-value ctor ABI.
 
-A struct's in-place answer is fixed when the struct itself is defined (its synthesized ctor body is emitted
-there). A member type that is still a shell then and has no in-place mark of its own (fields unknown) leaves
-the container by-value: in `struct A { B b; }; struct B { D d; }; struct D { int v; int* p; D() { p = &v; } };`
-A's ctor builds B in a temp, so `a.b.d.p != &a.b.d.v` (same as before this change). Closing it needs the
-synthesized ctor body deferred until every transitive member type is complete.
+2026-12-22 (SELFNEST eae2af028): a by-value struct field with a constructor is built in its slot (sibling defaults, generic
+members, `[cpp]` structs, brace defaults, any declaration order). Still copied: `H mk() { H x; return x; }` with a `[cpp]` H (no NRVO,
+counts are right), a ternary field default `M o = a > 1 ? M(7) : M(8);`.

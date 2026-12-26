@@ -939,6 +939,8 @@ LLVMBackend::NamedVariable LoopLookupLoopValue(LLVMBackend* compiler, const std:
                 value.TypeAndValue.Rare.mut().ParentVariableName = name;
             return value;
         }
+        if (const std::string shared = FindSharedStaticAt(compiler, nullptr, name); !shared.empty())
+            return compiler->GetGlobalVariableNV(shared);
         value = compiler->GetGlobalVariableNV(name);
         if (value.Storage == nullptr)
             value = compiler->GetGlobalVariableNV(compiler->ResolveQualifiedName(name));
@@ -4648,6 +4650,7 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                                         bool defaultValue,
                                         CFlatParser::ReturnBraceInitializerContext* braceInitializer) {
         auto* compiler = Compiler(errCtx);
+        const bool autoReturnSite = compiler->IsAutoReturnCaptureActive();
         // T407: a by-value native struct return relocates the object; decided at module end.
         if (!compiler->currentFunctionReturnTV.Pointer && !compiler->currentFunctionReturnTV.IsAlias
             && !compiler->IsImmovableCFlatStruct(compiler->currentFunctionReturnTypeName))
@@ -4980,6 +4983,10 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
             compiler->returnOperandFunction_ = compiler->currentFunction;
             returnNV = ParseAssignmentExpressionNamed(assignExpr, ResultUse::ReturnOperand);
             trivialCxxMoveSite_ = nullptr;
+            // Ruling C2: a borrowing C macro's pointer result is a plain `T*` return value.
+            if ((returnNV.TypeAndValue.IsAlias || returnNV.IsAliasBorrow || returnNV.PointsToAliasBorrow)
+                && !compiler->currentFunctionReturnTV.IsAlias)
+                ConvertCMacroPointerValue(returnNV);
             for (const auto& lender : returnNV.RareFields.get().CxxClosureLenders)
                 if (auto* source = compiler->FindStackVariableByStorage(lender.first);
                     source != nullptr && source->RareFields.get().CxxClosureLentTo.empty())
@@ -4988,6 +4995,28 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
             // A generic instantiation returned as a function value (`return dbl<int>;`) is bound to its
             // instance here, the way a named function value is, before the return slot is checked.
             ResolveGenericFunctionValueOperand(returnNV, assignExpr);
+            // LAMRET: a probed literal's return has no declared type yet: record the operand's type and
+            // skip every check and conversion against one; the real emission runs them.
+            if (compiler->lambdaInferProbeFn != nullptr
+                && compiler->currentFunction == compiler->lambdaInferProbeFn)
+            {
+                llvm::Value* value = LoadNamedVariable(returnNV);
+                // A null-safe call of a void method leaves neither a value nor a type name.
+                const bool isVoid = (value != nullptr && value->getType()->isVoidTy())
+                    || (value == nullptr && !returnNV.TypeAndValue.Pointer
+                        && (compiler->ResolveTypeAlias(returnNV.TypeAndValue.TypeName) == "void"
+                            || (returnNV.TypeAndValue.TypeName.empty() && returnNV.Storage == nullptr
+                                && braceInitializer == nullptr && !defaultValue)));
+                LLVMBackend::TypeAndValue probed;
+                // `return default;` took the stub's type: it names none of its own.
+                if (defaultValue) probed.TypeName = "default";
+                else if (!isVoid) probed = ProbedReturnType(returnNV, value, assignExpr);
+                const ProbedOwners owners = isVoid ? ProbedOwners{} : ProbedValueOwners(value);
+                lambdaReturnProbe_->Sites.push_back({ errCtx, probed, isVoid, owners.Fresh && owners.Borrowed });
+                ProcessPlusPlus();
+                compiler->CreateReturnCall(nullptr);
+                return;
+            }
             // Plan converting-constructors.md phase 2: a native `return u;` is `return T(u);`.
             if (braceInitializer == nullptr && !defaultValue)
                 compiler->ConvertThroughNativeConvertingCtor(returnNV,
@@ -5697,7 +5726,7 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
             // the parsed field path below, exactly like `move this->f`.
             const bool moveNamesImplicitField = explicitMove && IsBareIdentifierText(moveName)
                 && compiler->ScopedLocalOrArgumentStorage(moveName) == nullptr
-                && compiler->HasMemberVariable(moveName);
+                && compiler->HasImplicitThisField(moveName);
             // A bare name with no local behind it (a global) takes the parsed path too, like `move global::g`.
             const bool moveNamesLocal = explicitMove && IsBareIdentifierText(moveName)
                 && compiler->ScopedLocalOrArgumentStorage(moveName) != nullptr;
@@ -5898,6 +5927,12 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                     compiler->DisplayCxxClassName(CurrentReturnTypeSpelling(compiler))));
                 return;
             }
+            // A register-returned call temp (trivial_abi) is the return value: adopt it, no move.
+            if (MainListener::AdoptRegisterOwnedCallTemp(compiler, source, cxxSretDest, typeName))
+            {
+                finishCxxSretReturn();
+                return;
+            }
             compiler->SetCurrentDebugLocation(errCtx->getStart()->getLine());
             if (xvalueReturn)
             {
@@ -5976,10 +6011,16 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
         // A raw heap array handed back through a bare `T*` / `T[]` return loses its element count
         // at the boundary (only `move T*` carries one), so the caller can never free it correctly.
         // `alias T*` is the documented hand-managed spelling and stays legal.
+        // `return v;` of a fixed array from a `T*` or 'auto' function hands out its first element's address.
+        const bool returnsDecayedArray = !returnNV.TypeAndValue.IsArrayView
+            && (returnNV.TypeAndValue.ConstArraySize > 0 || returnNV.TypeAndValue.IsFixedArrayRow())
+            && (autoReturnSite || compiler->currentFunctionReturnTV.Pointer);
         // The frame root a `T[]` return reaches (NESC's walk): a fixed array, a row, an array or view
         // field read, or a `?:` join of fixed arrays (registered as a raw array result, not from `new`).
         auto returnFrameViewRoot = [&]() -> FrameViewRoot {
-            if (!compiler->currentFunctionReturnIsArrayView || compiler->builder->GetInsertBlock() == nullptr)
+            if (!(compiler->currentFunctionReturnIsArrayView || returnsDecayedArray
+                    || (autoReturnSite && returnNV.TypeAndValue.IsArrayView))
+                || compiler->builder->GetInsertBlock() == nullptr)
                 return {};
             llvm::Value* value = returnNV.Primary;
             llvm::Value* unloadedSlot = nullptr;
@@ -5989,11 +6030,22 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                 // Only array storage decays; a struct owner (`array<int> a`) is the type gate's to refuse.
                 auto* alloca = llvm::dyn_cast<llvm::AllocaInst>(returnNV.Storage);
                 auto* gep = llvm::dyn_cast<llvm::GEPOperator>(returnNV.Storage);
-                if (returnNV.TypeAndValue.Pointer || returnNV.TypeAndValue.IsArrayView)
+                if ((returnNV.TypeAndValue.Pointer && !returnsDecayedArray) || returnNV.TypeAndValue.IsArrayView)
                     unloadedSlot = returnNV.Storage;
                 else if ((alloca != nullptr && alloca->getAllocatedType()->isArrayTy())
                     || (gep != nullptr && gep->getResultElementType()->isArrayTy()))
                     value = returnNV.Storage;
+                // `hits[0].name`: an 'alias T*' getter hands out the pointer its element holds, not frame storage.
+                if (returnsDecayedArray && value != nullptr)
+                {
+                    llvm::Value* base = value->stripPointerCasts();
+                    while (auto* step = llvm::dyn_cast<llvm::GEPOperator>(base))
+                        base = step->getPointerOperand()->stripPointerCasts();
+                    const auto* getter = llvm::dyn_cast<llvm::CallBase>(base);
+                    const auto* symbol = getter != nullptr && getter->getCalledFunction() != nullptr
+                        ? compiler->FindSymbolForFunction(getter->getCalledFunction()) : nullptr;
+                    if (symbol != nullptr && symbol->ReturnType.IsAlias && symbol->ReturnType.Pointer) return {};
+                }
             }
             return FrameRootOfView(value, unloadedSlot);
         };
@@ -6449,8 +6501,12 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
         bool cflatAliasJoinArm = false;
         bool frameLocalThroughSlot = false;
         std::vector<ReachingSlotSnapshot> rawRechecks;
+        // AUTOPTR: an 'auto' function's pointer result is checked like a declared pointer return.
+        const bool autoPointerResult = autoReturnSite && (returnNV.TypeAndValue.Pointer
+            || (returnNV.Primary != nullptr && returnNV.Primary->getType()->isPointerTy()));
         if (!aliasRefReturn && assignExpr != nullptr && cxxRefReturnAddr == nullptr
-            && !cxxReferenceResultTernaryJoin && compiler->currentFunctionReturnTV.Pointer)
+            && !cxxReferenceResultTernaryJoin
+            && (compiler->currentFunctionReturnTV.Pointer || autoPointerResult))
         {
             std::unordered_set<llvm::Value*> visitedArms;
             auto isCflatAliasCall = [&](llvm::Value* value) -> bool {
@@ -6496,6 +6552,16 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                 // A pointer local or a reassigned parameter returns whatever its reaching stores left in it.
                 if (auto* load = llvm::dyn_cast<llvm::LoadInst>(value))
                 {
+                    // Ruling C2: a macro's pointer comes from its argument slots, so a temporary argument
+                    // dangles (tag set at the call). Through a pointer local the tag does not count.
+                    if (!insidePointerSlot && IsCMacroPointerWrapperCall(load->getPointerOperand()))
+                    {
+                        if (llvm::cast<llvm::CallBase>(load->getPointerOperand())
+                                ->getMetadata("cflat.cmacro.pointer.temp") != nullptr)
+                            frameLocalPointerReturn = true;
+                        if (frameLocalPointerReturn && armJoin != nullptr) frameLocalArmJoin = armJoin;
+                        return;
+                    }
                     std::vector<llvm::Value*> stored;
                     if (ReachingPointerSlotStores(llvm::dyn_cast<llvm::AllocaInst>(load->getPointerOperand()),
                             load->getParent(), load, stored))
@@ -6573,7 +6639,9 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
         // A `?:` arm already flagged above is named through the same walk (`return k ? m : g;`).
         if ((!frameLocalPointerReturn || !frameLocalArmJoin.empty()) && !cflatAliasJoinArm && !aliasRefReturn
             && assignExpr != nullptr && cxxRefReturnAddr == nullptr && !cxxReferenceResultTernaryJoin
-            && compiler->currentFunctionReturnIsArrayView && compiler->builder->GetInsertBlock() != nullptr)
+            && (compiler->currentFunctionReturnIsArrayView || returnsDecayedArray
+                || (autoReturnSite && returnNV.TypeAndValue.IsArrayView))
+            && compiler->builder->GetInsertBlock() != nullptr)
         {
             const FrameViewRoot root = returnFrameViewRoot();
             if (root.Root != nullptr)
@@ -7943,30 +8011,61 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
 
         if (auto* rawCountOut = compiler->CurrentRawArrayReturnCountArgument())
         {
-            llvm::Value* count = compiler->LoadRawArrayLength(returnNV);
-            if (returnNV.TypeAndValue.PointerDepth > 1
-                && !returnNV.TypeAndValue.IsArrayView)
-            {
-                llvm::Value* pointeeCount = compiler->LoadPointeeRawArrayLength(returnNV);
-                if (count == nullptr)
-                    count = pointeeCount;
-                else if (pointeeCount != nullptr)
-                {
-                    auto* known = compiler->builder->CreateICmpSGE(
-                        count, compiler->builder->getInt64(0), "return_raw_count_known");
-                    count = compiler->builder->CreateSelect(
-                        known, count, pointeeCount, "return_raw_abi_count");
-                }
-            }
-            if (count == nullptr) count = compiler->RawArrayCountOf(right);
-            if (count == nullptr && returnNV.TypeAndValue.ConstArraySize > 0
-                && !returnNV.TypeAndValue.IsArrayView)
-                count = compiler->builder->getInt64(returnNV.TypeAndValue.ConstArraySize);
+            llvm::Value* count = ReturnedRawArrayCount(returnNV, right);
             compiler->builder->CreateStore(
-                count != nullptr
-                    ? compiler->Upconvert(count, compiler->builder->getInt64Ty())
-                    : compiler->builder->getInt64(-1),
-                rawCountOut);
+                count != nullptr ? count : compiler->builder->getInt64(-1), rawCountOut);
+        }
+
+        // An 'auto' return is typed as a lambda's is (LAMRET), before the temps below are flushed. A value
+        // return is probed only where it can disagree with a pointer one, which the backend refuses.
+        LLVMBackend::TypeAndValue autoType;
+        llvm::Value* autoCount = nullptr;
+        const bool autoPointerValue = autoReturnSite && right != nullptr && right->getType()->isPointerTy();
+        if (autoReturnSite && right != nullptr && !returnExprIsVoid
+            && (autoPointerValue || compiler->FirstAutoNamedPointerSite() != nullptr))
+            autoType = ProbedReturnType(returnNV, right, assignExpr);
+        // A one-dimensional fixed array decays, as in C++; a local one is refused as a frame address.
+        if (autoPointerValue && !autoType.IsArrayView && autoType.ConstArraySize > 0
+            && autoType.Rare.get().ConstInnerDimensions.empty() && !autoType.TypeName.empty())
+        {
+            autoType.PointerDepth = autoType.ValuePointerDepth() + 1;
+            autoType.Pointer = true;
+            autoType.ElemPointer = autoType.PointerDepth >= 2;
+            autoType.ConstArraySize = 0;
+        }
+        // `b ? p + 1 : p` with no name for p: read as bytes it would step into the middle of an element.
+        auto joinsUnnamedOffset = [&](llvm::Value* value) {
+            for (llvm::Value* arm : compiler->JoinArmValues(value))
+                if (auto* step = llvm::dyn_cast_or_null<llvm::GEPOperator>(arm);
+                    step != nullptr && !step->getResultElementType()->isIntegerTy(8))
+                    return true;
+            return false;
+        };
+        if (autoPointerValue)
+        {
+            const auto* first = compiler->FirstAutoNamedPointerSite();
+            const ProbedOwners owners = ProbedValueOwners(right);
+            if (!autoType.IsArrayView && autoType.ConstArraySize > 0)
+                LogErrorContext(errCtx, "'auto' return: a fixed array cannot be returned by value; "
+                    "return a pointer to its elements");
+            else if (owners.Fresh && owners.Borrowed)
+                LogErrorContext(errCtx, std::format("'auto' return: {}", kMixedOwnerReturn));
+            else if (autoType.IsFunctionPointer && autoType.Rare.get().FuncPtrReturnTypeName.empty())
+                LogErrorContext(errCtx, "'auto' return: the signature of this function value cannot be "
+                    "inferred; give the function a written return type");
+            else if (autoType.TypeName.empty() && !autoType.IsFunctionPointer && joinsUnnamedOffset(right))
+                LogErrorContext(errCtx, "'auto' return: this return's type has no name; "
+                    "give the function a written return type");
+            else if (first != nullptr && !autoType.TypeName.empty() && autoType.TypeName != "nullptr"
+                && !compiler->SameInferredReturnType(first->Type, autoType))
+                LogErrorContext(errCtx, std::format("'auto' return: {}", compiler->InferredReturnMismatch(
+                    compiler->SpellInferredReturnType(autoType), compiler->SpellInferredReturnType(first->Type))));
+            if (compiler->ReturnCarriesRawArrayCount(autoType))
+                autoCount = ReturnedRawArrayCount(returnNV, right);
+            // Callers pass the count slot after the `...` arguments, so storing into it would crash.
+            if (autoCount != nullptr && compiler->autoReturnCapture->Function->isVarArg())
+                LogErrorContext(errCtx, "'auto' return: a variadic function cannot return a counted array; "
+                    "allocate it in a function without '...'");
         }
 
         {
@@ -8001,7 +8100,11 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                 movedSourceSlot = load->getPointerOperand();
         if (right != nullptr && movedSourceSlot != nullptr
             && (retStorage == nullptr || retStorage == returnNV.Storage)
-            && assignExpr != nullptr && TopLevelMoveExpression(assignExpr) != nullptr
+            && assignExpr != nullptr
+            // AUTOPTR: an 'auto' return of a unique<T> local moves it out, as `return move u;` does.
+            && (TopLevelMoveExpression(assignExpr) != nullptr
+                || (compiler->IsAutoReturnCaptureActive() && !returnNV.CallerName.empty()
+                    && compiler->IsCoreUniqueType(returnNV.TypeAndValue.TypeName)))
             && !returnNV.TypeAndValue.Pointer && !returnNV.TypeAndValue.ElemPointer
             && returnNV.TypeAndValue.TypeName != "string"
             && llvm::isa<llvm::StructType>(right->getType()))
@@ -8021,13 +8124,14 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
         }
         // OWNRET: a raw pointer return of a value that a still-live owning local holds (`unique T* o =
         // new T(); T* q = o; return q;`) dangles: that local's destructor runs at this return.
-        if (right != nullptr && compiler->currentFunctionReturnTV.Pointer)
+        if (right != nullptr && (compiler->currentFunctionReturnTV.Pointer || autoPointerResult))
         {
             const std::string message = std::format(
                 "cannot return a borrow of a local owner as '{}' - the owning local is freed "
                 "when this function returns and a borrow cannot outlive its owner; return the "
                 "owning local itself ('return t;' from a 'move' function) or a heap object",
-                SpellType(*compiler, compiler->currentFunctionReturnTV));
+                autoReturnSite ? compiler->SpellInferredReturnType(autoType)
+                    : SpellType(*compiler, compiler->currentFunctionReturnTV));
             DeferOwnerBorrowReturnCheck(errCtx, right, retStorage, message);
         }
         compiler->CreateReturnCall(right, retStorage, interfaceReturnStructName,
@@ -8035,7 +8139,7 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                                    returnNV.InferSourceTypeName.empty()
                                        ? returnNV.TypeAndValue.TypeName
                                        : returnNV.InferSourceTypeName.get(),
-                                   returnSourceZeroFilled);
+                                   returnSourceZeroFilled, &autoType, autoCount);
         if (!frameLocalPointerReturn && !compiler->currentFunctionReturnTV.Pointer
             && !compiler->currentFunctionReturnTV.IsAlias && right != nullptr
             && right->getType()->isStructTy())
@@ -8394,6 +8498,10 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                                 "cannot 'return' without a value from a function that returns "
                                 "'{}' - return a value, or 'return default;' for the type's default value",
                                 CurrentReturnTypeSpelling(compiler)));
+                        // LAMRET: a probed literal's bare return is a void exit (see EmitReturnExpression).
+                        if (compiler->lambdaInferProbeFn != nullptr
+                            && compiler->currentFunction == compiler->lambdaInferProbeFn && lambdaReturnProbe_ != nullptr)
+                            lambdaReturnProbe_->Sites.push_back({ jump, {}, true });
                         compiler->CreateReturnCall(nullptr);
                     }
                 }
@@ -8538,6 +8646,7 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                 compiler->CreateBlockBreak(blockInner, false);
 
                 compiler->InitializeBlock(blockInner, true, blockCondition, blockResume, blockResume);
+                compiler->MarkLoopHeader(blockInner);
                 PrepareLoopConditionalDropFlags(innerStatement);
                 MarkCxxFactLoopEntersBody(true);
                 ParseControlledBody(innerStatement);
@@ -8583,6 +8692,7 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                 compiler->CreateBlockBreak(blockCondition, false);
 
                 compiler->InitializeBlock(blockCondition, true, blockCondition, blockResume, blockResume);
+                compiler->MarkLoopHeader(blockCondition);
                 auto condition = ParseConditionExpression(expression);
                 condition = compiler->CoerceToBoolCondition(condition, true, expression);
                 // Free owned-string temps from the condition in the condition block (see do-while).
@@ -8696,6 +8806,7 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
 
                     // Condition
                     compiler->InitializeBlock(blockCondition, false);
+                    compiler->MarkLoopHeader(blockCondition);
                     llvm::Value* condition = nullptr;
                     if (compareCtx == nullptr)
                         condition = llvm::ConstantInt::getTrue(*compiler->context);
@@ -9012,6 +9123,7 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
 
                         // Condition: get_HasCurrent.
                         compiler->InitializeBlock(blockCond, false);
+                        compiler->MarkLoopHeader(blockCond);
                         auto* iterC = compiler->builder->CreateLoad(i8PtrTy, iteratorAlloca);
                         auto* ppHas = compiler->builder->CreateBitCast(hasAlloca, i8PtrTy);
                         compiler->EmitWinrtThinSlotCall(iterC, iteratorName, "get_HasCurrent", { ppHas });
@@ -9702,6 +9814,7 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
 
                         compiler->CreateBlockBreak(blockCond, false);
                         compiler->InitializeBlock(blockCond, false);
+                        compiler->MarkLoopHeader(blockCond);
                         auto* beginValue = loadIterator(beginNV);
                         auto* endValue = loadIterator(endNV);
                         compiler->lastCxxRetTemp_ = nullptr;
@@ -9967,6 +10080,7 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
 
                     // Condition: i < count
                     compiler->InitializeBlock(blockCond, false);
+                    compiler->MarkLoopHeader(blockCond);
                     auto iVal   = compiler->CreateLoad(indexAlloca);
                     auto cntVal = compiler->CreateLoad(countAlloca);
                     auto cond   = compiler->builder->CreateICmpSLT(iVal, cntVal);
@@ -10887,6 +11001,10 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                 auto recoveryMark = MarkExpectErrorRecoveryState();
                 compiler->InitializeBlock(nullptr, true);
                 bool errorReceived = false;
+                // LAMRET: a probe re-runs as the real emission, so only that one prints the match.
+                llvm::SaveAndRestore<bool> quietInProbe(compilerLLVM->quietExpectedError_,
+                    lambdaReturnProbe_ != nullptr
+                        && lambdaReturnProbe_->OwnedSet.contains(compiler->currentFunction));
                 try
                 {
                     if (auto* blockList = cs->blockItemList())
@@ -10955,7 +11073,13 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                     compilerLLVM->RestoreExpectScope(caughtExpectScope);
                 }
 
-                if (!errorReceived)
+                if (!errorReceived && compilerLLVM->quietExpectedError_)
+                {
+                    // Some errors need the real return type: only the real emission can give a verdict.
+                    compiler->CreateBlockBreak(nullptr, true);
+                    compilerLLVM->RestoreExpectScope(expectScope);
+                }
+                else if (!errorReceived)
                 {
                     compiler->CreateBlockBreak(nullptr, true);
                     // A deferred #8 owned by this block decides it at module end.
@@ -11231,6 +11355,8 @@ LLVMBackend::NamedVariable MainListener::EvaluateCFlatDefaultArgument(
     auto* initializer = defaultContext.Initializer;
     if (initializer == nullptr)
         return {};
+    // The default is a full expression: its postfix ++/-- land before the value reaches the call.
+    FullExpressionPostfixScope defaultPostfix(this, ExpressionHasPostfixIncDec(initializer));
 
     auto savedStack = std::move(compiler->stackNamedVariable);
     compiler->stackNamedVariable.clear();
@@ -11503,13 +11629,20 @@ LLVMBackend::NamedVariable MainListener::EvaluateCFlatDefaultArgument(
     LLVMBackend::DeclTypeAndValue defaultType;
     static_cast<LLVMBackend::TypeAndValue&>(defaultType) = parameterType;
     defaultType.Initializer = initializer;
-    llvm::Value* value = GenerateDefaultValue(defaultType, initializer);
-    if (initializer->LeftBrace() != nullptr && initializer->initializerList() != nullptr)
+    const bool hasList = initializer->LeftBrace() != nullptr && initializer->initializerList() != nullptr;
+    llvm::Value* freshSlot = hasList && !parameterType.Pointer
+        ? EmitFreshBraceValue(parameterType.TypeName, initializer->initializerList()) : nullptr;
+    llvm::Value* value = freshSlot != nullptr ? nullptr : GenerateDefaultValue(defaultType, initializer);
+    if (hasList)
     {
-        if (value == nullptr) return {};
-        auto* slot = compiler->CreateAlloca(value->getType());
-        compiler->CreateAssignment(value, slot);
-        EmitConstructedFieldOverrides(slot, parameterType.TypeName, initializer->initializerList());
+        llvm::Value* slot = freshSlot;
+        if (slot == nullptr)
+        {
+            if (value == nullptr) return {};
+            slot = compiler->CreateAlloca(value->getType());
+            compiler->CreateAssignment(value, slot);
+            EmitConstructedFieldOverrides(slot, parameterType.TypeName, initializer->initializerList());
+        }
         value = compiler->CreateLoad(slot);
         compiler->RegisterOwnedStructTemp(slot, parameterType.TypeName);
         LLVMBackend::NamedVariable result;
@@ -11911,6 +12044,8 @@ void MainListener::GenerateDefaultParamOverloads(
                     // code address in the omitted argument's slot and the body wrote through it.
                     LLVMBackend::NamedVariable defNV;
                     {
+                        // The default is a full expression: its ++/-- land before the wrapper returns it.
+                        FullExpressionPostfixScope defaultPostfix(this, ExpressionHasPostfixIncDec(ae));
                         struct RestoreDefaultParamObserver
                         {
                             std::function<void(const LLVMBackend::NamedVariable&, bool)>& Slot;

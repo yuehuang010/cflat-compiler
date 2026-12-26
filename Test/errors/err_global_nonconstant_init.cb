@@ -1,20 +1,124 @@
-// Global variable initializers must be compile-time constants.
-// Initializing a global from another global variable is not allowed.
+// Phase 1 of the dynamic-initializer ruling (doc/LANGUAGE.md, File-Scope Global Initializers): a
+// file-scope global whose initializer does not fold gets a dynamic initializer. The legs for those
+// shapes are in test_basic.cb (testDynamicGlobalInit). The shapes below stay refused.
 
-int g_a = 5;
-
+// An owning type: no implicit consume of a global, so the initializer stays refused.
 expect_error("global variable initializer must be a compile-time constant") {
-    int g_b = g_a;
+    unique int* dynMakeOwned() { return new int(7); }
+    unique int* dynOwnedG = dynMakeOwned();
 }
 
-// A mutable wide or floating global is not a constant either (WIDEFOLD).
-i64 g_wide = 3000000000;
-double g_dbl = 1.5;
-
+// A struct with a destructor is out of phase 1 scope.
 expect_error("global variable initializer must be a compile-time constant") {
-    i64 g_wide2 = g_wide + 1;
+    struct DynDtor { int v = default; ~DynDtor() { } };
+    DynDtor dynMakeDtor() { DynDtor d = default; d.v = 3; return d; }
+    DynDtor dynDtorG = dynMakeDtor();
 }
 
-expect_error("global variable initializer must be a compile-time constant") {
-    double g_dbl2 = g_dbl * 2;
+// A DIRECT reference to a later-declared global is still refused.
+expect_error("Undefined variable dynLaterG.") {
+    int dynEarlyG = dynLaterG;
+}
+int dynLaterG = 3;
+
+// A dynamic initializer refuses what the same local declaration refuses.
+struct DynSmall { int a = 1; };
+struct DynBig { int[16] b = default; };
+DynBig dynMakeBig() { DynBig x = default; return x; }
+DynSmall dynMakeSmall() { DynSmall x = default; return x; }
+int dynMakeInt() { return 4; }
+
+expect_error("cannot initialize or assign 'DynSmall' from unrelated struct type 'DynBig'") {
+    DynSmall dynWrongStructG = dynMakeBig();
+}
+
+expect_error("unrelated struct type 'DynSmall'") {
+    int dynStructToIntG = dynMakeSmall();
+}
+
+expect_error("cannot store a single scalar value into struct storage") {
+    DynSmall dynIntToStructG = dynMakeInt();
+}
+
+expect_error("cannot bind an owning call result to raw pointer 'dynRawG'") {
+    struct DynOwned { int v = default; ~DynOwned() { } };
+    unique DynOwned* dynMakeUnique() { return new DynOwned(); }
+    DynOwned* dynRawG = dynMakeUnique();
+}
+
+// A dynamic const has no compile-time value: its zero placeholder is never read as one.
+enum DynColor : int { DynRed, DynGreen, DynBlue };
+DynColor dynPickColor() { return DynColor.DynBlue; }
+const DynColor dynColorK = dynPickColor();
+namespace DynErrNs { const int K = dynMakeInt(); }
+struct DynValueArg<int n> { int get() { return n; } };
+
+expect_error("expected a compile-time value") {
+    void dynValueArgUse() { DynValueArg<DynErrNs.K> v = default; }
+}
+
+expect_error("expected a compile-time value") {
+    void dynEnumValueArgUse() { DynValueArg<dynColorK> v = default; }
+}
+
+expect_error("'if const' condition must be a compile-time constant expression") {
+    void dynIfConstUse() { if const (DynErrNs.K == 0) { } }
+}
+
+expect_error("array size 'DynErrNs.K+1' must be a compile-time constant") {
+    void dynArrayBoundUse() { int[DynErrNs.K + 1] a = default; }
+}
+
+// A namespace initializer that names its own global is refused as a local's is.
+int dynNext(int a) { return a * 2; }
+int dynPeek(int* p) { return 3; }
+int dynSelfSeed = 7;
+
+expect_error("'dynSelfSeed' is read in its own initializer") {
+    namespace DynErrSelf { int dynSelfSeed = dynNext(dynSelfSeed); }
+}
+
+expect_error("'dynSelfSeed' is read in its own initializer") {
+    namespace DynErrAddr { int dynSelfSeed = dynPeek(&dynSelfSeed); }
+}
+
+// A namespace global declared further down is not visible to a dynamic initializer.
+expect_error("Undefined variable DynErrFwd.dynLaterNs.") {
+    int dynFwdG = DynErrFwd.dynLaterNs;
+}
+namespace DynErrFwd { int dynLaterNs = 4; }
+
+// A dynamic namespace const hides the outer const at compile-time uses too.
+const int dynHidden = 7;
+namespace DynErrHide { const int dynHidden = dynMakeInt(); const int dynTwice = dynHidden * 2; }
+
+expect_error("array size 'dynTwice' must be a compile-time constant") {
+    namespace DynErrHide { void dynHideBound() { int[dynTwice] a = default; } }
+}
+
+expect_error("array size must be a compile-time constant") {
+    namespace DynErrHide { struct DynHideField { int[dynTwice] a; }; }
+}
+
+// The same name twice is a redeclaration wherever the two sit.
+expect_error("redeclaration of global 'dynDupG'") {
+    int dynDupG = dynMakeInt(); int dynDupG = 2;
+}
+
+expect_error("redeclaration of global 'dynDupK'") {
+    int dynDupK = 1; int dynDupK = 2;
+}
+
+// A zero constant is not handed to the converting constructor: the global stays refused.
+struct DynFromInt { int v = 3; DynFromInt(int p) { v = 70 + p; } };
+
+expect_error("from a single scalar value - it names struct storage") {
+    DynFromInt dynZeroRefusedG = 0;
+}
+
+// A thread_local C++ class global with an expression initializer stays refused (GLOBCXX: not in scope).
+import cpp "cpp_globcxx_rv.hpp";
+globcxx.Foo dynTlFoo = default;
+expect_error("cannot initialize value of type 'globcxx.R' with a pointer of type 'globcxx.Foo*'") {
+    thread_local globcxx.R dynTlR = &dynTlFoo;
 }

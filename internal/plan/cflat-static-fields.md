@@ -1,7 +1,11 @@
 # CFlat `static` struct fields: shared storage
 
-Status: PLANNED (ruled 2026-11-18, maintainer). Not started. Issue: `internal/issue/p3/member-type-path-remaining-gaps.md`
-section 1.
+Status: phase 1 LANDED ac2818e5f (2026-12-22): non-generic structs, constant initializers, arrays of scalars; one global per owner, out
+of the layout, across files; doc/LANGUAGE.md Structs. Kept per instance, as before: owning types and dynamic initializers (phase 3),
+a static that implements an interface field or shares a nested type's name, an initializer whose
+constness is not proven (C macros, same-file aliases, structs with named defaults), types nested deeper than 32.
+`p?.n` on null reads 0 as documented; `static int v[3];` (C declarator) stays refused as for globals. Phase 2 LANDED 36214d1f5 (box 23 STATGEN): one storage
+per instantiation, merged across files. Also per instance: `function<>` values, statics of `[cpp]` / winrt owners. Next: phase 3.
 
 ## Ruling
 

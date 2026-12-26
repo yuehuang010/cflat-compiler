@@ -1,0 +1,6 @@
+// Shared static member owner for test_basic.cb: one storage however many files import this.
+struct StatMemberOwner
+{
+    static int total = 3;
+    int id = 0;
+};

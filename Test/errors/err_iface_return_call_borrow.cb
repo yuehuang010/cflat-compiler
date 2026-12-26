@@ -1627,6 +1627,178 @@ expect_error("cannot return a borrow of a local owner") {
     int* ownretListBuffer() { list<int> l = default; l.add(4); int* q = l._data; return q; }
 }
 
+// IFACE1TRIP: a frame box reaching an in-loop return on the first trip (no non-frame store on the path).
+expect_error("cannot return local value 'Thing' as interface 'IThing'") {
+    IThing ift1Repro()
+    {
+        Thing loc = default; loc.n = 3;
+        IThing r = loc as IThing;
+        for (int i = 0; i < 2; i++)
+        {
+            if (i == 0) { return r; }
+            Thing* h = new Thing(); h.n = 9; r = h as IThing;
+        }
+        return r;
+    }
+}
+expect_error("cannot return local value 'Thing' as interface 'IThing'") {
+    IThing ift1While()
+    {
+        Thing loc = default; loc.n = 3;
+        IThing r = loc as IThing;
+        int i = 0;
+        while (i < 2) { if (i == 0) { return r; } Thing* h = new Thing(); h.n = 9; r = h as IThing; i++; }
+        return r;
+    }
+}
+expect_error("cannot return local value 'Thing' as interface 'IThing'") {
+    IThing ift1DoWhile()
+    {
+        Thing loc = default; loc.n = 3;
+        IThing r = loc as IThing;
+        int i = 0;
+        do { if (i == 0) { return r; } Thing* h = new Thing(); h.n = 9; r = h as IThing; i++; } while (i < 2);
+        return r;
+    }
+}
+expect_error("cannot return local value 'Thing' as interface 'IThing'") {
+    IThing ift1NestedInner()
+    {
+        Thing loc = default; loc.n = 3;
+        IThing r = loc as IThing;
+        for (int i = 0; i < 2; i++)
+        {
+            for (int j = 0; j < 2; j++) { if (j == 0) { return r; } }
+            Thing* h = new Thing(); h.n = 9; r = h as IThing;
+        }
+        return r;
+    }
+}
+expect_error("cannot return local value 'Thing' as interface 'IThing'") {
+    IThing ift1GuardLessThanOne()
+    {
+        Thing loc = default; loc.n = 3;
+        IThing r = loc as IThing;
+        for (int i = 0; i < 2; i++) { if (i < 1) { return r; } Thing* h = new Thing(); h.n = 9; r = h as IThing; }
+        return r;
+    }
+}
+expect_error("cannot return local value 'Thing' as interface 'IThing'") {
+    IThing ift1UnknownGuard(int n)
+    {
+        Thing loc = default; loc.n = 3;
+        IThing r = loc as IThing;
+        for (int i = 0; i < 2; i++) { if (n == 0) { return r; } Thing* h = new Thing(); h.n = 9; r = h as IThing; }
+        return r;
+    }
+}
+
+// A later-trip frame store stays refused; a counter written through its address or by an inner loop
+// is not constant on the first trip; a frame store right before an in-loop return is refused.
+expect_error("cannot return local value 'Thing' as interface 'IThing'") {
+    IThing ift1LaterTripStore()
+    {
+        Thing loc = default; loc.n = 3;
+        IThing r = loc as IThing;
+        for (int i = 0; i < 5; i++)
+        {
+            if (i == 3) { return r; }
+            if (i == 0) { Thing* h = new Thing(); h.n = 9; r = h as IThing; }
+            if (i == 1) { r = loc as IThing; }
+        }
+        return nullptr;
+    }
+}
+expect_error("cannot return local value 'Thing' as interface 'IThing'") {
+    IThing ift1AddressTakenCounter()
+    {
+        Thing loc = default; loc.n = 3;
+        IThing r = loc as IThing;
+        int k = 0;
+        int* p = &k;
+        *p = 1;
+        for (int i = 0; i < 2; i++) { if (k > 0) { return r; } Thing* h = new Thing(); h.n = 9; r = h as IThing; }
+        return nullptr;
+    }
+}
+expect_error("cannot return local value 'Thing' as interface 'IThing'") {
+    IThing ift1InnerLoopCounter()
+    {
+        Thing loc = default; loc.n = 3;
+        IThing r = loc as IThing;
+        int k = 0;
+        for (int i = 0; i < 2; i++)
+        {
+            for (int j = 0; j < 3; j++) { if (k > 0) { return r; } k++; }
+            Thing* h = new Thing(); h.n = 9; r = h as IThing;
+        }
+        return nullptr;
+    }
+}
+expect_error("cannot return local value 'Thing' as interface 'IThing'") {
+    IThing ift1StoreThenFrameReturn(int n)
+    {
+        Thing loc = default; loc.n = 3;
+        IThing r = loc as IThing;
+        for (int i = 0; i < 3; i++)
+        {
+            Thing* h = new Thing(); h.n = 9; r = h as IThing;
+            if (n == 2) { r = loc as IThing; return r; }
+        }
+        return nullptr;
+    }
+}
+
+enum Ift1State : int { Init, Done };
+
+expect_error("cannot return local value 'Thing' as interface 'IThing'") {
+    IThing ift1EnumDoneSwitch()
+    {
+        Thing loc = default; loc.n = 3;
+        IThing r = loc as IThing;
+        Ift1State st = Ift1State.Done;
+        while (true)
+        {
+            switch (st)
+            {
+                case Ift1State.Init: { Thing* h = new Thing(); h.n = 9; r = h as IThing; st = Ift1State.Done; break; }
+                default: return r;
+            }
+        }
+        return nullptr;
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing'") {
+    IThing ift1EnumDoneIf()
+    {
+        Thing loc = default; loc.n = 3;
+        IThing r = loc as IThing;
+        Ift1State st = Ift1State.Done;
+        for (int i = 0; i < 3; i++)
+        {
+            if (st == Ift1State.Done) { return r; }
+            Thing* h = new Thing(); h.n = 9; r = h as IThing;
+        }
+        return nullptr;
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing'") {
+    IThing ift1NonNullFlag()
+    {
+        Thing loc = default; loc.n = 3;
+        IThing r = loc as IThing;
+        Thing* best = &loc;
+        for (int i = 0; i < 3; i++)
+        {
+            if (best != nullptr) { return r; }
+            Thing* h = new Thing(); h.n = 9; r = h as IThing;
+        }
+        return nullptr;
+    }
+}
+
 extern int main()
 {
     return 0;

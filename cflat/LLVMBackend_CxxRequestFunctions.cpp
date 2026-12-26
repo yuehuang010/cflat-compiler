@@ -2550,6 +2550,43 @@ void LLVMBackend::StageCxxOperatorScalarArguments(std::vector<NamedVariable>& ar
 }
 
 namespace {
+// The declarator of a canonical function type spelling without cv words: `int (*const &)(int)` -> "*&".
+std::string CxxOutermostDeclarator(const std::string& spelling)
+{
+    std::string text = spelling;
+    for (std::string found = "?"; !found.empty(); )
+    {
+        found.clear();
+        int angle = 0;
+        for (size_t i = 0; i + 1 < text.size() && found.empty(); ++i)
+        {
+            if (text[i] == '<') ++angle;
+            else if (text[i] == '>') --angle;
+            else if (angle == 0 && text[i] == '(')
+            {
+                if (text[i + 1] != '*' && text[i + 1] != '&') break;
+                int depth = 0;
+                size_t close = i;
+                for (; close < text.size(); ++close)
+                    if (text[close] == '(') ++depth;
+                    else if (text[close] == ')' && --depth == 0) break;
+                found = text.substr(i + 1, close - i - 1);
+            }
+        }
+        if (!found.empty()) text = found;
+        else if (text == spelling) return {};
+    }
+    std::string result;
+    for (size_t i = 0; i < text.size(); )
+    {
+        if (text.compare(i, 5, "const") == 0) i += 5;
+        else if (text.compare(i, 8, "volatile") == 0) i += 8;
+        else if (std::isspace(static_cast<unsigned char>(text[i]))) ++i;
+        else result += text[i++];
+    }
+    return result;
+}
+
 // `operator<<int>` lexes as `operator<<`: a name ending in '<' takes a space before its '<'.
 std::string TemplateNameJoin(const std::string& name, const std::string& suffix)
 {
@@ -2568,6 +2605,39 @@ private:
         bool& flag_;
         bool saved_;
 };
+}
+
+// One closure argument per distinct C++ closure class: a C++ closure result has one of those classes.
+static std::vector<const LLVMBackend::NamedVariable*> CxxClosureResultSources(
+        const std::vector<LLVMBackend::NamedVariable>& arguments)
+{
+        std::vector<const LLVMBackend::NamedVariable*> sources;
+        for (const auto& argument : arguments)
+        {
+            const std::string signature = argument.RareFields.get().CxxClosureSignature;
+            if (!signature.empty() && std::none_of(sources.begin(), sources.end(), [&](const auto* source) {
+                    return source->RareFields.get().CxxClosureSignature == signature;
+                }))
+                sources.push_back(&argument);
+        }
+        return sources;
+}
+
+// The CFlat type of a C++ closure result of `source`'s class: an owning Lambda of the same signature.
+static LLVMBackend::TypeAndValue CxxClosureResultTypeOf(const LLVMBackend::NamedVariable& source)
+{
+        LLVMBackend::TypeAndValue type = source.HasOriginalArgumentType
+            ? source.OriginalArgumentType.get() : source.TypeAndValue;
+        type.TypeName = "__closure_fat_ptr";
+        type.Pointer = false;
+        type.ElemPointer = false;
+        type.PointerDepth = 0;
+        type.IsAlias = false;
+        type.IsRvalueRef = false;
+        type.IsCxxRefToPointer = false;
+        type.DropCxxRef();
+        type.IsFunctionPointer = true;
+        return type;
 }
 
 // A failed request with an unnamed-enum macro argument is retried with the macro as int (master's
@@ -4589,22 +4659,9 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
         }
         if (closureArgument && (!wrapped || baseWrapperReturnsClosure))
         {
-            for (const NamedVariable& argument : arguments)
-                if (!argument.RareFields.get().CxxClosureSignature.empty())
-                {
-                    closureResultType = argument.HasOriginalArgumentType
-                        ? argument.OriginalArgumentType.get() : argument.TypeAndValue;
-                    closureResultType.TypeName = "__closure_fat_ptr";
-                    closureResultType.Pointer = false;
-                    closureResultType.ElemPointer = false;
-                    closureResultType.PointerDepth = 0;
-                    closureResultType.IsAlias = false;
-                    closureResultType.IsRvalueRef = false;
-                    closureResultType.IsCxxRefToPointer = false;
-                    closureResultType.DropCxxRef();
-                    closureResultType.IsFunctionPointer = true;
-                    break;
-                }
+            const auto closureSources = CxxClosureResultSources(arguments);
+            // With several closure classes each adapter also asserts which one the result is.
+            std::string resultClass;
             auto makeValueAdapter = [&](const std::string& name,
                                         const std::vector<std::string>& calls) {
                 std::string source = wrapperNeedsInitializerList
@@ -4617,9 +4674,10 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                 }
                 source += ")";
                 if (selected->isNoexcept && !infixForm) source += " noexcept";
-                source += " { " + wrapperBodyPrefix + "auto result = " + makeTargetCall(calls)
-                    + "; result.release_to(p" + std::to_string(parameterSpellings.size() - 1)
-                    + "); }\n";
+                source += " { " + wrapperBodyPrefix + "auto result = " + makeTargetCall(calls) + "; ";
+                if (!resultClass.empty())
+                    source += "static_assert(__is_same(decltype(result), " + resultClass + ")); ";
+                source += "result.release_to(p" + std::to_string(parameterSpellings.size() - 1) + "); }\n";
                 return generatedTypeSource + source;
             };
             auto makeReferenceAdapter = [&](const std::string& name,
@@ -4638,7 +4696,10 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                 // the check fails the wrapper, so the value adapter takes it.
                 const std::string targetCall = makeTargetCall(calls);
                 const std::string resultType = "decltype(" + targetCall + ")";
-                source += " { " + wrapperBodyPrefix + "static_assert(__is_lvalue_reference(" + resultType
+                source += " { " + wrapperBodyPrefix;
+                if (!resultClass.empty())
+                    source += "static_assert(__is_same(__remove_cvref(" + resultType + "), " + resultClass + ")); ";
+                source += "static_assert(__is_lvalue_reference(" + resultType
                     + ") || __is_rvalue_reference(" + resultType + ") || !__cflat_is_closure_value<"
                     + resultType + ">::value); return const_cast<void *>(static_cast<const void *>(&"
                     + targetCall + ")); }\n";
@@ -4651,38 +4712,62 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                    && std::isspace(static_cast<unsigned char>(baseReturnSpelling.back())))
                 baseReturnSpelling.pop_back();
             const bool baseReturnsReference = baseReturnSpelling.ends_with('&');
-            const std::string referenceName = std::format(
-                "__cflat_tpl_closure_ref_{:016x}", HashWrapperKey(wrapperName));
-            if (!closureResultType.TypeName.empty()
-                && (!baseWrapperReturnsClosure || baseReturnsReference)
-                && RequestGeneratedCxxWrapper(group, makeReferenceAdapter(referenceName, callArguments),
-                    referenceName, "TPL_CLOSURE_REF",
-                    referenceBound, wrapperError, incompleteTypes.empty(), allowIncremental))
+            const std::string baseWrapperName = wrapperName;
+            const std::string baseWrapperError = wrapperError;
+            for (size_t source = 0; source < closureSources.size()
+                     && closureResultKind == FunctionSymbol::CxxClosureResultKind::None; ++source)
             {
-                wrapperName = referenceName;
-                registeredName = referenceName;
-                bound = std::move(referenceBound);
-                closureResultKind = FunctionSymbol::CxxClosureResultKind::Reference;
-            }
-            else if (!closureResultType.TypeName.empty()
-                     && (!baseWrapperReturnsClosure || !baseReturnsReference))
-            {
-                parameterSpellings.push_back("void *");
-                const std::string valueName = makeWrapperName(callArguments);
-                CSigEntry valueBound;
-                const std::string valueSource = makeValueAdapter(valueName, callArguments);
-                parameterSpellings.pop_back();
-                if (RequestGeneratedCxxWrapper(group, valueSource, valueName, "TPL_CLOSURE_VALUE",
-                                               valueBound, wrapperError,
-                                               incompleteTypes.empty(), allowIncremental))
+                closureResultType = CxxClosureResultTypeOf(*closureSources[source]);
+                std::string classTag;
+                if (closureSources.size() > 1)
                 {
-                    wrapperName = valueName;
-                    registeredName = valueName;
-                    bound = std::move(valueBound);
-                    closureResultKind = FunctionSymbol::CxxClosureResultKind::Value;
+                    resultClass = "__cflat_closure<"
+                        + closureSources[source]->RareFields.get().CxxClosureSignature + ">";
+                    classTag = "_c" + std::to_string(source);
+                }
+                const std::string referenceName = std::format(
+                    "__cflat_tpl_closure_ref_{:016x}", HashWrapperKey(baseWrapperName)) + classTag;
+                if ((!baseWrapperReturnsClosure || baseReturnsReference)
+                    && RequestGeneratedCxxWrapper(group, makeReferenceAdapter(referenceName, callArguments),
+                        referenceName, "TPL_CLOSURE_REF",
+                        referenceBound, wrapperError, incompleteTypes.empty(), allowIncremental))
+                {
+                    wrapperName = referenceName;
+                    registeredName = referenceName;
+                    bound = std::move(referenceBound);
+                    closureResultKind = FunctionSymbol::CxxClosureResultKind::Reference;
+                }
+                else if (!baseWrapperReturnsClosure || !baseReturnsReference)
+                {
+                    parameterSpellings.push_back("void *");
+                    const std::string valueName = makeWrapperName(callArguments) + classTag;
+                    CSigEntry valueBound;
+                    const std::string valueSource = makeValueAdapter(valueName, callArguments);
+                    parameterSpellings.pop_back();
+                    if (RequestGeneratedCxxWrapper(group, valueSource, valueName, "TPL_CLOSURE_VALUE",
+                                                   valueBound, wrapperError,
+                                                   incompleteTypes.empty(), allowIncremental))
+                    {
+                        wrapperName = valueName;
+                        registeredName = valueName;
+                        bound = std::move(valueBound);
+                        closureResultKind = FunctionSymbol::CxxClosureResultKind::Value;
+                    }
                 }
             }
             wrapped = closureResultKind != FunctionSymbol::CxxClosureResultKind::None;
+            // The class checks above are ours: report clang's error for the call itself.
+            if (!wrapped && closureSources.size() > 1)
+            {
+                wrapperError = baseWrapperError;
+                // `return [f, g](int x) {...};`: a C++ lambda class, which no CFlat type names.
+                if (wrapperError.find("return type '(lambda at ") != std::string::npos)
+                {
+                    error = std::format("C++ '{}' returns a new C++ closure; CFlat has no type for it - "
+                                        "call the closure inside C++ or return a std::function", lookupName);
+                    return false;
+                }
+            }
         }
         // A closure-free failure keeps the literal retry and the copy-sink probe below.
         if (!wrapped && closureArgument)
@@ -7891,13 +7976,16 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
             FreeWrapper wrapper;
             wrapper.calls = calls;
             wrapper.name = std::format("__cflat_free_{:016x}", hash);
-            // Literal, infix, and explicit wrappers register under their unique wrapper name. So
-            // does an enum's value-construction (`std.errc()`): the enum name must stay a type.
+            if (IsCHeaderFunctionMacro(functionName) || IsImportedCxxFunctionMacro(functionName))
+                cxxMacroCallWrappers_.insert(wrapper.name);
+            // Literal, infix, explicit and closure-argument wrappers register under their unique name (two
+            // closure classes look alike to CFlat). So does `std.errc()`: the enum name stays a type.
             wrapper.bindName = (infix || unaryOperator || adlCall || !explicitArgs.empty() || literal
                                 || constSpelled || literalArrayArgument
                                 || !functionPointerCallerSlots.empty()
                                 || !ResolveEnumTypeName(functionName).empty()
-                                || !braceGroups.empty() || hasDirectConstructionArgument)
+                                || !braceGroups.empty() || hasDirectConstructionArgument
+                                || !CxxClosureResultSources(arguments).empty())
                 ? wrapper.name : functionName;
             std::string parameters;
             for (size_t i = 0; i < parameterSpellings.size(); ++i)
@@ -8282,8 +8370,50 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
                 const FreeWrapper& wrapper = wrappers[attempt];
                 CSigEntry bound;
                 std::string wrapperError;
-                if (!RequestGeneratedCxxWrapper(group, wrapper.source, wrapper.name, freeRequestTag,
-                                                 bound, wrapperError))
+                // LAMGEN: a template returning a closure class (std.for_each returns its functor) binds
+                // through a void adapter releasing the result into a CFlat closure slot (TPL_CLOSURE_VALUE).
+                std::string freeAdapterName;
+                TypeAndValue freeAdapterType;
+                bool wrapperRequested = RequestGeneratedCxxWrapper(group, wrapper.source, wrapper.name,
+                                                                   freeRequestTag, bound, wrapperError);
+                if (!wrapperRequested && !adlCall && braceGroups.empty()
+                    && wrapperError.find("return type '__cflat_closure<") != std::string::npos)
+                {
+                    const auto closureSources = CxxClosureResultSources(arguments);
+                    for (size_t source = 0; source < closureSources.size() && !wrapperRequested; ++source)
+                    {
+                        freeAdapterType = CxxClosureResultTypeOf(*closureSources[source]);
+                        const std::string adapterName = wrapper.name + "_cv"
+                            + (closureSources.size() > 1 ? "_c" + std::to_string(source) : std::string());
+                        std::string adapterSource = wrapper.source
+                            + "extern \"C\" __attribute__((weak)) void " + adapterName + "(";
+                        std::string forward;
+                        for (size_t i = 0; i < parameterSpellings.size(); ++i)
+                        {
+                            const std::string pi = "p" + std::to_string(i);
+                            adapterSource += namedParameter(parameterSpellings[i], pi) + ", ";
+                            forward += (i != 0 ? ", " : "") + std::string("static_cast<decltype(") + pi
+                                + ") &&>(" + pi + ")";
+                        }
+                        const std::string out = "p" + std::to_string(parameterSpellings.size());
+                        adapterSource += "void *" + out + ") { auto result = " + wrapper.name + "(" + forward
+                            + "); ";
+                        if (closureSources.size() > 1)
+                            adapterSource += "static_assert(__is_same(decltype(result), __cflat_closure<"
+                                + closureSources[source]->RareFields.get().CxxClosureSignature + ">)); ";
+                        adapterSource += "result.release_to(" + out + "); }\n";
+                        CSigEntry valueBound;
+                        std::string valueError;
+                        if (RequestGeneratedCxxWrapper(group, adapterSource, adapterName, "FREE_CLOSURE_VALUE",
+                                                       valueBound, valueError))
+                        {
+                            bound = std::move(valueBound);
+                            freeAdapterName = adapterName;
+                            wrapperRequested = true;
+                        }
+                    }
+                }
+                if (!wrapperRequested)
                 {
                     if (typeDefaultTrailing)
                     {
@@ -8335,6 +8465,13 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
                     continue;
                 }
                 selectedCalleeIsTemplate = !bound.selectedCalleeTemplateArgs.empty();
+                if (bound.ret.IsFunctionPointer && cxxMacroCallWrappers_.count(wrapper.name) != 0)
+                {
+                    // `int (*&)(int)` is a slot, `int (&)(int)` a function.
+                    const std::string declarator = CxxOutermostDeclarator(bound.retSpelling);
+                    if (declarator == "*&" || declarator == "&" || declarator == "&&")
+                        cxxMacroFunctionResults_[wrapper.name] = declarator == "*&";
+                }
                 // T518: the selected callee's parameter must be `default`'s class, not a conversion target.
                 for (const DeferredPlaceGuard& guard : deferredPlaceGuards)
                     if (guard.index >= bound.conditionalArgumentKinds.size()
@@ -8546,15 +8683,38 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
                             bound.params[parameterIndex].TypeName = "__c_fn_ptr";
                         bound.params[parameterIndex].IsFunctionPointer = true;
                     }
+                if (!freeAdapterName.empty() && &chosen != &wrapper)
+                {
+                    error = "a C++ closure result with this call form is not supported";
+                    return false;
+                }
                 bound.name = chosen.bindName;
                 RegisterCSignatures({ bound }, group.headers.front());
+                if (!freeAdapterName.empty())
+                    if (auto fit = functionTable.find(chosen.bindName); fit != functionTable.end())
+                        for (auto& symbol : fit->second)
+                            if (symbol.External && symbol.UniqueName == freeAdapterName
+                                && symbol.CxxClosureResult == FunctionSymbol::CxxClosureResultKind::None)
+                            {
+                                if (symbol.Parameters.empty())
+                                {
+                                    error = "the closure result adapter has no output slot";
+                                    return false;
+                                }
+                                symbol.Parameters.pop_back();
+                                symbol.ReturnsOwned = true;
+                                symbol.ReturnsAlias = false;
+                                symbol.ReturnType = freeAdapterType;
+                                symbol.CxxClosureResult = FunctionSymbol::CxxClosureResultKind::Value;
+                            }
+                const std::string linkageName = freeAdapterName.empty() ? chosen.name : freeAdapterName;
                 if (auto fit = functionTable.find(chosen.bindName); fit != functionTable.end())
                     for (const auto& symbol : fit->second)
-                        if (symbol.External && symbol.UniqueName == chosen.name)
+                        if (symbol.External && symbol.UniqueName == linkageName)
                         {
                             registeredName = chosen.bindName;
-                            lastCxxFreeWrapperLinkage_ = chosen.name;
-                            cxxFreeWrapperGroups_[chosen.name] = { group.primary, group.dependencyGroups };
+                            lastCxxFreeWrapperLinkage_ = linkageName;
+                            cxxFreeWrapperGroups_[linkageName] = { group.primary, group.dependencyGroups };
                             if (!infix && !unaryOperator && !adlCall)
                                 cxxTemplateOwnerGroup_[cxxBase] = primary;
                             return true;

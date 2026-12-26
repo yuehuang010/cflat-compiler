@@ -2292,6 +2292,22 @@ std::optional<LLVMBackend::ScannedLayout> LLVMBackend::ScannedAggregateLayout(
         return ScannedLayout{ llvm::alignTo(off, align), align, natural };
 }
 
+bool LLVMBackend::ParsedTypeMayOwn(std::string scope, const std::string& name)
+{
+        while (true)
+        {
+            const std::string candidate = scope.empty() ? name : scope + "." + name;
+            auto data = dataStructures.find(candidate);
+            if (data != dataStructures.end() && data->second.StructType != nullptr
+                && !data->second.StructType->isOpaque())
+                return IsOwningValueType(candidate);
+            if (enumDeclSites_.count(candidate) != 0 || IsInterfaceType(candidate)) return false;
+            if (scope.empty()) return true;
+            const auto dot = scope.rfind('.');
+            scope.resize(dot == std::string::npos ? 0 : dot);
+        }
+}
+
 bool LLVMBackend::UniqueChainReaches(const std::string& from, const std::string& target,
                                      const std::string& currentName,
                                      const std::vector<DeclTypeAndValue>* currentFields) const

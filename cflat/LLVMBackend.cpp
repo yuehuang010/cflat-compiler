@@ -6094,6 +6094,10 @@ void LLVMBackend::ResetForReanalysis()
     scanTimeGlobalVariableTypes_.clear();
     scanTimeVariableTypeScopes_.clear();
     scannedAggregates_.clear();   // ALIGN64 scan-time layout records are per analysis
+    scannedTemplates_.clear();
+    staticSourceIndexes_.clear();    // keyed by parse-tree address, which a later parse can reuse
+    sharedStaticDecisions_.clear();
+    hasSharedStatics_ = false;
     arrayViewFieldLengths_.clear();
     escapedGlobalArrayViewRoots_.clear();
     globalArrayViewNonInitializerStores_.clear();
@@ -6285,6 +6289,8 @@ void LLVMBackend::ResetForReanalysis()
     cMacroShadowTemplates_.clear();
     cxxVariadicArityEmitted_.clear();
     importedCxxFunctionMacros_.clear();
+    cxxMacroCallWrappers_.clear();
+    cxxMacroFunctionResults_.clear();
     cxxMacroExpansionZeroCache_.clear();
     cxxMacroTemplateContexts_.clear();
     cxxArgumentFreeMacros_.clear();
@@ -6362,6 +6368,7 @@ void LLVMBackend::ResetForReanalysis()
     mayReachReturnInProgress_.clear();
     joinAddressInProgress_.clear();
     pendingReturnDangleChecks_.clear();
+    lexicalLoops_.clear();
     pendingNullIfaceDispatch_.clear();
     pendingFunctionDeclarations_.clear();
     lastPendingFlush_ = {};
@@ -6520,6 +6527,7 @@ void LLVMBackend::ResetForReanalysis()
     // next analysis of the same file report its own definition as a redefinition of itself.
     functionBodyOrigin_.clear();
     genericTemplateOrigin_.clear();
+    ownershipRemedies_.clear();
     isolatedCoreFunctions_.clear();
     // Memoized full-destructor wrappers are synthesized llvm::Function* objects that live
     // in `module`, so they MUST be discarded with it - a stale entry would hand the next
@@ -6636,6 +6644,7 @@ void LLVMBackend::ResetForReanalysis()
     heldBodies_.clear();
     compileTimeMacros.clear();
     constGlobalInts_.clear();
+    namespaceGlobalSites_.clear();
     constGlobalIntTypes_.clear();
     sourceOrderedIfConstDecisions_.clear();
     constGlobalFPs_.clear();
@@ -6785,6 +6794,7 @@ void LLVMBackend::ResetForReanalysis()
     // Same hazard as nullEventLog_: a pending check from an aborted compile keys off a slot
     // in the module being discarded and must not survive into the next file's analysis.
     pendingReturnDangleChecks_.clear();
+    lexicalLoops_.clear();
     // Same hazard: a pending dispatch record keys off a slot and an anchor instruction in the
     // module being discarded, so it must not survive into the next file's analysis.
     pendingNullIfaceDispatch_.clear();
@@ -9455,6 +9465,13 @@ bool LLVMBackend::SaveCoreBitcode(const std::string& cacheDir, const std::string
             for (auto& f : sd.StructFields) fields.push_back(SerializeDtav(f));
             so["fields"] = std::move(fields);
 
+            if (!sd.SharedStatics.empty())
+            {
+                llvm::json::Array statics;
+                for (auto& f : sd.SharedStatics) statics.push_back(SerializeDtav(f));
+                so["shared_statics"] = std::move(statics);
+            }
+
             llvm::json::Array ifaces;
             for (auto& i : sd.Interfaces) ifaces.push_back(i);
             so["interfaces"] = std::move(ifaces);
@@ -10218,6 +10235,14 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
             if (auto fields = so->getArray("fields"))
                 for (auto& fe : *fields)
                     if (auto fo = fe.getAsObject()) sd.StructFields.push_back(DeserializeDtav(*fo));
+
+            if (auto statics = so->getArray("shared_statics"))
+                for (auto& fe : *statics)
+                    if (auto fo = fe.getAsObject())
+                    {
+                        sd.SharedStatics.push_back(DeserializeDtav(*fo));
+                        hasSharedStatics_ = true;
+                    }
 
             if (auto ifaces = so->getArray("interfaces"))
                 for (auto& ie : *ifaces)

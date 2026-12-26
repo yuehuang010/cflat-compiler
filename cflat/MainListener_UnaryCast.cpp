@@ -106,8 +106,8 @@ bool MainListener::CastIsCallSpelling(CFlatParser::CastExpressionContext* ctx)
         auto* compiler = Compiler(ctx);
         const std::string name = spec->getText();
         if (compiler->IsKnownTypeName(name)) return false;
-        if (NamesVisibleVariable(compiler, name))
-            return compiler->IsFunctionValueType(VisibleVariableType(compiler, name));
+        if (NamesVisibleVariable(compiler, name, ctx))
+            return compiler->IsFunctionValueType(VisibleVariableType(compiler, name, ctx));
         if (IsKnownCastTargetName(compiler, name)) return false;
         const std::string resolved = compiler->ResolveQualifiedName(name);
         return compiler->functionTable.count(name) != 0 || compiler->functionTable.count(resolved) != 0
@@ -260,6 +260,14 @@ LLVMBackend::NamedVariable MainListener::ParseCastExpression(CFlatParser::CastEx
             const uint32_t before = compiler->StoredConstLevels(result.Primary, ignored);
             result.Primary = compiler->MarkCastQualification(result.Primary, result.TypeAndValue,
                                                              CollapsedSourceText(ctx));
+            // The pointer it was cast to, for a join that must name `(T*)p + 1` (JoinedPointeeType).
+            if (auto* cast = llvm::dyn_cast_or_null<llvm::Instruction>(result.Primary);
+                cast != nullptr && cast->getMetadata("cflat.const.cast") != nullptr
+                && !result.TypeAndValue.IsArrayView && !result.TypeAndValue.TypeName.empty())
+                cast->setMetadata("cflat.cast.type", llvm::MDNode::get(*compiler->context,
+                    { llvm::MDString::get(*compiler->context, result.TypeAndValue.TypeName),
+                      llvm::ConstantAsMetadata::get(
+                          compiler->builder->getInt32(result.TypeAndValue.ValuePointerDepth())) }));
             // A re-read of the operand's own slot (`((int*)p)[0]`) would lose the stamp, so a cast
             // that changes the qualification reads through a slot of its own.
             const uint32_t depthMask = LLVMBackend::TypeAndValue::ConstBitsBelow(
@@ -314,7 +322,7 @@ LLVMBackend::NamedVariable MainListener::ParseCastExpressionImpl(CFlatParser::Ca
                 CanonicalizePrimitiveTypeWords({ candidate }, typeCandidate, spellingError);
                 if (!HasPrimitiveTypeError(spellingError)
                     && IsKnownCastTargetName(compiler, typeCandidate)
-                    && NamesVisibleVariable(compiler, candidate))
+                    && NamesVisibleVariable(compiler, candidate, ctx))
                 {
                     LogErrorContext(ctx, compiler->LocalizeMessage(
                         "'({})' is ambiguous: '{}' names both a variable and a type; remove the parentheses or rename the variable",
@@ -464,6 +472,7 @@ LLVMBackend::NamedVariable MainListener::ParseCastExpressionImpl(CFlatParser::Ca
                 namedVar = ParseCastExpression(castExp, false,
                     destIsVoid ? ResultUse::Discard : ResultUse::Value);
                 NormalizeCxxReferenceNamed(ctx, namedVar);
+                if (!destIsVoid) ConvertCMacroPointerValue(namedVar, /*keepLvalue*/ true);
                 castTernaryConsumed = ternaryDestination.Consumed();
             }
             if (castTernaryConsumed)
@@ -1766,9 +1775,9 @@ LLVMBackend::NamedVariable MainListener::TrySizeofPostfixAsType(CFlatParser::Una
                 && postfixText.find('.') == std::string::npos
                 && postfixText.find('<') == std::string::npos
                 && !IsActiveTypeParameter(postfixText)
-                && NamesVisibleVariable(compiler, postfixText))
+                && NamesVisibleVariable(compiler, postfixText, ctx))
             {
-                typeValue = SizeOfBareNameType(compiler, postfixText);
+                typeValue = SizeOfBareNameType(compiler, postfixText, ctx);
                 visibleVariableType = true;
                 // A C global of unknown extent (`extern int a[]`) has no size (clang).
                 if (std::string error = FlexibleArrayMemberLengthError(typeValue);
@@ -1931,6 +1940,7 @@ MainListener::UnevaluatedOperandType MainListener::EvaluateOperandTypeOnly(
                 compiler->nullEventLog_.erase(tmpFn);
                 compiler->DropIndirectNullSets(tmpFn);
                 compiler->pendingReturnDangleChecks_.erase(tmpFn);
+                compiler->lexicalLoops_.erase(tmpFn);
                 compiler->pendingNullIfaceDispatch_.erase(tmpFn);
                 compiler->uniqueFieldBorrowReturns_.erase(tmpFn);
                 std::erase_if(compiler->paramRetainsMemo_, [&](const auto& e) { return e.first.first == tmpFn; });
@@ -2900,6 +2910,10 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
             }
             else if (opText == "*")
             {
+                // `*CM(a, pp)` reads through a plain pointer value. A function value's star is not
+                // recorded apart from its reference, so it keeps its shape for `*`.
+                if (!namedVar.TypeAndValue.IsFunctionPointer)
+                    ConvertCMacroPointerValue(namedVar, /*keepLvalue*/ true);
                 llvm::Value* pointeeRawArrayLength =
                     compiler->LoadPointeeRawArrayLength(namedVar);
                 // Clang cannot choose an overload from a dereference of a function designator;
@@ -3597,7 +3611,7 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                     auto* bareName = BareTypeNameIdentifier(typeNameCtx);
                     if (!ctx->Sizeof().empty() && bareName != nullptr
                         && typeNameCtx->abstractDeclarator() == nullptr
-                        && !NamesVisibleVariable(compiler, bareName->getText())
+                        && !NamesVisibleVariable(compiler, bareName->getText(), typeNameCtx)
                         && !compiler->IsKnownTypeName(bareName->getText())
                         && !compiler->AnyGenericTypeTemplateNamed(bareName->getText()))
                     {
@@ -3641,11 +3655,11 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                             || rootQualifiedType != nullptr || memberType != nullptr;
                         bool visibleVariableHead = typeHead != nullptr
                             && (compiler->FindLiveNamedVariable(typeHead->getText()) != nullptr
-                                || NamesVisibleVariable(compiler, typeHead->getText())
+                                || NamesVisibleVariable(compiler, typeHead->getText(), typeNameCtx)
                                 || compiler->FindImplicitThisField(typeHead->getText(), nullptr, nullptr) != nullptr);
                         if (qualifiedType != nullptr && qualifiedType->genericTypeParameters() == nullptr)
                             visibleVariableHead = visibleVariableHead
-                                || NamesVisibleVariable(compiler, qualifiedType->getText());
+                                || NamesVisibleVariable(compiler, qualifiedType->getText(), typeNameCtx);
                         // The parse-tree shape and value lookup resolve an ambiguous subscript before type lookup.
                         const bool sizeofHeadIsVariable = visibleVariableHead
                             && (indexedExpressionShape || qualifiedTypeShape);
@@ -3667,7 +3681,7 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                             && !genericValueParameter
                             && specList->getText() == bareName->getText()
                             && typeNameCtx->abstractDeclarator() == nullptr
-                            && NamesVisibleVariable(compiler, bareName->getText()))
+                            && NamesVisibleVariable(compiler, bareName->getText(), typeNameCtx))
                             resolvesAsType = true;
                         // A bare identifier in a declaration type position can be forward-declared
                         // or hidden behind a conditional scan; preserve type parsing unless shadowed.
@@ -3676,7 +3690,7 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                             && specList->getText() == bareName->getText()
                             && typeNameCtx->getText() == bareName->getText()
                             && typeNameCtx->abstractDeclarator() == nullptr
-                            && !NamesVisibleVariable(compiler, bareName->getText()))
+                            && !NamesVisibleVariable(compiler, bareName->getText(), typeNameCtx))
                             resolvesAsType = true;
                         // A variable head claims no type spelling below, as in C: sizeof(Z.B) reads the field.
                         for (auto* typeSpec : sizeofHeadIsVariable ? std::vector<CFlatParser::TypeSpecifierContext*>{}
@@ -3890,8 +3904,8 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                 // names a type: in C an ordinary identifier in scope hides a type name (so typeof).
                 auto* bareName = BareTypeNameIdentifier(typeNameCtx);
                 auto typeValue = bareName != nullptr && !IsActiveTypeParameter(bareName->getText())
-                    && NamesVisibleVariable(compiler, bareName->getText())
-                    ? SizeOfBareNameType(compiler, bareName->getText())
+                    && NamesVisibleVariable(compiler, bareName->getText(), typeNameCtx)
+                    ? SizeOfBareNameType(compiler, bareName->getText(), typeNameCtx)
                     : ParseTypeName(typeNameCtx, true, ctx);
                 if (bareName != nullptr && typeValue.TypeName == "auto")
                     return SizeOrAlignOfAutoVariable(bareName->getText(), isSizeof);
