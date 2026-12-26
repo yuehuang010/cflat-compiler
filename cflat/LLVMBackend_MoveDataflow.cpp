@@ -3219,6 +3219,16 @@ llvm::Value* LLVMBackend::EmitAbiLoweredCall(const FunctionSymbol& candidate, st
             for (size_t t = recipe.paramSlots.size(); t < argList.size(); ++t)
                 loweredArgs.push_back(PromoteVariadicArgument(argList[t]));
 
+        // A CFlat callee with a result slot (a constructor, a function returning a class) returns no
+        // call value, so its owned temporary arguments are ledgered here, by LLVM argument index.
+        const bool cflatBody = candidate.HasCFlatDefinition() && calleeOverride == nullptr;
+        if (cflatBody)
+        {
+            if (mayUnwind) PreserveRetainedJoinArmTempsBeforeCall(candidate.Function, loweredArgs);
+            if (mayUnwind || candidate.Function->isDeclaration())
+                RegisterDirectOwningPtrArgsBeforeCall(candidate.Function, loweredArgs);
+        }
+
         // A virtual member is reached through the pointer loaded out of the receiver's vptr; the
         // SIGNATURE still comes from the declaration, which carries clang's own arrangement.
         auto* ci = CreateCallOrInvoke(candidate.Function->getFunctionType(),
@@ -3229,6 +3239,7 @@ llvm::Value* LLVMBackend::EmitAbiLoweredCall(const FunctionSymbol& candidate, st
         // The returned value is reloaded from a register-return temp, which hides this call from the
         // ownership gates at the caller: gate retained join-arm temps on the call itself.
         DropRetainedJoinArmPtrTemps(ci);
+        if (cflatBody) RegisterNonEscapingOwningPtrArgs(ci);
         if (candidate.Function->hasRetAttribute(llvm::Attribute::SExt))
             ci->addRetAttr(llvm::Attribute::SExt);
         if (candidate.Function->hasRetAttribute(llvm::Attribute::ZExt))
@@ -4687,6 +4698,10 @@ void LLVMBackend::CreateReturnCall(llvm::Value* value, llvm::Value* returnedLoca
                 value = BuildInterfaceFatValue(vtable, value);
             }
         }
+
+        // The owner's own slot is settled above, so only the value changes type here.
+        if (value != nullptr && !currentFunctionReturnTV.Pointer && !currentFunctionReturnTV.IsAlias)
+            value = ReturnedOwnerAsUniqueInterface(value);
 
         if (value == nullptr)
             builder->CreateRetVoid();

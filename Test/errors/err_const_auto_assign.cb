@@ -1,0 +1,9 @@
+// `const auto` is const like `const int`: assigning to it is refused (CONSTAUTO).
+extern int main()
+{
+    expect_error("cannot assign to 'z': it is declared const") {
+        const auto z = 2;
+        z = 3;
+    }
+    return 0;
+}

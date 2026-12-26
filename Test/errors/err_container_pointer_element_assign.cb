@@ -1,0 +1,17 @@
+// `c[i] = v` on a core list / dictionary of raw pointers is `c.set(i, v)`: it has no value, and set()'s
+// ownership rules apply. A user class whose operator[] returns a pointer keeps the plain refusal.
+import "unique.cb";
+import "list.cb";
+
+class ContElemN { int v = 0; };
+class ContElemUser { ContElemN* p = nullptr; ContElemN* operator[](int i) { return p; } };
+
+expect_error("an assignment to a container element of pointer type has no value") {
+    void contElemValue(list<ContElemN*>* l, ContElemN* p) { ContElemN* q = (*l)[0] = p; }
+}
+
+expect_error("Left side of assignment is not an addressable lvalue.") {
+    void contElemUser(ContElemN* p) { ContElemUser u; u[0] = p; }
+}
+
+extern int main() { return 0; }

@@ -571,9 +571,13 @@ void SeedScanTimeLocalVariableTypes(LLVMBackend* compiler,
 // those. Anything else folds to nullopt.
 std::optional<int64_t> FoldCompileTimeIntLeaf(LLVMBackend* compiler, antlr4::tree::ParseTree* node);
 
-// A const integer local folds only when its value is exactly representable in its own type.
+// The value a const integer local of this type holds: its initializer converted to the type as a global of
+// that type is (a u8 300 is 44, an i32 3000000000 is negative). Wider than 64 bits it must be exact.
 // sourceUnsigned64: the fold's value is a u64 bit pattern, which a 128-bit type cannot take from int64.
-bool ConstLocalFoldFits(llvm::IntegerType* type, int64_t value, bool isUnsigned, bool sourceUnsigned64);
+std::optional<int64_t> ConstLocalFoldValue(llvm::IntegerType* type, int64_t value, bool isUnsigned,
+    bool sourceUnsigned64);
+// FoldCompileTimeIntWide for a case label: a const local folds, but never an alias or a for-loop variable.
+std::optional<int64_t> FoldCaseLabelConstant(LLVMBackend* compiler, antlr4::tree::ParseTree* node);
 
 /*
  * A pre-pass has no local frames, so a value generic argument naming a const integer local
@@ -7548,6 +7552,15 @@ public:
      */
     bool JoinArmIsProvablyNull(llvm::Value* arm, int depth = 0) const;
 
+    // An owning pointer RETURN on the right of '??' is owned by that arm alone, as a bare `new` is:
+    // the join and its consumers then free it, adopt it or leave it by the `new` rules. The result tells
+    // what the left arm is; Unowned: a pointer nobody here owns, so no consumer may take the join.
+    enum class CoalesceLeft : uint8_t { NoOwningReturn, Null, Owned, OwningLocal, Unowned };
+    CoalesceLeft AdoptOwnedReturnAsFallback(const LLVMBackend::TypedValue& lhsShape, llvm::Value* lhs,
+                                    llvm::Value* lhsStorage, llvm::Value* rhs);
+    // The arm is a load of a local on the null side of a test of that local (`if (p == nullptr)`).
+    bool ArmIsNullByGuard(llvm::Value* arm) const;
+
     /*
      * Re-ask a recorded join proof at a CONSUMER: EVERY arm slot must STILL resolve to a binding
      * that proves another owner. Recording alone is not enough - nulling or rebinding an ARM
@@ -7621,6 +7634,11 @@ public:
     bool PointerArithmeticRootLeaks(llvm::Value* value, LLVMBackend* compiler);
     // Classifies the storage root of a pointer value (GEPs and casts stripped, aliases followed).
     PointerValueRootKind PointerRootKind(llvm::Value* value, LLVMBackend* compiler);
+    bool AddressIsInFrameOwner(llvm::Value* address, bool readsOwner, std::unordered_set<llvm::Value*>& visited);
+    bool ValueReadsFrameOwner(llvm::Value* value, std::unordered_set<llvm::Value*>& visited);
+    bool LendReturnedOwnerAsInterface(antlr4::ParserRuleContext* errCtx, LLVMBackend::NamedVariable& returnNV,
+                                      llvm::Value*& value, bool slotReturn);
+    void LogFrameOwnerReturnedAsInterface(antlr4::ParserRuleContext* errCtx, const std::string& owner);
     // T522 interface returns: later-defined callees are collected into `deferred`, not borrowed.
     PointerValueRootKind PointerRootKindDeferring(llvm::Value* value, LLVMBackend* compiler,
                                                   std::vector<LLVMBackend::DeferredCallBorrow>& deferred);
@@ -7786,6 +7804,10 @@ public:
     llvm::Value* BoxPointerJoinArgument(
         const std::vector<const LLVMBackend::TypeAndValue*>& paramsAtPosition,
         llvm::Value* argValue, std::string& ifaceNameOut);
+
+    bool IsInterfaceJoinDefault(const LLVMBackend::TypeAndValue& parameter,
+                                CFlatParser::AssignmentExpressionContext* expression);
+    void BoxClassJoinDefault(LLVMBackend::NamedVariable& value, LLVMBackend::TypeAndValue parameter);
 
     // True when every arm of a '?:' phi is a null pointer, so the joined value owns nothing.
     bool IsAllNullPhi(llvm::Value* value) const;
@@ -8201,6 +8223,29 @@ public:
         std::string text;   // the original `??` text, guards a recycled ctx address
     };
     EmptyFastMap<const antlr4::ParserRuleContext*, std::unique_ptr<CoalesceTernary>> coalesceTernaries_;
+    // `c[i] = v` on a core list / dictionary of raw pointers is lowered as `c.set(i, v)`: its operator[]
+    // returns the pointer, not the slot. This owns the call's tree around the statement's own operands.
+    struct ElementSetCall {
+        std::unique_ptr<SourceInputStream> input;
+        std::unique_ptr<SourceLexer> lexer;
+        std::unique_ptr<antlr4::CommonTokenStream> tokens;
+        std::unique_ptr<CFlatParser> parser;
+        CFlatParser::PostfixExpressionContext* root = nullptr;
+        CFlatParser::ArgumentNamedExpressionContext* index = nullptr;
+        CFlatParser::ArgumentNamedExpressionContext* value = nullptr;
+        size_t line = 0, column = 0;   // the subscript's place, checked with the operands on reuse
+    };
+    EmptyFastMap<const antlr4::ParserRuleContext*, std::unique_ptr<ElementSetCall>> elementSetCalls_;
+    // While the call is lowered its operands' parents are the call's nodes, so upward walks see arguments.
+    struct ElementSetScope;
+    // A call argument whose value was already evaluated (right side first); its parse returns the value.
+    CFlatParser::AssignmentExpressionContext* evaluatedArgument_ = nullptr;
+    const LLVMBackend::NamedVariable* evaluatedArgumentValue_ = nullptr;
+    // The `[i]` target ends in the subscript of a core container whose element is a raw pointer.
+    bool IsCorePointerElementTarget(CFlatParser::UnaryExpressionContext* target);
+    ElementSetCall* BuildElementSetCall(CFlatParser::AssignmentExpressionContext* ctx);
+    void EmitElementSetCall(ElementSetCall& call, CFlatParser::AssignmentExpressionContext* value,
+                            const LLVMBackend::NamedVariable* evaluated);
     // STRCOAL: what a `??` right operand yields, read from its leaves without lowering the chain.
     struct CoalesceShape {
         bool valid = false;
@@ -9198,6 +9243,27 @@ public:
     CFlatParser::ArgumentNamedExpressionContext* CtorListConstructionArgument(
         const LLVMBackend::DeclTypeAndValue& field, const std::string& fieldName,
         CFlatParser::ConstructorInitializerContext* entry);
+    // True for a field that holds a native CFlat struct or class by value (not a pointer, string, list,
+    // unique or C++ field). Pointer sources into it are refused where they are stored.
+    bool IsNativeStructValueField(const LLVMBackend::TypeAndValue& field);
+    // True when the struct's first field (any member of a union) holds a pointer, so `{ w = &x }` fills it.
+    // `orInterface`: an interface value starts with one too, which only a nullptr may fill.
+    bool StructStartsWithPointer(const std::string& typeName, bool orInterface = false);
+    // True when a pointer source has no meaning for a native struct field: its class has a constructor
+    // to call, or its first field is no pointer. Callers let nullptr through, it zeroes the field.
+    bool NativeStructFieldRefusesPointer(const LLVMBackend::TypeAndValue& field,
+        const LLVMBackend::TypeAndValue& source);
+    // True when a one-argument constructor of the native class takes this pointer type.
+    bool NativeCtorTakesPointer(const std::string& typeName, const LLVMBackend::TypeAndValue& source);
+    // Refuses a pointer source of a native struct field, with the declaration's message.
+    void RefuseNativeStructFieldSource(const LLVMBackend::TypeAndValue& field, const std::string& fieldName,
+        const LLVMBackend::TypeAndValue& source, antlr4::ParserRuleContext* site);
+    // True for a native struct or class field whose type declares a constructor taking parameters.
+    // `f(a)` on such a field is `f = T(a)`; string, list, unique and C++ fields are not.
+    bool CtorListFieldHasParameterizedCtor(const LLVMBackend::TypeAndValue& field);
+    // True when `expr` is a value of the field's own class (`f(o)` copies it, it is not `T(o)`).
+    bool CtorListArgumentIsFieldClass(CFlatParser::AssignmentExpressionContext* expr,
+        const LLVMBackend::DeclTypeAndValue& field);
     // Initializes one listed field of `structPtr` as one full expression.
     void EmitCtorListFieldInit(llvm::Value* structPtr, const std::string& structName,
         const std::string& fieldName, CFlatParser::ConstructorInitializerContext* entry);
@@ -9575,6 +9641,11 @@ public:
                                     const LLVMBackend::TypeAndValue& typeAndValue,
                                     llvm::Value* alloc, llvm::ArrayType* destArrTy,
                                     llvm::Constant* rightConst);
+    // The array constant EmitFixedArrayLiteralStore stores; nullptr after a logged refusal.
+    llvm::Constant* FixedArrayLiteralConstant(antlr4::ParserRuleContext* ctx,
+                                              const LLVMBackend::TypeAndValue& typeAndValue,
+                                              llvm::ArrayType* destArrTy,
+                                              llvm::Constant* rightConst);
 
     /*
      * Default-initialize a fixed array of structs declared with no initializer (`T arr[N];`),
@@ -10082,6 +10153,7 @@ public:
         bool SourceIsStaticLocal = false;
         bool OuterSelf = false;  // the outer binding is the enclosing lambda's own closure, borrowed
         std::optional<int64_t> ConstFoldInt;  // a folded const local stays foldable through the capture
+        std::string CxxArithIdentity;  // the C++ type of an `auto` literal local
         // The outer binding is a borrow (foreach element or borrowed parameter): the body's copy stays one.
         bool OuterBorrow = false;
         bool OuterRetired = false;
@@ -10155,7 +10227,7 @@ public:
         LLVMBackend* compiler, const LLVMBackend::DeclTypeAndValue& type);
 
     // Map an LLVM type to its CFlat canonical type name for tuple construction.
-    std::string LLVMTypeToTypeName(llvm::Type* ty, const std::string& structHint = "");
+    static std::string LLVMTypeToTypeName(llvm::Type* ty, const std::string& structHint = "");
 
     // Build a tuple<T1,T2,...> value from a parenthesized expression list: (e1, e2, ...)
     // The element expression of a list/array/dictionary brace being parsed (an add()/set() argument).

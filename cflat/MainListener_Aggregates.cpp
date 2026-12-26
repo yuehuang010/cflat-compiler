@@ -382,6 +382,13 @@ llvm::Value* MainListener::EmitAggregateFieldInitialization(
         {
             if (destType->isStructTy())
             {
+                // A field default of another type would be dropped: refuse, do not default-construct.
+                if (firstPassValue != nullptr && firstPassValue->getType()->isStructTy() && !(llvm::isa<llvm::Constant>(firstPassValue)
+                        && llvm::cast<llvm::Constant>(firstPassValue)->isNullValue()))
+                    compiler->LogErrorMessage(
+                        "cannot initialize field '{}' of type '{}' from a value of another type - the value "
+                        "would be dropped and the field default-constructed instead",
+                        { field.VariableName, field.TypeName });
                 if (compiler->GetFunction(field.TypeName))
                     rvalue = compiler->CreateOverloadedFunctionCall(field.TypeName, {}, true);
                 else
@@ -963,6 +970,13 @@ llvm::Value* MainListener::ResolveAggregateFieldValue(
     {
         if (destType->isStructTy())
         {
+            // A field default of another type would be dropped: refuse, do not default-construct.
+            if (firstPassValue != nullptr && firstPassValue->getType()->isStructTy() && !(llvm::isa<llvm::Constant>(firstPassValue)
+                    && llvm::cast<llvm::Constant>(firstPassValue)->isNullValue()))
+                compiler->LogErrorMessage(
+                    "cannot initialize field '{}' of type '{}' from a value of another type - the value "
+                    "would be dropped and the field default-constructed instead",
+                    { typeValue.VariableName, typeValue.TypeName });
             std::string fieldTypeName = typeValue.TypeName;
             if (compiler->GetFunction(fieldTypeName))
                 // forceRoot is an exact-key lookup; a namespace walk could select a sibling type's ctor.
@@ -5135,6 +5149,11 @@ struct StaticGlobalProof
         auto* primary = SolePrimary(tree);
         return primary != nullptr && primary->NullPtrConstant() != nullptr;
     }
+    static bool IsString(antlr4::tree::ParseTree* tree)
+    {
+        auto* primary = SolePrimary(tree);
+        return primary != nullptr && !primary->StringLiteral().empty();
+    }
     static bool IsNullOrString(antlr4::tree::ParseTree* tree)
     {
         auto* primary = SolePrimary(tree);
@@ -6474,6 +6493,9 @@ SharedStaticDecision DecideSharedStatic(LLVMBackend* compiler, antlr4::ParserRul
                     || (value != nullptr && (proof.NamesGlobalStorage(value, true) || StaticGlobalProof::IsNull(value)))))
                     continue;
                 else if (owning) continue;
+                // `static char[N] c = "text";`: the file-scope global builds the bytes.
+                else if (facts.FixedArray && StaticGlobalProof::IsString(value))
+                    continue;
                 // A global array takes constants only.
                 else if (facts.FixedArray || value == nullptr) return SharedStaticDecision::Instance;
                 // A pointer from a literal (`= 0`) is not a run-time value: it stays per instance.
@@ -12973,6 +12995,103 @@ bool MainListener::CollectCtorFieldInits(CFlatParser::FunctionDefinitionContext*
     return true;
 }
 
+bool MainListener::IsNativeStructValueField(const LLVMBackend::TypeAndValue& field)
+{
+    if (field.Pointer || field.ElemPointer || field.IsAlias || field.IsArrayView
+        || field.IsFunctionPointer || field.IsInterface || field.ConstArraySize != 0)
+        return false;
+    auto* compiler = Compiler();
+    const std::string typeName = compiler->ResolveTypeAlias(field.TypeName);
+    const std::string base(MangledBase(typeName));
+    if (base == "string" || base == "list" || compiler->IsCoreUniqueType(typeName)
+        || compiler->IsCxxRecord(typeName))
+        return false;
+    return compiler->GetDataStructureType(typeName) != nullptr;
+}
+
+bool MainListener::CtorListFieldHasParameterizedCtor(const LLVMBackend::TypeAndValue& field)
+{
+    return IsNativeStructValueField(field)
+        && !Compiler()->CFlatStructHasOnlyNoArgCtor(Compiler()->ResolveTypeAlias(field.TypeName));
+}
+
+bool MainListener::StructStartsWithPointer(const std::string& typeName, bool orInterface)
+{
+    auto* compiler = Compiler();
+    const auto found = compiler->dataStructures.find(compiler->ResolveTypeAlias(typeName));
+    if (found == compiler->dataStructures.end()) return false;
+    for (const auto& member : found->second.StructFields)
+    {
+        // The first element of a fixed array (`const char*[4] names`) takes the pointer.
+        auto* type = compiler->GetType(member);
+        while (type != nullptr && type->isArrayTy()) type = type->getArrayElementType();
+        if (type != nullptr && type->isPointerTy()) return true;
+        if (!member.Pointer && type != nullptr && type->isStructTy())
+        {
+            if (compiler->IsInterfaceType(compiler->ResolveTypeAlias(member.TypeName)))
+            {
+                if (orInterface) return true;
+            }
+            else if (StructStartsWithPointer(member.TypeName, orInterface)) return true;
+        }
+        if (!found->second.IsUnion) break;
+    }
+    return false;
+}
+
+bool MainListener::NativeCtorTakesPointer(const std::string& typeName,
+    const LLVMBackend::TypeAndValue& source)
+{
+    auto* compiler = Compiler();
+    const auto ctors = compiler->functionTable.find(compiler->ResolveTypeAlias(typeName));
+    return ctors != compiler->functionTable.end()
+        && std::any_of(ctors->second.begin(), ctors->second.end(), [&](const auto& ctor) {
+            return !ctor.IsMethod && ctor.Parameters.size() == 1 && ctor.Parameters.front().Pointer
+                && compiler->ResolveTypeAlias(ctor.Parameters.front().TypeName)
+                    == compiler->ResolveTypeAlias(source.TypeName);
+        });
+}
+
+bool MainListener::NativeStructFieldRefusesPointer(const LLVMBackend::TypeAndValue& field,
+    const LLVMBackend::TypeAndValue& source)
+{
+    if (!source.Pointer || source.IsAlias || !IsNativeStructValueField(field)) return false;
+    return CtorListFieldHasParameterizedCtor(field) || !StructStartsWithPointer(field.TypeName);
+}
+
+// A pointer is no value of a native struct field (`B b = p` is refused): its bits would be stored and B's
+// constructor skipped. The message is the declaration's for a class with a constructor.
+void MainListener::RefuseNativeStructFieldSource(const LLVMBackend::TypeAndValue& field,
+    const std::string& fieldName, const LLVMBackend::TypeAndValue& source, antlr4::ParserRuleContext* site)
+{
+    auto* compiler = Compiler(site);
+    if (CtorListFieldHasParameterizedCtor(field))
+        LogErrorContext(site, std::format(
+            "cannot initialize value of type '{}' with a pointer of type '{}'; "
+            "no implicit conversion applies here - construct it as '{}(...)'",
+            SpellType(*compiler, field), SpellType(*compiler, source), SpellType(*compiler, field)));
+    else
+        LogErrorContext(site, std::format(
+            "cannot initialize field '{}' of type '{}' from a value of type '{}' - a pointer is not a number; "
+            "set the fields of '{}' by name",
+            fieldName, SpellType(*compiler, field), SpellType(*compiler, source), SpellType(*compiler, field)));
+}
+
+bool MainListener::CtorListArgumentIsFieldClass(CFlatParser::AssignmentExpressionContext* expr,
+    const LLVMBackend::DeclTypeAndValue& field)
+{
+    auto* compiler = Compiler();
+    bool same = false;
+    [[maybe_unused]] auto queried = EvaluateOperandTypeOnly([&]() {
+        auto nv = ParseAssignmentExpressionNamed(expr);
+        const auto& type = nv.TypeAndValue;
+        same = !type.Pointer && !type.IsArrayView && type.ConstArraySize == 0
+            && compiler->ResolveTypeAlias(type.TypeName) == compiler->ResolveTypeAlias(field.TypeName);
+        return nv;
+    });
+    return same;
+}
+
 // The value `T(a, b)` that the entry `field(a, b)` of a native struct field stands for; null after a
 // diagnostic.
 CFlatParser::ArgumentNamedExpressionContext* MainListener::CtorListConstructionArgument(
@@ -12987,7 +13106,11 @@ CFlatParser::ArgumentNamedExpressionContext* MainListener::CtorListConstructionA
     const bool takesArity = ctors != compiler->functionTable.end()
         && std::any_of(ctors->second.begin(), ctors->second.end(), [&](const LLVMBackend::FunctionSymbol& ctor) {
             return !ctor.IsCxx && (ctor.Variadic || ctor.Parameters.size() >= argumentCount); });
-    auto* argument = takesArity ? ConstructionCallArgument(entry, list, typeName) : nullptr;
+    // A parameterized constructor is called as the declaration `T f = T(a)` calls it: a mismatch is
+    // that call's own refusal, not a count check here.
+    const bool hasParameterizedCtor = CtorListFieldHasParameterizedCtor(field);
+    auto* argument = takesArity || hasParameterizedCtor
+        ? ConstructionCallArgument(entry, list, typeName) : nullptr;
     if (argument == nullptr)
         LogErrorContext(entry, std::format(
             "field '{}' cannot be built from {} arguments: '{}' has no constructor taking {} arguments",
@@ -13046,8 +13169,12 @@ void MainListener::EmitCtorListFieldInit(llvm::Value* structPtr, const std::stri
         }
         else
         {
-            // `f(a, b)` on a native struct field is `f(T(a, b))`.
-            auto* argument = args.size() == 1 ? args[0]
+            // `f(a, b)` on a native struct field is `f(T(a, b))`; so is `f(a)` when T has a parameterized
+            // constructor (the declaration `T f = T(a)`). `f(o)` of the field's own class and `f(default)` stay.
+            const bool builtByCtor = field != nullptr && CtorListFieldHasParameterizedCtor(*field)
+                && (args.size() != 1 || args[0]->getText() != "default")
+                && (args.size() != 1 || !CtorListArgumentIsFieldClass(args[0]->assignmentExpression(), *field));
+            auto* argument = args.size() == 1 && !builtByCtor ? args[0]
                 : CtorListConstructionArgument(*field, fieldName, entry);
             if (argument == nullptr) return;
             // The callee is not written in the source: the diagnostics of its call name the field.

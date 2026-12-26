@@ -791,7 +791,7 @@ LLVMBackend::TypedValue MainListener::ParseEqualityExpression(CFlatParser::Equal
             StampFloatLiteralIdentity(lv, nextCtxs[0]);
             NormalizeCxxReferenceOperand(ctx, lv);
             RegisterBorrowedStringOperandTemp(Compiler(ctx), lv.value);
-            Compiler(ctx)->RegisterOwnedPtrTemp(lv.value);
+            Compiler(ctx)->RegisterComparedOwner(lv.value);
             Compiler(ctx)->lastCallReturnsOwned = false;
             const bool cxxOperatorArgument = inCxxCallArgument_
                 || (IsCxxOperatorClassOperand(Compiler(ctx), lv.value, lv.sourceTypeName)
@@ -816,7 +816,7 @@ LLVMBackend::TypedValue MainListener::ParseEqualityExpression(CFlatParser::Equal
             PromoteBitfieldOperand(Compiler(ctx), lv, rv.value, rv.sourceTypeName);
             PromoteBitfieldOperand(Compiler(ctx), rv, lv.value, lv.sourceTypeName);
             RegisterBorrowedStringOperandTemp(Compiler(ctx), rv.value);
-            Compiler(ctx)->RegisterOwnedPtrTemp(rv.value);
+            Compiler(ctx)->RegisterComparedOwner(rv.value);
             Compiler(ctx)->RegisterTestedReceivers(lv.value);
             Compiler(ctx)->RegisterTestedReceivers(rv.value);
             // UNIQRAW: `mk() != nullptr` compares the unique value with no conversion, so nothing else
@@ -1841,7 +1841,7 @@ LLVMBackend::TypedValue MainListener::ParseRelationalExpression(CFlatParser::Rel
             StampFloatLiteralIdentity(lv, nextCtxs[0]);
             NormalizeCxxReferenceOperand(ctx, lv);
             RegisterBorrowedStringOperandTemp(Compiler(ctx), lv.value);
-            Compiler(ctx)->RegisterOwnedPtrTemp(lv.value);
+            Compiler(ctx)->RegisterComparedOwner(lv.value);
             Compiler(ctx)->RegisterTestedReceivers(lv.value);
             Compiler(ctx)->lastCallReturnsOwned = false;
             const bool cxxOperatorArgument = inCxxCallArgument_
@@ -1856,7 +1856,7 @@ LLVMBackend::TypedValue MainListener::ParseRelationalExpression(CFlatParser::Rel
             PromoteBitfieldOperand(Compiler(ctx), lv, rv.value, rv.sourceTypeName);
             PromoteBitfieldOperand(Compiler(ctx), rv, lv.value, lv.sourceTypeName);
             RegisterBorrowedStringOperandTemp(Compiler(ctx), rv.value);
-            Compiler(ctx)->RegisterOwnedPtrTemp(rv.value);
+            Compiler(ctx)->RegisterComparedOwner(rv.value);
             Compiler(ctx)->RegisterTestedReceivers(rv.value);
             std::string op = ctx->children[1]->getText();
 
@@ -2811,6 +2811,11 @@ llvm::Value* MainListener::TryCxxInfixShift(CFlatParser::ShiftExpressionContext*
             LLVMBackend::NamedVariable arg;
             arg.Primary = o.value.value;
             arg.BaseType = o.value.value->getType();
+            // `s << z` of an `auto z = 65;` (an i8 here) prints the int C++ reads. `s >> z` refuses the
+            // i8, which would store a character; an i16 takes a number as before.
+            if (op != ">>" || arg.BaseType->isIntegerTy(8)) arg.CxxArithIdentity = o.value.cxxArithIdentity;
+            if (compiler->MaterializeCxxInt(arg)) return arg;
+            arg.CxxArithIdentity.clear();
             const bool isClass = !cls.empty() && compiler->IsCxxRecord(cls);
             auto* literal = llvm::dyn_cast<llvm::ConstantInt>(o.value.value);
             if (isClass) arg.TypeAndValue.TypeName = cls;
@@ -7433,6 +7438,10 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                     arg.CxxArithIdentity = CxxScalarOperandIdentity(
                         compiler, {}, sourceTypeName, value);
                 }
+                // A native operator ranks an `auto z = 65;` operand as the i8 it is.
+                if (LLVMBackend::IsCxxIntStoredNarrow(arg, arg.BaseType)
+                    && !compiler->IsCxxRecord(leftInfo.second) && !compiler->IsCxxRecord(rightInfo.second))
+                    arg.CxxArithIdentity = side == 0 ? lhsTypeName : rhsTypeName;
                 if (operands.size() == 2 && side < operands.size())
                     StampOverloadLiteralIdentity(arg, operands[side]);
                 // A suffixed literal (`2L`, `2LL`) is named by its ladder rung, not the i64 machine
@@ -11167,6 +11176,9 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
             rightNV.BaseType = rvalue ? rvalue->getType() : nullptr;
             rightNV.CxxOperatorFloatToInteger = true;
             rightNV.CxxArithIdentity = rhsArithIdentity;
+            // As above: only a C++ operator reads the literal's int.
+            if (LLVMBackend::IsCxxIntStoredNarrow(rightNV, rightNV.BaseType) && !compiler->IsCxxRecord(typeName))
+                rightNV.CxxArithIdentity = rhsTypeName;
             std::vector<antlr4::ParserRuleContext*> operandContexts;
             for (auto* child : ctx->children)
                 if (auto* rule = TreeAs<antlr4::ParserRuleContext>(child))

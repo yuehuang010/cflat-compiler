@@ -659,8 +659,9 @@ std::string LLVMBackend::NativeArithIdentityForArgument(const NamedVariable& arg
 {
         if (arg.BaseType == nullptr || !arg.BaseType->isIntegerTy() || arg.BaseType->isIntegerTy(1))
             return std::string();
-        std::string arith = CxxArithIdentityForArgument(arg,
-            arg.Primary != nullptr ? arg.Primary->getType() : arg.BaseType);
+        llvm::Type* valueType = arg.Primary != nullptr ? arg.Primary->getType() : arg.BaseType;
+        if (IsCxxIntStoredNarrow(arg, valueType)) return std::string();
+        std::string arith = CxxArithIdentityForArgument(arg, valueType);
         TypeAndValue nativeProbe;
         nativeProbe.TypeName = IntegerArgumentIdentity(arg, false);
         TypeAndValue arithProbe;
@@ -696,7 +697,8 @@ std::string LLVMBackend::CxxArithIdentityForArgument(const NamedVariable& arg,
         const bool floating = identityType != nullptr && identityType->isFloatingPointTy()
             && valueType->isFloatingPointTy()
             && identityType->getPrimitiveSizeInBits() > valueType->getPrimitiveSizeInBits();
-        return identityType == valueType || floating ? arg.CxxArithIdentity.get() : std::string();
+        return identityType == valueType || floating || IsCxxIntStoredNarrow(arg, valueType)
+            ? arg.CxxArithIdentity.get() : std::string();
 }
 
 /*
@@ -5156,7 +5158,7 @@ static bool CxxBraceElementNarrows(const LLVMBackend::NamedVariable& source, llv
         if (constInt == nullptr && !source.CxxBraceInvalidConstant && source.ConstFoldInt.has_value()
             && have->isIntegerTy())
             constInt = llvm::cast<llvm::ConstantInt>(
-                llvm::ConstantInt::getSigned(have, *source.ConstFoldInt));
+                llvm::ConstantInt::getSigned(have, *source.ConstFoldInt, /*ImplicitTrunc*/ true));
         auto* constFp = source.CxxBraceInvalidConstant ? nullptr
                                                        : llvm::dyn_cast<llvm::ConstantFP>(value);
         bool narrows = false;

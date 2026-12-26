@@ -2648,7 +2648,8 @@ public:
         // Generic type-argument inference reads it; not part of the --init cache round-trip.
         ColdField<std::string> InferSourceTypeName;
         // C++ identity of a built-in arithmetic result (`l + 1` is C++ `long`, typed i64 here),
-        // for C++ template deduction only; native typing never reads it. Transient.
+        // for C++ calls only; native typing never reads it. An `auto` local named by the literal
+        // rule keeps its initializer's here (`int` over an i8). Transient.
         ColdField<std::string> CxxArithIdentity;
         // compile-time: the C++ literal identity before lowering narrows it (including int and
         // double for suffix-less literals). Not part of the --init cache round-trip.
@@ -3735,6 +3736,8 @@ public:
         bool IsOwningPtr = false;
         // A `move IFace` fat value: a consuming site frees it via DeleteInterfaceValue.
         bool IsOwningInterface = false;
+        // A `?:` over class pointers boxed for a call argument.
+        bool IsBoxedClassJoin = false;
     };
     std::vector<OwnedReturnReleaseTemp> ownedReturnReleaseTemps_;
 
@@ -3951,6 +3954,8 @@ public:
         llvm::AllocaInst* Slot = nullptr;
         std::string TypeName;
         uint64_t AllocAlign = 0;
+        // Runtime array count of an owning pointer return (-1 for one object); null for a bare `new`.
+        llvm::AllocaInst* CountSlot = nullptr;
     };
 
     struct NullCoalesceJoin
@@ -3959,6 +3964,10 @@ public:
         std::vector<NullCoalesceJoinArm> Arms;
         // Set (Slot non-null) when the runtime fallback arm is a bare `new` this join owns.
         NullCoalesceFallback Fallback;
+        // `w ?? mk()`: a consumer that takes ownership may take either arm. With an owning local `w`
+        // only a declaration does (it retires `w`); a return would still drop `w`.
+        bool ArmsOwned = false;
+        bool LeftIsOwningLocal = false;
         // Set when `R* r = move (X ?? d);` took the join's arms over: a return of `r` owns them.
         bool MovedOutToOwner = false;
     };
@@ -4013,7 +4022,8 @@ public:
     void AttachNullCoalesceFallback(llvm::Value* joined, const NullCoalesceFallback& fallback);
     // A declaration `T* q = <join>` adopts the join's fallback owner: a hidden owning local in the
     // current scope whose runtime flag is patched true after the walk when no copy of q escapes.
-    void BindNullCoalesceFallbackOwner(llvm::Value* joined, llvm::AllocaInst* declSlot,
+    // True when it did: q itself then owns nothing.
+    bool BindNullCoalesceFallbackOwner(llvm::Value* joined, llvm::AllocaInst* declSlot,
                                        const TypeAndValue& declType);
     // True when a copy of the block `root` holds may leave the frame or be stored elsewhere.
     // An explicit delete through this slot consumes the block: its fallback owner never releases.
@@ -4022,10 +4032,14 @@ public:
     // declared (so on every entry to that frame), freeing the previous fallback at each store.
     void BindNullCoalesceFallbackAssignment(llvm::Value* joined, llvm::AllocaInst* destSlot,
                                             const TypeAndValue& destType);
-    // `flagGatedCleanups`: the slot's own flag-gated release loads, which never free a borrow.
-    bool FallbackSlotMayEscape(const llvm::AllocaInst* root,
-                               const std::unordered_set<const llvm::Value*>& releaseLoads,
-                               const std::unordered_set<const llvm::Value*>* flagGatedCleanups = nullptr);
+    // Whether a copy of the block in `root` may be read after `owner` releases it. `leavingLoads`: reads
+    // that hand it on (`move q`). `flagGatedCleanups`: flag-gated release loads, which never free a borrow.
+    bool FallbackSlotMayEscape(const llvm::AllocaInst* root, const llvm::AllocaInst* owner,
+                               const std::unordered_set<const llvm::Value*>& leavingLoads,
+                               const std::unordered_set<const llvm::Value*>& flagGatedCleanups);
+    // The lambda side of it: `store` captures the pointer by value; `reads` gets the closure local's reads.
+    bool CapturedPointerMayEscape(const llvm::StoreInst* store,
+                                  llvm::SmallVectorImpl<const llvm::Instruction*>& reads);
 
     const NullCoalesceJoin* FindNullCoalesceJoin(const llvm::Value* value) const;
     void MarkNullCoalesceJoinMovedOut(const llvm::Value* joined);
@@ -4829,6 +4843,10 @@ private:
         llvm::Value* ReleaseGate = nullptr;
         // Entry-block pointer slot for an address-bearing conditional arm, null when untaken.
         llvm::Value* ConditionalSlot = nullptr;
+        // Entry-block i64 slot of an arm-local RawArrayCount, set with ConditionalSlot.
+        llvm::Value* ConditionalCountSlot = nullptr;
+        // The object came from an owning pointer return, not from a bare `new`.
+        bool FromReturn = false;
     };
     std::vector<PendingOwnedPtrTemp> pendingOwnedPtrTemps;
     // Temps moved off the statement ledgers onto a scope (see HoldOwnedTempsSince).
@@ -4842,6 +4860,9 @@ private:
     void EmitScopeHeldTemps(const ScopeHeldTemps& held);
     // Temps kept alive by ClaimOwnedPtrTempsUnder; cleared with the statement's ledgers.
     std::vector<llvm::Value*> addrClaimedPtrTemps_;
+    // The conditional arm temps behind a value that only names a join: an interface box of it, or a
+    // call that returned it. They are freed only if a use proven to end with the statement reclaims them.
+    std::unordered_map<const llvm::Value*, std::vector<PendingOwnedPtrTemp>> lentJoinTemps_;
     std::vector<llvm::Value*> addrIntoTempValues_;
     std::vector<std::pair<llvm::Value*, llvm::Value*>> ptrToIntOfTemps_;   // (int, pointer)
 
@@ -5011,9 +5032,16 @@ private:
         llvm::WeakVH Init;
         const llvm::Value* Storage = nullptr;
         unsigned ArgIndex = 0;
+        // The gate guards a temporary unique owner lent to the call: freed unless a known target keeps it.
+        bool OwnerTemp = false;
+        // A class pointer boxed for the call: kept in any doubt. The other temporaries only when a target provably keeps them.
+        bool KeepInDoubt = false;
     };
     std::vector<FunctionValueReleaseGate> functionValueReleaseGates_;
-    void RegisterFunctionValueReleaseGate(llvm::Value* value, const llvm::Value* storage, unsigned argIndex);
+    void RegisterLentOwnerKeepGate(llvm::Value* lent, const llvm::Value* storage, unsigned argIndex);
+    bool FunctionValueTargetKeeps(const llvm::Function* target, const FunctionValueReleaseGate& gate);
+    void RegisterFunctionValueReleaseGate(llvm::Value* value, const llvm::Value* storage, unsigned argIndex,
+                                          bool keepInDoubt = false);
     void ResolveFunctionValueReleaseGates();
     struct UniqueAdoptionForwardEdge
     {
@@ -7679,6 +7707,7 @@ private:
     {
         llvm::WeakVH Root;
         llvm::WeakVH Init;
+        llvm::WeakVH Owner;   // the hidden owner's slot; its reads are the releases
         // Assignment-bound: a `delete q` anywhere (even lexically before the store) keeps it off.
         bool AnyDeleteConsumes = false;
     };
@@ -8084,6 +8113,7 @@ private:
      * a leak instead of a double free.
      */
     const OwnedReturnReleaseTemp* FindOwnedReturnEntry(llvm::Value* value) const;
+    void MarkBoxedClassJoin(llvm::Value* value);
 
     // Raw lookup, suppression included. ONLY the no-discard diagnostic and suppression-preserving
     // propagation may use this - a suppressed entry must never answer an ownership question.
@@ -8105,6 +8135,24 @@ private:
      * ownership of).
      */
     void RegisterOwnedPtrTemp(llvm::Value* value, llvm::Value* releaseGate = nullptr);
+    // Takes the conditional arm temps under a join off the ledger / hands them to `value` / puts the
+    // ones `value` holds back on the ledger (false when it holds none). See lentJoinTemps_.
+    std::vector<PendingOwnedPtrTemp> TakeJoinArmTemps(llvm::Value* joined);
+    void LendJoinArmTemps(const llvm::Value* value, std::vector<PendingOwnedPtrTemp> temps);
+    // `(p ?? mk()).items`, `*(p ?? mk())`: the read may hand out a pointer into the object, so the
+    // statement does not free it, as for a bare `mk().items` (see PFX-1b).
+    void KeepReturnArmsAlive(llvm::Value* receiver);
+    bool FieldMayHandOutPointer(const std::string& typeName, const std::string& member) const;
+    bool ReclaimLentJoinTemps(const llvm::Value* value);
+    void MarkCoalesceArmsOwned(const llvm::Value* joined, bool leftIsOwningLocal);
+    bool CoalesceArmsOwned(const llvm::Value* joined, bool returned = false) const
+    {
+        const NullCoalesceJoin* join = FindNullCoalesceJoin(joined);
+        return join != nullptr && join->ArmsOwned && !(returned && join->LeftIsOwningLocal);
+    }
+    bool HoldsLentJoinTemps(const llvm::Value* value) const { return lentJoinTemps_.contains(value); }
+    // `_ = p ?? mk()`: frees the right arm's object at the statement end when that arm ran.
+    bool RegisterDiscardedCoalesceFallback(llvm::Value* joined);
     // An owned interface receiver of a method call: freed by the owned-temp flush (DeleteInterfaceValue).
     void RegisterOwnedIfaceRecvTemp(llvm::Value* fatVal, const std::string& ifaceName);
 
@@ -8335,12 +8383,21 @@ private:
      * the proof for the diagnostic; it is only written when the answer is true.
      */
     bool ParameterProvablyRetainsArgument(const llvm::Function* fn, unsigned argIndex,
-                                          std::string& destKind, int depth = 0);
+                                          std::string& destKind, int depth = 0,
+                                          bool ignoreLocalKeepers = false);
+    // The parameter whose memory the last outliving-memory proof named; null for a global or a mixed join.
+    mutable const llvm::Argument* outlivingMemoryArg_ = nullptr;
+
+    // Storage of this frame that dies with it: a local, a local pointer to one, a local `unique` owner's
+    // object, or a `new` that provably never leaves the frame.
+    bool KeeperDiesWithFrame(const llvm::Value* object, int depth);
 
     // Worklist half of ParameterProvablyRetainsArgument. Deliberately NOT memoized: the query is
     // gated by the temp-unique-field ledger and so is rare, and a memo taken while a body was
     // still growing would be read back after it finished.
-    bool OwningPtrProvablyEscapes(const llvm::Value* root, std::string& destKind, int depth);
+    // `ignoreLocalKeepers`: a callee that stores the value in an object local to this frame is no proof.
+    bool OwningPtrProvablyEscapes(const llvm::Value* root, std::string& destKind, int depth,
+                                  bool ignoreLocalKeepers = false);
 
     // True when `ptr` names memory that survives the call: a global, memory the CALLER supplied
     // through a parameter (`this` included), or memory reached by dereferencing either. A local
@@ -8821,6 +8878,13 @@ private:
     // The value is only tested (a condition, a comparison, a store into a bool): what it owns, or the
     // temporary it borrows from, is freed at the end of the full expression.
     void RegisterTestedOwner(llvm::Value* value);
+    // `if (p ?? mk())`, `(p ?? mk()) != nullptr`: the join is only looked at, so the statement frees the
+    // right arm's object when that arm ran.
+    void RegisterTestedCoalesce(llvm::Value* value);
+    // An operand of a comparison: an owned object nobody stored is freed at the end of the statement.
+    void RegisterComparedOwner(llvm::Value* value);
+    // `value` is a '??' whose right arm alone owns its object, or a join holding one.
+    bool JoinCarriesFallback(const llvm::Value* value) const;
     void RegisterTestedReceivers(llvm::Value* value);
     void RegisterTestedJoinHome(llvm::Value* value, llvm::Value* home);
     bool IsUnheldUniqueOwner(llvm::Value* value) const;
@@ -9201,6 +9265,7 @@ private:
         decltype(ownedReturnReleaseTemps_) ownedReturnReleaseTemps_;
         decltype(ownedNewTemps_) ownedNewTemps_;
         decltype(addrClaimedPtrTemps_) addrClaimedPtrTemps_;
+        decltype(lentJoinTemps_) lentJoinTemps_;
         decltype(addrIntoTempValues_) addrIntoTempValues_;
         decltype(ptrToIntOfTemps_) ptrToIntOfTemps_;
         decltype(nullConditionalTempResults_) nullConditionalTempResults_;
@@ -10628,8 +10693,11 @@ private:
 
     // The operand's DECLARED primitive name, for an argument whose machine type cannot recover
     // its C++ identity (i8 is `char` or `i8`, i32 is `int` or `wchar`, i64 is `long` or `i64`).
-    // NamedVariable::CxxArithIdentity when it lowers to exactly the value's type, else empty.
+    // NamedVariable::CxxArithIdentity when it lowers to exactly the value's type, else empty
+    // (an int stored narrower keeps it, see IsCxxIntStoredNarrow).
     std::string CxxArithIdentityForArgument(const NamedVariable& arg, llvm::Type* valueType) const;
+    // Turns such an argument into the int prvalue C++ reads. False (no change) for any other argument.
+    bool MaterializeCxxInt(NamedVariable& arg);
     // Native overload/deduction identity of an integer arithmetic result: its C++ identity when it
     // lowers to the value and agrees in signedness with the native spelling (sizeof stays i64).
     std::string NativeArithIdentityForArgument(const NamedVariable& arg) const;
@@ -12253,6 +12321,10 @@ public:
         ~ImportedFileCompileScope()
         {
             if (backend_->importCompileDepth_ > 0) backend_->importCompileDepth_--;
+            if (backend_->importCompileDepth_ > 0) return;
+            // Inside an import no implementor set is certain: "keeps its argument" may be a guess there.
+            std::erase_if(backend_->paramRetainsMemo_, [](const auto& entry) { return entry.second; });
+            std::erase_if(backend_->paramRetainsPastCallMemo_, [](const auto& entry) { return entry.second; });
         }
         ImportedFileCompileScope(const ImportedFileCompileScope&) = delete;
         ImportedFileCompileScope& operator=(const ImportedFileCompileScope&) = delete;
@@ -12354,6 +12426,17 @@ public:
     // The same value lent to a PLAIN by-value interface parameter: the box borrows, the owner keeps C.
     bool IsCoreUniqueToInterfaceBorrow(const NamedVariable& arg, const TypeAndValue& param) const;
     llvm::Value* BorrowCoreUniqueAsInterface(const NamedVariable& arg, const TypeAndValue& param);
+    llvm::Value* NullInterfaceValue() const;
+    bool IsNullptrForInterface(const NamedVariable& arg, const TypeAndValue& param) const;
+    // The pointer or interface value a unique<T> value holds, and its type; null when it is no owner.
+    llvm::Value* HeldCoreUniqueValue(llvm::Value* owner, TypeAndValue& held);
+    // `value` seen as `interfaceName`, owning nothing; null when its class does not implement it.
+    llvm::Value* ViewAsInterface(llvm::Value* value, const TypeAndValue& type, llvm::Value* storage,
+                                 const std::string& interfaceName);
+    // True where this function's return type is `ownerType`, or a `unique <interface>` it converts to.
+    bool ReturnTakesOwnerOf(const std::string& ownerType) const;
+    // An owner this function gives up, as the `unique <interface>` it returns; unchanged when unrelated.
+    llvm::Value* ReturnedOwnerAsUniqueInterface(llvm::Value* owner);
     // Releases that C and boxes it, for an interface or `unique <interface>` sink.
     llvm::Value* BoxCoreUniqueImplementor(const NamedVariable& arg, const TypeAndValue& param);
     // Call just before `place` is emptied: its loads in this block carry the object out.
@@ -16651,6 +16734,14 @@ public:
                                                        bool unsignedSuffix, int longSuffix);
     // `cxxCandidate` false: a suffixed literal keeps master's native identity (only a lone L is `long`).
     std::string IntegerArgumentIdentity(const NamedVariable& arg, bool cxxCandidate = true) const;
+    // An `auto` local that holds a C++ `int` in the 8 or 16 bits the literal rule gave it: C++ reads an
+    // int prvalue (never the narrow object), native typing reads the i8 / i16.
+    static bool IsCxxIntStoredNarrow(const NamedVariable& arg, const llvm::Type* valueType)
+    {
+        return valueType != nullptr && valueType->isIntegerTy() && !valueType->isIntegerTy(1)
+            && valueType->getIntegerBitWidth() < 32 && arg.CxxArithIdentity == "int"
+            && arg.LiteralIdentity.empty() && !arg.TypeAndValue.Pointer && !arg.TypeAndValue.ElemPointer;
+    }
 
     /*
      * One argument's C++ implicit conversion sequence ([over.ics.rank]) against an imported C++

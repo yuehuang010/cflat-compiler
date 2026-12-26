@@ -5438,6 +5438,10 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                            namedVar.TypeAndValue.TypeName, scalarMember) != nullptr))
                                 Compiler(ctx)->RegisterOwnedPtrTemp(namedVar.Primary);
                         }
+                        if (namedVar.TypeAndValue.Pointer && !Compiler(ctx)->pendingOwnedPtrTemps.empty()
+                            && Compiler(ctx)->FieldMayHandOutPointer(namedVar.TypeAndValue.TypeName,
+                                                                     NextMemberName(ctx, parseTree)))
+                            Compiler(ctx)->KeepReturnArmsAlive(namedVar.Primary);
                         // [PFX-1c] blessed core unique<IFace> : forward-on-miss to the owned fat
                         // value. The pointer arm reaches its pointee through operator->; the
                         // interface arm has no pointer to hand out, so unwrap the value in place
@@ -23739,6 +23743,7 @@ std::vector<MainListener::CaptureInfo> MainListener::CollectLambdaCaptures(
                                 ci.OuterStorage = binding.Storage;
                                 ci.SourceIsStaticLocal = binding.IsStaticLocal;
                                 ci.ConstFoldInt = binding.ConstFoldInt;
+                                ci.CxxArithIdentity = binding.CxxArithIdentity;
                                 // Every non-pointer struct value captures BY REFERENCE, as
                                 // doc/LANGUAGE.md "Reference capture" documents - a container
                                 // (list/dictionary) is a struct like any other, and value-capturing
@@ -24246,6 +24251,9 @@ LLVMBackend::NamedVariable MainListener::ParseLambdaExpression(CFlatParser::Lamb
         returnType.Pointer = lambdaExpectedType.FuncPtrReturnPointer;
         returnType.IsMove = lambdaExpectedType.FuncPtrReturnOwned;
         returnType.IsAlias = lambdaExpectedType.FuncPtrReturnAlias;
+        // `move I(...)`: the body's returns hand their object over, as in a named `move I` function.
+        returnType.IsInterface = returnType.IsMove && !returnType.Pointer
+            && compiler->IsInterfaceType(returnType.TypeName);
         // The slot's pointee const on the return binds the body's `return` (#7).
         if ((returnType.Pointer || returnType.IsAlias)
             && lambdaExpectedType.FuncPtrReturnConstMask > 0)
@@ -24759,7 +24767,7 @@ LLVMBackend::NamedVariable MainListener::ParseLambdaExpression(CFlatParser::Lamb
         // SINKOWN A3: a 'move T*' slot makes the invoker an owned-return body, so its returns get the
         // same ownership check a named 'move' function gets (a borrowed '&gv' is refused there).
         auto* fn = compiler->CreateFunctionDefinition(lambdaName, returnType, allParams,
-            false, false, 0, returnType.IsMove && returnType.Pointer);
+            false, false, 0, returnType.IsMove && (returnType.Pointer || returnType.IsInterface));
         // Marks the invoker for the return check: a whole-local return stays accepted here, as on master.
         fn->addFnAttr("cflat-lambda-invoker");
         const bool probeRun = role == LambdaRole::Probe;
@@ -24942,6 +24950,7 @@ LLVMBackend::NamedVariable MainListener::ParseLambdaExpression(CFlatParser::Lamb
                 auto& captureNV = compiler->GetOrCreateStackVariable(cap.Name);
                 compiler->RecordMoveGenBind(cap.Name); // fresh capture binding in the lambda body
                 captureNV.ConstFoldInt = cap.ConstFoldInt;
+                if (!cap.CxxArithIdentity.empty()) captureNV.CxxArithIdentity = cap.CxxArithIdentity;
                 captureNV.IsSelfClosure = cap.OuterSelf;
 
                 if (cap.ByReference)

@@ -338,6 +338,7 @@ import cpp "library/cpp_movcall.h";
 import cpp "library/cpp_constfold.hpp";
 import cpp "library/cpp_asgord_grow.hpp";
 import cpp "library/cpp_closure_running.hpp";
+import cpp "library/cpp_autolit.hpp";
 import "library/cpp_interop_gfield_a.cb";
 import "library/cpp_interop_gfield_b.cb";
 import "test_helper.cb";
@@ -5840,6 +5841,7 @@ extern int main(int argc, char** argv)
     anonunionCppLegs();
     constfoldPromotionLegs();
     closureRunningLegs();
+    autoLiteralCppLegs();
     b2aR2Legs();
     b2aR3Legs();
     std.optional<i64> t177Opt = t177_optional_return();
@@ -12980,4 +12982,101 @@ void closureRunningLegs()
         closrunOther = default;
         bridge_check("closrun abandoned calls let go", closrunOut * 10 + closrunLive, 200);
     }
+}
+
+// CONSTAUTO: C++ reads an `auto` literal local as the literal's type (int, long), not as its i8 / i64 slot.
+bool autolitText(std.ostringstream* o, const char* want) { return o->str() == want; }
+int autolitGeneric<T>(T t) { auto z = 65; std.ostringstream o; o << z << t; return autolit.pick(z) * 10 + (int)o.str().size(); }
+autolit.Num autolitReturn() { auto a = 3; return a; }
+
+void autoLiteralCppLegs()
+{
+    auto z = 65;
+    auto n = ~0;
+    auto s = 300;
+    auto l = 5000000000;
+    auto m = -(1 + 2);
+    const auto k = 66;
+    auto copy = z;
+    int two = 2;
+    {
+        std.ostringstream o;
+        o << z;
+        bridge_check("autolit first insertion", autolitText(&o, "65"), 1);
+        o << "n=" << z << " " << n << " " << s << " " << l << " " << m << " " << k << " " << copy;
+        bridge_check("autolit stream chain", autolitText(&o, "65n=65 -1 300 5000000000 -3 66 65"), 1);
+    }
+    {
+        std.ostringstream o;
+        o << (two > 1 ? z : 5) << z + 1 << -z;
+        auto joined = two > 1 ? z : n;
+        o << joined;
+        bridge_check("autolit stream of expressions", autolitText(&o, "6566-6565"), 1);
+    }
+    bridge_check("autolit i8 slot", (int)(sizeof(z) * 10 + sizeof(m)), 11);
+    bridge_check("autolit overload int", autolit.pick(z) * 1000 + autolit.pick(s) * 100 + autolit.pick(n) * 10 + autolit.pick(m), 1111);
+    if const (!__WINDOWS__)
+    {
+        bridge_check("autolit overload long", autolit.pick(l) * 100 + autolit.wide(l) * 10 + autolit.kind(l), 512);
+    }
+    bridge_check("autolit template", autolit.kind(z) * 1000 + autolit.kind(s) * 100 + autolit.kind(copy) * 10 + autolit.kind(m), 1111);
+    bridge_check("autolit const reference", autolit.ref(z) + autolit.ref(s) + autolit.ref(m), 362);
+    bridge_check("autolit forwarding pack", autolit.cat(z, 1, m) == "65,1,-3,", 1);
+    autolit.Num direct = autolit.Num(z);
+    autolit.Num implicit = z;
+    bridge_check("autolit constructor", direct.from * 10 + implicit.from, 22);
+    bridge_check("autolit member operator", direct * z, 2);
+    autolit.Num assigned = autolit.Num(true);
+    assigned = z;
+    bridge_check("autolit class return and assignment", autolitReturn().from * 10 + assigned.from, 22);
+    std.pair<int, long> both = {z, s};
+    std.pair<double, int> mixed = {2.5, z};
+    bridge_check("autolit pair brace", both.first + (int)both.second + mixed.second, 430);
+    std.vector<int> ints = std.vector<int>{z, s};
+    std.vector<long> longs;
+    longs.push_back(z);
+    bridge_check("autolit containers", ints[0] + ints[1] + (int)longs[0], 430);
+    Lambda<int()> captured = () => {
+        Lambda<int()> inner = () => { std.ostringstream o; o << z; return autolit.pick(z) * 10 + (int)autolitText(&o, "65"); };
+        return inner();
+    };
+    bridge_check("autolit nested capture", captured(), 11);
+    // A `?:` over two narrow slots is an int temporary for C++, never the 1 or 2 byte slot.
+    auto y = 66;
+    i8 b = 67;
+    char c = 'D';
+    i16 h = 301;
+    bridge_check("autolit join const reference", autolit.ref(z > y ? z : y) == 66 && autolit.ref(two > 1 ? b : z) == 67
+        && autolit.ref(two > 1 ? h : s) == 301 && autolit.ref(two > 1 ? b : c) == 67, 1);
+    {
+        std.ostringstream o;
+        o << (z > y ? z : y) << " " << (two > 1 ? b : z) << " " << (two > 1 ? h : s) << " " << (two < 1 ? b : c);
+        bridge_check("autolit join stream", autolitText(&o, "66 67 301 68"), 1);
+    }
+    std.vector<int> joins;
+    joins.push_back(z > y ? z : y);
+    joins.push_back(two > 1 ? b : z);
+    joins.push_back(two > 1 ? h : s);
+    joins.push_back(two < 1 ? b : c);
+    joins.insert(joins.begin(), z > y ? z : y);
+    bridge_check("autolit join push_back", joins[0] == 66 && joins[1] == 66 && joins[2] == 67 && joins[3] == 301 && joins[4] == 68, 1);
+    u8 wide = 200;
+    i8 same = 2;
+    bridge_check("autolit join operator", (direct % (two > 1 ? wide : z)) + (direct % (two > 1 ? b : c)), 267);
+    i8 target = 1;
+    autolit.setNarrow(two > 1 ? target : same);
+    bridge_check("autolit join of one type binds the variable", target * 10 + same, 772);
+    bridge_check("autolit join comparison", direct == (two > 1 ? same : wide), 1);
+    // An assigned `?:` stores through the selected slot's own type and leaves its neighbours alone.
+    (two > 1 ? b : c) = 5;
+    (two > 1 ? b : c) += 2;
+    (two < 1 ? b : c)++;
+    bridge_check("autolit join assignment", b * 100 + (int)c, 769);
+    bridge_check("autolit generic int", autolitGeneric(7), 13);
+    bridge_check("autolit generic double", autolitGeneric(1.5), 15);
+    // A declared i8 or char keeps its C++ type.
+    i8 small = 65;
+    auto smallCopy = small;
+    auto letter = 'c';
+    bridge_check("autolit declared types", autolit.pick(small) * 100 + autolit.pick(smallCopy) * 10 + autolit.pick(letter), 332);
 }

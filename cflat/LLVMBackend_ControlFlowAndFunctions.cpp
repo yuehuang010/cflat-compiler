@@ -988,6 +988,9 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
                         RegisterBorrowedByValueArgTemp((*argNVs)[i], param);
                     // Owned interface temp in a plain borrow slot: released at statement end unless the
                     // result may borrow from it or a target of the function value owns it.
+                    if (param.IsFatInterfaceValue() && !argType.Pointer && (*argNVs)[i].Storage == nullptr
+                        && IsCoreUniqueType(argType.TypeName))
+                        RegisterLentOwnerKeepGate(args[i], targetStorage, static_cast<unsigned>(i));
                     if (!resultMayBorrow && targetStorage != nullptr)
                         RegisterBorrowedInterfaceArgTemp((*argNVs)[i], param, nullptr, static_cast<unsigned>(i),
                                                          targetStorage);

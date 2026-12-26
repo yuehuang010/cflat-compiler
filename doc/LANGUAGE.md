@@ -484,7 +484,8 @@ consume of a borrowed owner, a view) the static refuses with the same message; n
 - a scalar: none (zero), `default`, or a constant expression over literals, enumerators, `sizeof` / `alignof` /
   `offsetof` / `countof`, const globals and earlier const statics;
 - a pointer: none, `default`, `nullptr`, a string literal, the address or array name of a global, or a cast of one;
-- a fixed array of those, written type-first (`static int[3] values;`): none, `default` or a brace list;
+- a fixed array of those, written type-first (`static int[3] values;`): none, `default` or a brace list; a `char` or
+  `u8` array also a string literal (`static char[6] tag = "abc";`);
 - `simd` and interface types: none or `default`;
 - a CFlat struct, class or union, of this file or an imported one (core types too), with no written constructor:
   none, `default`, `{}` or a field list `{ a = 5 }`, when every field default and listed value is a constant;
@@ -2284,6 +2285,8 @@ Container access mirrors the local/parameter rules:
   extraction verb: `get(i)` already hands back the element, and transferring ownership out
   of a container is a deliberately undesigned operation.
 - `set(i, move value)` destructs the old owning element (if any) before storing the new one.
+- `l[i] = value` stores the element. On a `list<T*>` or a `dictionary<K, T*>` of bare pointers it is the call
+  `l.set(i, value)`, so `set`'s ownership rules apply; it is a statement and has no value of its own.
 - `insert(i, value)` / `insert(i, move value)` shift `[i, count)` up one slot and store;
   `i == count()` appends. The shift is a raw slot move, so an owning element is neither
   copied nor destructed by it.
@@ -3046,6 +3049,18 @@ int y = x ?? 42;   // 42  (x is zero, treated as "empty")
 const char* name = tryGetName() ?? "Unknown";
 ```
 
+When `p` is a plain pointer and `make()` returns an owned one, the result of `p ?? make()` is a borrow, and `p`
+is never freed. The object that `make()` built is freed:
+
+- at the end of the statement, when the statement only reads or tests the result or passes it to a call that
+  does not keep it;
+- with the local that receives it (`T* q = p ?? make();`), when that local and its copies are only read.
+
+It is not freed when the pointer, or one read out of the object, goes further: returned, stored in a field, a global,
+a container or a longer-lived local, or its address taken. Bind the result of `make()` to a local first in those
+cases. A place that takes ownership (a `unique` field or variable, `list<unique T*>.add`, a `move` return) refuses the
+join, because it would also free what `p` points to.
+
 ### `nullptr`
 
 `nullptr` is the null pointer constant - a pointer that points at nothing. Use it
@@ -3719,6 +3734,9 @@ on LLP64 and 64-bit on LP64); an `L` value too large for 32-bit `long` uses `i64
   is `i64`, and a value past `i64` (decimal, hex, or binary) is `i128`. Widening to a
   larger type is implicit. Initialization, assignment, and return also allow narrowing (for
   example, `i8 v = 300;` stores `44`); call arguments require an explicit cast to narrow.
+  `auto` keeps the literal's type: `auto z = 2;` declares an `i8` and `auto z = 300;` an `i16`,
+  so write `int z = 2;` for a counter or a sum. An imported C++ function or operator still reads
+  such a local as C++ `int`, so `std.cout << z` prints `2`; a C++ `int&` cannot bind it.
 - **The smallest value keeps its type.** `-2147483648` is `i32`, so `-2147483648 - 1` is `i32`
   arithmetic and wraps to `2147483647`. Cast to widen: `(i64)-2147483648 - 1`.
 - **Overload resolution sees the inferred type.** In a set that overloads on integer

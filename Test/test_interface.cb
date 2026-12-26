@@ -9004,6 +9004,402 @@ bool testUniqueLentAsInterface()
     return ok;
 }
 
+// IFACEARG: interface parameters with a default, factories that return a `unique C*` or a parent
+// owner as an interface, a parent sink, and pointer temporaries lent to an interface parameter
+unique IUqWide uqWide(int a) { return new UqWide(a); }
+move UqNode* uqRaw(int a) { return new UqNode(a); }
+move IUqKey uqMoved(int a) { return new UqNode(a); }
+int uqNone1(IUqKey p = nullptr, int k = 4) { return uqKey(p) * 10 + k; }
+int uqNone2(IUqKey? p = nullptr) { return p == nullptr ? -1 : p.key(); }
+int uqNone3(unique IUqKey p = nullptr) { return p == nullptr ? -1 : p.key(); }
+int uqNone4(alias IUqKey p = nullptr) { return uqKey(p); }
+int uqDef1(IUqKey p = new UqNode(1), int k = p.key() + 1) { return p.key() * 10 + k; }
+int uqDef2(move IUqKey p = uqMake(2)) { return p.key(); }
+int uqDef3(unique IUqKey p = uqWide(3)) { return p.key(); }
+int uqDef4(IUqKey p = uqRaw(4)) { return p.key(); }
+int uqDef5(IUqKey p = uqOwnedGlobal) { return uqKey(p); }
+int uqDef6(IUqKey p = uqLive > 90 ? new UqNode(5) : new UqNode(6)) { return p.key(); }
+int uqDefGen<T>(T a, IUqKey p = new UqNode(7)) { return p.key(); }
+int uqStep() { static int n = 0; n = n + 1; return n; }
+int uqDefEach(IUqKey p = new UqNode(uqStep())) { return p.key(); }
+interface IUqEat { int eat(IUqKey p = uqMake(8)); int nul(IUqKey p = nullptr); };
+class UqEat : IUqEat {
+    int v = 0;
+    UqEat(int a, IUqKey p = uqMake(9)) { v = a + p.key(); }
+    int eat(IUqKey p = uqMake(8)) { return p.key(); }
+    int nul(IUqKey p = nullptr) { return uqKey(p); }
+    int own(unique IUqKey p = uqMake(1)) { return p.key(); }
+    static int stat(IUqKey p = uqMoved(2)) { return p.key(); }
+    int operator()(int a, IUqKey p = uqWide(3)) { return a + p.key(); }
+};
+
+int uqDefaults()
+{
+    if (uqNone1() != -6 || uqNone2() != -1 || uqNone3() != -1 || uqNone4() != -1 || uqDef5() != -1) { return -1; }
+    if (uqDef1() != 12 || uqDef2() != 2 || uqDef3() != 3 || uqDef4() != 4 || uqDef6() != 6 || uqDefGen<int>(1) != 7) { return -2; }
+    if (uqDefEach() != 1 || uqDefEach() != 2 || uqDefLate() != 5 || uqDefLateNull() != -1) { return -3; }
+    unique UqEat* e = new UqEat(10); UqEat s = UqEat(20); IUqEat i = e;
+    if (e.v != 19 || s.v != 29 || i.eat() != 8 || e.eat() != 8 || i.nul() != -1 || e.nul() != -1) { return -4; }
+    if (e.own() != 1 || UqEat.stat() != 2 || s(4) != 7) { return -5; }
+    return uqLive;
+}
+
+unique IUqKey uqMake1(int a) { unique UqNode* n = new UqNode(a); n.v++; return move n; }
+unique IUqKey uqMake2(int a) { unique UqNode* n = new UqNode(a); n.v++; if (a > 5) { return n; } return nullptr; }
+unique IUqKey uqMake3(int a) { unique IUqWide w = new UqWide(a); return w; }
+unique IUqKey uqMake4(int a) { unique IUqWide w = new UqWide(a); return move w; }
+unique IUqKey uqMake5(bool c) { unique UqNode* x = new UqNode(1); unique UqNode* y = new UqNode(2); return c ? move x : move y; }
+unique IUqKey uqMake6(unique UqNode* p) { return p; }
+unique IUqKey uqMake7(UqHolder* h) { return move h.one; }
+unique IUqKey uqMake8(int a) { return uqMake(a); }
+unique IUqKey uqMake9(int a) { return uqWide(a); }
+move IUqKey uqMoveMake1(int a) { unique IUqWide w = new UqWide(a); return w; }
+move IUqKey uqMoveMake2(int a) { unique IUqWide w = new UqWide(a); return move w; }
+move IUqKey uqMoveMake3(int a) { return uqWide(a); }
+move IUqKey uqMoveMake4(unique UqNode* p) { return p; }
+class UqFactory { int n = 0; unique IUqKey make(int a) { unique UqNode* u = new UqNode(a + n); return u; } };
+
+int uqFactories()
+{
+    int bad = 0;
+    { unique IUqKey z = uqMake1(3); if (z.key() != 4 || uqLive != 1) { bad = 1; } }
+    { unique IUqKey z = uqMake2(6); unique IUqKey none = uqMake2(1); if (z.key() != 7 || none != nullptr || uqLive != 1) { bad = 2; } }
+    { unique IUqKey z = uqMake3(5); unique IUqKey y = uqMake4(6); if (z.key() != 5 || y.key() != 6 || uqLive != 2) { bad = 3; } }
+    { unique IUqKey z = uqMake5(true); unique IUqKey y = uqMake5(false); if (z.key() != 1 || y.key() != 2 || uqLive != 2) { bad = 4; } }
+    { unique UqNode* u = new UqNode(7); unique IUqKey z = uqMake6(move u); if (z.key() != 7 || uqLive != 1) { bad = 5; } }
+    { UqHolder h = default; h.one = new UqNode(8); unique IUqKey z = uqMake7(&h); if (z.key() != 8 || h.one != nullptr || uqLive != 1) { bad = 6; } }
+    { unique IUqKey z = uqMake8(1); unique IUqKey y = uqMake9(2); if (z.key() != 1 || y.key() != 2 || uqLive != 2) { bad = 7; } }
+    { unique IUqKey z = uqMoveMake1(3); unique IUqKey y = uqMoveMake2(4); unique IUqKey x = uqMoveMake3(5);
+      if (z.key() != 3 || y.key() != 4 || x.key() != 5 || uqLive != 3) { bad = 8; } }
+    { unique UqNode* u = new UqNode(7); unique IUqKey z = uqMoveMake4(move u); if (z.key() != 7 || uqLive != 1) { bad = 9; } }
+    { UqFactory f = default; f.n = 2; unique IUqKey z = f.make(3); if (z.key() != 5 || uqLive != 1) { bad = 10; } }
+    function<move IUqKey(int)> lam = (int a) => { unique UqNode* n = new UqNode(a); if (a > 3) { return n; } return uqWide(a); };
+    { unique IUqKey z = lam(4); unique IUqKey y = lam(3); if (z.key() != 4 || y.key() != 3 || uqLive != 2) { bad = 11; } }
+    return bad == 0 ? uqLive : bad;
+}
+
+int uqSinkMove(move IUqKey p) { return p.key(); }
+int uqSinkUnique(unique IUqKey p) { return p.key(); }
+int uqExact(move IUqKey p) { return 1; }
+int uqExact(move IUqWide p) { return 2; }
+int uqLends(IUqKey p) { return 1; }
+int uqLends(move IUqKey p) { return 2; }
+
+int uqParentSinks()
+{
+    unique IUqWide a = new UqWide(1); unique IUqWide b = new UqWide(2); unique IUqWide c = new UqWide(3); unique IUqWide d = new UqWide(4);
+    int sum = uqSinkMove(move a) * 10 + uqSinkUnique(move b);
+    if (uqLive != 2 || uqSinkMove(uqWide(6)) != 6 || uqSinkUnique(uqWide(7)) != 7 || uqLive != 2) { return -1; }
+    if (uqLends(d) != 1 || d.key() != 4 || uqLends(move d) != 2 || uqExact(move c) != 2) { return -2; }
+    return uqLive == 0 ? sum : -3;
+}
+
+int uqPlusKey(int a, IUqKey p) { return a + uqKey(p); }
+int uqReturnsTemp() { return uqKey(new UqNode(3)); }
+unique UqNode* uqOwned(int a) { return new UqNode(a); }
+int uqNodeKey(UqNode* p) { return p.v; }
+class UqReader { int v = 0; UqReader(int a) { v = a; } int read(IUqKey p) { return v + p.key(); } };
+
+IUqKey uqKept = default;
+void uqKeep(IUqKey p) { uqKept = p; }
+
+int uqLentTemporaries()
+{
+    int sum = uqKey(new UqNode(1)) + uqKey(uqRaw(2)) + uqReturnsTemp() + uqPlusKey(1, uqRaw(4)) + UqReader(1).read(new UqNode(5));
+    if (uqLive != 0) { return -1; }
+    if (uqKey(uqRaw(2)) == 2 && uqKey(uqLive > 90 ? new UqNode(1) : new UqNode(2)) == 2) { sum += 10; }
+    if (uqKey(uqLive > 90 ? new UqNode(1) : new UqWide(3)) != 3 || uqKey(uqLive < 90 ? uqOwned(4) : uqRaw(5)) != 4
+        || uqNodeKey(uqLive < 90 ? uqOwned(6) : uqRaw(7)) != 6) { return -4; }
+    if (uqLive != 0) { return -5; }
+    int i = 0;
+    while (uqKey(new UqNode(i)) < 3) { i++; }
+    uqKept = nullptr; uqKeep(uqRaw(9));
+    if (uqKept.key() != 9 || uqLive != 1) { return -2; }
+    delete uqKept; uqKept = nullptr;
+    return uqLive == 0 ? sum + i : -3;
+}
+
+int uqDefLate(IUqKey p = new UqNode(5)) { return p.key(); }
+int uqDefLateNull(IUqKey p = nullptr) { return uqKey(p); }
+
+bool testUniqueInterfaceArguments()
+{
+    int a = uqDefaults(); int b = uqFactories(); int c = uqParentSinks(); int d = uqLentTemporaries();
+    bool ok = a == 0 && b == 0 && c == 12 && d == 30 && uqLive == 0;
+    if (!ok) { printf("FAIL unique interface arguments: %d %d %d %d live %d\n", a, b, c, d, uqLive); }
+    return ok;
+}
+
+// A plain interface return LENDS an owned object: the owner keeps it, however often it is read.
+unique IUqKey uqLendGlobal = default;
+unique IUqWide[2] uqLendArray = default;
+
+class UqLender
+{
+    unique IUqKey one = new UqNode(3);
+    unique IUqWide wide = new UqWide(4);
+    unique UqNode* node = new UqNode(5);
+    list<unique IUqKey> many = default;
+    IUqKey getOne() { return one; }
+    IUqKey getWide() { return wide; }
+    IUqKey getNode() { return node; }
+    IUqKey? getMaybe(bool c) { if (!c) { return nullptr; } return wide; }
+    IUqKey getPicked(bool c) { return c ? node : nullptr; }
+    IUqKey getJoined() { return wide ?? wide; }
+    IUqKey getMany(int i) { return many[i]; }
+    alias IUqKey getSlot() { return one; }
+};
+class UqLenderOf<T> { T t = default; unique IUqWide h = new UqWide(6); IUqKey get() { return h; } };
+interface IUqLends { IUqKey lend(); };
+class UqLends : IUqLends { unique IUqWide h = new UqWide(7); IUqKey lend() { return h; } };
+IUqKey uqLendFrom(UqLender* p) { return p.wide; }
+IUqKey uqLendFound(UqLender* p) { UqLender* q = p; return q.one; }
+IUqKey uqLendGlobalKey() { return uqLendGlobal; }
+IUqKey uqLendElement(int i) { return uqLendArray[i]; }
+
+int uqLentReturns()
+{
+    int sum = 0;
+    {
+        UqLender x = default;
+        x.many.add(uqOwned(8));
+        for (int i = 0; i < 2; i++)
+        {
+            sum += x.getOne().key() + x.getWide().key() + x.getNode().key() + x.getMaybe(true).key()
+                + x.getPicked(true).key() + x.getJoined().key() + x.getMany(0).key()
+                + x.getSlot().key() + uqLendFrom(&x).key() + uqLendFound(&x).key();
+        }
+        if (x.getMaybe(false) != nullptr || x.getPicked(false) != nullptr) { return -1; }
+        IUqKey a = x.getOne(); IUqKey b = x.getOne();
+        if (a.key() != 3 || b.key() != 3 || x.one.key() != 3 || uqLive != 4) { return -2; }
+        UqLenderOf<int> g; UqLends q; IUqLends v = q;
+        sum += g.get().key() + g.get().key() + v.lend().key() + v.lend().key();
+    }
+    uqLendGlobal = uqOwned(1); uqLendArray[1] = new UqWide(2);
+    sum += uqLendGlobalKey().key() + uqLendGlobalKey().key() + uqLendElement(1).key() + uqLendElement(1).key();
+    if (uqLendElement(0) != nullptr || uqLive != 2) { return -3; }
+    uqLendGlobal = nullptr; uqLendArray[1] = nullptr;
+    return uqLive == 0 ? sum : -4;
+}
+
+int uqNullOne(IUqKey p) { return p == nullptr ? 1 : 100; }
+int uqNullMaybe(IUqKey? p) { return p == nullptr ? 2 : 100; }
+int uqNullOwned(unique IUqKey p) { return p == nullptr ? 4 : 100; }
+int uqNullMoved(int a, move IUqKey p) { return p == nullptr ? a : 100; }
+int uqNullPick(IUqKey p) { return 100; }
+int uqNullPick(UqNode* p) { return 16; }
+int uqNullText(IUqKey p) { return 32; }
+int uqNullText(int p) { return 100; }
+interface IUqNullSink { int put(IUqKey p); };
+class UqNullSink : IUqNullSink { int z = 0; int put(IUqKey p) { return p == nullptr ? 64 : 100; } };
+
+int uqNullArguments()
+{
+    UqNullSink s; IUqNullSink v = s; Lambda<int(IUqKey)> f = (IUqKey p) => { return p == nullptr ? 128 : 100; };
+    return uqNullOne(nullptr) + uqNullMaybe(nullptr) + uqNullOwned(nullptr) + uqNullMoved(8, nullptr)
+        + uqNullPick(nullptr) + uqNullText(nullptr) + v.put(nullptr) + f(nullptr);
+}
+
+// A target of a function value that keeps its argument: the object outlives the call.
+list<IUqKey> uqKeptList = default;
+int uqReadSum = 0;
+void uqReadOnly(IUqKey p) { uqReadSum += p.key(); }
+
+int uqFunctionValueArguments()
+{
+    Lambda<void(IUqKey)> keeps = (IUqKey p) => { uqKept = p; };
+    int sum = 0;
+    keeps(new UqNode(1)); sum += uqKept.key(); delete uqKept;
+    keeps(uqRaw(2)); sum += uqKept.key(); delete uqKept;
+    keeps(uqOwned(3)); sum += uqKept.key(); delete uqKept; uqKept = nullptr;
+    if (uqLive != 0) { return -1; }
+    function<void(IUqKey)> g = uqKeep;
+    g(new UqNode(4)); sum += uqKept.key(); delete uqKept; uqKept = nullptr;
+    Lambda<void(IUqKey)> adds = (IUqKey p) => { uqKeptList.add(p); };
+    adds(new UqNode(5)); adds(uqRaw(6));
+    for (IUqKey p in uqKeptList) { sum += p.key(); delete p; }
+    uqKeptList.clear();
+    if (uqLive != 0) { return -2; }
+    function<void(IUqKey)> reads = uqReadOnly;
+    reads(new UqNode(7)); reads(uqRaw(8)); reads(uqOwned(9));
+    return uqLive == 0 ? sum + uqReadSum : -3;
+}
+
+interface IUqStore { void set(IUqKey p); };
+class UqStore : IUqStore { IUqKey h = default; void set(IUqKey p) { h = p; } };
+class UqOther : IUqKey { int v = 0; UqOther(int a) { v = a; uqLive++; } ~UqOther() { uqLive--; } int key() { return v * 10; } };
+UqStore* uqStoreTarget = nullptr;
+IUqStore uqStoreFace = default;
+void uqStoreKeep(IUqKey p) { uqStoreFace.set(p); }
+
+// A virtual keeper behind a function value: the joined object of two classes stays alive.
+int uqJoinKeeper(bool first)
+{
+    UqStore s; uqStoreTarget = &s; uqStoreFace = s;
+    function<void(IUqKey)> f = uqStoreKeep;
+    f(first ? new UqNode(5) : new UqOther(6));
+    IUqKey kept = uqStoreTarget.h; int r = kept.key(); delete kept; uqStoreTarget = nullptr;
+    return r;
+}
+
+// A target that only parks its argument in a local container does not keep it.
+int uqLocalKeeper()
+{
+    Lambda<int(IUqKey)> f = (IUqKey p) => { list<IUqKey> l; l.add(p); return l[0].key(); };
+    int sum = f(uqOwned(1)); sum += f(uqOwned(2));
+    function<int(UqNode*)> g = (UqNode* p) => { list<UqNode*> l; l.add(p); return l[0].key(); };
+    int a = g(uqRaw(3)); int b = g(uqRaw(4));
+    Lambda<int(IUqKey)> h = (IUqKey p) => { unique UqStore* u = new UqStore(); u.set(p); return u.h.key(); };
+    sum += h(uqOwned(5)) + uqJoinKeeper(true) + uqJoinKeeper(false);
+    return uqLive == 0 ? sum + a + b : -1;
+}
+
+bool testUniqueInterfaceLending()
+{
+    int a = uqLentReturns(); int b = uqNullArguments(); int c = uqFunctionValueArguments();
+    int d = uqLocalKeeper();
+    bool ok = a == 118 && b == 255 && c == 45 && d == 80 && uqLive == 0;
+    if (!ok) { printf("FAIL unique interface lending: %d %d %d %d live %d\n", a, b, c, d, uqLive); }
+    return ok;
+}
+
+// A field default that takes an owner (`unique I w = um(4);`) converts it as `w = um(4);` does in the
+// constructor body: the holder owns the one object it builds, and frees it with the holder.
+int ifdLegLive = 0;
+int ifdLegMade = 0;
+interface IIfdLeg { int k(); };
+class IfdLegN : IIfdLeg { int v = 0; IfdLegN(int a) { v = a; ifdLegLive++; ifdLegMade++; } ~IfdLegN() { ifdLegLive--; } int k() { return v; } };
+class IfdLegJ : IIfdLeg { int v = 0; IfdLegJ(int a) { v = a; ifdLegLive++; ifdLegMade++; } ~IfdLegJ() { ifdLegLive--; } int k() { return v * 10; } };
+unique IfdLegN* ifdLegMake(int a) { return new IfdLegN(a); }
+unique IfdLegJ* ifdLegMakeJ(int a) { return new IfdLegJ(a); }
+move IIfdLeg ifdLegMoveI(int a) { return new IfdLegN(a); }
+unique IIfdLeg ifdLegUniqueI(int a) { return new IfdLegN(a); }
+move IfdLegN* ifdLegMoveN(int a) { return new IfdLegN(a); }
+int ifdLegCond = 1;
+class IfdLegHolder { unique IIfdLeg w = ifdLegMake(4); int other = 0; };
+class IfdLegCtor { int other = 0; unique IIfdLeg w = ifdLegMoveI(4); IfdLegCtor(int x) : other(x) { } };
+class IfdLegInit { unique IIfdLeg w = ifdLegMake(4); IfdLegInit(int x) : w(ifdLegMake(x)) { } };
+class IfdLegArr { unique IIfdLeg[2] w = { ifdLegUniqueI(4) }; };
+class IfdLegPtr { unique IfdLegN* p = ifdLegMoveN(4); };
+class IfdLegTern { unique IIfdLeg w = ifdLegCond != 0 ? ifdLegMake(4) : ifdLegMake(5); };
+class IfdLegStatic { static unique IIfdLeg s = ifdLegMake(4); };
+unique IIfdLeg ifdLegGlobal = ifdLegMake(4);
+
+IfdLegN ifdLegPlainObj = IfdLegN(6);
+class IfdLegPlainG { IIfdLeg w = ifdLegPlainObj; };
+class IfdLegPlainArr { IIfdLeg[2] w = { ifdLegPlainObj, ifdLegPlainObj }; };
+class IfdLegTernMix { unique IIfdLeg w = ifdLegCond != 0 ? new IfdLegN(4) : new IfdLegJ(5); };
+interface IIfdLegJ : IIfdLeg { int jj(); };
+class IfdLegK : IIfdLegJ { int v = 0; IfdLegK(int a) { v = a; ifdLegLive++; ifdLegMade++; } ~IfdLegK() { ifdLegLive--; } int k() { return v; } int jj() { return v * 10; } };
+unique IIfdLegJ ifdLegMoveJ(int a) { return new IfdLegK(a); }
+bool testIfaceFieldDefaultOwners()
+{
+    int failures = 0;
+    const int base = ifdLegLive;
+    {
+        IfdLegHolder h;
+        if (h.w.k() != 4 || ifdLegLive != base + 1) failures++;
+    }
+    if (ifdLegLive != base) failures++;
+    {
+        IfdLegHolder h2 = IfdLegHolder();
+        if (h2.w.k() != 4) failures++;
+    }
+    {
+        IfdLegHolder h3 = default;
+        if (h3.w.k() != 4) failures++;
+    }
+    {
+        IfdLegHolder* hp = new IfdLegHolder();
+        if (hp->w.k() != 4) failures++;
+        delete hp;
+    }
+    {
+        IfdLegHolder* hn = new IfdLegHolder { other = 1 };
+        if (hn->w.k() != 4 || hn->other != 1) failures++;
+        delete hn;
+    }
+    {
+        IfdLegHolder[2] hs;
+        if (hs[0].w.k() != 4 || hs[1].w.k() != 4 || ifdLegLive != base + 2) failures++;
+    }
+    if (ifdLegLive != base) failures++;
+    {
+        // An explicit value is the only owner: the default does not run, so one object is made.
+        const int made = ifdLegMade;
+        IfdLegHolder* e = new IfdLegHolder { w = ifdLegMake(5) };
+        if (e->w.k() != 5 || ifdLegMade != made + 1) failures++;
+        delete e;
+        if (ifdLegLive != base) failures++;
+    }
+    {
+        const int made = ifdLegMade;
+        IfdLegInit* ii = new IfdLegInit(5);
+        if (ii->w.k() != 5 || ifdLegMade != made + 1) failures++;
+        delete ii;
+        if (ifdLegLive != base) failures++;
+    }
+    {
+        IfdLegCtor c = IfdLegCtor(3);
+        if (c.w.k() != 4 || c.other != 3) failures++;
+    }
+    {
+        IfdLegArr a;
+        if (a.w[0].k() != 4) failures++;
+    }
+    {
+        IfdLegPtr pp;
+        if (pp.p.k() != 4) failures++;
+    }
+    ifdLegCond = 0;
+    {
+        IfdLegTern t0;
+        if (t0.w.k() != 5) failures++;
+    }
+    ifdLegCond = 1;
+    {
+        IfdLegTern t1;
+        if (t1.w.k() != 4) failures++;
+    }
+    if (IfdLegStatic.s.k() != 4 || ifdLegGlobal.k() != 4) failures++;
+    {
+        IfdLegPlainG pg;
+        if (pg.w.k() != 6) failures++;
+    }
+    {
+        IfdLegPlainArr pa;
+        if (pa.w[1].k() != 6) failures++;
+    }
+    {
+        IfdLegTernMix tm;
+        if (tm.w.k() != 4 || ifdLegLive != base + 1) failures++;
+    }
+    if (ifdLegLive != base) failures++;
+    {
+        unique IIfdLeg l = ifdLegMake(1);
+        unique IIfdLeg x = ifdLegMoveJ(4);
+        l = move x;
+        if (l.k() != 4 || ifdLegLive != base + 1) failures++;
+    }
+    if (ifdLegLive != base) failures++;
+    // Last: the refused statement's code is still emitted, so no live-count check follows it.
+    {
+        expect_error("an owner converts to its interface only in an initializer") {
+            unique IIfdLeg l = ifdLegMake(1);
+            l = ifdLegMoveJ(4);
+        }
+    }
+    {
+        expect_error("an owner converts to its interface only in an initializer") {
+            unique IIfdLegJ s = ifdLegMoveJ(3);
+            unique IIfdLeg w = ifdLegMake(1);
+            w = s ?? ifdLegMoveJ(5);
+        }
+    }
+    if (failures != 0) printf("FAIL iface field default owners: %d failures\n", failures);
+    return failures == 0;
+}
+
 extern int main()
 {
     int passed = 0;
@@ -9150,6 +9546,9 @@ extern int main()
     total++; passed += testGenericInterfaceInOrder()                     ? 1 : 0;
     total++; passed += testIfaceReturnTypeAccepted()                     ? 1 : 0;
     total++; passed += testUniqueLentAsInterface()                       ? 1 : 0;
+    total++; passed += testUniqueInterfaceArguments()                    ? 1 : 0;
+    total++; passed += testUniqueInterfaceLending()                      ? 1 : 0;
+    total++; passed += testIfaceFieldDefaultOwners()                     ? 1 : 0;
 
     printf("Interface/is/as tests: %d/%d passed.\n", passed, total);
     return passed == total ? 0 : 1;

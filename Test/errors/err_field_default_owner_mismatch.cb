@@ -1,0 +1,15 @@
+// A field default owner of another type (`unique J* w = um(4);` with um returning unique<N>) is
+// refused. It used to default-construct the field and leak the object without a diagnostic.
+interface IIfdErr { int k(); };
+class IfdErrN : IIfdErr { int v = 0; IfdErrN(int a) { v = a; } int k() { return v; } };
+class IfdErrJ : IIfdErr { int v = 0; IfdErrJ(int a) { v = a; } int k() { return v * 10; } };
+unique IfdErrN* ifdErrMake(int a) { return new IfdErrN(a); }
+
+expect_error("cannot initialize field 'IfdErrHolder.w' of type") {
+    class IfdErrHolder { unique IfdErrJ* w = ifdErrMake(4); };
+}
+
+extern int main()
+{
+    return 0;
+}

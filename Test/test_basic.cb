@@ -4465,6 +4465,31 @@ bool testNegativeGlobalInit()
     return result;
 }
 
+// CONSTAUTO: `const auto` takes the type `auto` deduces and folds like `const int`.
+void cbBumpAlias(alias i8 p) { p++; }
+void cbBumpAlias16(alias i16 p) { p++; }
+void cbBumpAliasF(alias float p) { p = p + 1.0f; }
+int cbSizeOf<T>(T* p) { return (int)sizeof(T); }
+class CbCount<int N> { int get() { return N; } };
+int cbPickWidth(i8 x) { return 1; }
+int cbPickWidth(int x) { return 4; }
+struct CbShift { int v = 0; };
+int operator+(CbShift s, i8 x) { return 1; }
+int operator+(CbShift s, int x) { return 4; }
+int caPick(int x) { return 1; }
+int caPick(char x) { return 2; }
+int caPick(i64 x) { return 3; }
+int caGen<T>(T x)
+{
+    const auto k = sizeof(T);
+    return (int)(k * 10 + (i64)x);
+}
+struct CaBox
+{
+    int base;
+    int get() { const auto d = 5; return base + d; }
+};
+
 bool testExplicitIntTypes()
 {
     bool result = true;
@@ -4662,6 +4687,113 @@ bool testExplicitIntTypes()
     result &= Test("binary_suffix_u32_high_pick", pickBinarySuffix(0b10000000000000000000000000000000u), 2);
     if const (0xFFFFFFFF == -1) { result &= Test("hex_ladder_if_const_true", true, true); }
     else { result &= Test("hex_ladder_if_const_true", false, true); }
+
+    // CONSTAUTO: `const auto` has the type `auto` deduces, folds like `const int`, and picks overloads alike.
+    const auto caZ = 2;
+    auto caA = 2;
+    result &= Test("const_auto_value", (int)caZ, 2);
+    result &= Test("const_auto_size_matches_auto", (int)sizeof(caZ), (int)sizeof(caA));
+    result &= Test("const_auto_overload_matches_auto", caPick(caZ), caPick(caA));
+    const i8 caSpelled = 2;
+    result &= Test("const_auto_overload_char", caPick(caZ), 1);
+    result &= Test("const_auto_overload_matches_i8", caPick(caZ), caPick(caSpelled));
+    const auto caFold = 3;
+    int[caFold] caArr = default;
+    result &= Test("const_auto_array_dim", (int)sizeof(caArr), 12);
+    if const (caFold == 3) { result &= Test("const_auto_if_const", true, true); }
+    else { result &= Test("const_auto_if_const", false, true); }
+    static const auto caStatic = 6;
+    result &= Test("const_auto_static_local", (int)caStatic, 6);
+    for (int i = 0; i < 2; i++) { const auto caLoop = 4; result &= Test("const_auto_loop_body", (int)caLoop, 4); }
+    const auto caBig = 300;
+    result &= Test("const_auto_big_value", (i64)caBig, 300);
+    const auto caNeg = -2;
+    result &= Test("const_auto_negative", (i64)caNeg, -2);
+    const auto caDbl = 2.5;
+    result &= Test("const_auto_double", (int)(caDbl * 2), 5);
+    const auto caTrue = true;
+    result &= Test("const_auto_bool", caTrue, true);
+    const auto caChar = 'c';
+    result &= Test("const_auto_char", (int)caChar, 99);
+    result &= Test("const_auto_generic_int", caGen<int>(1), 41);
+    result &= Test("const_auto_generic_i64", caGen<i64>(3), 83);
+    auto caLam = () => { const auto a = 7; return a + 1; };
+    result &= Test("const_auto_lambda_body", caLam(), 8);
+    CaBox caBox = { base = 4 };
+    result &= Test("const_auto_method", caBox.get(), 9);
+
+    // CONSTAUTO: an `auto` local of a bare literal, comparison or float expression behaves as the spelled type.
+    auto cbAlias = 2;
+    cbBumpAlias(cbAlias);
+    result &= Test("auto_literal_alias_param", (int)cbAlias, 3);
+    auto cbBig = 300;
+    cbBumpAlias16(cbBig);
+    result &= Test("auto_literal_alias_param_i16", (int)cbBig, 301);
+    auto cbFloat = 2.5;
+    cbBumpAliasF(cbFloat);
+    result &= Test("auto_literal_alias_param_float", (int)(cbFloat * 2), 7);
+    auto cbPtrTarget = 2;
+    i8* cbPtr = &cbPtrTarget;
+    *cbPtr = 5;
+    result &= Test("auto_literal_store_through_pointer", (int)cbPtrTarget, 5);
+    auto cbAutoPtr = &cbPtrTarget;
+    *cbAutoPtr = 6;
+    result &= Test("auto_literal_auto_pointer", (int)cbPtrTarget, 6);
+    alias auto cbRef = cbPtrTarget;
+    cbRef = 7;
+    result &= Test("auto_literal_alias_auto", (int)cbPtrTarget, 7);
+    result &= Test("auto_literal_generic_pointer_i8", cbSizeOf(&cbPtrTarget), 1);
+    result &= Test("auto_literal_generic_pointer_i16", cbSizeOf(&cbBig), 2);
+    result &= Test("auto_literal_generic_pointer_float", cbSizeOf(&cbFloat), 4);
+    auto cbInt = 70000;
+    result &= Test("auto_literal_generic_pointer_int", cbSizeOf(&cbInt), 4);
+    auto cbCmp = cbInt < 3;
+    result &= Test("auto_comparison_generic_pointer", cbSizeOf(&cbCmp), 1);
+    auto cbSum = cbFloat * 2.0;
+    result &= Test("auto_float_arith_generic_pointer", cbSizeOf(&cbSum), 4);
+    auto cbTwo = 2;
+    string cbText = "v{cbTwo} {cbBig} {cbCmp}";
+    result &= Test("auto_literal_interpolation", cbText.data(), "v2 301 false");
+    result &= Test("auto_literal_to_string", cbTwo.toString().data(), "2");
+    Lambda<void()> cbInc = () => { cbTwo++; };
+    cbInc();
+    Lambda<int()> cbNested = () => { Lambda<int()> inner = () => cbTwo; return inner(); };
+    result &= Test("auto_literal_nested_capture", cbNested(), cbTwo);
+    int cbLoopSum = 0;
+    for (auto i = 0; i < 4; i++) { Lambda<int()> g = () => i; i8* q = &i; cbLoopSum += g() + *q; }
+    result &= Test("auto_literal_loop_capture", cbLoopSum, 12);
+    function<int(int)> cbFn = (int x) => x + 1;
+    result &= Test("auto_literal_function_value_arg", cbFn(cbAlias), 4);
+    auto cbM1 = 2, cbM2 = 2.5, cbM3 = true;
+    result &= Test("auto_literal_declarators", cbSizeOf(&cbM1) * 100 + cbSizeOf(&cbM2) * 10 + cbSizeOf(&cbM3), 141);
+    result &= Test("auto_literal_typeof_i8", typeof(cbTwo), "i8");
+    const auto cbN = 3;
+    CbCount<cbN> cbCount;
+    result &= Test("const_auto_value_arg", cbCount.get(), 3);
+    const auto cbN2 = cbN + 1;
+    CbCount<cbN2> cbCount2;
+    result &= Test("const_auto_value_arg_chain", cbCount2.get(), 4);
+    const auto cbN3 = (int)70000;
+    CbCount<cbN3> cbCount3;
+    result &= Test("const_auto_value_arg_cast", cbCount3.get(), 70000);
+    int cbCase = 0;
+    switch (3) { case cbN: cbCase = 1; break; default: cbCase = 2; break; }
+    result &= Test("const_auto_case_label", cbCase, 1);
+    // A minus over a parenthesised constant or a cast folds to an i8 / i16 that carried the name int.
+    auto cbNegSum = -(1 + 2);
+    i8* cbNegPtr = &cbNegSum;
+    *cbNegPtr = 5;
+    Lambda<int()> cbNegCapture = () => cbNegSum;
+    result &= Test("auto_negated_sum_store_and_capture", cbNegCapture(), 5);
+    auto cbNeg2 = -(100 * 3), cbNeg3 = -(1 << 2), cbNeg4 = -('a' + 1), cbNeg5 = -(int)5;
+    result &= Test("auto_negated_group_sizes", cbSizeOf(&cbNeg2) * 1000 + cbSizeOf(&cbNeg3) * 100 + cbSizeOf(&cbNeg4) * 10 + cbSizeOf(&cbNeg5), 2111);
+    result &= Test("auto_negated_group_values", (int)cbNeg2 + cbNeg3 + cbNeg4 + cbNeg5, -407);
+    const auto cbNegConst = -(1 + 2);
+    CbCount<cbNegConst> cbNegCount;
+    result &= Test("const_auto_negated_sum_value_arg", cbNegCount.get(), -3);
+    // Native overloads and operators read the i8, never the literal's C++ int.
+    CbShift cbShift = default;
+    result &= Test("auto_literal_native_overload", cbPickWidth(cbTwo) * 10 + (cbShift + cbTwo), 11);
 
     return result;
 }
@@ -12505,6 +12637,28 @@ struct Ci2StaticNamed {
 };
 struct CiCStr { const char* name = ""; int n = 0; CiCStr(const char* a) : name(a), n(2) { } };
 struct CiConstInt { const int a = 1; int b = 0; CiConstInt(int x) : a(x), b(a + 1) { } };
+// CTORIN3: `: f(a)` on a constructed native field is `f = T(a)`, as the declaration `T f = T(a)`.
+class CiN3 { int v = 0; CiN3(int a) { v = a; } };
+int ci3Built = 0;
+int ci3Dropped = 0;
+class CiB3 { int r = 0; int q = 7; CiB3(CiN3* p) { r = p.v; ci3Built++; } ~CiB3() { ci3Dropped++; } };
+class CiHold3 { CiB3 b; int tag = 0; CiHold3(CiN3* p) : b(p), tag(1) { } };
+struct CiNull3 { int r = 0; CiNull3(CiN3* p) { r = p == nullptr ? -1 : p.v; } };
+struct CiHoldNull3 { CiNull3 n = default; CiHoldNull3() : n(nullptr) { } };
+struct CiC3 { int a = 0; CiC3(int x) { a = x * 2; } };
+struct CiCopy3 { CiC3 c = default; CiCopy3(CiC3 o) : c(o) { } };
+struct CiPlain3 { int a = 5; int b = 6; };
+struct CiPlainCopy3 { CiPlain3 p = default; CiPlainCopy3(CiPlain3 o) : p(o) { } };
+class CiLent3 { CiC3 c; CiLent3(alias CiC3 o) : c(o) { } };
+struct CiSlot3 { CiN3* n = nullptr; int k = 4; };
+struct CiTake3 { CiSlot3 s = default; };
+struct CiSmall3 { int a = 3; };
+struct CiNames3 { const char*[2] names = default; int k = 3; };
+struct CiTakeNames3 { CiNames3 w = default; };
+class CiZero3 { int before = 7; CiSmall3 z = default; int after = 8; };
+class CiDef3 { CiC3 c; CiDef3() : c(default) { } };
+class CiGen3<T> { int r = 0; T pad = default; CiGen3(CiN3* p) { r = p.v; } };
+class CiGenHold3 { CiGen3<int> g = default; CiGenHold3(CiN3* p) : g(p) { } };
 
 bool testCtorInitList()
 {
@@ -12584,6 +12738,46 @@ bool testCtorInitList()
     result &= Test("ctor list const char* field", cs.name[1] == 'i' && cs.n == 2 ? 1 : 0, 1);
     CiConstInt ci = CiConstInt(4);
     result &= Test("ctor list const int field", ci.a * 10 + ci.b, 45);
+    // CTORIN3: a pointer argument of a constructed field is the constructor's, once, as `T f = T(p)`.
+    ci3Built = 0;
+    ci3Dropped = 0;
+    CiN3 n3 = CiN3(4);
+    int ci3Seen = 0;
+    {
+        CiHold3 h3 = CiHold3(&n3);
+        ci3Seen = h3.b.r * 10 + h3.b.q + h3.tag * 100;
+    }
+    result &= Test("ctor list pointer argument runs the field's constructor", ci3Seen, 147);
+    result &= Test("ctor list pointer argument builds the field once", ci3Built, 1);
+    result &= Test("ctor list pointer argument destroys the field once", ci3Dropped, 1);
+    CiHold3* h3p = new CiHold3(&n3);
+    result &= Test("ctor list pointer argument through new", h3p.b.r * 10 + h3p.b.q, 47);
+    delete h3p;
+    CiHoldNull3 hn3 = CiHoldNull3();
+    result &= Test("ctor list nullptr argument reaches the constructor", hn3.n.r, -1);
+    CiCopy3 cp3 = CiCopy3(CiC3(3));
+    result &= Test("ctor list copy of the field's class stays a copy", cp3.c.a, 6);
+    CiPlain3 pl3 = { a = 1, b = 2 };
+    CiPlainCopy3 pc3 = CiPlainCopy3(pl3);
+    result &= Test("ctor list copy of a plain struct stays a copy", pc3.p.a * 10 + pc3.p.b, 12);
+    CiC3 lent3 = CiC3(4);
+    CiLent3 le3 = CiLent3(lent3);
+    result &= Test("ctor list borrowed value of the field's class stays a copy", le3.c.a, 8);
+    CiTake3 tk3 = { s = &n3 };
+    result &= Test("pointer fills a struct that starts with one", tk3.s.n.v, 4);
+    CiTake3 tn3 = { s = nullptr };
+    result &= Test("nullptr fills only the pointer of a struct that starts with one",
+        (tn3.s.n == nullptr ? 10 : 0) + tn3.s.k, 14);
+    CiTakeNames3 nm3 = { w = "abc" };
+    result &= Test("text fills the first pointer of a struct that starts with an array of them",
+        (int)nm3.w.names[0][1] + nm3.w.k, 101);
+    CiZero3 zr3 = { z = nullptr };
+    result &= Test("nullptr zeroes a small struct field and nothing beside it",
+        zr3.before * 100 + zr3.z.a * 10 + zr3.after, 708);
+    CiDef3 df3 = CiDef3();
+    result &= Test("ctor list default of a constructed field", df3.c.a, 0);
+    CiGenHold3 gh3 = CiGenHold3(&n3);
+    result &= Test("ctor list pointer argument on a generic field", gh3.g.r, 4);
     return result;
 }
 
@@ -12598,6 +12792,64 @@ int hunt6Computed(int v) { switch (v) { case HKind.Lit + 1: return 2; case HKind
 int hunt6Base(HBase b) { switch (b) { case HBase.BP: return 1; case HBase.BQ: return 2; default: return 0; } }
 int hunt6Const(int v) { switch (v) { case HLimit: return 1; case HCfg.Lim: return 2; default: return 0; } }
 int hunt6Sized() { int[HSz.SzN] arr; arr[3] = 9; return arr[3]; }
+
+// CASELOCAL: a const integer, bool, char, enum or sized local is a case label constant, as a const global is.
+int caseLocalPlain() { const int z = 2; int a = 2; switch (a) { case z: return 1; default: return 9; } }
+int caseLocalExpr() { const int z = 2; int a = 3; switch (a) { case z + 1: return 1; default: return 9; } }
+int caseLocalNeg() { const int z = -2; int a = 2; switch (a) { case -z: return 1; default: return 9; } }
+int caseLocalCast() { const int z = 2; int a = 2; switch (a) { case (int)z: return 1; default: return 9; } }
+int caseLocalCond() { const int z = 2; int a = 1; switch (a) { case (z > 1 ? 1 : 5): return 1; default: return 9; } }
+int caseLocalArm() { const int z = 2; int a = 2; switch (a) { case z => return 1; default => return 9; } }
+int caseLocalBool() { const bool z = true; int a = 1; switch (a) { case z: return 1; default: return 9; } }
+int caseLocalChar() { const char z = 'a'; int a = 97; switch (a) { case z: return 1; default: return 9; } }
+int caseLocalLong() { const long z = 5; long a = 5; switch (a) { case z: return 1; default: return 9; } }
+int caseLocalUint() { const uint z = 3; uint a = 3; switch (a) { case z: return 1; default: return 9; } }
+int caseLocalU8() { const u8 z = 200; int a = 200; switch (a) { case z: return 1; default: return 9; } }
+int caseLocalU8Wrap() { const u8 z = 300; int a = 44; switch (a) { case z: return 1; default: return 9; } }
+int caseLocalI8() { const i8 z = -3; int a = -3; switch (a) { case z: return 1; default: return 9; } }
+int caseLocalBigLong() { const i64 z = 4294967296; i64 a = 4294967296; switch (a) { case z: return 1; default: return 9; } }
+int caseLocalU32Max() { const u32 z = 4294967295; u32 a = 4294967295; switch (a) { case z: return 1; default: return 9; } }
+int caseLocalI32Wrap() { const int z = 3000000000; int a = -1294967296; switch (a) { case z: return 1; default: return 9; } }
+int caseLocalChain() { const int a1 = 2; const int z = a1 + 1; int a = 3; switch (a) { case z: return 1; default: return 9; } }
+int caseLocalSizeof() { const int z = sizeof(int); int a = 4; switch (a) { case z: return 1; default: return 9; } }
+int caseLocalEnum() { enum CaseLocalE : int { X = 2 }; const CaseLocalE z = CaseLocalE.X; int a = 2; switch (a) { case z: return 1; default: return 9; } }
+int caseLocalNested() { const int z = 7; int a = 2; { const int z = 2; switch (a) { case z: return 1; default: return 9; } } }
+int caseLocalStatic() { static const int z = 2; int a = 2; switch (a) { case z: return 1; default: return 9; } }
+int caseLocalLambdaBody() { function<int(int)> f = (int x) => { const int z = 2; switch (x) { case z: return 1; default: return 9; } }; return f(2); }
+int caseLocalLambdaCapture() { const int z = 2; Lambda<int(int)> f = (int x) => { switch (x) { case z: return 1; default: return 9; } }; return f(2); }
+int caseLocalGeneric<T>() { const int z = sizeof(T); int b = 4; switch (b) { case z: return 1; default: return 9; } }
+struct CaseLocalBox { int run(int a) { const int z = 2; switch (a) { case z: return 1; default: return 9; } } };
+int testCaseLocalConstLabels()
+{
+    int passed = 0;
+    passed += Test("caselocal_plain", caseLocalPlain(), 1);
+    passed += Test("caselocal_expr", caseLocalExpr(), 1);
+    passed += Test("caselocal_neg", caseLocalNeg(), 1);
+    passed += Test("caselocal_cast", caseLocalCast(), 1);
+    passed += Test("caselocal_cond", caseLocalCond(), 1);
+    passed += Test("caselocal_arm", caseLocalArm(), 1);
+    passed += Test("caselocal_bool", caseLocalBool(), 1);
+    passed += Test("caselocal_char", caseLocalChar(), 1);
+    passed += Test("caselocal_long", caseLocalLong(), 1);
+    passed += Test("caselocal_uint", caseLocalUint(), 1);
+    passed += Test("caselocal_u8", caseLocalU8(), 1);
+    passed += Test("caselocal_u8_wrap", caseLocalU8Wrap(), 1);
+    passed += Test("caselocal_i8", caseLocalI8(), 1);
+    passed += Test("caselocal_big_long", caseLocalBigLong(), 1);
+    passed += Test("caselocal_u32_max", caseLocalU32Max(), 1);
+    passed += Test("caselocal_i32_wrap", caseLocalI32Wrap(), 1);
+    passed += Test("caselocal_chain", caseLocalChain(), 1);
+    passed += Test("caselocal_sizeof", caseLocalSizeof(), 1);
+    passed += Test("caselocal_enum", caseLocalEnum(), 1);
+    passed += Test("caselocal_nested", caseLocalNested(), 1);
+    passed += Test("caselocal_static", caseLocalStatic(), 1);
+    passed += Test("caselocal_lambda_body", caseLocalLambdaBody(), 1);
+    passed += Test("caselocal_lambda_capture", caseLocalLambdaCapture(), 1);
+    passed += Test("caselocal_generic", caseLocalGeneric<int>(), 1);
+    CaseLocalBox box;
+    passed += Test("caselocal_method", box.run(2), 1);
+    return passed;
+}
 
 extern int main()
 {
@@ -12815,6 +13067,8 @@ extern int main()
     total++; passed += testStaticStorageRules() ? 1 : 0;
     total++; passed += testDefinitionOrder() ? 1 : 0;
     total++; passed += testCtorInitList() ? 1 : 0;
+    total += 25; passed += testCaseLocalConstLabels();
+    total++; passed += testFieldCharArrayLiteral() ? 1 : 0;
     printf("%d/%d tests passed.\n", passed, total);
     return passed == total ? 0 : 1;
 }
@@ -21458,5 +21712,30 @@ bool testStaticStorageRules()
         float fx = 1.0f;
         bool rb = fx == "5";
     }
+    return result;
+}
+
+// A fixed-array field takes a string literal the way a local `char[N] c = "text";` does.
+class FcaLitChars { char[6] c = "abc"; int g = 7; };
+struct FcaLitStruct { char[6] c = "xy"; u8[4] u = "hi"; };
+class FcaLitGen<T> { char[5] c = "gen"; T v = default; };
+class FcaLitBrace { char[6] c = "abc"; };
+class FcaLitStatic { static char[6] c = "abc"; int g = 7; };
+bool testFieldCharArrayLiteral()
+{
+    bool result = true;
+    FcaLitChars a = FcaLitChars();
+    result &= Test("char[6] field default from a literal", a.c[1] == 'b' && a.c[3] == 0 && a.g == 7, true);
+    FcaLitStruct s = FcaLitStruct();
+    result &= Test("struct char and u8 field defaults from literals", s.c[1] == 'y' && s.u[1] == 'i', true);
+    FcaLitGen<int> g = FcaLitGen<int>();
+    result &= Test("generic class char field default from a literal", g.c[2] == 'n' && g.v == 0, true);
+    FcaLitBrace b = { c = "hey" };
+    result &= Test("brace initializer still overrides the field literal", b.c[1] == 'e', true);
+    FcaLitStatic t = FcaLitStatic();
+    FcaLitStatic w = FcaLitStatic();
+    result &= Test("static char[6] field from a literal reads through the type", FcaLitStatic.c[1] == 'b' && t.g == 7, true);
+    t.c[1] = 'q';
+    result &= Test("static char[6] field from a literal is one storage", w.c[1] == 'q' && FcaLitStatic.c[1] == 'q', true);
     return result;
 }

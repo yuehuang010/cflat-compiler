@@ -4302,6 +4302,10 @@ bool MainListener::UnifyTernaryArmTypes(CFlatParser::ConditionalExpressionContex
             bool trueIsUnique = trueValue->getType() == tt && isCoreUniqueStruct(tt);
             bool falseIsUnique = falseValue->getType() == ft && isCoreUniqueStruct(ft);
             if (trueIsUnique == falseIsUnique) return true;
+            // `c ? uniqueCall() : moveCall()`: the join owns both results, so neither arm's temporary may.
+            const bool joinOwnsBothCalls = trueValue != nullptr && falseValue != nullptr
+                && compiler->FindOwnedReturnEntry(trueValue) != nullptr
+                && compiler->FindOwnedReturnEntry(falseValue) != nullptr;
             auto lowerUnique = [&](llvm::Value*& value, llvm::Type* type) {
                 LLVMBackend::NamedVariable receiver;
                 receiver.Primary = value;
@@ -4348,6 +4352,7 @@ bool MainListener::UnifyTernaryArmTypes(CFlatParser::ConditionalExpressionContex
                                 compiler->PropagateOwnedReturnTemp(wrapper, value);
                                 compiler->SuppressCallerRelease(wrapper);
                                 compiler->RegisterOwnedReturnTemp(value, fnName, ptrType, false);
+                                if (joinOwnsBothCalls) compiler->UnregisterOwnedStructTempsHolding(wrapper);
                             }
                         }
                         return;
@@ -10698,6 +10703,21 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             result.cxxArithIdentity = longJoinName;
             result.cxxLongJoin = true;
         }
+        // A join of `auto` literal locals (or one and an int literal) stays the C++ int they are.
+        const auto narrowIntArm = [&](const LLVMBackend::TypedValue& shape) {
+            return shape.value != nullptr && shape.cxxArithIdentity == "int"
+                && shape.value->getType()->isIntegerTy() && !shape.value->getType()->isIntegerTy(1)
+                && shape.value->getType()->getIntegerBitWidth() < 32;
+        };
+        const auto intArm = [&](const LLVMBackend::TypedValue& shape, antlr4::ParserRuleContext* arm) {
+            return narrowIntArm(shape) || ConditionalArithmeticLiteralIdentity(arm) == "int";
+        };
+        if (result.cxxArithIdentity.empty() && (narrowIntArm(trueShape) || narrowIntArm(falseShape))
+            && intArm(trueShape, expressionTrueCtx) && intArm(falseShape, expressionFalseCtx))
+        {
+            result.cxxArithIdentity = "int";
+            result.cxxLongJoin = true;
+        }
         // r3: a `?:` of narrow int arms keeps the wider arm mark (both arms narrow, one runtime).
         result.arithNarrowWidth = LLVMBackend::ArithResultNarrowWidth(trueShape, falseShape);
         JoinTernaryPointerShape(result, trueShape, falseShape,
@@ -10852,6 +10872,14 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                                           trueShape, expressionTrueCtx);
             }
             LLVMBackend::TypeAndValue common = ConditionalArmCommonType(left, right);
+            // `(c ? a : b) = v` / `&(c ? a : b)` name the selected slot: its own type, never the promoted one,
+            // or the store writes past an i8 / char slot.
+            if ((assignmentTarget || addressOperand) && !common.TypeName.empty()
+                && compiler->GetType(common) != resultValue->getType())
+            {
+                if (compiler->GetType(left) == resultValue->getType()) common = left;
+                else common.TypeName.clear();
+            }
             if (!common.TypeName.empty())
             {
                 llvm::Type* commonLlvmType = compiler->GetType(common);
@@ -10891,6 +10919,14 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                     }
                     else
                         resultValue = compiler->CreateCast(resultValue, commonLlvmType, !result.isUnsigned);
+                    // A converted join passed to a call or operator is a new value ([expr.cond] prvalue):
+                    // the arms' slots hold another type.
+                    if (inCallArgument_ || inCxxCallArgument_ || compoundOperand)
+                    {
+                        result.storage = nullptr;
+                        result.receiverStorage = nullptr;
+                        result.isRvalue = true;
+                    }
                 }
                 result.value = resultValue;
                 result.isUnsigned = common.IsUnsignedInteger() != -1;
@@ -12346,6 +12382,77 @@ static bool IsExplicitValueCastArmNode(antlr4::tree::ParseTree* node)
     return false;
 }
 
+bool MainListener::ArmIsNullByGuard(llvm::Value* arm) const
+{
+    auto* load = llvm::dyn_cast_or_null<llvm::LoadInst>(arm);
+    if (load == nullptr) return false;
+    auto* slot = llvm::dyn_cast<llvm::AllocaInst>(load->getPointerOperand());
+    if (slot == nullptr || !compilerLLVM->AllocaIsLoadStoreOnly(slot)) return false;
+    auto storedBefore = [&](const llvm::Instruction* end) {
+        for (auto it = end->getIterator(); it != end->getParent()->begin();)
+            if (auto* store = llvm::dyn_cast<llvm::StoreInst>(&*--it);
+                store != nullptr && store->getPointerOperand() == slot)
+                return true;
+        return false;
+    };
+    const llvm::Instruction* end = load;
+    for (int depth = 0; depth < 8; ++depth)
+    {
+        if (storedBefore(end)) return false;
+        const llvm::BasicBlock* block = end->getParent();
+        const llvm::BasicBlock* pred = block->getSinglePredecessor();
+        const llvm::Instruction* term = pred != nullptr ? cflat_llvm::GetTerminatorOrNull(pred) : nullptr;
+        if (term == nullptr) return false;
+        llvm::Value* tested = nullptr;
+        if (term->getNumSuccessors() == 2 && term->getSuccessor(0) != term->getSuccessor(1)
+            && term->getNumOperands() > 0)
+            if (auto* compare = llvm::dyn_cast<llvm::ICmpInst>(term->getOperand(0)); compare != nullptr
+                && compare->isEquality() && llvm::isa<llvm::ConstantPointerNull>(compare->getOperand(1))
+                && block == term->getSuccessor(compare->getPredicate() == llvm::CmpInst::ICMP_EQ ? 0 : 1))
+                tested = compare->getOperand(0);
+        if (auto* read = llvm::dyn_cast_or_null<llvm::LoadInst>(tested);
+            read != nullptr && read->getPointerOperand() == slot && read->getParent() == pred)
+        {
+            for (auto it = read->getIterator(); it != pred->end(); ++it)
+                if (auto* store = llvm::dyn_cast<llvm::StoreInst>(&*it);
+                    store != nullptr && store->getPointerOperand() == slot)
+                    return false;
+            return true;
+        }
+        end = term;
+    }
+    return false;
+}
+
+MainListener::CoalesceLeft MainListener::AdoptOwnedReturnAsFallback(const LLVMBackend::TypedValue& lhsShape,
+        llvm::Value* lhs, llvm::Value* lhsStorage, llvm::Value* rhs)
+{
+    auto* compiler = compilerLLVM;
+    if (lhs == nullptr || rhs == nullptr || !rhs->getType()->isPointerTy() || compiler->IsOwningPtrTempValue(lhs))
+        return CoalesceLeft::NoOwningReturn;
+    const auto* owned = compiler->FindOwnedReturnEntry(rhs);
+    // `p ?? (e ?? mk())`: the inner join owns nothing as a whole, so only a borrowed `p` is marked.
+    const bool innerJoin = owned == nullptr && compiler->JoinCarriesFallback(rhs);
+    if (innerJoin && JoinArmIsProvablyNull(lhs)) return CoalesceLeft::NoOwningReturn;
+    if (!innerJoin)
+    {
+        if (owned == nullptr || !owned->IsOwningPtr || owned->TypeName.empty()) return CoalesceLeft::NoOwningReturn;
+        compiler->RegisterOwnedNewTemp(rhs, owned->TypeName, owned->AllocAlign);
+        // `p` is null for certain: the join is the call, and its consumers may take the call's ownership.
+        if (JoinArmIsProvablyNull(lhs)) return CoalesceLeft::Null;
+    }
+    compiler->lastCallReturnsOwned = false;
+    if (!lhs->getType()->isPointerTy() || compiler->IsUniqueFieldReadValue(lhs))
+        return CoalesceLeft::NoOwningReturn;
+    if (lhsShape.isExplicitMove || compiler->IsMovedOutPtrValue(lhs) || compiler->TernaryArmJoinsOwning(lhs, true)
+        || ArmIsNullByGuard(lhs))
+        return innerJoin ? CoalesceLeft::NoOwningReturn : CoalesceLeft::Owned;
+    const auto* local = lhsStorage != nullptr ? compiler->FindVariableByStorage(lhsStorage) : nullptr;
+    if (local == nullptr || (!local->IsOwning && !local->IsNewAllocated && !local->TypeAndValue.IsUnique))
+        return CoalesceLeft::Unowned;
+    return innerJoin ? CoalesceLeft::NoOwningReturn : CoalesceLeft::OwningLocal;
+}
+
 LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
         CFlatParser::ConditionalExpressionContext* ctx, ResultUse use) {
         RequireStackHeadroom(ctx);
@@ -12908,6 +13015,7 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
             // the RHS is a bare `new` (or an inner '??' that owns one) and the LHS is not provably null.
             LLVMBackend::NullCoalesceFallback fallbackOwner;
             bool rhsOwnsFallback = false;
+            auto coalesceLeft = CoalesceLeft::NoOwningReturn;   // see AdoptOwnedReturnAsFallback
 
             // A bare `new` LHS runs on both paths; ledger it here so the after-call cleanup frees it.
             if (inCallArgument_ && compiler->IsOwnedNewTemp(lhs))
@@ -12998,6 +13106,11 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
             compiler->SwitchToBlock(nullBlock);
             nullCoalesceControlScope.emplace(compiler);
             llvm::Value* rhs = nullptr;
+            // The right operand is an owning return, or a join that is one (`e ?? p ?? mk()`, null `p`).
+            auto rhsCountedOwner = [&]() {
+                return compiler->FindOwnedReturnEntry(rhs) != nullptr
+                    || (compiler->IsOwnedNewTemp(rhs) && compiler->FindNullCoalesceJoin(rhs) != nullptr);
+            };
             // A join with no destination (a call argument) carries the left arm's class when the right arm derives from it.
             std::string coalesceJoinClass;
             llvm::Value* rhsStorage = nullptr;
@@ -13036,6 +13149,7 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
                     rhsShape = rhsTv;
                     rhs = rhsTv.value;
                     rhsStorage = rhsTv.receiverStorage;
+                    coalesceLeft = AdoptOwnedReturnAsFallback(lhsTv, lhs, lhsStorage, rhs);
                     // A discarded '??' keeps its right operand in Discard mode (its arm checks run),
                     // so a discarded '?:' gives no value: join a null of the left type, unread.
                     if (rhs == nullptr || rhs->getType()->isVoidTy())
@@ -13282,16 +13396,20 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
                 if (!inCallArgument_ && !moveUniquePointerJoin && rhs != nullptr && lhs != nullptr
                     && resultAlloca->getAllocatedType()->isPointerTy()
                     && lhs->getType()->isPointerTy() && rhs->getType()->isPointerTy()
-                    && !compiler->IsRawArrayResult(lhs) && !compiler->IsRawArrayResult(rhs)
-                    && !JoinArmIsProvablyNull(lhs))
+                    && !compiler->IsRawArrayResult(lhs)
+                    && (!compiler->IsRawArrayResult(rhs) || rhsCountedOwner()))
                 {
-                    if (const auto* owned = compiler->FindOwnedNewTemp(rhs); owned != nullptr)
+                    if (const auto* owned = compiler->FindOwnedNewTemp(rhs);
+                        owned != nullptr && !JoinArmIsProvablyNull(lhs))
                     {
                         rhsOwnsFallback = true;
                         fallbackOwner.TypeName = owned->TypeName;
                         fallbackOwner.AllocAlign = owned->AllocAlign;
                         fallbackOwner.Slot = compiler->AllocaAtEntry(rhs->getType(), nullptr,
                                                                      "coalesce.fallback");
+                        if (compiler->IsRawArrayResult(rhs))
+                            fallbackOwner.CountSlot = compiler->AllocaAtEntry(
+                                compiler->builder->getInt64Ty(), nullptr, "coalesce.fallback.count");
                     }
                     else if (const auto* inner = compiler->FindNullCoalesceJoin(rhs);
                              inner != nullptr && inner->Fallback.Slot != nullptr)
@@ -13438,6 +13556,10 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
                         ? compiler->Upconvert(rhsCount.Count, compiler->builder->getInt64Ty())
                         : compiler->builder->getInt64(-1),
                     rawCountAlloca);
+                if (rhsOwnsFallback && fallbackOwner.CountSlot != nullptr)
+                    compiler->builder->CreateStore(
+                        compiler->builder->CreateLoad(compiler->builder->getInt64Ty(), rawCountAlloca),
+                        fallbackOwner.CountSlot);
                 rhsPostfix.Flush();
                 rhsBr = compiler->CreateJump(resumeBlock);
             }
@@ -13505,15 +13627,24 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
                 }
                 compiler->RegisterNullCoalesceJoin(
                     joined, { { lhs, lhsBr->getParent(),
-                                    coalesceArmIsProvenBorrow(lhsTv, lhs, lhsStorage),
+                                    coalesceLeft == CoalesceLeft::Unowned || coalesceArmIsProvenBorrow(lhsTv, lhs, lhsStorage),
                                     coalesceArmIsUnmovedUniqueField(lhsTv, lhs, lhsStorage) },
                               { rhs, rhsBr->getParent(),
                                     coalesceArmIsProvenBorrow(rhsShape, rhs, rhsStorage),
                                     coalesceArmIsUnmovedUniqueField(rhsShape, rhs, rhsStorage) } });
                 compiler->AttachNullCoalesceFallback(joined, fallbackOwner);
+                if (coalesceLeft == CoalesceLeft::Owned || coalesceLeft == CoalesceLeft::OwningLocal)
+                    compiler->MarkCoalesceArmsOwned(joined, coalesceLeft == CoalesceLeft::OwningLocal);
                 if (!inCallArgument_ && JoinArmIsProvablyNull(lhs)
                     && compiler->IsOwnedNewTemp(rhs))
+                {
                     compiler->PropagateOwnedNewTemp(rhs, joined);
+                    // An owning return may be an array: its count crosses the join with it.
+                    if (compiler->IsRawArrayResult(rhs) && rhsCountedOwner())
+                        compiler->RegisterRawArrayResult(joined,
+                            compiler->builder->CreateLoad(compiler->builder->getInt64Ty(), rawCountAlloca),
+                            compiler->FindRawArrayResult(rhs)->AllocAlign);
+                }
                 compiler->PropagateBondedValue(lhs, rhs, joined);
                 compiler->RegisterJoinArmCastOccurrence(joined, 0, lhsOcc);
                 compiler->RegisterJoinArmCastOccurrence(joined, 1, rhsOcc);
@@ -14742,7 +14873,7 @@ LLVMBackend::TypedValue MainListener::ParseLogicalOrExpression(CFlatParser::Logi
                     // A C++ brace list built here lives to the end of the full-expression (as
                     // in C++), guarded by a flag set only when this operand ran.
                     auto braceLists = compiler->HoistBraceListTempsSince(rhsMark, logicStart);
-                    compiler->FlushOwnedTempsSince(rhsMark, nullptr);
+                    compiler->FlushOwnedTempsSince(rhsMark, nullptr, logicStart);
                     compiler->RestoreOwnedStructTemps(std::move(braceLists));
                     compiler->CreateAssignment(left, resultStorage);
                 }

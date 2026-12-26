@@ -1,5 +1,6 @@
 // A `unique C*` lends its C to a plain interface slot; it still owns it, so it cannot fill an
 // owning slot without `move`, cannot be returned through the borrow, and an array is no single C.
+interface IErrLend2 { int two(); };
 interface IErrLend { int k(); };
 class ErrLend : IErrLend { int v = 0; int k() { return v; } };
 class ErrOther { int v = 0; };
@@ -17,6 +18,67 @@ expect_error("cannot return a borrow of a local owner as interface 'IErrLend'") 
     IErrLend errLendSame(IErrLend p) { return p; }
     IErrLend errLendThrough() { unique ErrLend* u = new ErrLend(); return errLendSame(u); }
 }
+
+// A default follows the rules of the written argument, and a factory those of a `unique C*` one.
+IErrLend errLendGlobal = default;
+unique ErrLend* errLendOwned = default;
+interface IErrLendWide : IErrLend { int w(); };
+expect_error("no overload of 'errLendDefOther' matches the given arguments") {
+    int errLendDefOther(IErrLend p = new ErrOther()) { return p.k(); }
+}
+expect_error("cannot initialize unique<IErrLend> from") {
+    int errLendDefBorrow(unique IErrLend p = errLendGlobal) { return p.k(); }
+}
+expect_error("cannot consume owning value 'errLendOwned' out of storage that outlives this function") {
+    unique IErrLend errLendRetGlobal() { return errLendOwned; }
+}
+expect_error("cannot consume field 'ErrLendHolder.a' through borrowed parameter 'h'") {
+    unique IErrLend errLendRetField(ErrLendHolder* h) { return h.a; }
+}
+expect_error("cannot return borrowed value 'p' as 'unique<IErrLend>'") {
+    unique IErrLend errLendRetBorrow(ErrLend* p) { return p; }
+}
+expect_error("cannot return this value: its type does not match") {
+    unique IErrLend errLendRetOther() { unique ErrOther* o = new ErrOther(); return o; }
+}
+expect_error("cannot return this value: its type does not match") {
+    unique IErrLendWide errLendRetParent() { unique IErrLend o = new ErrLend(); return o; }
+}
+expect_error("cannot return an 'alias' value 'errLendAlias'") {
+    alias unique IErrLendWide errLendAlias(IErrLendWide q) { static unique IErrLendWide s = default; return s; }
+    move IErrLend errLendRetAlias(IErrLendWide q) { return errLendAlias(q); }
+}
+
+// A plain interface return lends the object: an owner that ends with the function has none to lend.
+expect_error("Declare the return type 'unique IErrLend'") {
+    IErrLend errLendLocal() { unique IErrLend u = new ErrLend(); return u; }
+}
+expect_error("Declare the return type 'unique IErrLend'") {
+    IErrLend errLendParam(unique IErrLend u) { return u; }
+}
+expect_error("Declare the return type 'unique IErrLend'") {
+    IErrLend errLendLocalPtr() { unique ErrLend* u = new ErrLend(); return u; }
+}
+expect_error("cannot return 'x.c' as interface 'IErrLend' - this function owns the object") {
+    IErrLend errLendLocalField() { ErrLendHolder x = default; return x.c; }
+}
+expect_error("Declare the return type 'unique IErrLend'") {
+    IErrLend errLendLocalList() { list<unique IErrLend> l = default; return l[0]; }
+}
+expect_error("cannot return a local owner as interface 'IErrLend' - this function frees the object") {
+    IErrLend errLendLocalPick(bool c) { unique IErrLend u = new ErrLend(); return c ? u : nullptr; }
+}
+expect_error("cannot return an owner of 'ErrLend' as 'alias IErrLend'") {
+    alias IErrLend errLendSlot(ErrLendHolder* p) { return p.a; }
+}
+int errLendPair(IErrLend p) { return 1; }
+int errLendPair(IErrLendWide p) { return 2; }
+expect_error("ambiguous call to 'errLendPair'") {
+    int errLendPairNull() { return errLendPair(nullptr); }
+}
+
+int errLendBoth(IErrLend a, ErrLend* b) { return 1; }
+int errLendBoth(IErrLend a, IErrLend2 b) { return 2; }
 
 extern int main()
 {
@@ -54,5 +116,6 @@ extern int main()
     expect_error("'ErrOther' does not implement interface 'IErrLend'") { IErrLend[2] q = { other, other }; }
     expect_error("cannot convert 'ErrLend[3]' to interface 'IErrLend'") { ErrLendPlain w = { i = a }; }
     expect_error("cannot store unique field 'errLendMake.a' of a temporary into") { IErrLend[2] q = { errLendMake().a, u }; }
+    expect_error("ambiguous call to 'errLendBoth'") { errLendBoth(nullptr, nullptr); }
     return 0;
 }

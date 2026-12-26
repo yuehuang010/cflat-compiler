@@ -1,0 +1,14 @@
+// A plain interface field (`I w`) given an owner (`um(4)` returning unique<N>) is refused: the field
+// would drop the value and leak the object. The field must be declared `unique I` to own it.
+interface IIfdPlain { int k(); };
+class IfdPlainN : IIfdPlain { int v = 0; IfdPlainN(int a) { v = a; } int k() { return v; } };
+unique IfdPlainN* ifdPlainMake(int a) { return new IfdPlainN(a); }
+
+expect_error("cannot initialize field 'IfdPlainHolder.w' of interface type 'IIfdPlain' from an owned value") {
+    class IfdPlainHolder { IIfdPlain w = ifdPlainMake(4); };
+}
+
+extern int main()
+{
+    return 0;
+}

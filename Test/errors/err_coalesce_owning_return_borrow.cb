@@ -1,0 +1,43 @@
+// `p ?? mk()` with an owning return on the right and a borrowed left: a place that takes ownership
+// would free an object the owner of `p` still holds, so each such place refuses the join.
+import "unique.cb";
+import "list.cb";
+
+class CoalOwnN { int v = 0; CoalOwnN(int a) { v = a; } };
+class CoalOwnF { unique CoalOwnN* u; };
+move CoalOwnN* coalOwnMake(int a) { return new CoalOwnN(a); }
+
+expect_error("cannot assign a borrowed value to unique") {
+    void coalOwnField()
+    {
+        CoalOwnN a = CoalOwnN(1);
+        CoalOwnN* p = &a;
+        CoalOwnF f;
+        f.u = p ?? coalOwnMake(9);
+    }
+}
+
+expect_error("cannot move the borrowed left operand of '??'") {
+    void coalOwnAdd()
+    {
+        CoalOwnN a = CoalOwnN(1);
+        CoalOwnN* p = &a;
+        list<unique CoalOwnN*> l;
+        l.add(p ?? coalOwnMake(9));
+    }
+}
+
+expect_error("cannot initialize unique<CoalOwnN> 'q' from a borrowed value") {
+    void coalOwnDecl()
+    {
+        CoalOwnN a = CoalOwnN(1);
+        CoalOwnN* p = &a;
+        unique CoalOwnN* q = p ?? coalOwnMake(9);
+    }
+}
+
+expect_error("function declares 'move' return type but returned expression is not owned") {
+    move CoalOwnN* coalOwnReturn(CoalOwnN* p) { return p ?? coalOwnMake(9); }
+}
+
+extern int main() { return 0; }

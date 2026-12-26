@@ -4355,6 +4355,10 @@ LLVM_ATTRIBUTE_NOINLINE void LLVMBackend::CheckConditionalMoveParamDiagnostics(
                     SpellFunctionSymbol(*this, functionName), declaredName);
             }
         }
+        // `take(p ?? mk())` with an unowned `p`: the sink would free an object its owner still holds.
+        else if (paramIsMoveSink && !arg.IsExplicitMove && JoinHasProvenBorrowedArm(arg.Primary))
+            LogBorrowedPointerMoveSinkError("the borrowed left operand of '??'", param.VariableName,
+                SpellFunctionSymbol(*this, functionName), "", false);
         const auto deferred = std::find_if(arg.ConditionalMoveSources.begin(),
             arg.ConditionalMoveSources.end(), [](const auto& source) {
                 return !source.DeferredDiagnostic.empty();
@@ -5630,11 +5634,38 @@ llvm::Value* LLVMBackend::ConvertCxxPointerRefValue(const NamedVariable& arg, co
         return AdjustCxxPointerForStore(pointer, at, value, "the argument");
 }
 
+// True when `storage` is known to be a scalar slot smaller than `valueType`: a reference to the value
+// must not bind it, the callee would read past its end.
+static bool IsSlotNarrowerThanValue(const llvm::Value* storage, const llvm::Type* valueType, int depth = 0)
+{
+        if (storage == nullptr || valueType == nullptr || depth > 4
+            || !(valueType->isIntegerTy() || valueType->isFloatingPointTy()))
+            return false;
+        if (const auto* phi = llvm::dyn_cast<llvm::PHINode>(storage))
+            return llvm::any_of(phi->incoming_values(), [&](const llvm::Use& in) {
+                return IsSlotNarrowerThanValue(in.get(), valueType, depth + 1); });
+        const llvm::Type* slot = nullptr;
+        if (const auto* alloca = llvm::dyn_cast<llvm::AllocaInst>(storage)) slot = alloca->getAllocatedType();
+        else if (const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(storage)) slot = gep->getResultElementType();
+        else if (const auto* global = llvm::dyn_cast<llvm::GlobalVariable>(storage)) slot = global->getValueType();
+        return slot != nullptr && (slot->isIntegerTy() || slot->isFloatingPointTy())
+            && (slot->getPrimitiveSizeInBits() + 7) / 8 < (valueType->getPrimitiveSizeInBits() + 7) / 8;
+}
+
 llvm::Value* LLVMBackend::LowerAliasByPointerArg(const NamedVariable& arg,
                                                  const TypeAndValue& param,
                                                  bool strictCxxScalarType,
                                                  bool allowPointerRefTemporary)
 {
+        // A `?:` over i8 / char slots is an int: the reference binds a temporary, not the narrow slot.
+        if (!arg.TypeAndValue.Pointer && arg.Primary != nullptr
+            && IsSlotNarrowerThanValue(arg.Storage, arg.Primary->getType()))
+        {
+            NamedVariable value = arg;
+            value.Storage = nullptr;
+            value.IsRvalue = true;
+            return LowerAliasByPointerArg(value, param, strictCxxScalarType, allowPointerRefTemporary);
+        }
         RejectCxxConstLvalueReferenceBinding(param, arg);
         // CVNULL r2: overload ranking refuses these first; a route that skips it stops here too.
         if (IsCxxNonPointerForPointerReference(arg, param, false))
@@ -6196,6 +6227,14 @@ llvm::Value* LLVMBackend::LowerByValueArg(llvm::Value* value, const TypeAndValue
 
 llvm::Value* LLVMBackend::LowerPointerParamArg(const NamedVariable& arg)
 {
+        if (!arg.TypeAndValue.Pointer && arg.Primary != nullptr
+            && arg.RarePtrs.get().NullConditionalBorrowStorage == nullptr
+            && IsSlotNarrowerThanValue(arg.Storage, arg.Primary->getType()))
+        {
+            auto* temporary = AllocaAtEntry(arg.Primary->getType(), nullptr);
+            builder->CreateStore(arg.Primary, temporary);
+            return temporary;
+        }
         if (!arg.TypeAndValue.Pointer
             && (arg.Storage != nullptr || arg.RarePtrs.get().NullConditionalBorrowStorage != nullptr)
             && !(arg.Primary != nullptr && arg.Primary->getType()->isPointerTy()))
@@ -7588,6 +7627,10 @@ llvm::Value* LLVMBackend::CallInterfaceMethod(llvm::Value* ifacePtr, const std::
                 if (boxed == nullptr) return nullptr;
                 callArgs.push_back(boxed);
             }
+            else if (IsNullptrForInterface(nv, param))
+            {
+                callArgs.push_back(NullInterfaceValue());
+            }
             else if (IsCoreUniqueToInterfaceBorrow(nv, param))
             {
                 llvm::Value* boxed = BorrowCoreUniqueAsInterface(nv, param);
@@ -7623,6 +7666,10 @@ llvm::Value* LLVMBackend::CallInterfaceMethod(llvm::Value* ifacePtr, const std::
                 if (nv.TypeAndValue.Pointer)
                 {
                     argDataPtr = nv.Primary != nullptr ? nv.Primary : CreateLoad(nv.Storage);
+                    // `q.m(new C())`: the box borrows an object only this statement owns.
+                    if (!InterfaceCallMayRetainBondedArg(ifaceName, methodInfo->Name,
+                            methodInfo->Parameters.size(), static_cast<unsigned>(i)))
+                        RegisterBorrowedInterfaceArgTemp(nv, transferParams[i]);
                 }
                 else if (nv.Storage != nullptr)
                 {

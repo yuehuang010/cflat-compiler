@@ -1884,7 +1884,7 @@ LLVMBackend::CxxBraceConstantKind LLVMBackend::EvaluateCxxBraceConstant(llvm::Va
             {
                 if (auto folded = FoldedConstLocalAt(alloca))
                 {
-                    out = llvm::APInt(width, static_cast<uint64_t>(*folded), true);
+                    out = llvm::APInt(width, static_cast<uint64_t>(*folded), true, /*implicitTrunc*/ true);
                     return Kind::Known;
                 }
                 // A user local (named slot, not folded) is a runtime read.
@@ -2981,6 +2981,8 @@ bool LLVMBackend::RequestCxxDirectBraceConstructor(
         error.clear();
         wrapperName.clear();
         if (forwardedElementIndices != nullptr) forwardedElementIndices->clear();
+        // The wrapper is spelled for what its call passes: a C++ int prvalue, not the i8 local.
+        for (NamedVariable& element : elements) MaterializeCxxInt(element);
         // An overloaded function name element is the one overload the constructors select.
         for (size_t i = 0; i < elements.size(); ++i)
             if (const FunctionSymbol* symbol = CxxCtorOverloadedNameArgument(

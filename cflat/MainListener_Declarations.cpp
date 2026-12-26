@@ -7077,6 +7077,8 @@ void MainListener::ParseFunctionDefinition(CFlatParser::FunctionDefinitionContex
 
         ActiveLocalEnumFunctionScope localEnumFunctionScope(compiler, fn->getName().str());
 
+        // A generic body first instantiated inside a call argument is no part of that argument.
+        CallArgumentSuspendScope bodyArgumentScope(inCallArgument_, ternaryCallArgumentDepth_);
         ConditionalCallMoveSlotFunctionScope conditionalCallMoveSlotScope(deferredConditionalCallMoveSlot_);
         compiler->InitializeBlock(&fn->front(), false);
         NamedReturnElisionContext nrvoContext;
@@ -13345,7 +13347,8 @@ bool MainListener::TryEmitNamedCxxInitializerListLocal(const std::string& typeNa
                         && InScannerInt32Range(*element.ConstFoldInt))
                     {
                         integerValue = llvm::APInt(value->getType()->getIntegerBitWidth(),
-                            static_cast<uint64_t>(*element.ConstFoldInt));
+                            static_cast<uint64_t>(*element.ConstFoldInt), /*isSigned*/ true,
+                            /*implicitTrunc*/ true);
                         hasIntegerConstant = true;
                     }
                     const bool sourceUnsigned = element.TypeAndValue.IsUnsignedInteger() != -1
@@ -16789,6 +16792,36 @@ bool AutoIdentityIsExpressionType(antlr4::tree::ParseTree* init, const std::stri
     return (id.IsUnsignedInteger() != -1) == (nat.IsUnsignedInteger() != -1);
 }
 
+// The one place that names the type of an `auto` local whose initializer is a scalar with no type name
+// (literal, comparison, literal arithmetic): the LLVM type the literal rule gave the value (LANGUAGE.md
+// "Default literal width": 5 is i8, 300 is i16). Unsigned, char and L / LL literals carry their own name.
+// `inferred` is the name the initializer carries; it wins for a floating value of that type. A signed
+// native integer name of another width (`-(1 + 2)`: int over an i8) yields to the value's type.
+static std::string AutoScalarTypeName(LLVMBackend* compiler, llvm::Value* value, const std::string& inferred)
+{
+    llvm::Type* type = value != nullptr ? value->getType() : nullptr;
+    if (type == nullptr || !(type->isIntegerTy() || type->isFloatingPointTy())) return "";
+    if (!inferred.empty())
+    {
+        if (inferred == "auto") return "";
+        const LLVMBackend::TypeAndValue named{ .TypeName = inferred };
+        llvm::Type* namedType = compiler->GetType(named);
+        const bool otherWidth = type->isIntegerTy() && namedType != type && inferred != "char"
+            && named.IsInteger() != -1 && named.IsUnsignedInteger() == -1;
+        if (!otherWidth) return type->isFloatingPointTy() && namedType == type ? inferred : "";
+    }
+    return MainListener::LLVMTypeToTypeName(type);
+}
+
+// The C++ type of the literal behind a local that AutoScalarTypeName named: `int` up to 32 bits.
+static std::string AutoScalarCxxIdentity(llvm::Value* value)
+{
+    if (value == nullptr || !value->getType()->isIntegerTy() || value->getType()->isIntegerTy(1)) return "";
+    if (value->getType()->getIntegerBitWidth() <= 32) return "int";
+    if (value->getType()->getIntegerBitWidth() > 64) return "";
+    return LLVMBackend::longBits_ == 64 ? "long" : "i64";
+}
+
 // An `auto` local keeps its CFlat integer type but stores the C++ identity when the widths agree.
 static bool IdentityHasNativeIntegerType(LLVMBackend* compiler, const std::string& identity,
                                          llvm::Value* value)
@@ -16798,7 +16831,11 @@ static bool IdentityHasNativeIntegerType(LLVMBackend* compiler, const std::strin
     probe.Pointer = false;
     probe.ElemPointer = false;
     llvm::Type* type = compiler->GetType(probe);
-    return value != nullptr && type == value->getType() && type->isIntegerTy();
+    // `auto y = z` of a narrow literal local: the copy is a C++ int too.
+    LLVMBackend::NamedVariable narrow;
+    narrow.CxxArithIdentity = identity;
+    return value != nullptr && ((type == value->getType() && type->isIntegerTy())
+        || LLVMBackend::IsCxxIntStoredNarrow(narrow, value->getType()));
 }
 
 std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclaration(CFlatParser::DeclarationSpecifiersContext* declSpec, CFlatParser::InitDeclaratorListContext* initDecl, const std::string& namespaceName) {
@@ -17632,6 +17669,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                 bool initializerDataNullCast = false;
                 // True when an `auto` local took the native initializer type (not the C++ identity).
                 bool autoNativeInitType = false;
+                std::string autoScalarIdentity;  // C++ type of the literal behind a literal-rule name
                 bool autoRowView = false;
                 bool closureInitKnownFree = false;
                 bool closureInitAdapted = false;
@@ -20830,6 +20868,15 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                         if (declaredConst) typeAndValue.ApplyWholeWordConst();
                     }
                 }
+                if (typeAndValue.TypeName == "auto" && !global_scope && !typeAndValue.Pointer
+                    && !typeAndValue.IsSimd && typeAndValue.ConstArraySize == 0
+                    && !srcInferredPointer)
+                    if (const std::string scalar = AutoScalarTypeName(compiler, right, srcInferredTypeName);
+                        !scalar.empty())
+                    {
+                        typeAndValue.TypeName = scalar;
+                        autoScalarIdentity = AutoScalarCxxIdentity(right);
+                    }
                 if (typeAndValue.Pointer && srcCxxPointeeConst)
                     typeAndValue.SetPointeeConstBit(true);
                 // `auto v = nullptr;` declares a std::nullptr_t (C++ deduction), not a void*.
@@ -21530,6 +21577,8 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                 compiler, initializerSourceNV.CxxArithIdentity, right))))
                         compiler->GetOrCreateStackVariable(name).CxxArithIdentity =
                             initializerSourceNV.CxxArithIdentity;
+                    else if (!autoScalarIdentity.empty())
+                        compiler->GetOrCreateStackVariable(name).CxxArithIdentity = autoScalarIdentity;
                     if (pendingAddressStorage != nullptr && alloc != nullptr
                         && alloc != pendingAddressStorage)
                         pendingAddressStorage->replaceAllUsesWith(alloc);
@@ -21551,10 +21600,10 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                             FoldTypeParamScope typeParamScope(&resolveType);
                             bool unsigned64 = false;
                             if (auto folded = FoldCompileTimeIntWide(compiler,
-                                    initializer->assignmentExpression(), &unsigned64);
-                                folded && ConstLocalFoldFits(intTy, *folded,
-                                    typeAndValue.IsUnsignedInteger() != -1, unsigned64))
-                                compiler->GetOrCreateStackVariable(name).ConstFoldInt = *folded;
+                                    initializer->assignmentExpression(), &unsigned64))
+                                if (auto value = ConstLocalFoldValue(intTy, *folded,
+                                        typeAndValue.IsUnsignedInteger() != -1, unsigned64))
+                                    compiler->GetOrCreateStackVariable(name).ConstFoldInt = *value;
                         }
                     // A native constructor's default result is adopted like `T x = T()`: the
                     // ctor may have captured `this`, so a copy would leave its lambdas dangling.
@@ -22550,7 +22599,8 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                 && !typeAndValue.IsAlias && !typeAndValue.IsMove
                                 && !typeAndValue.IsArrayView)
                                 if (auto* declSlot = llvm::dyn_cast_or_null<llvm::AllocaInst>(alloc))
-                                    compiler->BindNullCoalesceFallbackOwner(right, declSlot, typeAndValue);
+                                    if (compiler->BindNullCoalesceFallbackOwner(right, declSlot, typeAndValue))
+                                        compiler->lastCallReturnsOwned = false;   // an inner call's owned result
                             if (coreUniqueImplicitDefault && initStore != nullptr)
                                 initStore->setMetadata(
                                     LLVMBackend::kIfaceDeclSplatMD,
@@ -23706,6 +23756,11 @@ void MainListener::RejectRawHeapArrayIntoUniqueField(
             compilerLLVM->MarkCurrentMoveParamUniqueAdopted(source);
         if (!compilerLLVM->HasRawNewArrayProvenance(source)
             || fieldType.ConstArraySize != 0 || !IsOwningUniqueField(fieldType))
+            return;
+        // `f.u = p ?? mk()` with a null `p` is the counted `move` return itself, as a direct call is.
+        const auto joinArms = compilerLLVM->JoinArmValues(source.Primary);
+        if (std::ranges::any_of(joinArms, [&](llvm::Value* arm) {
+                return compilerLLVM->FindOwnedReturnTemp(arm) != nullptr; }))
             return;
         const std::string name = fieldName.empty() ? fieldType.VariableName : fieldName;
         LogErrorContext(ctx, std::format(
@@ -25726,11 +25781,9 @@ bool MainListener::ReturnSourceIsIndirectOwningLvalue(
         }
         if (SourceIsDanglingAliasBorrow(compiler, nv) && !aliasesFrameOwner) return false;
         if (!compiler->IsOwningValueType(nv.TypeAndValue.TypeName)) return false;
-        // Same type on both sides (alias-resolved). This arm rewrites the returned value, so a
-        // mismatch must fall through to the existing return-type diagnostics untouched.
-        if (compiler->ResolveTypeAlias(nv.TypeAndValue.TypeName)
-            != compiler->ResolveTypeAlias(compiler->currentFunctionReturnTypeName))
-            return false;
+        // Same type on both sides (alias-resolved), or an owner the return converts. This arm rewrites
+        // the returned value, so a mismatch must fall through to the return-type diagnostics untouched.
+        if (!compiler->ReturnTakesOwnerOf(nv.TypeAndValue.TypeName)) return false;
         // A whole named local is `movableLocalReturn`'s job; only an indirect lvalue lands here.
         auto* gep = llvm::dyn_cast<llvm::GEPOperator>(nv.Storage);
         if (gep == nullptr)

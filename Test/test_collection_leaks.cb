@@ -53,6 +53,49 @@ struct DelresR1Tracked { int v = 0; ~DelresR1Tracked() { delresR1DtorCount++; } 
 // CTORIN2: a string temporary passed to a constructor that borrows it dies with the full expression.
 string ctorArgText(int n) { return "a constructor argument long enough to allocate {n}"; }
 struct CtorArgText { int n = 0; CtorArgText(string s, int x) { n = (int)s.length() + x; } };
+// === An owned temporary passed to a constructor: destroyed with the statement unless it is kept ===
+int gCtorTmpLive = 0;
+int gCtorTmpYes = 1;
+CtorTmp* gCtorTmpKept = nullptr;
+interface ICtorTmp { int score(); };
+class CtorTmp : ICtorTmp { int v = 0; CtorTmp(int a) { v = a; gCtorTmpLive++; } ~CtorTmp() { gCtorTmpLive--; v = -9; } int score() { return v; } };
+move CtorTmp* ctorTmpMake(int a) { return new CtorTmp(a); }
+unique CtorTmp* ctorTmpUnique(int a) { return new CtorTmp(a); }
+move CtorTmp* ctorTmpMaybe(int a) { if (a < 0) return nullptr; return new CtorTmp(a); }
+move ICtorTmp ctorTmpIface(int a) { return new CtorTmp(a); }
+void ctorTmpKeep(CtorTmp* p) { gCtorTmpKept = p; }
+struct CtorTmpRead { int r = 0; CtorTmpRead() { } CtorTmpRead(CtorTmp* p) { r = p.score() + gCtorTmpLive * 100; } int val() { return r; } };
+class CtorTmpReadD { int r = 0; CtorTmpReadD() { } CtorTmpReadD(CtorTmp* p) { r = p.v; } ~CtorTmpReadD() { r = -1; } int val() { return r + gCtorTmpLive * 100; } };
+class CtorTmpReadG<T> { int r = 0; CtorTmpReadG(CtorTmp* p) { r = p.v; } };
+class CtorTmpTwo { int r = 0; CtorTmp* f = nullptr; CtorTmpTwo(CtorTmp* a, CtorTmp* b) { r = a.v; f = b; } };
+class CtorTmpIfaceRead { int r = 0; CtorTmpIfaceRead(ICtorTmp p) { r = p.score(); } };
+class CtorTmpInner { CtorTmpRead b; CtorTmpInner(CtorTmp* p) : b(CtorTmpRead(p)) { } };
+class CtorTmpField { CtorTmpReadD w = CtorTmpReadD(ctorTmpMake(4)); int z = 0; };
+class CtorTmpKeepF { CtorTmp* f = nullptr; CtorTmpKeepF(CtorTmp* p) { f = p; } CtorTmp* out() { return f; } };
+class CtorTmpKeepL { list<CtorTmp*> f; CtorTmpKeepL(CtorTmp* p) { f.add(p); } };
+class CtorTmpKeepG { int r = 0; CtorTmpKeepG(CtorTmp* p) { ctorTmpKeep(p); } };
+class CtorTmpKeepIn { CtorTmpKeepF b; CtorTmpKeepIn(CtorTmp* p) : b(CtorTmpKeepF(p)) { } };
+class CtorTmpOwn { unique CtorTmp* f = nullptr; CtorTmpOwn(move CtorTmp* p) { f = p; } };
+CtorTmpReadD ctorTmpReturn() { return CtorTmpReadD(ctorTmpMake(4)); }
+CtorTmpKeepF ctorTmpReturnKept() { return CtorTmpKeepF(ctorTmpMake(4)); }
+CtorTmpRead ctorTmpThrough(CtorTmp* p) { return CtorTmpRead(p); }
+int ctorTmpTake(CtorTmpReadD w) { return w.val(); }
+// The value is as expected and no object made since the last call is left.
+bool ctorTmpGone(int got, int want)
+{
+    bool ok = got == want && gCtorTmpLive == 0;
+    if (!ok) printf("  got %d want %d live %d\n", got, want, gCtorTmpLive);
+    gCtorTmpLive = 0;
+    return ok;
+}
+// The kept object is alive with its value.
+bool ctorTmpHeld(CtorTmp* p, int want)
+{
+    bool ok = gCtorTmpLive == 1 && p != nullptr && p.v == want;
+    if (!ok) { printf("  live %d want 1\n", gCtorTmpLive); gCtorTmpLive = 0; }
+    return ok;
+}
+
 struct CtorArgHolder { CtorArgText k = default; CtorArgHolder(int a) : k(ctorArgText(a), 2) { } };
 
 struct T451ConstFieldValue
@@ -3039,6 +3082,10 @@ string c4ViewFresh(C4Fresh[] v) { return v[0][0]; }
 void c4FillFromAlias(C4Rec* r, alias list<string> q) { r->name = q[0]; }
 void c4FillFromDict(C4Rec* r, alias dictionary<string, string> d) { r->name = d["k"]; }
 string c4ReturnElem(list<string> f) { return f[0]; }
+
+LJoinOwner* ljMadeOwner = nullptr;   // the object behind the pointer member legs
+LJoinNode* ljStored = nullptr;
+int elemPtrTrace = 0;   // call order of the element assignment legs
 
 extern int main()
 {
@@ -9589,6 +9636,89 @@ extern int main()
     }
 
     {
+        // The constructor only reads the object: it dies when the statement ends.
+        gCtorTmpLive = 0;
+        int got = 0;
+        { CtorTmpRead w = CtorTmpRead(ctorTmpMake(4)); got = w.r; }
+        total++; passed += Test("constructor argument temporary: call result", ctorTmpGone(got, 104), true);
+        { CtorTmpRead w = CtorTmpRead(new CtorTmp(4)); got = w.r; }
+        total++; passed += Test("constructor argument temporary: new", ctorTmpGone(got, 104), true);
+        { CtorTmpRead w = CtorTmpRead(ctorTmpUnique(4)); got = w.r; }
+        total++; passed += Test("constructor argument temporary: unique call result", ctorTmpGone(got, 104), true);
+        { CtorTmpRead w = CtorTmpRead(gCtorTmpYes == 1 ? ctorTmpMake(4) : ctorTmpMake(5)); got = w.r; }
+        total++; passed += Test("constructor argument temporary: '?:' of call results", ctorTmpGone(got, 104), true);
+        { CtorTmpRead w = CtorTmpRead(ctorTmpMaybe(-1) ?? ctorTmpMake(5)); got = w.r; }
+        total++; passed += Test("constructor argument temporary: '??' of call results", ctorTmpGone(got, 105), true);
+        { CtorTmpRead(ctorTmpMake(4)); got = gCtorTmpLive; }
+        total++; passed += Test("constructor argument temporary: expression statement", ctorTmpGone(got, 0), true);
+        { got = CtorTmpReadD(ctorTmpMake(4)).val(); }
+        total++; passed += Test("constructor argument temporary: receiver, alive to the end of the expression", ctorTmpGone(got, 104), true);
+        { got = ctorTmpTake(CtorTmpReadD(ctorTmpMake(4))); }
+        total++; passed += Test("constructor argument temporary: argument, alive to the end of the expression", ctorTmpGone(got, 104), true);
+        { CtorTmpReadD w = ctorTmpReturn(); got = w.val(); }
+        total++; passed += Test("constructor argument temporary: return value", ctorTmpGone(got, 4), true);
+        { CtorTmpReadD w = CtorTmpReadD(); w = CtorTmpReadD(ctorTmpMake(4)); got = w.val(); }
+        total++; passed += Test("constructor argument temporary: assignment", ctorTmpGone(got, 4), true);
+        { CtorTmpReadD* w = new CtorTmpReadD(ctorTmpMake(4)); got = w.val(); delete w; }
+        total++; passed += Test("constructor argument temporary: new object", ctorTmpGone(got, 4), true);
+        { unique CtorTmpReadD* w = new CtorTmpReadD(ctorTmpMake(4)); got = w.val(); }
+        total++; passed += Test("constructor argument temporary: unique new object", ctorTmpGone(got, 4), true);
+        { CtorTmpField h = CtorTmpField(); got = h.w.val(); }
+        total++; passed += Test("constructor argument temporary: field default", ctorTmpGone(got, 4), true);
+        { CtorTmpInner h = CtorTmpInner(ctorTmpMake(4)); got = h.b.r; }
+        total++; passed += Test("constructor argument temporary: initializer list", ctorTmpGone(got, 104), true);
+        { list<CtorTmpReadD> l; l.add(CtorTmpReadD(ctorTmpMake(4))); got = l[0].val(); }
+        total++; passed += Test("constructor argument temporary: list element", ctorTmpGone(got, 4), true);
+        { if (CtorTmpReadD(ctorTmpMake(4)).val() == 104) got = 7; }
+        total++; passed += Test("constructor argument temporary: condition", ctorTmpGone(got, 7), true);
+        { got = 0; for (int i = 0; i < 3; i++) { CtorTmpReadD w = CtorTmpReadD(ctorTmpMake(i)); got += w.val(); } }
+        total++; passed += Test("constructor argument temporary: each loop pass", ctorTmpGone(got, 3), true);
+        { CtorTmpReadG<int> w = CtorTmpReadG<int>(ctorTmpMake(4)); got = w.r; }
+        total++; passed += Test("constructor argument temporary: generic class", ctorTmpGone(got, 4), true);
+        { CtorTmpIfaceRead w = CtorTmpIfaceRead(ctorTmpIface(4)); got = w.r; }
+        total++; passed += Test("constructor argument temporary: interface parameter", ctorTmpGone(got, 4), true);
+        { CtorTmpRead w = ctorTmpThrough(ctorTmpMake(4)); got = w.r; }
+        total++; passed += Test("constructor argument temporary: function returning a class", ctorTmpGone(got, 104), true);
+        { CtorTmpLateRead w = CtorTmpLateRead(ctorTmpMake(4)); got = w.r; }
+        total++; passed += Test("constructor argument temporary: class declared later", ctorTmpGone(got, 4), true);
+        { CtorTmpLateRead w = CtorTmpLateRead(ctorTmpMake(4) ?? ctorTmpMake(5)); got = w.r; }
+        total++; passed += Test("constructor argument temporary: class declared later, '??'", ctorTmpGone(got, 4), true);
+        { got = ctorTmpLateFn(ctorTmpMaybe(-1) ?? ctorTmpMake(5)); }
+        total++; passed += Test("constructor argument temporary: function declared later, '??'", ctorTmpGone(got, 5), true);
+        { CtorTmpOwn w = CtorTmpOwn(ctorTmpMake(4)); got = w.f.v; }
+        total++; passed += Test("constructor argument temporary: taken by a move parameter", ctorTmpGone(got, 4), true);
+    }
+    {
+        // The constructor keeps the object: it stays alive, and the test frees it.
+        gCtorTmpLive = 0;
+        bool held = false;
+        { CtorTmpKeepF w = CtorTmpKeepF(ctorTmpMake(4)); CtorTmp* left = w.f; held = ctorTmpHeld(left, 4); if (held) delete left; }
+        total++; passed += Test("constructor argument temporary: kept in a field", held, true);
+        { CtorTmpKeepF w = CtorTmpKeepF(new CtorTmp(4)); CtorTmp* left = w.f; held = ctorTmpHeld(left, 4); if (held) delete left; }
+        total++; passed += Test("constructor argument temporary: kept in a field, new", held, true);
+        { CtorTmpKeepF w = CtorTmpKeepF(gCtorTmpYes == 1 ? ctorTmpMake(4) : ctorTmpMake(5)); CtorTmp* left = w.f; held = ctorTmpHeld(left, 4); if (held) delete left; }
+        total++; passed += Test("constructor argument temporary: kept in a field, '?:'", held, true);
+        { CtorTmpKeepL w = CtorTmpKeepL(ctorTmpMake(4)); CtorTmp* left = w.f[0]; held = ctorTmpHeld(left, 4); if (held) delete left; }
+        total++; passed += Test("constructor argument temporary: kept in a list", held, true);
+        { CtorTmpKeepG(ctorTmpMake(4)); CtorTmp* left = gCtorTmpKept; held = ctorTmpHeld(left, 4); if (held) delete left; }
+        total++; passed += Test("constructor argument temporary: kept in a global by a helper", held, true);
+        { CtorTmpKeepIn w = CtorTmpKeepIn(ctorTmpMake(4)); CtorTmp* left = w.b.f; held = ctorTmpHeld(left, 4); if (held) delete left; }
+        total++; passed += Test("constructor argument temporary: kept through an initializer list", held, true);
+        { CtorTmpKeepF* w = new CtorTmpKeepF(ctorTmpMake(4)); CtorTmp* k = w.f; delete w; CtorTmp* left = k; held = ctorTmpHeld(left, 4); if (held) delete left; }
+        total++; passed += Test("constructor argument temporary: kept by a new object", held, true);
+        { CtorTmp* k = CtorTmpKeepF(ctorTmpMake(4)).out(); CtorTmp* left = k; held = ctorTmpHeld(left, 4); if (held) delete left; }
+        total++; passed += Test("constructor argument temporary: kept and handed out by a method", held, true);
+        { CtorTmpKeepF w = ctorTmpReturnKept(); CtorTmp* left = w.f; held = ctorTmpHeld(left, 4); if (held) delete left; }
+        total++; passed += Test("constructor argument temporary: kept in a returned class", held, true);
+        { CtorTmpLateKeep w = CtorTmpLateKeep(ctorTmpMake(4)); CtorTmp* left = w.f; held = ctorTmpHeld(left, 4); if (held) delete left; }
+        total++; passed += Test("constructor argument temporary: kept by a class declared later", held, true);
+        { CtorTmpLateKeep w = CtorTmpLateKeep(ctorTmpMake(4) ?? ctorTmpMake(5)); CtorTmp* left = w.f; held = ctorTmpHeld(left, 4); if (held) delete left; }
+        total++; passed += Test("constructor argument temporary: kept by a class declared later, '??'", held, true);
+        { CtorTmpTwo w = CtorTmpTwo(ctorTmpMake(1), ctorTmpMake(4)); CtorTmp* left = w.f; held = ctorTmpHeld(left, 4); if (held) delete left; }
+        total++; passed += Test("constructor argument temporary: one of two arguments kept", held, true);
+    }
+
+    {
         u64 before = HeapAudit.reportLeaks();
         int seen = 0;
         {
@@ -9692,6 +9822,124 @@ extern int main()
         total++; passed += Test("string returned through a view: list element, field, fresh operator[] result", ok && clean, true);
     }
 
+    {
+        // '??' with an owning pointer RETURN on the right: the RHS arm owns its object, the left never does.
+        u64 before = HeapAudit.reportLeaks();
+        bool ok = false;
+        {
+            LJoinNode* owned = new LJoinNode(4);
+            int atNull = ljJoinTemp(nullptr);
+            int atHeap = ljJoinTemp(owned);
+            int bound = ljJoinBind(nullptr) * 10 + ljJoinBind(owned);
+            int arg = ljJoinArg(nullptr) * 10 + ljJoinArg(owned);
+            int assigned = ljJoinAssign(nullptr);
+            delete owned;
+            ok = atNull == 9 && atHeap == 4 && bound == 54 && arg == 74 && assigned == 3;
+        }
+        bool clean = HeapAudit.reportLeaks() == before;
+        total++; passed += Test("'??' owning return on the right: freed only when that arm ran", ok && clean, true);
+    }
+
+    {
+        // The left pointer is a plainly null LOCAL, or the join is an arm of an outer `??` / `?:`.
+        u64 before = HeapAudit.reportLeaks();
+        int nullLocal = ljNullLocal();
+        int nested = ljJoinNest(nullptr);
+        int ternary = ljJoinTernary(nullptr);
+        int boxed = ljJoinBoxed();
+        int counted = ljJoinArray();
+        bool ok = nullLocal == 9843 && nested == 8 && ternary == 7 && boxed == 6 && counted == 2;
+        {
+            LJoinNode* owned = new LJoinNode(5);
+            ok = ok && ljJoinNest(owned) == 5 && ljJoinTernary(owned) == 5;
+            delete owned;
+        }
+        bool clean = HeapAudit.reportLeaks() == before;
+        total++; passed += Test("'??' owning return: null local, nested and ternary joins free the object once", ok && clean, true);
+    }
+
+    {
+        // A pointer read out of the join's object: the object must outlive the statement, as for a bare call.
+        u64 before = HeapAudit.reportLeaks();
+        LJoinOwner* p = nullptr;
+        LJoinNode* inner = nullptr;
+        inner = (p ?? ljMakeOwner()).node;
+        bool ok = inner.v == 11;
+        delete ljMadeOwner;
+        int* data = nullptr;
+        data = (p ?? ljMakeOwner()).data;
+        ok = ok && data[1] == 12;
+        total++; passed += Test("'??' owning return: a pointer member read keeps the object alive", ok, true);
+        delete ljMadeOwner;
+        bool clean = HeapAudit.reportLeaks() == before;
+        total++; passed += Test("'??' owning return: the kept object is freed once by its owner", clean, true);
+    }
+
+    {
+        // The local made by the join is reassigned, copied, captured or read through: null and borrowed left pointer.
+        u64 before = HeapAudit.reportLeaks();
+        LJoinNode* owned = new LJoinNode(2);
+        int localNull = ljLocalUses(nullptr);
+        int localHeld = ljLocalUses(owned);
+        int nestedNull = ljNestedAuto(nullptr);
+        int nestedHeld = ljNestedAuto(owned);
+        int stored = ljStoredInTest();
+        int testedNull = ljTested(nullptr);
+        int testedHeld = ljTested(owned);
+        bool alive = owned.v == 2;
+        delete owned;
+        bool clean = HeapAudit.reportLeaks() == before;
+        total++; passed += Test("'??' local reassigned, copied and captured: left pointer null", localNull, 7764444);
+        total++; passed += Test("'??' local reassigned, copied and captured: left pointer borrowed", localHeld, 7762222);
+        total++; passed += Test("'??' with a join on its right, bound to auto: left pointer null", nestedNull, 4447);
+        total++; passed += Test("'??' with a join on its right, bound to auto: left pointer borrowed", nestedHeld, 2222);
+        total++; passed += Test("'??' stored by the comparison's operand stays alive", stored, 4);
+        total++; passed += Test("'??' in '||', conditions and comparisons: left pointer null", testedNull, 11111);
+        total++; passed += Test("'??' in '||', conditions and comparisons: left pointer borrowed", testedHeld, 1111);
+        total++; passed += Test("'??' local, nested and tested joins free the right side once, never the left", alive && clean, true);
+    }
+
+    {
+        // The left arm of the `??` is the local itself: the object of the last turn stays alive (it is not freed).
+        total++; passed += Test("'q = q ?? make()' in a loop keeps the object", ljFeedMake(3), 444);
+        total++; passed += Test("'q = q ?? new T' in a loop keeps the object", ljFeedNew(3), 444);
+        total++; passed += Test("'??' fed by a copy of its own local in a loop", ljFeedCopy(3), 444);
+        u64 before = HeapAudit.reportLeaks();
+        int twice = ljFeedTwice();
+        bool clean = HeapAudit.reportLeaks() == before;
+        total++; passed += Test("'q = q ?? make()' twice in a row frees the object once", twice == 4 && clean, true);
+    }
+
+    {
+        // A generic function whose first instantiation is a call argument: its body is no part of that argument.
+        u64 before = HeapAudit.reportLeaks();
+        int bound = ljSameInt(ljGenericBind<LJoinNode>(nullptr));
+        int assigned = ljSameInt(ljGenericAssign<LJoinNode>(nullptr));
+        int fresh = ljSameInt(ljGenericNew<LJoinNode>(nullptr));
+        int captured = ljSameInt(ljGenericCapture<LJoinNode>(nullptr));
+        total++; passed += Test("'??' in a generic body instantiated by a call argument", bound * 1000 + assigned * 100 + fresh * 10 + captured, 4567);
+        bool clean = HeapAudit.reportLeaks() == before;
+        total++; passed += Test("'??' in a generic body instantiated by a call argument frees once", clean, true);
+        int kept = ljSameInt(ljGenericKeep<LJoinNode>(nullptr)) * 10 + ljDropStored();
+        total++; passed += Test("'??' stored by a generic body instantiated by a call argument stays alive", kept, 88);
+    }
+
+    {
+        // `c[i] = v` with a raw pointer element is `c.set(i, v)`: the slot is stored, the container never owns it.
+        u64 before = HeapAudit.reportLeaks();
+        bool ok = elemPtrList() && elemPtrDictionary();
+        total++; passed += Test("container element assignment of a raw pointer stores the slot", ok, true);
+        bool clean = HeapAudit.reportLeaks() == before;
+        total++; passed += Test("container element assignment of a raw pointer owns nothing", clean, true);
+        elemPtrTrace = 0;
+        list<ElemPtrNode*> held;
+        held.add(nullptr);
+        ElemPtrNode node = ElemPtrNode(6);
+        (*elemPtrTarget(&held))[elemPtrIndex()] = elemPtrValue(&node);
+        total++; passed += Test("container element assignment evaluates value, container, index once each", elemPtrTrace, 123);
+        total++; passed += Test("container element assignment through a call", held[0].v, 6);
+    }
+
     if (passed == total)
     {
         printf("ALL %d collection-leak regression tests passed.\n", total);
@@ -9700,3 +9948,157 @@ extern int main()
     printf("%d of %d collection-leak regression tests FAILED.\n", total - passed, total);
     return 1;
 }
+
+class CtorTmpLateRead { int r = 0; CtorTmpLateRead(CtorTmp* p) { r = p.v; } };
+class CtorTmpLateKeep { CtorTmp* f = nullptr; CtorTmpLateKeep(CtorTmp* p) { f = p; } };
+int ctorTmpLateFn(CtorTmp* p) { return p.v; }
+
+// '??' owning-return join legs (see the leg in main): the owned arm is freed only when it ran.
+class LJoinNode { int v = 0; LJoinNode(int a) { v = a; } };
+move LJoinNode* ljMake(int a) { return new LJoinNode(a); }
+int ljRead(LJoinNode* p) { return p.v; }
+int ljJoinTemp(LJoinNode* p) { return (p ?? ljMake(9)).v; }
+int ljJoinBind(LJoinNode* p) { LJoinNode* q = p ?? ljMake(5); return q.v; }
+int ljJoinArg(LJoinNode* p) { return ljRead(p ?? ljMake(7)); }
+int ljJoinAssign(LJoinNode* p) { LJoinNode* q = nullptr; q = p ?? ljMake(3); return q.v; }
+LJoinNode* ljSame(LJoinNode* p) { return p; }
+int ljNullLocal()
+{
+    LJoinNode* p = nullptr;
+    int field = (p ?? ljMake(9)).v;
+    int arg = ljRead(p ?? ljMake(8));
+    LJoinNode* bound = p ?? ljMake(4);
+    _ = p ?? ljMake(2);
+    int same = ljSame(p ?? ljMake(3)).v;
+    return field * 1000 + arg * 100 + bound.v * 10 + same;
+}
+class LJoinOwner { unique LJoinNode* node = nullptr; int[3] data = default; LJoinOwner() { node = new LJoinNode(11); data[1] = 12; ljMadeOwner = this; } };
+move LJoinOwner* ljMakeOwner() { return new LJoinOwner(); }
+LJoinNode* ljNone() { return nullptr; }
+int ljJoinNest(LJoinNode* p) { LJoinNode* e = ljNone(); return (e ?? p ?? ljMake(8)).v; }
+bool ljTrue() { return true; }
+int ljJoinTernary(LJoinNode* p) { return (ljTrue() ? (p ?? ljMake(7)) : p).v; }
+interface ILJoin { int k(); };
+class LJoinBox : ILJoin { int v = 0; LJoinBox(int a) { v = a; } int k() { return v; } };
+move LJoinBox* ljMakeBox(int a) { return new LJoinBox(a); }
+int ljReadBox(ILJoin i) { return i.k(); }
+int ljJoinBoxed() { LJoinBox* p = nullptr; return ljReadBox(p ?? ljMakeBox(6)); }
+class LJoinItem { string s = "item".copy(); int v = 2; };
+move LJoinItem* ljMakeItems() { return new LJoinItem[3]; }
+int ljJoinArray() { LJoinItem* p = nullptr; return (p ?? ljMakeItems()).v; }
+
+LJoinNode ljShared = LJoinNode(7);
+int ljReassign(LJoinNode* p) { LJoinNode* q = p ?? ljMake(4); q = &ljShared; return q.v; }
+int ljReassignOwned(LJoinNode* p) { LJoinNode* q = p ?? ljMake(4); q = ljMake(6); return q.v; }
+int ljClear(LJoinNode* p) { LJoinNode* q = p ?? ljMake(4); int v = q.v; q = nullptr; return v; }
+int ljCopy(LJoinNode* p) { LJoinNode* q = p ?? ljMake(4); LJoinNode* r = q; { LJoinNode* z = r; return z.v; } }
+int ljCapture(LJoinNode* p) { LJoinNode* q = p ?? ljMake(4); Lambda<int()> g = () => q.v; return g(); }
+int ljSelect(LJoinNode* p) { LJoinNode* q = p ?? ljMake(4); q = q.v < 9 ? q : &ljShared; return q.v; }
+int ljLocalUses(LJoinNode* p)
+{
+    int fresh = ljReassign(p) * 100 + ljReassign(nullptr) * 10 + ljReassignOwned(p);
+    return fresh * 10000 + ljClear(p) * 1000 + ljCopy(p) * 100 + ljCapture(p) * 10 + ljSelect(p);
+}
+int ljNestedAuto(LJoinNode* p)
+{
+    auto a = p ?? (ljNone() ?? ljMake(4));
+    const auto b = p ?? (ljNone() ?? ljMake(4));
+    auto c = p ?? (ljTrue() ? ljMake(4) : ljMake(5));
+    LJoinNode* d = p ?? (ljNone() ?? ljMake(7));
+    return a.v * 1000 + b.v * 100 + c.v * 10 + d.v;
+}
+int ljStoredInTest()
+{
+    LJoinNode* p = nullptr;
+    int v = 0;
+    if ((ljStored = p ?? ljMake(4)) != nullptr) { v = ljStored.v; }
+    delete ljStored;
+    return v;
+}
+int ljTested(LJoinNode* p)
+{
+    bool either = !ljTrue() || (p ?? ljMake(4)).v == 4;
+    int n = either ? 10000 : 0;
+    if (!ljTrue() || ljRead(p ?? ljMake(3)) > 0) { n += 1000; }
+    if (p ?? ljMake(9)) { n += 100; }
+    if ((p ?? ljMake(9)) != nullptr) { n += 10; }
+    if (!(p ?? ljMake(9))) { n += 5; }
+    int turns = 0;
+    while ((p ?? ljMake(9)) && turns < 3) { turns++; }
+    return n + (turns == 3 ? 1 : 0);
+}
+
+int ljFeedMake(int turns) { LJoinNode* q = nullptr; int s = 0; for (int i = 0; i < turns; i++) { q = q ?? ljMake(4); s = s * 10 + q.v; } return s; }
+int ljFeedNew(int turns) { LJoinNode* q = nullptr; int s = 0; for (int i = 0; i < turns; i++) { q = q ?? new LJoinNode(4); s = s * 10 + q.v; } return s; }
+int ljFeedCopy(int turns) { LJoinNode* q = nullptr; int s = 0; for (int i = 0; i < turns; i++) { LJoinNode* t = q; q = t ?? ljMake(4); s = s * 10 + q.v; } return s; }
+int ljFeedTwice() { LJoinNode* q = nullptr; q = q ?? ljMake(4); q = q ?? ljMake(5); return q.v; }
+int ljSameInt(int a) { return a; }
+int ljGenericBind<T>(T* p) { T* q = p ?? ljMake(4); return q.v; }
+int ljGenericAssign<T>(T* p) { T* q = nullptr; q = p ?? ljMake(5); return q.v; }
+int ljGenericNew<T>(T* p) { T* q = p ?? new T(6); return q.v; }
+int ljGenericCapture<T>(T* p) { T* q = p ?? ljMake(7); Lambda<int()> g = () => q.v; return g(); }
+int ljDropStored() { int v = ljStored.v; delete ljStored; return v; }
+int ljGenericKeep<T>(T* p) { ljStored = p ?? ljMake(8); return ljStored.v; }
+
+// Raw pointer element assignment legs (see the legs in main).
+class ElemPtrNode { int v = 0; ElemPtrNode(int a) { v = a; } };
+class ElemPtrHolder { list<ElemPtrNode*> items; void put(int i, ElemPtrNode* p) { items[i] = p; } };
+void elemPtrPut<T>(alias list<T> l, int i, T v) { l[i] = v; }
+void elemPtrThrough(list<ElemPtrNode*>* l, ElemPtrNode* p) { (*l)[0] = p; }
+bool elemPtrList()
+{
+    ElemPtrNode a = ElemPtrNode(1);
+    ElemPtrNode b = ElemPtrNode(2);
+    ElemPtrNode* q = &a;
+    list<ElemPtrNode*> l;
+    l.add(q);
+    l.add(&b);
+    l[0] = &b;
+    l[1] = q;
+    bool ok = l[0].v == 2 && l[1].v == 1 && l.count() == 2;
+    l[0] = l[1];
+    ok = ok && l[0].v == 1;
+    elemPtrThrough(&l, &b);
+    ok = ok && l[0].v == 2;
+    elemPtrPut<ElemPtrNode*>(l, 0, q);
+    ok = ok && l[0].v == 1;
+    list<int> n;
+    n.add(1);
+    elemPtrPut<int>(n, 0, 7);
+    ok = ok && n[0] == 7;
+    ElemPtrHolder h;
+    h.items.add(nullptr);
+    h.put(0, q);
+    ok = ok && h.items[0].v == 1;
+    h.items[0] = &b;
+    ok = ok && h.items[0].v == 2;
+    list<list<ElemPtrNode*>> ll;
+    ll.add(l);
+    ll[0][1] = &b;
+    ok = ok && ll[0][1].v == 2;
+    l[1] = new ElemPtrNode(8);
+    ElemPtrNode* fresh = l[1];
+    ok = ok && fresh.v == 8;
+    delete fresh;
+    l[1] = nullptr;
+    return ok && l[1] == nullptr;
+}
+bool elemPtrDictionary()
+{
+    ElemPtrNode a = ElemPtrNode(1);
+    ElemPtrNode b = ElemPtrNode(2);
+    dictionary<int, ElemPtrNode*> d;
+    d[1] = &a;
+    d[2] = &b;
+    d[1] = d[2];
+    bool ok = d[1].v == 2 && d.count() == 2;
+    dictionary<string, ElemPtrNode*> s;
+    s["a"] = &a;
+    string key = "a";
+    s[key] = &b;
+    s[key + "x"] = &a;
+    return ok && s["a"].v == 2 && s["ax"].v == 1 && s.count() == 2;
+}
+int elemPtrIndex() { elemPtrTrace = elemPtrTrace * 10 + 3; return 0; }
+list<ElemPtrNode*>* elemPtrTarget(list<ElemPtrNode*>* l) { elemPtrTrace = elemPtrTrace * 10 + 2; return l; }
+ElemPtrNode* elemPtrValue(ElemPtrNode* p) { elemPtrTrace = elemPtrTrace * 10 + 1; return p; }

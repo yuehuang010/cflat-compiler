@@ -1,0 +1,35 @@
+// A computed scalar has no slot: a C++ `T&` of any width refuses it, and its value is never the address.
+import cpp "cpp_autolit.hpp";
+
+extern int main()
+{
+    int two = 2;
+    i8 b = 66;
+    char c = 'C';
+    i16 s = 300;
+    bool k = true;
+    auto z = 65;
+    auto y = 64;
+    expect_error("is a non-const lvalue reference and cannot bind an rvalue") {
+        autolit.setNarrow(two > 1 ? b : c);
+    }
+    expect_error("is a non-const lvalue reference and cannot bind an rvalue") {
+        autolit.setNarrow(two > 1 ? z : b);
+    }
+    expect_error("is a non-const lvalue reference and cannot bind an rvalue") {
+        autolit.setNarrow(two > 1 ? z : y);
+    }
+    expect_error("is a non-const lvalue reference and cannot bind an rvalue") {
+        autolit.setShort(two > 1 ? s : b);
+    }
+    expect_error("is a non-const lvalue reference and cannot bind an rvalue") { // unary operators keep the name
+        autolit.setNarrow(-b);
+    }
+    expect_error("is a non-const lvalue reference and cannot bind an rvalue") {
+        autolit.setBool(!k);
+    }
+    // Two variables of the parameter's own type still name the variable.
+    i8 other = 1;
+    autolit.setNarrow(two > 1 ? b : other);
+    return b == 77 ? 0 : 1;
+}

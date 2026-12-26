@@ -100,4 +100,36 @@ expect_error("use of moved variable") {
     struct CiMoved { string a; string b; CiMoved(move string s) : a(move s), b(s) { } };
 }
 
+// CTORIN3: `: f(a)` on a constructed field is `f = T(a)`, so its refusals are the declaration's.
+struct CiPlainZ3 { int r = 3; };
+struct CiTarget3 { int r = 0; CiTarget3(CiPair* p) { r = 1; } };
+expect_error("no overload of 'CiPair' matches the given arguments.") {
+    struct CiOneArg3 { CiPair p = default; CiOneArg3(int a) : p(a) { } };
+}
+// A struct pointer never lands in a field's bits: a plain struct and a constructed class both refuse it.
+expect_error("cannot initialize field 'z' of type 'CiPlainZ3' from a value of type 'int*' - a pointer is not a number") {
+    struct CiHoldZ3 { CiPlainZ3 z = default; CiHoldZ3(int* p) : z(p) { } };
+}
+expect_error("cannot initialize value of type 'CiTarget3' with a pointer of type 'CiPair*'; no implicit conversion applies here - construct it as 'CiTarget3(...)'") {
+    struct CiDefP3 { CiPair* pp = nullptr; CiTarget3 t = pp; };
+}
+expect_error("cannot initialize value of type 'CiTarget3' with a pointer of type 'CiPair*'; no implicit conversion applies here - construct it as 'CiTarget3(...)'") {
+    struct CiBrace3 { CiTarget3 t = default; };
+    CiPair pr = CiPair(1, 2);
+    CiPair* pp = &pr;
+    CiBrace3 bb = { t = pp };
+}
+// A `char*` variable or a literal without a matching constructor is refused like the struct pointer.
+struct CiText3 { int r = 0; CiText3(const char* p) { r = 1; } };
+struct CiHoldText3 { CiText3 t = default; };
+expect_error("cannot initialize value of type 'CiText3' with a pointer of type 'char*'") {
+    const char* text3 = "abc";
+    CiHoldText3 ht3 = { t = text3 };
+}
+struct CiInt3 { int r = 0; CiInt3(int v) { r = v; } };
+struct CiHoldInt3 { CiInt3 t = default; };
+expect_error("cannot initialize value of type 'CiInt3' with a pointer of type 'char*'") {
+    CiHoldInt3 hi3 = { t = "abc" };
+}
+
 extern int main() { return 0; }

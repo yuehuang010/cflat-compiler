@@ -512,7 +512,8 @@ LLVMBackend::NamedVariable MainListener::ParseAssignmentExpressionNamed(CFlatPar
         // Parentheses around a complete RHS are transparent, just as in declaration
         // initialization. Parse the same inner tree so ownership and value-category facts survive.
         auto* expression = UnwrapInitializerParens(ctx);
-        auto result = ParseAssignmentExpressionNamedBody(expression, use);
+        auto result = evaluatedArgument_ == ctx && ctx != nullptr ? *evaluatedArgumentValue_
+                                                : ParseAssignmentExpressionNamedBody(expression, use);
         if (use != ResultUse::Discard)
             MaterializeCxxFunctionPointerReference(compilerLLVM, result, false);
         // Direct call arguments are resolved against the selected parameter below. Other uses
@@ -4735,8 +4736,27 @@ llvm::Value* MainListener::BoxPointerJoinArgument(
         if (target.empty()) return nullptr;
 
         std::string armFailure;
+        // A join owning every arm took them over from their own cleanup slots: the boxed value is the owner now.
+        const bool joinOwnsArms = compiler->IsOwnedNewTemp(argValue)
+            || compiler->FindOwnedReturnEntry(argValue) != nullptr;
+        // A join owning only some arms (`p ?? mk()`) lends their temps to the box: the call frees
+        // them when its parameter only borrows.
+        auto armTemps = joinOwnsArms ? std::vector<LLVMBackend::PendingOwnedPtrTemp>{}
+                                     : compiler->TakeJoinArmTemps(argValue);
         llvm::Value* fat = UpcastPointerJoinToInterface(argValue, target, &armFailure);
-        if (fat == nullptr) return nullptr;
+        if (fat == nullptr)
+        {
+            compiler->LendJoinArmTemps(argValue, std::move(armTemps));
+            compiler->ReclaimLentJoinTemps(argValue);
+            return nullptr;
+        }
+        compiler->LendJoinArmTemps(fat, std::move(armTemps));
+        if (joinOwnsArms)
+        {
+            compiler->RegisterOwnedReturnTemp(fat, "?:",
+                LLVMBackend::TypeAndValue{ .TypeName = target, .IsMove = true, .IsInterface = true }, false);
+            compiler->MarkBoxedClassJoin(fat);
+        }
         ifaceNameOut = target;
         return fat;
     }
@@ -7264,6 +7284,133 @@ void MainListener::ConvertCxxAssignSourceEarly(CFlatParser::AssignmentExpression
     value = std::move(converted);
 }
 
+struct MainListener::ElementSetScope
+{
+    std::vector<std::pair<antlr4::tree::ParseTree*, antlr4::tree::ParseTree*>> parents;
+    void Adopt(antlr4::tree::ParseTree* child, antlr4::tree::ParseTree* parent)
+    {
+        parents.emplace_back(child, child->parent);
+        child->parent = parent;
+    }
+    ElementSetScope(ElementSetCall& call, CFlatParser::AssignmentExpressionContext* ctx)
+    {
+        Adopt(call.root, ctx->parent);
+        for (auto* child : call.root->children) Adopt(child, call.root);
+        Adopt(call.index->children.front(), call.index);
+        Adopt(call.value->children.front(), call.value);
+    }
+    ~ElementSetScope()
+    {
+        for (auto it = parents.rbegin(); it != parents.rend(); ++it) it->first->parent = it->second;
+    }
+    ElementSetScope(const ElementSetScope&) = delete;
+    ElementSetScope& operator=(const ElementSetScope&) = delete;
+};
+
+bool MainListener::IsCorePointerElementTarget(CFlatParser::UnaryExpressionContext* target)
+{
+        auto* compiler = compilerLLVM;
+        auto* postfix = target != nullptr && target->children.size() == 1 ? target->postfixExpression() : nullptr;
+        if (postfix == nullptr || postfix->children.size() < 4) return false;
+        const size_t last = postfix->children.size() - 1;
+        if (RuleAs<CFlatParser::ExpressionContext>(postfix->children[last - 1]) == nullptr
+            || postfix->children[last]->getText() != "]")
+            return false;
+        const auto subscripts = compiler->functionTable.find("operator[]");
+        if (subscripts == compiler->functionTable.end()) return false;
+        auto isPointerSubscript = [&](const LLVMBackend::FunctionSymbol& symbol) {
+            return symbol.ReturnType.Pointer && compiler->IsCoreContainerMethod(symbol);
+        };
+        if (std::ranges::none_of(subscripts->second, isPointerSubscript)) return false;
+        // A plain name answers from its type; any longer path is asked with a type-only parse.
+        if (postfix->children.size() == 4)
+            if (auto* name = BareIdentifierInExpression(postfix->primaryExpression()))
+                if (const auto* local = compiler->FindLiveNamedVariable(name->getText());
+                    local != nullptr && !local->TypeAndValue.Pointer)
+                    return std::ranges::any_of(subscripts->second, [&](const auto& symbol) {
+                        return isPointerSubscript(symbol)
+                            && symbol.Parameters[0].TypeName == local->TypeAndValue.TypeName;
+                    });
+        bool pointerElement = false;
+        [[maybe_unused]] auto queried = EvaluateOperandTypeOnly([&]() {
+            auto element = ParseUnaryExpression(target);
+            if (element.Storage == nullptr && element.Primary != nullptr)
+                compiler->CoreSubscriptReceiver(element.Primary, false, &pointerElement);
+            return element;
+        });
+        return pointerElement;
+}
+
+MainListener::ElementSetCall* MainListener::BuildElementSetCall(CFlatParser::AssignmentExpressionContext* ctx)
+{
+        auto* target = ctx->unaryExpression()->postfixExpression();
+        const size_t bracket = target->children.size() - 3;
+        auto* subscript = RuleAs<CFlatParser::ExpressionContext>(target->children[bracket + 1]);
+        auto* open = TreeAs<antlr4::tree::TerminalNode>(target->children[bracket])->getSymbol();
+        auto& slot = elementSetCalls_[ctx];
+        // A recycled ctx address holds other operands, or the same ones at another place.
+        if (slot != nullptr && slot->line == open->getLine() && slot->column == open->getCharPositionInLine()
+            && slot->index->children.front() == subscript->assignmentExpression()
+            && slot->value->children.front() == ctx->assignmentExpression()
+            && slot->root->children.size() > bracket
+            && std::equal(target->children.begin(), target->children.begin() + bracket, slot->root->children.begin()))
+            return slot.get();
+        auto entry = std::make_unique<ElementSetCall>();
+        // The call's own tokens sit at the subscript, so its diagnostics name that place.
+        const std::string source = std::string(open->getLine() > 0 ? open->getLine() - 1 : 0, '\n')
+            + std::string(open->getCharPositionInLine(), ' ') + "c.set(0, 0)";
+        entry->input = std::make_unique<SourceInputStream>(source);
+        entry->lexer = std::make_unique<SourceLexer>(entry->input.get());
+        entry->tokens = std::make_unique<antlr4::CommonTokenStream>(entry->lexer.get());
+        entry->parser = std::make_unique<CFlatParser>(entry->tokens.get());
+        MemoizedParserATNSimulator::Install(*entry->parser);
+        entry->lexer->removeErrorListeners();
+        entry->parser->removeErrorListeners();
+        entry->root = entry->parser->postfixExpression();
+        if (entry->root == nullptr || entry->parser->getNumberOfSyntaxErrors() != 0
+            || entry->root->argumentExpressionList().size() != 1
+            || entry->root->argumentExpressionList(0)->argumentNamedExpression().size() != 2)
+            return nullptr;
+        // Analyses keyed on the token index (last use) see the subscript's position.
+        for (auto* token : entry->tokens->getTokens())
+            if (auto* common = dynamic_cast<antlr4::CommonToken*>(token)) common->setTokenIndex(open->getTokenIndex());
+        entry->index = entry->root->argumentExpressionList(0)->argumentNamedExpression(0);
+        entry->value = entry->root->argumentExpressionList(0)->argumentNamedExpression(1);
+        auto hold = [](CFlatParser::ArgumentNamedExpressionContext* argument, antlr4::ParserRuleContext* operand) {
+            argument->children = { operand };
+            argument->start = operand->start;
+            argument->stop = operand->stop;
+        };
+        hold(entry->index, subscript->assignmentExpression());
+        hold(entry->value, ctx->assignmentExpression());
+        std::vector<antlr4::tree::ParseTree*> children(target->children.begin(), target->children.begin() + bracket);
+        children.insert(children.end(), entry->root->children.begin() + 1, entry->root->children.end());
+        entry->root->children = std::move(children);
+        entry->root->start = target->start;
+        entry->root->stop = ctx->stop;
+        entry->line = open->getLine();
+        entry->column = open->getCharPositionInLine();
+        slot = std::move(entry);
+        return slot.get();
+}
+
+void MainListener::EmitElementSetCall(ElementSetCall& call, CFlatParser::AssignmentExpressionContext* value,
+                                      const LLVMBackend::NamedVariable* evaluated)
+{
+        llvm::SaveAndRestore savedArgument(evaluatedArgument_, evaluated != nullptr ? value : nullptr);
+        llvm::SaveAndRestore savedValue(evaluatedArgumentValue_, evaluated);
+        [[maybe_unused]] auto result = ParsePostfixExpression(call.root, false, 0, ResultUse::Discard);
+}
+
+// Whether nothing reads the value of an assignment: it is a statement or a `for` step.
+static bool IsStatementAssignment(CFlatParser::AssignmentExpressionContext* ctx)
+{
+        if (RuleAs<CFlatParser::ForExpressionContext>(ctx->parent) != nullptr) return true;
+        auto* expression = RuleAs<CFlatParser::ExpressionContext>(ctx->parent);
+        return expression != nullptr
+            && RuleAs<CFlatParser::ExpressionStatementContext>(expression->parent) != nullptr;
+}
+
 llvm::Value* MainListener::ParseAssignmentOperatorExpression(
         CFlatParser::AssignmentExpressionContext* ctx,
         LLVMBackend::NamedVariable* assignmentResult) {
@@ -7560,6 +7707,9 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                     return rhsNV.Primary;
                 }
 
+                if (compiler->RegisterDiscardedCoalesceFallback(rhsNV.Primary))
+                    return rhsNV.Primary;
+
                 if (DropDiscardedMoveJoin(ArmTernaryThroughParens(assignCtx), rhsNV))
                     return rhsNV.Primary;
                 RegisterDiscardedOwningStructTemp(rhsNV);
@@ -7727,6 +7877,15 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
             bool hasCall = false;
             // `a[i++] = a[i]`, `a[i] = i++`: one side changes a name the other one reads.
             bool sidesShareStep = false;
+            // `c[i] = v` with a raw pointer element: the call `c.set(i, v)` (see ElementSetCall).
+            ElementSetCall* elementSet = nullptr;
+            std::optional<ElementSetScope> elementSetScope;
+            if (operatorText == "=" && castTargetCtx == nullptr && assignCtx != nullptr
+                && !castAssignmentRight.has_value() && IsCorePointerElementTarget(unaryCtx)
+                && (elementSet = BuildElementSetCall(ctx)) != nullptr
+                && !IsStatementAssignment(ctx))
+                LogErrorContext(ctx, "an assignment to a container element of pointer type has no value; "
+                                     "write it as its own statement");
             auto stepsNameOf = [](antlr4::tree::ParseTree* stepping, antlr4::tree::ParseTree* reading) {
                 std::set<std::string> stepped, read;
                 CollectSteppedNames(stepping, stepped);
@@ -7890,6 +8049,13 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                     std::optional<DeclExpectedTypeScope> expected;
                     armFromDest(expected);
                     CxxCallArgumentScope cxxAssignRhsScope(inCxxCallArgument_, cxxClass);
+                    std::optional<CallArgumentScope> elementSetArgument;
+                    if (elementSet != nullptr)
+                    {
+                        elementSetScope.emplace(*elementSet, ctx);
+                        elementSetArgument.emplace(inCallArgument_, ternaryCallArgumentDepth_,
+                                                   callArgDestinationUnique_, false);
+                    }
                     // The right side's pending ++ / -- run before the destination reads anything.
                     BranchPostfixScope rhsPostfix(this);
                     const auto tempMark = compiler->MarkOwnedTemps();
@@ -7914,6 +8080,15 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                         && (value.TypeAndValue.Pointer || !compiler->IsCxxRecord(value.TypeAndValue.TypeName)))
                         NoteRightValueUnwind(value, tempMark);
                 }
+            }
+            if (elementSet != nullptr)
+            {
+                rightFacts.Restore();
+                rightValueUnwind.Release();
+                if (!elementSetScope.has_value()) elementSetScope.emplace(*elementSet, ctx);
+                EmitElementSetCall(*elementSet, assignCtx,
+                                   castAssignmentRight.has_value() ? &*castAssignmentRight : nullptr);
+                return nullptr;
             }
             const auto destTempMark = compiler->MarkOwnedTemps();
             // The target of an assignment stays an array so a whole-member store is refused below.
@@ -11210,6 +11385,28 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
             compiler->lastCallReturnsAllocAlign = 0;
             auto right = LoadNamedVariable(rightNV);
             assignmentRhsValue = right;
+            // `w = mj(4);` / `w = move s;`: a unique J owner into a unique I variable. Only an
+            // initializer converts the owner; the store would leave the old one behind.
+            if (operatorText == "=" && right != nullptr && right->getType()->isStructTy()
+                && !namedVar.TypeAndValue.Pointer && !rightNV.TypeAndValue.Pointer
+                && compiler->IsCoreUniqueType(namedVar.TypeAndValue.TypeName)
+                && compiler->IsInterfaceType(MangledGenericArgument(*compiler, namedVar.TypeAndValue.TypeName))
+                && compiler->IsCoreUniqueType(rightNV.TypeAndValue.TypeName)
+                && compiler->ResolveTypeAlias(rightNV.TypeAndValue.TypeName)
+                    != compiler->ResolveTypeAlias(namedVar.TypeAndValue.TypeName)
+                && (compiler->InterfaceInheritsFrom(
+                        MangledGenericArgument(*compiler, rightNV.TypeAndValue.TypeName),
+                        MangledGenericArgument(*compiler, namedVar.TypeAndValue.TypeName))
+                    || compiler->TypeImplementsInterface(
+                        MangledGenericArgument(*compiler, rightNV.TypeAndValue.TypeName),
+                        MangledGenericArgument(*compiler, namedVar.TypeAndValue.TypeName))))
+            {
+                LogErrorContext(ctx, std::format(
+                    "cannot assign '{}' to '{}' - an owner converts to its interface only in an initializer; "
+                    "write '{} x = ...;' and move x",
+                    SpellType(*compiler, rightNV.TypeAndValue), SpellType(*compiler, namedVar.TypeAndValue),
+                    SpellType(*compiler, namedVar.TypeAndValue)));
+            }
             // Trivially-copyable imported records still have declared C++ assignment operators.
             // Use the nontrivial-class selector before aggregate storage rejects a scalar RHS.
             if (operatorText == "=" && destination != nullptr

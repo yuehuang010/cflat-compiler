@@ -6787,6 +6787,7 @@ void LLVMBackend::ResetForReanalysis()
     moveTransferConsumedTemps_.clear();
     pendingOwnedPtrTemps.clear();
     addrClaimedPtrTemps_.clear();
+    lentJoinTemps_.clear();
     addrIntoTempValues_.clear();
     ptrToIntOfTemps_.clear();
     ownedReturnTemps_.clear();

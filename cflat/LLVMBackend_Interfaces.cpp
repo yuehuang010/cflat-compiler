@@ -4249,6 +4249,9 @@ llvm::Value* LLVMBackend::CoerceArgToInterface(const NamedVariable& arg, llvm::V
         if (arg.TypeAndValue.IsInterface)
             return ReboxInterfaceIfNeeded(val, arg.TypeAndValue.TypeName, ifaceName);
         if (val->getType() == GetFatPtrType()) return val;   // already a fat pointer
+        // A written nullptr is the empty interface value.
+        if (llvm::isa<llvm::ConstantPointerNull>(val) && arg.TypeAndValue.TypeName.empty())
+            return NullInterfaceValue();
 
         std::string structName = arg.TypeAndValue.TypeName;
         if (structName.empty() && arg.BaseType)

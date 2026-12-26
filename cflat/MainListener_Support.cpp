@@ -1326,6 +1326,8 @@ bool IsGroupedFoldCandidate(antlr4::tree::ParseTree* node) {
 // any value, or a wide value) is counted: such a fold is kept only if its shape is sign-agnostic.
 static thread_local bool gIfConstFoldMode = false;
 static thread_local int gIfConstSignHits = 0;
+// Set by FoldCaseLabelConstant: a case label refuses alias and for-loop consts (see FoldCompileTimeIdentifier).
+static thread_local bool gCaseLabelConstFold = false;
 
 // Wide fold mode (set only by FoldCompileTimeIntWide): every folded value carries its C type, int or a
 // 32/64/128-bit (un)signed integer. gFoldType is the type of the value the last fold step returned.
@@ -1632,8 +1634,8 @@ std::optional<int64_t> FoldIfConstChecked(LLVMBackend* compiler, antlr4::tree::P
     return ok ? folded : std::nullopt;
 }
 
-std::optional<int64_t> FoldCompileTimeIntWide(LLVMBackend* compiler, antlr4::tree::ParseTree* node,
-    bool* unsigned64, bool* fromSizeof, bool enumInitializer)
+static std::optional<int64_t> FoldWideTyped(LLVMBackend* compiler, antlr4::tree::ParseTree* node,
+    ScannerFoldType& type, bool enumInitializer = false)
 {
     llvm::SaveAndRestore enumeratorScope(gEnumeratorFoldMode, enumInitializer);
     const bool prevMode = gIfConstFoldMode;
@@ -1642,11 +1644,20 @@ std::optional<int64_t> FoldCompileTimeIntWide(LLVMBackend* compiler, antlr4::tre
     gIfConstFoldMode = false;
     gWideFoldMode = true;
     auto folded = FoldCompileTimeInt(compiler, node);
-    if (unsigned64 != nullptr) *unsigned64 = gFoldType.Unsigned && gFoldType.Bits == 64;
-    if (fromSizeof != nullptr) *fromSizeof = gFoldType.FromSizeof;
+    type = gFoldType;
     gIfConstFoldMode = prevMode;
     gWideFoldMode = prevWide;
     gFoldType = prevType;
+    return folded;
+}
+
+std::optional<int64_t> FoldCompileTimeIntWide(LLVMBackend* compiler, antlr4::tree::ParseTree* node,
+    bool* unsigned64, bool* fromSizeof, bool enumInitializer)
+{
+    ScannerFoldType type;
+    auto folded = FoldWideTyped(compiler, node, type, enumInitializer);
+    if (unsigned64 != nullptr) *unsigned64 = type.Unsigned && type.Bits == 64;
+    if (fromSizeof != nullptr) *fromSizeof = type.FromSizeof;
     return folded;
 }
 
@@ -3195,16 +3206,24 @@ std::optional<int64_t> FoldCompileTimeIntLeaf(LLVMBackend* compiler, antlr4::tre
             return FoldCompileTimeInt(compiler, e);
         return std::nullopt;
     }
-bool ConstLocalFoldFits(llvm::IntegerType* type, int64_t value, bool isUnsigned, bool sourceUnsigned64)
+std::optional<int64_t> ConstLocalFoldValue(llvm::IntegerType* type, int64_t value, bool isUnsigned,
+    bool sourceUnsigned64)
 {
-    if (type == nullptr || type->getBitWidth() < 2) return false;
-    if (type->getBitWidth() > 64 && value < 0 && (isUnsigned || sourceUnsigned64)) return false;
-    if (type->getBitWidth() == 64) return true;
-    if (type->getBitWidth() == 32 && isUnsigned)
-        return value >= 0 && static_cast<uint64_t>(value) <= 0xFFFFFFFFull;
-    if (!InScannerInt32Range(value)) return false;
-    return type->getBitWidth() >= 32
-        || (value >= 0 && value < (int64_t(1) << (type->getBitWidth() - 1)));
+    if (type == nullptr) return std::nullopt;
+    const unsigned width = type->getBitWidth();
+    if (width == 1) return value != 0 ? 1 : 0;   // bool: any nonzero is true
+    if (width > 64)
+    {
+        if (value < 0 && (isUnsigned || sourceUnsigned64)) return std::nullopt;
+        if (!InScannerInt32Range(value)) return std::nullopt;
+        return value;
+    }
+    if (width == 64) return value;
+    // Keep the low `width` bits, sign-extended for a signed type (C conversion, as the IR constant does).
+    const uint64_t bits = static_cast<uint64_t>(value) & ((uint64_t(1) << width) - 1);
+    if (isUnsigned) return static_cast<int64_t>(bits);
+    const uint64_t sign = uint64_t(1) << (width - 1);
+    return static_cast<int64_t>((bits ^ sign) - sign);
 }
 bool LexicalIsUnder(antlr4::tree::ParseTree* node, antlr4::tree::ParseTree* ancestor)
 {
@@ -3473,6 +3492,74 @@ static std::optional<int64_t> FoldTypedValueMacro(LLVMBackend* compiler, const s
 
 std::optional<int64_t> FoldLexicalConstLocal(LLVMBackend* compiler, antlr4::tree::ParseTree* use,
     const std::string& name, const LexicalConstTypeParser& parseType, bool* found,
+    ScannerFoldType* foldedType);
+
+// The integer type an `auto` const local takes from its initializer, for the pre-pass, which types no
+// expression: a literal, sizeof, arithmetic, a comparison, an integer cast or another folding const local.
+// Empty for any other shape. `value` and `folded` are the initializer's fold.
+static std::string AutoInitializerIntegerType(LLVMBackend* compiler, antlr4::tree::ParseTree* node,
+    const LexicalConstTypeParser& parseType, int64_t value, ScannerFoldType folded)
+{
+    // A sizeof stored in a variable is a plain i64.
+    const std::string wide = folded.FromSizeof ? "i64"
+        : std::string(folded.Unsigned ? "u" : "i") + std::to_string(folded.Bits);
+    // A sign or `~` promotes a bool and a cast's narrow type; a literal keeps the type of the literal rule.
+    bool promoted = false;
+    for (;;)
+    {
+        while (node != nullptr && node->children.size() == 1) node = node->children[0];
+        if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node);
+            primary != nullptr && primary->expression() != nullptr && primary->children.size() == 3)
+            node = primary->expression();
+        else if (auto* unary = RuleAs<CFlatParser::UnaryExpressionContext>(node);
+            unary != nullptr && unary->Sizeof().empty() && unary->unaryOperator() != nullptr
+            && unary->unaryOperator()->getStart()->getType() != CFlatParser::Not)
+        {
+            promoted = true;
+            node = unary->castExpression();
+        }
+        else break;
+    }
+    if (node == nullptr) return "";
+    if (auto* token = TreeAs<antlr4::tree::TerminalNode>(node))
+    {
+        const std::string text = token->getText();
+        if (token->getSymbol()->getType() == CFlatParser::Constant)
+        {
+            if (text == "true" || text == "false") return promoted ? wide : "bool";
+            // The literal rule: the smallest type that holds the value, kept under a sign.
+            const bool narrow = folded.Bits == 32 && !folded.Unsigned && !ScannerCharLiteralLeaf(text);
+            return narrow && value == static_cast<int8_t>(value) ? "i8"
+                : narrow && value == static_cast<int16_t>(value) ? "i16" : wide;
+        }
+        bool found = false;
+        return token->getSymbol()->getType() == CFlatParser::Identifier
+            && FoldLexicalConstLocal(compiler, token, text, parseType, &found, nullptr) && found ? wide : "";
+    }
+    if (auto* cast = RuleAs<CFlatParser::CastExpressionContext>(node); cast != nullptr && cast->castTypeName() != nullptr)
+    {
+        LLVMBackend::TypeAndValue target;
+        target.TypeName = ResolveCastTypeNameForScanner(compiler, cast->castTypeName());
+        if (target.TypeName != "bool" && target.IsInteger() == -1 && target.IsUnsignedInteger() == -1) return "";
+        return promoted ? wide : target.TypeName;
+    }
+    if (auto* unary = RuleAs<CFlatParser::UnaryExpressionContext>(node))
+        return unary->unaryOperator() == nullptr || !unary->Sizeof().empty() || promoted ? wide : "bool";   // `!`
+    if (RuleAs<CFlatParser::RelationalExpressionContext>(node) != nullptr
+        || RuleAs<CFlatParser::EqualityExpressionContext>(node) != nullptr
+        || RuleAs<CFlatParser::LogicalAndExpressionContext>(node) != nullptr
+        || RuleAs<CFlatParser::LogicalOrExpressionContext>(node) != nullptr)
+        return promoted ? wide : "bool";
+    return RuleAs<CFlatParser::AdditiveExpressionContext>(node) != nullptr
+        || RuleAs<CFlatParser::MultiplicativeExpressionContext>(node) != nullptr
+        || RuleAs<CFlatParser::ShiftExpressionContext>(node) != nullptr
+        || RuleAs<CFlatParser::AndExpressionContext>(node) != nullptr
+        || RuleAs<CFlatParser::ExclusiveOrExpressionContext>(node) != nullptr
+        || RuleAs<CFlatParser::InclusiveOrExpressionContext>(node) != nullptr ? wide : "";
+}
+
+std::optional<int64_t> FoldLexicalConstLocal(LLVMBackend* compiler, antlr4::tree::ParseTree* use,
+    const std::string& name, const LexicalConstTypeParser& parseType, bool* found,
     ScannerFoldType* foldedType)
 {
     if (found != nullptr) *found = false;
@@ -3490,15 +3577,25 @@ std::optional<int64_t> FoldLexicalConstLocal(LLVMBackend* compiler, antlr4::tree
         auto type = parseType(specs);
         if (type.Pointer || type.ConstArraySize != 0 || !compiler->IsNativeConstObject(type))
             return std::nullopt;
+        if (type.TypeName == "auto")
+        {
+            LexicalConstParserScope parserScope(&parseType);
+            ScannerFoldType deduced;
+            auto value = FoldWideTyped(compiler, initializer->assignmentExpression(), deduced);
+            type.TypeName = value ? AutoInitializerIntegerType(compiler, initializer->assignmentExpression(),
+                parseType, *value, deduced) : "";
+            if (type.TypeName.empty()) return std::nullopt;
+        }
         auto* intTy = llvm::dyn_cast_or_null<llvm::IntegerType>(compiler->GetType(type));
         const auto foldType = ScannerFoldTypeOf(compiler, type.TypeName);
         LexicalConstParserScope parserScope(&parseType);
         bool unsigned64 = false;
         auto folded = FoldCompileTimeIntWide(compiler, initializer->assignmentExpression(), &unsigned64);
-        if (!folded || !ConstLocalFoldFits(intTy, *folded, type.IsUnsignedInteger() != -1, unsigned64))
-            return std::nullopt;
+        auto value = folded ? ConstLocalFoldValue(intTy, *folded, type.IsUnsignedInteger() != -1, unsigned64)
+                            : std::nullopt;
+        if (!value) return std::nullopt;
         if (foldedType != nullptr && foldType) *foldedType = *foldType;
-        return folded;
+        return value;
     };
     std::optional<int64_t> result;
     WalkLexicalBindings(use, name, [&](const LexicalBindingEvent& event) {
@@ -3537,6 +3634,27 @@ std::optional<int64_t> FoldLexicalConstLocal(LLVMBackend* compiler, antlr4::tree
     });
     return result;
 }
+// True when the innermost binder of `name` at `use` is a for-loop declaration (`for (const int z = 2; ...)`).
+static bool LexicalBindingIsForDeclaration(antlr4::tree::ParseTree* use, const std::string& name)
+{
+    bool forDeclaration = false;
+    WalkLexicalBindings(use, name, [&](const LexicalBindingEvent& event) {
+        if (event.Kind == LexicalBindingEventKind::Block
+            && event.BlockBinding.Kind == LexicalBlockBindingKind::None)
+            return false;
+        forDeclaration = event.Kind == LexicalBindingEventKind::ForDeclaration;
+        return true;
+    });
+    return forDeclaration;
+}
+std::optional<int64_t> FoldCaseLabelConstant(LLVMBackend* compiler, antlr4::tree::ParseTree* node)
+{
+    const bool previous = gCaseLabelConstFold;
+    gCaseLabelConstFold = true;
+    auto folded = FoldCompileTimeIntWide(compiler, node);
+    gCaseLabelConstFold = previous;
+    return folded;
+}
 std::optional<int64_t> FoldCompileTimeIdentifier(LLVMBackend* compiler,
                                                         CFlatParser::GenericIdentifierContext* gid)
 {
@@ -3547,6 +3665,9 @@ std::optional<int64_t> FoldCompileTimeIdentifier(LLVMBackend* compiler,
     auto local = compiler->GetScopedLocalOrArgument(name);
     if (local.Storage != nullptr && local.ConstFoldInt)
     {
+        // A case label takes a plain const object only: no alias (a reference) and no for-loop variable.
+        if (gCaseLabelConstFold && (local.TypeAndValue.IsAlias || LexicalBindingIsForDeclaration(gid, name)))
+            return std::nullopt;
         if (auto type = ScannerFoldTypeOf(compiler, local.TypeAndValue.TypeName))
             return FoldTyped(WideConvert(*local.ConstFoldInt, *type), *type);
         return FoldTyped(local.ConstFoldInt);
@@ -7589,6 +7710,7 @@ bool MainListener::IsOwnedUniqueInitializerSource(LLVMBackend* compiler,
         || source.IsOwning || source.IsOwningStruct || source.TypeAndValue.IsMove
         || source.IsExplicitMove || compiler->IsOwnedNewTemp(value)
         || compiler->IsOwningPtrTempValue(value) || compiler->IsMovedOutPtrValue(value)
+        || compiler->CoalesceArmsOwned(value)
         || ownedConditionalMove || additionalOwnedProof;
 }
 std::string ArrowNormalizeLockText(const std::string& text)

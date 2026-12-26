@@ -1,0 +1,15 @@
+// `auto z = 2;` declares an i8 (LANGUAGE.md literal rule): its address is no int*.
+void bump(int* p) { *p = *p + 1; }
+
+extern int main()
+{
+    expect_error("cannot convert 'i8*' to 'int*' implicitly") {
+        auto z = 2;
+        int* p = &z;
+    }
+    expect_error("cannot convert 'short*' to 'int*' implicitly") {
+        auto z = 300;
+        bump(&z);
+    }
+    return 0;
+}

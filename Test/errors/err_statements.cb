@@ -60,6 +60,91 @@ expect_error("nullable '?' is not allowed on primitive type 'i64'") {
     }
 }
 
+expect_error("case value must be a constant integer or string literal") {
+    int test_case_local_from_parameter(int a)
+    {
+        const int z = a;
+        switch (a) {
+            case z: return 1;
+            default: return 0;
+        }
+    }
+}
+
+expect_error("case value must be a constant integer or string literal") {
+    int test_case_const_parameter(const int p)
+    {
+        switch (2) {
+            case p: return 1;
+            default: return 0;
+        }
+    }
+}
+
+expect_error("case value must be a constant integer or string literal") {
+    int test_case_local_alias()
+    {
+        const int z = 2;
+        alias const int r = z;
+        switch (2) {
+            case r: return 1;
+            default: return 0;
+        }
+    }
+}
+
+expect_error("case value must be a constant integer or string literal") {
+    int test_case_for_loop_const()
+    {
+        for (const int z = 2; z < 3; ) {
+            switch (2) {
+                case z: return 1;
+                default: return 0;
+            }
+        }
+        return 0;
+    }
+}
+
+expect_error("case value must be a constant integer or string literal") {
+    int test_case_shadowed_local_const()
+    {
+        const int z = 2;
+        {
+            int z = 3;
+            switch (2) {
+                case z: return 1;
+                default: return 0;
+            }
+        }
+        return 0;
+    }
+}
+
+expect_error("case value must be a constant integer or string literal") {
+    int test_case_incremented_local()
+    {
+        int z = 1;
+        z++;
+        switch (2) {
+            case z: return 1;
+            default: return 0;
+        }
+    }
+}
+
+expect_error("duplicate case label '2' in switch") {
+    int test_case_local_duplicate_literal()
+    {
+        const int z = 2;
+        switch (2) {
+            case z: return 1;
+            case 2: return 2;
+            default: return 0;
+        }
+    }
+}
+
 extern int main()
 {
     return 0;

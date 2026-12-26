@@ -1231,6 +1231,13 @@ static bool IsNullptrLiteralArgument(const LLVMBackend::NamedVariable& arg)
         && arg.Primary != nullptr && arg.Primary->getType()->isPointerTy();
 }
 
+// A written nullptr for an interface value parameter (`I p`, `I? p`): the empty interface value.
+bool LLVMBackend::IsNullptrForInterface(const NamedVariable& arg, const TypeAndValue& param) const
+{
+    return IsNullptrLiteralArgument(arg) && llvm::isa<llvm::ConstantPointerNull>(arg.Primary)
+        && param.IsFatInterfaceValue() && (!param.Pointer || param.IsNullable) && !ParameterIsAliasByPointer(param);
+}
+
 static bool CxxSpellingIsNullptrT(std::string spelled);
 
 static bool CxxSpellingHasPointerTarget(const std::string& spelling)
@@ -2590,7 +2597,8 @@ std::string LLVMBackend::IntegerArgumentIdentity(const NamedVariable& arg, bool 
             return literalIdentity;
         // An arithmetic result ranks as its C++ type (`ul + 1` is `unsigned long`, typed u64).
         if (cxxCandidate && !arg.CxxArithIdentity.empty() && literalIdentity.empty()
-            && ResolveEnumTypeName(tv.TypeName).empty() && integerBits(arg.CxxArithIdentity) == loweredBits)
+            && ResolveEnumTypeName(tv.TypeName).empty() && (integerBits(arg.CxxArithIdentity) == loweredBits
+                || IsCxxIntStoredNarrow(arg, arg.BaseType)))
             return arg.CxxArithIdentity;
         for (const std::string* recorded : { &tv.TypeName, &arg.InferSourceTypeName.get() })
         {
@@ -5203,6 +5211,33 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                 return picked;
             return std::nullopt;
         };
+        // `f(nullptr)` binds a parameter that takes a pointer or a value before an interface one.
+        auto takesNullInterface = [this](const std::pair<std::vector<NamedVariable>, FunctionSymbol>& pair) {
+            const auto& [args, symbol] = pair;
+            for (size_t i = 0; i < args.size() && i < symbol.Parameters.size(); ++i)
+                if (const auto& param = symbol.Parameters[i]; IsNullptrForInterface(args[i], param)
+                    || (IsNullptrLiteralArgument(args[i]) && IsCoreUniqueType(param.TypeName)
+                        && IsInterfaceType(MangledGenericArgument(*this, param.TypeName))))
+                    return true;
+            return false;
+        };
+        if (auto picked = withoutLastResort(takesNullInterface)) return std::move(*picked);
+        // `f(q)` of a `unique K` lends it where it can: only `move q` gives it up to a parent's sink.
+        // A `move K` value takes K's own owner or a borrowing parameter before a parent's owner.
+        auto takesUnmovedInterface = [this](const std::pair<std::vector<NamedVariable>, FunctionSymbol>& pair) {
+            const auto& [args, symbol] = pair;
+            for (size_t i = 0; i < args.size() && i < symbol.Parameters.size(); ++i)
+                if (!args[i].IsExplicitMove && IsCoreUniqueToImplementor(args[i], symbol.Parameters[i])
+                    && IsInterfaceType(MangledGenericArgument(*this, args[i].TypeAndValue.TypeName)))
+                    return true;
+                else if (args[i].TypeAndValue.IsFatInterfaceValue()
+                    && IsRawPointerToCoreUnique(args[i], symbol.Parameters[i])
+                    && ResolveTypeAlias(args[i].TypeAndValue.TypeName)
+                        != MangledGenericArgument(*this, symbol.Parameters[i].TypeName))
+                    return true;
+            return false;
+        };
+        if (auto picked = withoutLastResort(takesUnmovedInterface)) return std::move(*picked);
         if (auto picked = withoutLastResort(lendsUnique)) return std::move(*picked);
         if (auto picked = withoutLastResort(boxesUnique)) return std::move(*picked);
         if (!candidates.empty() && candidates.front().first.size() == 1)
@@ -6653,6 +6688,8 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                                 result = 0;
                         }
                     }
+                    if (result < 0 && !candidate.IsCxx && IsNullptrForInterface(arg, *candidateParamItr))
+                        result = 1;
                     // Implicit char* -> string coercion: string literal or char* passed to a string param.
                     // A code value is refused here for the same reason as the pointer gate above -
                     // it lowered to `operator string(char*)` reading the callee's machine code.
@@ -7765,8 +7802,10 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                     && !b.pair->second.IsCxx
                     && sourceArgumentIndex < a.pair->first.size()
                     && IsNullptrLiteralArgument(a.pair->first[sourceArgumentIndex])
-                    && aParams[i].Pointer && bParams[i].Pointer
-                    && !aParams[i].IsArrayView && !bParams[i].IsArrayView;
+                    && ((aParams[i].Pointer && !aParams[i].IsArrayView)
+                        || IsNullptrForInterface(a.pair->first[sourceArgumentIndex], aParams[i]))
+                    && ((bParams[i].Pointer && !bParams[i].IsArrayView)
+                        || IsNullptrForInterface(a.pair->first[sourceArgumentIndex], bParams[i]));
                 nativeNullptrPointerTie |= nativeNullptrPointerPair;
                 const bool templateNullPointerTie = reportNullPointerTemplateAmbiguity
                     && sourceArgumentIndex < a.pair->first.size()
@@ -9791,7 +9830,8 @@ LLVM_ATTRIBUTE_NOINLINE bool LLVMBackend::CxxScalarReferenceNeedsTemporary(
         const TypeAndValue& at = arg.TypeAndValue;
         if (at.Pointer || at.ElemPointer || at.IsArrayView || at.ConstArraySize > 0 || at.IsFunctionPointer
             || at.IsSimd || arg.BaseType == nullptr || arg.IsExplicitMove
-            || !(IsProvenCxxScalarLvalue(arg) || IsCxxFoldedConstObject(arg)))
+            || !(IsProvenCxxScalarLvalue(arg) || IsCxxFoldedConstObject(arg)
+                 || IsCxxIntStoredNarrow(arg, arg.BaseType)))
             return false;
         const std::string argEnum = at.IsScopedEnum || enumBackingTypes.count(at.TypeName) != 0
             ? at.TypeName : ResolveEnumTypeName(at.TypeName);
@@ -10780,6 +10820,9 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                 && !argument.Primary->getType()->isIntegerTy(1)
                 && argument.Primary->getType()->getIntegerBitWidth() < 32)
                 argument.BaseType = argument.Primary->getType();
+        // A generated C++ wrapper was spelled for the int an `auto z = 65;` argument is, not for its i8.
+        if (functionNameIn.starts_with("__cflat_"))
+            for (NamedVariable& argument : arguments) MaterializeCxxInt(argument);
         // An operator's operands are call arguments: give them the same ownership facts.
         const size_t lastDot = functionNameIn.rfind('.');
         const std::string shortName = functionNameIn.substr(lastDot == std::string::npos ? 0 : lastDot + 1);
@@ -15550,6 +15593,10 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                 if (boxed == nullptr) return nullptr;
                 argList.push_back(boxed);
             }
+            else if (!inVariadicRange && IsNullptrForInterface(arg, *candParamItr))
+            {
+                argList.push_back(NullInterfaceValue());
+            }
             // A unique<C> value lent to a plain interface parameter: the owner keeps its object.
             else if (!inVariadicRange && IsCoreUniqueToInterfaceBorrow(arg, *candParamItr))
             {
@@ -15647,6 +15694,9 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                     && !arg.TypeAndValue.Pointer && !candParamItr->IsMove && !candParamItr->IsAdopt
                     && !candParamItr->IsOwningSink && !OwningSinkConsumesConcrete(*candParamItr))
                     ifaceStructTemps.emplace_back(argList.back(), arg, dataPtr);
+                // `f(new C())` / `f(mk())`: the box borrows an object only this statement owns.
+                if (!candidate.IsCxx && arg.TypeAndValue.Pointer && IsOwningPtrTempValue(arg.Primary))
+                    ifaceBorrowTemps.emplace_back(argList.back(), arg, *candParamItr);
             }
             else if (!inVariadicRange && candParamItr->IsInterface && arg.TypeAndValue.IsInterface)
             {
@@ -15658,7 +15708,8 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                     && PrepareMoveInterfaceArg(diagnosticFunctionName, *candParamItr, arg, val,
                         MethodStoresInCoreContainer(candidate)) == nullptr)
                     return nullptr;
-                if (!candidate.IsCxx && IsOwningInterfaceTempValue(arg.Primary))
+                if (!candidate.IsCxx
+                    && (IsOwningInterfaceTempValue(arg.Primary) || HoldsLentJoinTemps(arg.Primary)))
                     ifaceBorrowTemps.emplace_back(argList.back(), arg, *candParamItr);
                 if (!candidate.IsCxx && InterfaceParamConsumesOwnership(*candParamItr)
                     && (arg.TypeAndValue.IsMove || arg.IsExplicitMove))
@@ -15982,6 +16033,16 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
 
                 // A `move` parameter is checked while the argument's origin is still visible.
                 llvm::Value* loweredArg = argList.back();
+                // A scalar never becomes the address a C++ reference parameter holds.
+                if (candidate.IsCxx && candParamItr->IsAlias && !candParamItr->IsCxxRefToPointer
+                    && loweredArg != nullptr && (loweredArg->getType()->isIntegerTy()
+                                                 || loweredArg->getType()->isFloatingPointTy()))
+                {
+                    LogErrorMessage(
+                        "parameter '{}' of '{}' is a non-const lvalue reference and cannot bind an rvalue; pass an lvalue",
+                        { CxxShownParameterName(candidate, argIndex), diagnosticFunctionName });
+                    return nullptr;
+                }
                 if (candParamItr->IsMove && RejectMoveParamFromNonHeapAddress(
                         diagnosticFunctionName, candParamItr->VariableName, loweredArg))
                     return nullptr;
@@ -17957,10 +18018,23 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                                    candidate.ReturnType.PointerDepth > 1
                                        && !candidate.ReturnType.IsArrayView);
 
+        // A native ctor's result is its slot or a load of it: the call itself holds the arguments.
+        llvm::CallBase* nativeCtorCall = nullptr;
+        if (nativeValueConstructor && cxxSretDest != nullptr)
+            for (llvm::User* user : cxxSretDest->users())
+                if (auto* call = llvm::dyn_cast<llvm::CallBase>(user); call != nullptr
+                    && call->arg_size() > 0 && call->getArgOperand(0) == cxxSretDest
+                    && call->paramHasAttr(0, llvm::Attribute::StructRet))
+                {
+                    nativeCtorCall = call;   // users() lists the newest first
+                    break;
+                }
+        auto* argumentCall = nativeCtorCall != nullptr
+            ? nativeCtorCall : llvm::dyn_cast_or_null<llvm::CallBase>(result);
         NoteMoveIfaceCall(result);
         // A moved produced-box local: the callee consumed the fat value, so the caller frees it
         // after the call unless the callee may keep it (then it stays owned by the callee's storage).
-        if (auto* moveCall = llvm::dyn_cast_or_null<llvm::CallBase>(result))
+        if (auto* moveCall = argumentCall)
             for (auto& [passed, localName, ifaceName] : ownedMoveIfaceArgs)
             {
                 const llvm::Function* fn = moveCall->getCalledFunction();
@@ -17978,7 +18052,7 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
             }
         // Only a callee body proven not to keep the fat value lets the statement free the temp; a
         // body emitted later gets the same proof after the walk, behind a deferred release gate.
-        if (auto* ifaceCall = llvm::dyn_cast_or_null<llvm::CallBase>(result))
+        if (auto* ifaceCall = argumentCall)
             for (auto& [passed, arg, param] : ifaceBorrowTemps)
             {
                 const llvm::Function* fn = ifaceCall->getCalledFunction();
@@ -17991,12 +18065,14 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                         found = true;
                         if (late) RegisterBorrowedInterfaceArgTemp(arg, param, fn, k);
                         else kept = ParameterRetainsArgument(fn, k);
+                        // An implementor declared later may be the only doubt: ask again at the module's end.
+                        if (kept) RegisterBorrowedInterfaceArgTemp(arg, param, fn, k);
                     }
                 if (found && !kept && !late) RegisterBorrowedInterfaceArgTemp(arg, param);
             }
         // The boxed class temp lives in this frame's slot: destroy it at the full expression's
         // end unless the callee may keep the fat value (then it stays alive, as before).
-        if (auto* ifaceCall = llvm::dyn_cast_or_null<llvm::CallBase>(result))
+        if (auto* ifaceCall = argumentCall)
             for (auto& [passed, arg, slot] : ifaceStructTemps)
             {
                 const llvm::Function* fn = ifaceCall->getCalledFunction();
@@ -18290,16 +18366,6 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
 
         // A temp's `unique` field handed to a PLAIN `T*` parameter. Runs AFTER the sink reject
         // above, so `unique` / `move` parameters never reach the callee-side question.
-        llvm::CallBase* nativeCtorCall = nullptr;
-        if (nativeValueConstructor && cxxSretDest != nullptr)
-            for (llvm::User* user : cxxSretDest->users())
-                if (auto* call = llvm::dyn_cast<llvm::CallBase>(user); call != nullptr
-                    && call->arg_size() > 0 && call->getArgOperand(0) == cxxSretDest
-                    && call->paramHasAttr(0, llvm::Attribute::StructRet))
-                {
-                    nativeCtorCall = call;   // users() lists the newest first
-                    break;
-                }
         RecordTempUniqueFieldArgs(result, functionName, matched, nativeCtorCall);
 
         // Register a closure-returning call RESULT as an owned closure temp (lambda Option A),
@@ -19134,7 +19200,10 @@ bool LLVMBackend::IsCoreUniqueToImplementor(const NamedVariable& arg, const Type
             iface = MangledGenericArgument(*this, param.TypeName);
         if (iface.empty() || !IsInterfaceType(iface)) return false;
         const std::string pointee = MangledGenericArgument(*this, arg.TypeAndValue.TypeName);
-        return !pointee.empty() && !IsInterfaceType(pointee) && StructImplementsInterface(pointee, iface);
+        // `unique K` hands its object to a sink of a parent interface; the same interface needs no box.
+        return !pointee.empty() && (IsInterfaceType(pointee)
+            ? pointee != iface && InterfaceInheritsFrom(pointee, iface)
+            : StructImplementsInterface(pointee, iface));
 }
 
 llvm::Value* LLVMBackend::BoxCoreUniqueImplementor(const NamedVariable& arg, const TypeAndValue& param)
@@ -19144,11 +19213,20 @@ llvm::Value* LLVMBackend::BoxCoreUniqueImplementor(const NamedVariable& arg, con
         released.CallerName = std::string();   // the call's transfer marks it moved, as for `move C*`
         TypeAndValue rawParam;
         rawParam.TypeName = MangledGenericArgument(*this, arg.TypeAndValue.TypeName);
-        rawParam.Pointer = true;
+        rawParam.IsInterface = IsInterfaceType(rawParam.TypeName);
+        rawParam.Pointer = !rawParam.IsInterface;
         rawParam.IsMove = true;
         llvm::Value* rawPointer = CreateCoreUniqueRawPointerCall(released, rawParam, false);
         if (rawPointer == nullptr) return nullptr;
-        if (!IsCoreUniqueType(param.TypeName))
+        if (rawParam.IsInterface)
+        {
+            const bool wrapped = IsCoreUniqueType(param.TypeName);
+            const std::string iface = wrapped ? MangledGenericArgument(*this, param.TypeName) : param.TypeName;
+            rawPointer = ReboxInterfaceIfNeeded(rawPointer, rawParam.TypeName, iface);
+            if (!wrapped) return rawPointer;
+            rawParam.TypeName = iface;
+        }
+        else if (!IsCoreUniqueType(param.TypeName))
             return BuildInterfaceFatValue(GetOrCreateVTable(rawParam.TypeName, param.TypeName), rawPointer);
         NamedVariable pointer;
         pointer.Primary = rawPointer;
@@ -19158,9 +19236,83 @@ llvm::Value* LLVMBackend::BoxCoreUniqueImplementor(const NamedVariable& arg, con
         return CreateCoreUniqueFromRawPointerCall(pointer, param);
 }
 
+llvm::Value* LLVMBackend::NullInterfaceValue() const
+{ return llvm::ConstantAggregateZero::get(GetFatPtrType()); }
+
+llvm::Value* LLVMBackend::HeldCoreUniqueValue(llvm::Value* owner, TypeAndValue& held)
+{
+        auto* structTy = llvm::dyn_cast_or_null<llvm::StructType>(owner != nullptr ? owner->getType() : nullptr);
+        if (structTy == nullptr || !structTy->hasName()) return nullptr;
+        const std::string ownerType = structTy->getName().str();
+        if (!IsCoreUniqueType(ownerType)) return nullptr;
+        const auto& fields = GetDataStructure(ownerType).StructFields;
+        for (size_t i = 0; i < fields.size(); ++i)
+            if (fields[i].VariableName == "_p")
+            {
+                held = TypeAndValue{};
+                held.TypeName = MangledGenericArgument(*this, ownerType);
+                held.IsInterface = IsInterfaceType(held.TypeName);
+                held.Pointer = !held.IsInterface;
+                return builder->CreateExtractValue(owner, { static_cast<unsigned>(i) }, "unique.held");
+            }
+        return nullptr;
+}
+
+llvm::Value* LLVMBackend::ViewAsInterface(llvm::Value* value, const TypeAndValue& type, llvm::Value* storage,
+                                          const std::string& interfaceName)
+{
+        if (value == nullptr) return nullptr;
+        if (llvm::isa<llvm::ConstantPointerNull>(value)) return NullInterfaceValue();
+        if (type.IsInterface && value->getType() == GetFatPtrType())
+            return ReboxInterfaceIfNeeded(value, type.TypeName, interfaceName);
+        TypeAndValue held;
+        if (!type.Pointer)
+            if (llvm::Value* inner = HeldCoreUniqueValue(value, held))
+                return ViewAsInterface(inner, held, nullptr, interfaceName);
+        llvm::Value* object = type.Pointer && value->getType()->isPointerTy() ? value
+            : !type.Pointer && value->getType()->isStructTy() ? storage : nullptr;
+        std::string className = type.TypeName;
+        if (className.empty())
+            if (const auto* fresh = FindOwnedNewTemp(value)) className = fresh->TypeName;
+        if (object == nullptr || !StructImplementsInterface(className, interfaceName)) return nullptr;
+        return BuildInterfaceFatValue(GetOrCreateVTable(className, interfaceName), object);
+}
+
+bool LLVMBackend::ReturnTakesOwnerOf(const std::string& ownerType) const
+{
+        const std::string source = ResolveTypeAlias(ownerType);
+        const std::string destination = ResolveTypeAlias(currentFunctionReturnTypeName);
+        if (source == destination) return true;
+        if (!IsCoreUniqueType(source) || !IsCoreUniqueType(destination)) return false;
+        const std::string held = MangledGenericArgument(*this, source);
+        const std::string iface = MangledGenericArgument(*this, destination);
+        return IsInterfaceType(iface) && (IsInterfaceType(held) ? InterfaceInheritsFrom(held, iface)
+                                                                : StructImplementsInterface(held, iface));
+}
+
+llvm::Value* LLVMBackend::ReturnedOwnerAsUniqueInterface(llvm::Value* owner)
+{
+        auto* sourceType = llvm::dyn_cast_or_null<llvm::StructType>(owner->getType());
+        const std::string uniqueType = ResolveTypeAlias(currentFunctionReturnTypeName);
+        if (sourceType == nullptr || !sourceType->hasName() || sourceType->getName() == uniqueType
+            || !IsCoreUniqueType(uniqueType) || !ReturnTakesOwnerOf(sourceType->getName().str()))
+            return owner;
+        TypeAndValue held;
+        llvm::Value* object = HeldCoreUniqueValue(owner, held);
+        llvm::Value* boxed = ViewAsInterface(object, held, nullptr, MangledGenericArgument(*this, uniqueType));
+        llvm::Type* destinationType = GetType(TypeAndValue{ .TypeName = uniqueType });
+        const auto& fields = GetDataStructure(uniqueType).StructFields;
+        for (size_t i = 0; boxed != nullptr && i < fields.size(); ++i)
+            if (fields[i].VariableName == "_p")
+                return builder->CreateInsertValue(llvm::Constant::getNullValue(destinationType), boxed,
+                    { static_cast<unsigned>(i) }, "unique.boxed");
+        return owner;
+}
+
 bool LLVMBackend::IsCoreUniqueToInterfaceBorrow(const NamedVariable& arg, const TypeAndValue& param) const
 {
-        if (noUniqueInterfaceBorrow_ || arg.TypeAndValue.Pointer || param.Pointer || param.IsMove
+        if (noUniqueInterfaceBorrow_ || arg.TypeAndValue.Pointer
+            || (param.Pointer && !param.IsNullable) || param.IsMove
             || param.IsUnique || param.IsArrayView || !param.IsFatInterfaceValue()
             || !IsCoreUniqueType(arg.TypeAndValue.TypeName) || NamesFixedArray(arg))
             return false;
@@ -19237,6 +19389,11 @@ bool LLVMBackend::IsRawPointerToCoreUnique(const NamedVariable& arg, const TypeA
         {
             const std::string& ifaceName = paramPointee;
             if (arg.TypeAndValue.TypeName == ifaceName) return true;
+            // `move K` into a `unique I` of its parent: the constructor's parameter reboxes it.
+            if (arg.TypeAndValue.IsFatInterfaceValue() && !arg.TypeAndValue.TypeName.empty()
+                && (arg.IsExplicitMove || arg.Storage == nullptr)
+                && InterfaceInheritsFrom(arg.TypeAndValue.TypeName, ifaceName))
+                return true;
             if (arg.TypeAndValue.Pointer
                 && StructImplementsInterface(arg.TypeAndValue.TypeName, ifaceName))
                 return true;
@@ -19309,6 +19466,10 @@ llvm::Value* LLVMBackend::CreateCoreUniqueFromRawPointerCall(
                 "pass a value the receiver can own.",
                 { arg.CallerName.empty() ? arg.BorrowedOrigin : arg.CallerName,
                   arg.RareFields.get().BorrowedUniqueField });
+        // unique<I> holds an interface value: nullptr is its empty state, not a class pointer to box.
+        if (llvm::isa_and_nonnull<llvm::ConstantPointerNull>(arg.Primary) && IsCoreUniqueType(param.TypeName)
+            && IsInterfaceType(MangledGenericArgument(*this, param.TypeName)))
+            return llvm::Constant::getNullValue(GetType(TypeAndValue{ .TypeName = param.TypeName }));
         auto receiver = arg;
         if (receiver.Primary != nullptr && receiver.Primary->getType()->isPointerTy())
             receiver.Primary = AdjustCxxPointerForUniqueAdoption(

@@ -3528,7 +3528,9 @@ bool LLVMBackend::IsCxxConvertingTemporaryForRvalueRef(const NamedVariable& arg,
         TypeAndValue scalarReferent = param;
         scalarReferent.Pointer = scalarReferent.IsAlias = scalarReferent.IsRvalueRef = false;
         scalarReferent.PointerDepth = 0;
-        if (!argType.Pointer && scalarReferent.IsPrimitive() && IsProvenCxxScalarLvalue(arg))
+        if (!argType.Pointer && scalarReferent.IsPrimitive()
+            && (IsProvenCxxScalarLvalue(arg) || (IsCxxIntStoredNarrow(arg, arg.BaseType)
+                && CanonicalPrimitiveTypeName(ResolveTypeAlias(param.TypeName)) != "int")))
         {
             if (argType.IsPrimitive()
                 && ClassifyScalarArgConversion(arg, scalarReferent) == ScalarArgConversion::Widen)

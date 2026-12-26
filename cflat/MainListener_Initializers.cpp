@@ -1943,6 +1943,30 @@ bool MainListener::EmitOneFieldInit(
                 return false;
             }
         }
+        // A pointer no constructor converted would leave its bits in the field. nullptr zeroes a
+        // field that starts with no pointer: stored as one it would write past a smaller struct.
+        if (nativeFieldConversion == LLVMBackend::CxxConvertingCtorResult::NotApplicable
+            && IsNativeStructValueField(fieldType))
+        {
+            auto* constant = llvm::dyn_cast_or_null<llvm::Constant>(rightNV.Primary);
+            LLVMBackend::TypeAndValue source = rightNV.TypeAndValue;
+            if (constant != nullptr && compiler->IsStringLiteralConstant(constant))
+                source = LLVMBackend::TypeAndValue{ .TypeName = "char", .Pointer = true };
+            if (llvm::isa_and_nonnull<llvm::ConstantPointerNull>(constant)
+                && !StructStartsWithPointer(fieldType.TypeName, /*orInterface*/ true))
+            {
+                rightNV = {};
+                static_cast<LLVMBackend::TypeAndValue&>(rightNV.TypeAndValue) = fieldType;
+                rightNV.BaseType = compiler->GetType(fieldType);
+                rightNV.Primary = llvm::Constant::getNullValue(rightNV.BaseType);
+            }
+            else if (NativeStructFieldRefusesPointer(fieldType, source)
+                && !llvm::isa_and_nonnull<llvm::ConstantPointerNull>(constant))
+            {
+                RefuseNativeStructFieldSource(fieldType, fieldName, source, errCtx);
+                return false;
+            }
+        }
         // A named field initializer copy-initializes the field: an lvalue needs a usable copy ctor.
         if (RejectUnusableFieldCopy(errCtx, rightNV, fieldType, fieldName)) return false;
         compiler->RejectImplicitPointeePointerStore(rightNV, fieldType);
@@ -3179,6 +3203,15 @@ void MainListener::EmitClassValueIntoFieldSlot(const std::string& context,
                 context.c_str(), {}, compiler->CxxConstReceiverKind(source) != 0);
 }
 
+// A class value read from static storage (a global, static member or element of one) has an address
+// that outlives the statement; a produced temporary does not.
+static bool FieldValueIsStaticObject(llvm::Value* value)
+{
+    auto* load = llvm::dyn_cast_or_null<llvm::LoadInst>(value);
+    return load != nullptr
+        && llvm::isa<llvm::GlobalVariable>(llvm::getUnderlyingObject(load->getPointerOperand()));
+}
+
 llvm::Value* MainListener::ParseFieldDefaultInitializer(
         const std::string& structName,
         const LLVMBackend::TypeAndValue& field,
@@ -3234,6 +3267,15 @@ llvm::Value* MainListener::ParseFieldDefaultInitializer(
         // Plan converting-constructors.md phase 2: a native field default `T f = u;` is `T(u)`.
         compiler->ConvertThroughNativeConvertingCtor(nv, field, /*cxxValueClass*/ false,
                                                      ae->getText());
+        // A struct pointer default of a native struct field is refused as `{ f = p }` is.
+        // A static kept as a per-instance field comes here too, and `static T t = name;` is accepted.
+        if (NativeStructFieldRefusesPointer(field, nv.TypeAndValue) && !IsNullptrLiteralExpressionTree(ae)
+            && (compiler->IsDataStructure(compiler->ResolveTypeAlias(nv.TypeAndValue.TypeName))
+                || !NativeCtorTakesPointer(field.TypeName, nv.TypeAndValue)))
+        {
+            RefuseNativeStructFieldSource(field, field.VariableName, nv.TypeAndValue, ae);
+            return nullptr;
+        }
         if (!structName.empty())
             if (auto* identifier = GenericFunctionValueIdentifier(ae);
                 identifier != nullptr && llvm::isa_and_nonnull<llvm::Function>(nv.Primary))
@@ -3399,6 +3441,91 @@ llvm::Value* MainListener::ParseFieldDefaultInitializer(
             return val;
         }
         RejectRawHeapArrayIntoUniqueField(nv, field, field.VariableName, ae);
+        // A borrowed source (`gA ?? um(5)` with a named owner arm) cannot become the field's owner:
+        // refused as a local declaration refuses it, instead of freeing the source's object twice.
+        if (const std::string owner = field.Pointer || field.IsAlias || field.IsArrayView
+                || field.ConstArraySize != 0 || !compiler->IsCoreUniqueType(field.TypeName)
+            ? std::string() : UnmovedCoalesceOwner(ae);
+            !owner.empty())
+        {
+            LogErrorContext(ae, std::format(
+                "cannot initialize unique field '{}.{}' from a borrowed value - '{}' still owns its object; "
+                "write 'move {}', or use each arm in its own branch",
+                structName, field.VariableName, owner, owner));
+        }
+        if (val != nullptr && !field.Pointer && !field.IsAlias && !field.IsArrayView
+            && field.ConstArraySize == 0 && compiler->IsCoreUniqueType(field.TypeName)
+            && (val->getType()->isPointerTy() || val->getType() == compiler->GetFatPtrType()
+                || val->getType()->isStructTy())
+            && !(llvm::isa<llvm::Constant>(val) && llvm::cast<llvm::Constant>(val)->isNullValue())
+            && !IsAllNullPhi(val))
+        {
+            // A raw pointer call result (`unique T* p = make();`) is adopted as on master: only the
+            // owner-shaped values (unique structs, fat pointers) must prove ownership.
+            const bool ownerShaped = val->getType()->isStructTy() || val->getType() == compiler->GetFatPtrType();
+            const bool borrowed = nv.IsBorrowed || nv.IsAliasBorrow || nv.TypeAndValue.IsAlias
+                || nv.BorrowsOwnedElement || nv.BorrowsOwningLocal
+                || (ownerShaped && !IsOwnedUniqueInitializerSource(compiler, nv, val, false));
+            if (borrowed)
+            {
+                const std::string sourceName = compiler->BorrowedSourceDisplayName(nv);
+                const std::string target = std::format("unique field '{}.{}'", structName, field.VariableName);
+                if (sourceName.empty())
+                    LogErrorContext(ae, std::format(
+                        "cannot initialize {} from a borrowed value - the source still owns it; "
+                        "use 'new', a 'move' expression, or a move-returning call", target));
+                else
+                    LogErrorContext(ae, std::format(
+                        "cannot initialize {} from borrowed value '{}' - the source still owns it; "
+                        "use 'new', a 'move' expression, or a move-returning call", target, sourceName));
+            }
+        }
+        // A '?:' join of concrete pointers into a unique interface field: each arm is boxed in its
+        // own branch (as the local declaration does), and the joined box is then owned by the field.
+        if (val != nullptr && val->getType()->isPointerTy() && nv.TypeAndValue.TypeName.empty()
+            && !field.Pointer && !field.IsAlias && !field.IsArrayView && field.ConstArraySize == 0
+            && compiler->IsCoreUniqueType(field.TypeName)
+            && compiler->IsInterfaceType(MangledGenericArgument(*compiler, field.TypeName)))
+        {
+            std::string armFailure;
+            std::string spelling = "?:";
+            const std::string ifaceName = MangledGenericArgument(*compiler, field.TypeName);
+            if (auto* fat = UpcastPointerJoinToInterface(val, ifaceName, &armFailure, &spelling))
+            {
+                // The joined box is an owned move into the core ctor, as a move-returning call is.
+                auto ctorArg = nv;
+                ctorArg.Primary = fat;
+                ctorArg.BaseType = fat->getType();
+                ShapeCoreUniqueCtorArg(compiler, ctorArg, field.TypeName, fat);
+                ctorArg.IsOwning = true;
+                ctorArg.IsExplicitMove = true;
+                val = compiler->CreateOverloadedFunctionCall(field.TypeName, { ctorArg }, true);
+                compiler->lastOwningResult = false;
+                compiler->lastCallReturnsOwned = false;
+            }
+            else if (!armFailure.empty())
+                LogErrorContext(ae, std::format("cannot convert '{}' arm to interface '{}': {}",
+                    spelling, ifaceName, armFailure));
+        }
+        // `unique I f = um(4);` with `unique N*` returned: the owner is released and boxed into the
+        // interface by the core ctor, as a local or `=` does. Left alone the value is dropped.
+        if (val != nullptr && val->getType()->isStructTy() && !field.Pointer && !field.IsAlias
+            && !field.IsArrayView && field.ConstArraySize == 0 && !nv.TypeAndValue.TypeName.empty()
+            && !nv.TypeAndValue.Pointer && compiler->IsCoreUniqueType(field.TypeName)
+            && compiler->IsInterfaceType(MangledGenericArgument(*compiler, field.TypeName))
+            && !(compiler->IsCoreUniqueType(nv.TypeAndValue.TypeName)
+                && compiler->ResolveTypeAlias(nv.TypeAndValue.TypeName)
+                    == compiler->ResolveTypeAlias(field.TypeName)))
+        {
+            auto ctorArg = nv;
+            ctorArg.Primary = val;
+            ctorArg.BaseType = val->getType();
+            ctorArg.IsOwning = true;
+            ctorArg.IsExplicitMove = true;
+            val = compiler->CreateOverloadedFunctionCall(field.TypeName, { ctorArg }, true);
+            compiler->lastOwningResult = false;
+            compiler->lastCallReturnsOwned = false;
+        }
         // R5: `unique T* f = new T();` on a C++ class (std::unique_ptr<T>) adopts the pointer.
         if (val != nullptr && !field.Pointer && val->getType()->isPointerTy())
         {
@@ -3603,6 +3730,23 @@ llvm::Value* MainListener::ParseFieldDefaultInitializer(
         RejectStringLiteralIntoStructPointer(ae, field, val,
             std::format("field '{}.{}'", structName, field.VariableName));
         // Aggregate field defaults use a shared path instead of the ordinary declaration upcast.
+        // A plain interface field takes a class VALUE by address, as the body's `w = gn;` does. A
+        // named static object is borrowed; a temporary would have no owner, so it is refused here.
+        if (val != nullptr && val->getType()->isStructTy() && !nv.TypeAndValue.Pointer
+            && !field.Pointer && !field.IsAlias && !field.IsArrayView && field.ConstArraySize == 0
+            && field.IsFatInterfaceValue() && !compiler->IsCoreUniqueType(field.TypeName)
+            && compiler->StructImplementsInterface(nv.TypeAndValue.TypeName, field.TypeName))
+        {
+            if (FieldValueIsStaticObject(val))
+                val = BoxConcreteIntoInterface(ae, val, false, nv.TypeAndValue.TypeName,
+                                               field.TypeName, &nv, false);
+            else
+                LogErrorContext(ae, std::format(
+                    "cannot initialize field '{}.{}' of interface type '{}' from a temporary '{}' - a plain "
+                    "interface field does not own the object; declare the field 'unique {}' or name a static object",
+                    structName, field.VariableName, SpellType(*compiler, field),
+                    nv.TypeAndValue.TypeName, SpellType(*compiler, field)));
+        }
         // Box a concrete pointer here before the aggregate is assembled, otherwise an interface
         // field initialized with `new Impl()` is returned as a null fat value and its later
         // dispatch check reports a false null-interface proof.
@@ -3617,6 +3761,26 @@ llvm::Value* MainListener::ParseFieldDefaultInitializer(
             // must not also be released by end-of-expression cleanup. A non-unique interface
             // field intentionally remains a non-owning reference; its object is not field-owned.
             compiler->ConsumeOwnedNewTemp(nv.Primary);
+        }
+        // A '?:' of object pointers into a non-owning interface field borrows the chosen object.
+        if (val != nullptr && field.IsFatInterfaceValue() && !field.IsUnique && val->getType()->isPointerTy()
+            && nv.TypeAndValue.TypeName.empty() && !llvm::isa<llvm::ConstantPointerNull>(val))
+        {
+            std::string armFailure;
+            std::string joinSpelling = "?:";
+            val = UpcastPointerJoinToInterface(val, field.TypeName, &armFailure, &joinSpelling,
+                                               /*transferArmOwnership*/ false);
+            if (!armFailure.empty())
+                LogErrorContext(ae, std::format("cannot convert '{}' arm to interface '{}': {}",
+                                                joinSpelling, field.TypeName, armFailure));
+        }
+        // A plain interface field takes only a value that implements it: anything else is refused
+        // with the body's message, not left null.
+        if (val != nullptr && field.IsFatInterfaceValue() && !field.IsUnique
+            && !val->getType()->isStructTy() && !llvm::isa<llvm::ConstantPointerNull>(val))
+        {
+            compiler->CreateCast(val, compiler->GetFatPtrType(), false, false);
+            val = llvm::Constant::getNullValue(compiler->GetFatPtrType());
         }
         // Thin sibling of the widen elsewhere: a default initializer into a thin
         // function<> field fed a raw pointer (spelled or generic-encoded).
@@ -3665,6 +3829,14 @@ llvm::Value* MainListener::ParseFieldDefaultInitializer(
             && compiler->ResolveTypeAlias(nv.TypeAndValue.TypeName)
                 == compiler->ResolveTypeAlias(field.TypeName))
             ConsumeOwningBraceElementSource(nv, val, nullptr, field, field.TypeName, "a field", ae);
+        // `char[N] c = "text";` fills the field's bytes as the local declaration does: the literal
+        // becomes the array constant, which the field store places.
+        if (val != nullptr && field.ConstArraySize > 0 && !field.Pointer && !field.IsArrayView
+            && !field.IsAlias)
+            if (auto* literal = llvm::dyn_cast<llvm::Constant>(val);
+                literal != nullptr && compiler->IsStringLiteralConstant(literal))
+                if (auto* destArrTy = llvm::dyn_cast_or_null<llvm::ArrayType>(compiler->GetType(field)))
+                    val = FixedArrayLiteralConstant(ae, field, destArrTy, literal);
         compiler->FlushOwnedTempsSince(fieldInitTemps, val);
         if (val != nullptr && !field.Pointer && !field.IsAlias && val->getType()->isStructTy())
         {
@@ -3673,6 +3845,35 @@ llvm::Value* MainListener::ParseFieldDefaultInitializer(
                 compiler->UnregisterOwnedStructTemp(
                     llvm::getUnderlyingObject(load->getPointerOperand()));
         }
+        // An owner of another type (`unique J* f = um(4);` with unique<N>) is not the field's value:
+        // the aggregate would default-construct the field and leak the object, so refuse it here.
+        if (val != nullptr && !field.Pointer && !field.IsAlias && !field.IsArrayView
+            && field.ConstArraySize == 0 && compiler->IsCoreUniqueType(field.TypeName)
+            && val->getType() != compiler->GetType(field)
+            && !(llvm::isa<llvm::Constant>(val) && llvm::cast<llvm::Constant>(val)->isNullValue()))
+            LogErrorContext(ae, std::format(
+                "cannot initialize field '{}.{}' of type '{}' from a value of type '{}'",
+                structName, field.VariableName, SpellType(*compiler, field),
+                SpellType(*compiler, nv.TypeAndValue)));
+        // A raw pointer field given an owner (`N* w = um(4);`) takes the pointer and frees nothing: the
+        // local's refusal, with the same steer, instead of a narrowing error.
+        if (val != nullptr && field.Pointer && !field.IsAlias && !field.IsUnique
+            && val->getType()->isStructTy() && !nv.TypeAndValue.Pointer
+            && compiler->IsCoreUniqueType(nv.TypeAndValue.TypeName))
+            LogErrorContext(ae, std::format(
+                "cannot bind an owning call result to raw pointer field '{}.{}' - nothing frees it. Bind it to a "
+                "'unique' field, or call '.release()' to take the raw pointer explicitly",
+                structName, field.VariableName));
+        // A plain interface field takes no owner: the aggregate would drop the value and leak the
+        // object (the body form keeps the value but leaks it too), so refuse with a clear message.
+        if (val != nullptr && !field.Pointer && !field.IsAlias && !field.IsArrayView
+            && field.ConstArraySize == 0 && !compiler->IsCoreUniqueType(field.TypeName)
+            && compiler->IsInterfaceType(field.TypeName) && val->getType()->isStructTy()
+            && !nv.TypeAndValue.Pointer && compiler->IsCoreUniqueType(nv.TypeAndValue.TypeName))
+            LogErrorContext(ae, std::format(
+                "cannot initialize field '{}.{}' of interface type '{}' from an owned value - a plain interface "
+                "field does not own the object, so nothing would free it; declare the field 'unique {}'",
+                structName, field.VariableName, SpellType(*compiler, field), SpellType(*compiler, field)));
         return val;
     }
 
@@ -5712,6 +5913,16 @@ void MainListener::EmitExpressionFieldInit(
     if (initField != nullptr)
         GuardRawPointerIntoOwningTempField(
             rightNV, *initField, true, initField->IsAlias, fieldName, site);
+    // A pointer is no value of a native struct field (`{ b = p }` is refused as `B b = p` is). A pointer
+    // a converting constructor may take is judged where that conversion runs, in the field store.
+    if (initField != nullptr && !IsNullptrLiteralExpressionTree(expr)
+        && NativeStructFieldRefusesPointer(*initField, rightNV.TypeAndValue)
+        && !compiler->HasNativeConvertingCtorCandidate(initField->TypeName))
+    {
+        RefuseNativeStructFieldSource(*initField, fieldName, rightNV.TypeAndValue, expr);
+        compiler->EndCastOccurrence(savedCastOcc);
+        return;
+    }
     if (onValue)
     {
         lambdaExpectedType = {};
@@ -6879,6 +7090,48 @@ void MainListener::EmitPositionalFixedArrayIntoSlot(
             if (!multidim && fixedElemTV.Pointer && !fixedElemTV.IsArrayView
                 && compiler->StoredValueMayBorrowAddress(nv))
                 compiler->NoteBraceSlotBorrow(arrAlloc, "[" + std::to_string(i) + "]");
+            // `unique I[2] a = { um(4) };`: an owner of a concrete class is released into the element's
+            // interface through the core ctor, as `a[0] = um(4);` does.
+            if (!fixedElemTV.Pointer && !fixedElemTV.ElemPointer && !fixedElemTV.IsArrayView
+                && compiler->IsCoreUniqueType(fixedElemTV.TypeName)
+                && compiler->IsInterfaceType(MangledGenericArgument(*compiler, fixedElemTV.TypeName))
+                && !UnmovedCoalesceOwner(assignment).empty())
+            {
+                const std::string owner = UnmovedCoalesceOwner(assignment);
+                LogErrorContext(fi, std::format(
+                    "cannot initialize a unique interface array element from a borrowed value - '{}' still "
+                    "owns its object; write 'move {}', or use each arm in its own branch", owner, owner));
+            }
+            if (val->getType()->isStructTy() && !fixedElemTV.Pointer && !fixedElemTV.ElemPointer
+                && !nv.TypeAndValue.Pointer && compiler->IsCoreUniqueType(fixedElemTV.TypeName)
+                && compiler->IsInterfaceType(MangledGenericArgument(*compiler, fixedElemTV.TypeName))
+                && !(compiler->IsCoreUniqueType(nv.TypeAndValue.TypeName)
+                    && compiler->ResolveTypeAlias(nv.TypeAndValue.TypeName)
+                        == compiler->ResolveTypeAlias(fixedElemTV.TypeName)))
+            {
+                const std::string sourceName = compiler->BorrowedSourceDisplayName(nv);
+                if (nv.IsBorrowed || nv.IsAliasBorrow || nv.TypeAndValue.IsAlias
+                    || !IsOwnedUniqueInitializerSource(compiler, nv, val, false))
+                    LogErrorContext(fi, sourceName.empty()
+                        ? std::string("cannot initialize a unique interface array element from a borrowed value - "
+                                      "the source still owns it; use 'new', a 'move' expression, or a move-returning call")
+                        : std::format("cannot initialize a unique interface array element from borrowed value '{}' - "
+                                      "the source still owns it; use 'new', a 'move' expression, or a move-returning call",
+                                      sourceName));
+                else
+                {
+                    auto ctorArg = nv;
+                    ctorArg.Primary = val;
+                    ctorArg.BaseType = val->getType();
+                    ctorArg.IsOwning = true;
+                    ctorArg.IsExplicitMove = true;
+                    if (auto* converted = compiler->CreateOverloadedFunctionCall(
+                            fixedElemTV.TypeName, { ctorArg }, true))
+                        val = converted;
+                    compiler->lastOwningResult = false;
+                    compiler->lastCallReturnsOwned = false;
+                }
+            }
             ConsumeOwningBraceElementSource(nv, val, elemPtr, fixedElemTV, tv.TypeName,
                 "an array element", fi);
             // Update mode: the element is live (the aggregate's constructor built it), so destroy
@@ -7115,6 +7368,14 @@ void MainListener::EmitFixedArrayLiteralStore(antlr4::ParserRuleContext* ctx,
                                  const LLVMBackend::TypeAndValue& typeAndValue,
                                  llvm::Value* alloc, llvm::ArrayType* destArrTy,
                                  llvm::Constant* rightConst) {
+        if (auto* elements = FixedArrayLiteralConstant(ctx, typeAndValue, destArrTy, rightConst))
+            Compiler(ctx)->builder->CreateStore(elements, alloc);
+}
+
+llvm::Constant* MainListener::FixedArrayLiteralConstant(antlr4::ParserRuleContext* ctx,
+                                 const LLVMBackend::TypeAndValue& typeAndValue,
+                                 llvm::ArrayType* destArrTy,
+                                 llvm::Constant* rightConst) {
         auto* compiler = Compiler(ctx);
         // The literal's GLOBAL byte initializer is lowered into the destination aggregate:
         // a pointer-to-array cast reads pointer bits and is invalid IR.
@@ -7128,7 +7389,7 @@ void MainListener::EmitFixedArrayLiteralStore(antlr4::ParserRuleContext* ctx,
             LogErrorContext(ctx, std::format(
                 "cannot initialize fixed array '{}' from this string literal",
                 DescribeArrayShape(typeAndValue)));
-            return;
+            return nullptr;
         }
         std::string bytes;
         if (auto* zeroInit = llvm::dyn_cast<llvm::ConstantAggregateZero>(literalInit))
@@ -7149,7 +7410,7 @@ void MainListener::EmitFixedArrayLiteralStore(antlr4::ParserRuleContext* ctx,
             uint8_t ch = i < bytes.size() ? (uint8_t)bytes[i] : 0;
             elements.push_back(llvm::ConstantInt::get(destArrTy->getElementType(), ch));
         }
-        compiler->builder->CreateStore(llvm::ConstantArray::get(destArrTy, elements), alloc);
+        return llvm::ConstantArray::get(destArrTy, elements);
 }
 
 std::string MainListener::OwningWholeArrayCopyError(antlr4::ParserRuleContext* ctx,

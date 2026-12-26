@@ -3313,6 +3313,7 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                     && isPointerValue && namedVar.Primary->getType()->isPointerTy())
                 {
                     auto* pointerValue = namedVar.Primary;
+                    compiler->KeepReturnArmsAlive(pointerValue);
                     namedVar.Storage = compiler->CreateAlloca(pointerValue->getType());
                     compiler->builder->CreateStore(pointerValue, namedVar.Storage);
                     namedVar.Primary = nullptr;

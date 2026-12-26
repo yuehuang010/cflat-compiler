@@ -881,7 +881,10 @@ bool LLVMBackend::IsCxxRvalueReferenceArgument(const NamedVariable& arg) const
         {
             if (arg.Storage != nullptr) return false;
             if (!arg.CallerName.empty() && FindVariableStorage(arg.CallerName).Storage != nullptr)
-                return false;
+                // `-b` and `!k` keep the operand's name, but the computed scalar is a temporary.
+                return llvm::isa_and_nonnull<llvm::BinaryOperator, llvm::UnaryOperator, llvm::CmpInst,
+                                             llvm::CastInst>(arg.Primary)
+                    && (arg.Primary->getType()->isIntegerTy() || arg.Primary->getType()->isFloatingPointTy());
             return true;
         }
         if (IsRvalueReferenceArgument(arg)) return true;
@@ -917,6 +920,7 @@ bool LLVMBackend::IsProvenCxxScalarLvalue(const NamedVariable& arg, bool thinFnP
         if (IsNullPointerConstantArgument(arg, true)) return false;
         if (arg.IsCxxMacroGlobal || arg.IsCxxMacroJoin) return false;
         if (arg.IsBitfieldLvalue) return true;
+        if (IsCxxIntStoredNarrow(arg, arg.BaseType)) return false;
         if (IsRvalueReferenceArgument(arg)) return false;
         // A function<> value is a function pointer VALUE in C++, and the extractor cannot spell
         // `R (*&)(A)`; a caller passing the slot as `void *` opts in (thinFnPtrSlot).
@@ -943,6 +947,23 @@ bool LLVMBackend::IsProvenCxxScalarLvalue(const NamedVariable& arg, bool thinFnP
         if (llvm::isa<llvm::PHINode>(arg.Storage)) return true;   // a '?:' join of addresses
         auto* load = llvm::dyn_cast_or_null<llvm::LoadInst>(arg.Primary);
         return load != nullptr && load->getPointerOperand() == arg.Storage;
+}
+
+bool LLVMBackend::MaterializeCxxInt(NamedVariable& arg)
+{
+        if (arg.Primary == nullptr && arg.Storage != nullptr && IsCxxIntStoredNarrow(arg, arg.BaseType))
+            arg.Primary = builder->CreateLoad(arg.BaseType, arg.Storage);
+        if (arg.Primary == nullptr || !IsCxxIntStoredNarrow(arg, arg.Primary->getType())) return false;
+        arg.ArithNarrowWidth = static_cast<uint8_t>(arg.Primary->getType()->getIntegerBitWidth());
+        arg.Primary = builder->CreateSExt(arg.Primary, builder->getInt32Ty());
+        arg.BaseType = arg.Primary->getType();
+        arg.TypeAndValue = TypeAndValue{ .TypeName = "int" };
+        arg.InferSourceTypeName = "int";
+        arg.Storage = nullptr;
+        arg.CallerName.clear();
+        arg.CxxLvalueKind = 0;
+        arg.IsRvalue = true;
+        return true;
 }
 
 bool LLVMBackend::IsFoldedConstGlobalRead(const NamedVariable& arg) const
@@ -1058,6 +1079,11 @@ bool LLVMBackend::CxxReferenceArgumentMatches(const TypeAndValue& param,
             && llvm::isa_and_nonnull<llvm::Constant>(arg.Primary))
             return true;
         if (arg.TypeAndValue.Pointer) return false;
+        // A scalar value without a slot binds no `T&` of any width: converted, it is a temporary too.
+        if (param.IsAlias && !param.IsRvalueRef && !param.CxxConstRef() && arg.Storage == nullptr
+            && !IsForeignCxxClassWithConstructors(param.TypeName) && arg.Primary != nullptr
+            && (arg.Primary->getType()->isIntegerTy() || arg.Primary->getType()->isFloatingPointTy()))
+            return true;
         if (!param.TypeName.empty() && param.TypeName == arg.TypeAndValue.TypeName)
             return true;
         TypeAndValue referent = param;

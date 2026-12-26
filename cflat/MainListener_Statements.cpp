@@ -2206,6 +2206,13 @@ void MainListener::CollectCasesFromStatement(CFlatParser::StatementContext* stmt
                         rawVal = val;
                     }
                 }
+                // A const local is a load of its slot here; its declaration-time value is the one
+                // `int[z]` reads (ConstFoldInt, via FoldCaseLabelConstant), typed as the load.
+                if (!val && rawVal != nullptr)
+                    if (auto* intTy = llvm::dyn_cast<llvm::IntegerType>(rawVal->getType()))
+                        if (auto folded = FoldCaseLabelConstant(compiler, constExpr->conditionalExpression()))
+                            val = llvm::ConstantInt::get(intTy, static_cast<uint64_t>(*folded), true,
+                                                         /*ImplicitTrunc*/ true);
                 llvm::Constant* strLit = nullptr;
                 if (!val)
                 {
@@ -3637,6 +3644,206 @@ void MainListener::RejectFrameViewFieldEscape(const LLVMBackend::NamedVariable& 
                 return;
             }
         }
+    }
+
+// True when `type` is a unique<T> wrapper struct.
+static bool IsOwnerStructType(const LLVMBackend& compiler, const llvm::Type* type)
+{
+        auto* structType = llvm::dyn_cast<llvm::StructType>(type);
+        return structType != nullptr && structType->hasName() && compiler.IsCoreUniqueType(structType->getName().str());
+    }
+
+/*
+ * True when `address` lies in an owner that ends with this frame: a named local, a parameter the
+ * callee owns, or an object one of those holds. A temporary copy is followed to what was stored in it.
+ * `readsOwner` says the access names a unique<T> slot (its value is what the owner frees).
+ */
+bool MainListener::AddressIsInFrameOwner(llvm::Value* address, bool readsOwner,
+                                         std::unordered_set<llvm::Value*>& visited)
+{
+        if (address == nullptr || !visited.insert(address).second) return false;
+        auto* compiler = compilerLLVM;
+        llvm::Value* base = address->stripPointerCasts();
+        while (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(base))
+        {
+            readsOwner = readsOwner || IsOwnerStructType(*compiler, gep->getSourceElementType());
+            base = gep->getPointerOperand()->stripPointerCasts();
+        }
+        if (auto* slot = llvm::dyn_cast<llvm::AllocaInst>(base))
+        {
+            if (const auto* binding = compiler->FindVariableByStorage(slot))
+                return readsOwner && !binding->IsAliasBorrow && !binding->TypeAndValue.IsAlias
+                    && !binding->IsRangeForBorrow && !IsBorrowedByValueParamBinding(compiler, *binding);
+            for (llvm::User* user : slot->users())
+                if (auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
+                    store != nullptr && store->getPointerOperand() == slot
+                    && ValueReadsFrameOwner(store->getValueOperand(), visited))
+                    return true;
+            return false;
+        }
+        if (!readsOwner || llvm::isa<llvm::Constant>(base) || llvm::isa<llvm::Argument>(base)) return false;
+        // `l[i]` and a unique owner's get() / `->` refer into their receiver. Any other call may answer with an
+        // object that outlives the frame, as it may for a pointer return.
+        if (auto* call = llvm::dyn_cast<llvm::CallBase>(base); call != nullptr && call->arg_size() > 0)
+        {
+            const auto* symbol = compiler->FindSymbolForFunction(call->getCalledFunction());
+            return (call->hasMetadata("cflat.core-unique.raw-read")
+                    || (symbol != nullptr && symbol->IsMethod
+                        && (symbol->ReturnType.IsAlias
+                            || (!symbol->Parameters.empty()
+                                && compiler->IsCoreUniqueType(symbol->Parameters.front().TypeName)))))
+                && AddressIsInFrameOwner(call->getArgOperand(0), true, visited);
+        }
+        // `H* p = &x;`: a pointer local that only ever names objects of this frame.
+        auto* load = llvm::dyn_cast<llvm::LoadInst>(base);
+        auto* pointerSlot = load != nullptr ? llvm::dyn_cast<llvm::AllocaInst>(load->getPointerOperand()) : nullptr;
+        bool namesFrameObject = false;
+        if (pointerSlot != nullptr)
+            for (llvm::User* user : pointerSlot->users())
+            {
+                auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
+                if (store == nullptr || store->getPointerOperand() != pointerSlot
+                    || llvm::isa<llvm::ConstantPointerNull>(store->getValueOperand()))
+                    continue;
+                if (!AddressIsInFrameOwner(store->getValueOperand(), true, visited)) return false;
+                namesFrameObject = true;
+            }
+        return namesFrameObject;
+    }
+
+// `move u` loads the owner and clears its slot: the read took the object, nothing there frees it.
+static bool SlotIsClearedAfter(const llvm::LoadInst* load)
+{
+        const llvm::Value* slot = load->getPointerOperand()->stripInBoundsConstantOffsets();
+        for (const llvm::Instruction* next = load->getNextNode(); next != nullptr; next = next->getNextNode())
+            if (auto* store = llvm::dyn_cast<llvm::StoreInst>(next);
+                store != nullptr && store->getPointerOperand()->stripInBoundsConstantOffsets() == slot)
+                if (auto* cleared = llvm::dyn_cast<llvm::Constant>(store->getValueOperand());
+                    cleared != nullptr && cleared->isNullValue())
+                    return true;
+        return false;
+    }
+
+// A value that is, on some path, the result of a call: a produced owner nothing else holds.
+static bool ValueIsProducedByCall(llvm::Value* value, int depth = 0)
+{
+        if (value == nullptr || depth > 8) return false;
+        if (llvm::isa<llvm::CallBase>(value)) return true;
+        if (auto* phi = llvm::dyn_cast<llvm::PHINode>(value))
+            return llvm::any_of(phi->incoming_values(),
+                [&](llvm::Value* arm) { return ValueIsProducedByCall(arm, depth + 1); });
+        if (auto* select = llvm::dyn_cast<llvm::SelectInst>(value))
+            return ValueIsProducedByCall(select->getTrueValue(), depth + 1)
+                || ValueIsProducedByCall(select->getFalseValue(), depth + 1);
+        auto* load = llvm::dyn_cast<llvm::LoadInst>(value);
+        auto* slot = load != nullptr ? llvm::dyn_cast<llvm::AllocaInst>(load->getPointerOperand()) : nullptr;
+        return slot != nullptr && llvm::any_of(slot->users(), [&](llvm::User* user) {
+            auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
+            return store != nullptr && store->getPointerOperand() == slot
+                && ValueIsProducedByCall(store->getValueOperand(), depth + 1);
+        });
+    }
+
+bool MainListener::ValueReadsFrameOwner(llvm::Value* value, std::unordered_set<llvm::Value*>& visited)
+{
+        if (value == nullptr) return false;
+        if (auto* load = llvm::dyn_cast<llvm::LoadInst>(value))
+        {
+            if (SlotIsClearedAfter(load)) return false;
+            return AddressIsInFrameOwner(load->getPointerOperand(),
+                IsOwnerStructType(*compilerLLVM, load->getType()), visited);
+        }
+        if (!visited.insert(value).second) return false;
+        if (auto* call = llvm::dyn_cast<llvm::CallBase>(value))
+            return call->hasMetadata("cflat.core-unique.raw-read") && call->arg_size() > 0
+                && AddressIsInFrameOwner(call->getArgOperand(0), true, visited);
+        if (auto* phi = llvm::dyn_cast<llvm::PHINode>(value))
+            return llvm::any_of(phi->incoming_values(),
+                [&](llvm::Value* arm) { return ValueReadsFrameOwner(arm, visited); });
+        if (auto* select = llvm::dyn_cast<llvm::SelectInst>(value))
+            return ValueReadsFrameOwner(select->getTrueValue(), visited)
+                || ValueReadsFrameOwner(select->getFalseValue(), visited);
+        if (auto* extract = llvm::dyn_cast<llvm::ExtractValueInst>(value))
+        {
+            // `make().h`: the owner is a field of a temporary this statement frees.
+            llvm::Value* whole = extract->getAggregateOperand();
+            return (llvm::isa<llvm::CallBase>(whole) && IsOwnerStructType(*compilerLLVM, extract->getType())
+                    && !IsOwnerStructType(*compilerLLVM, whole->getType()))
+                || ValueReadsFrameOwner(whole, visited);
+        }
+        if (auto* insert = llvm::dyn_cast<llvm::InsertValueInst>(value))
+            return ValueReadsFrameOwner(insert->getAggregateOperand(), visited)
+                || ValueReadsFrameOwner(insert->getInsertedValueOperand(), visited);
+        return false;
+    }
+
+void MainListener::LogFrameOwnerReturnedAsInterface(antlr4::ParserRuleContext* errCtx, const std::string& owner)
+{
+        const std::string interfaceName = SpellType(*compilerLLVM,
+            LLVMBackend::TypeAndValue{ .TypeName = compilerLLVM->currentFunctionReturnTypeName });
+        if (owner.empty())
+            LogErrorContext(errCtx, std::format("cannot return a local owner as interface '{}' - this function frees "
+                "the object on return. Declare the return type 'unique {}' to hand the object to the caller.",
+                interfaceName, interfaceName));
+        else
+            LogErrorContext(errCtx, std::format("cannot return '{}' as interface '{}' - this function owns the object "
+                "and frees it on return. Declare the return type 'unique {}' to hand the object to the caller.",
+                owner, interfaceName, interfaceName));
+    }
+
+/*
+ * `return h;` of a unique owner from a function whose interface return type does not own: the caller
+ * borrows the object and the owner keeps it, exactly as for `N* get() { return h; }`. An owner that ends
+ * with this frame has nothing to lend. False: not such a return, or the source gave its object up.
+ */
+bool MainListener::LendReturnedOwnerAsInterface(antlr4::ParserRuleContext* errCtx,
+                                                LLVMBackend::NamedVariable& returnNV, llvm::Value*& value,
+                                                bool slotReturn)
+{
+        auto* compiler = compilerLLVM;
+        const auto& returnTV = compiler->currentFunctionReturnTV;
+        const std::string interfaceName = compiler->ResolveTypeAlias(compiler->currentFunctionReturnTypeName);
+        if ((value == nullptr && returnNV.Storage == nullptr) || returnTV.IsMove || !compiler->IsInterfaceType(interfaceName)
+            || (returnTV.Pointer && !returnTV.IsNullable) || returnTV.IsArrayView
+            || returnNV.TypeAndValue.Pointer || !compiler->IsCoreUniqueType(returnNV.TypeAndValue.TypeName)
+            || returnNV.IsExplicitMove
+            || (returnNV.Storage == nullptr && ValueIsProducedByCall(value)))
+            return false;
+        const std::string owner = returnNV.CallerName.empty() || returnNV.FieldName.empty()
+            ? returnNV.CallerName.get() : returnNV.CallerName + "." + returnNV.FieldName;
+        std::unordered_set<llvm::Value*> visited;
+        if (returnNV.Storage != nullptr ? AddressIsInFrameOwner(returnNV.Storage, true, visited)
+                                        : ValueReadsFrameOwner(value, visited))
+        {
+            LogFrameOwnerReturnedAsInterface(errCtx, owner);
+            return true;
+        }
+        if (slotReturn)
+        {
+            // An 'alias I' return is the address of an I slot: only a unique<I> holds one.
+            const std::string held = MangledGenericArgument(*compiler, returnNV.TypeAndValue.TypeName);
+            if (held != interfaceName)
+            {
+                const std::string shown = SpellType(*compiler, LLVMBackend::TypeAndValue{ .TypeName = interfaceName });
+                LogErrorContext(errCtx, std::format("cannot return an owner of '{}' as 'alias {}' - there is no '{}' "
+                    "value to refer to. Declare the return type '{}' to lend the object.",
+                    SpellType(*compiler, LLVMBackend::TypeAndValue{ .TypeName = held }), shown, shown, shown));
+            }
+            return true;
+        }
+        if (value == nullptr) value = LoadNamedVariable(returnNV);
+        if (!LendCoreUniqueToInterface(errCtx, returnNV, value, interfaceName)) return false;
+        if (llvm::Value* boxed = compiler->ViewAsInterface(value, returnNV.TypeAndValue, nullptr, interfaceName))
+        {
+            value = boxed;
+            returnNV.TypeAndValue = LLVMBackend::TypeAndValue{ .TypeName = interfaceName, .IsInterface = true };
+            returnNV.BaseType = boxed->getType();
+        }
+        returnNV.Primary = value;
+        returnNV.IsAliasBorrow = false;
+        compiler->lastOwningResult = false;
+        compiler->lastCallReturnsOwned = false;
+        return true;
     }
 
 // T522: the texts a deferred interface-return borrow reports (same wording as the immediate checks).
@@ -5709,7 +5916,7 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
             && returnNV.Storage != nullptr
             && !compiler->currentFunctionReturnTV.IsAlias
             && !returnNV.TypeAndValue.Pointer && !returnNV.TypeAndValue.IsMove
-            && returnNV.TypeAndValue.TypeName == compiler->currentFunctionReturnTypeName
+            && compiler->ReturnTakesOwnerOf(returnNV.TypeAndValue.TypeName)
             && compiler->IsDataStructure(returnNV.TypeAndValue.TypeName)
             // A non-copyable C++ class (every [cpp] struct: its mirror deletes the copy ctor) read
             // through a pointer, `*this`, or a field of a borrowed root is refused, never moved
@@ -6749,7 +6956,7 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                 && localNV.Storage != nullptr
                 && compiler->IsDataStructure(localNV.TypeAndValue.TypeName)
                 && compiler->IsOwningValueType(localNV.TypeAndValue.TypeName)
-                && localNV.TypeAndValue.TypeName == compiler->currentFunctionReturnTypeName
+                && compiler->ReturnTakesOwnerOf(localNV.TypeAndValue.TypeName)
                 && !compiler->currentFunctionReturnTV.Pointer
                 && !localNV.IsAliasBorrow && !localNV.BorrowsOwnedString
                 // A static local outlives the call: its value is copied, never handed over.
@@ -6815,11 +7022,17 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
             CheckMovedValueRead(returnNV, nullptr);
             returnNV.IsExplicitMove = true;
         }
-        // A desugared unique<T> local returned through an owning interface return releases its
-        // raw pointee for the existing interface boxing path. The wrapper slot is nulled first,
+        // The held interface value replaces an aliased owner below: the borrow is remembered for its check.
+        bool aliasedInterfaceOwnerReturn = false;
+        // A desugared unique<T> local or parameter returned through an owning interface return releases
+        // its raw pointee for the existing interface boxing path. The wrapper slot is nulled first,
         // so its normal scope-exit destructor remains harmless.
-        if (!coreUniqueMoveParamInterfaceReturn
-            && compiler->currentFunctionReturnTV.IsInterface
+        // Only an owning return type takes the object; a plain one lends it.
+        bool ownerLentByReturn = returnNV.Storage != nullptr
+            && LendReturnedOwnerAsInterface(errCtx, returnNV, returnNV.Primary, aliasRefReturn);
+        if (ownerLentByReturn) {
+        }
+        else if (compiler->currentFunctionReturnTV.IsInterface
             && !returnNV.TypeAndValue.Pointer
             && !RejectOwnerArrayInterfaceUpcast(
                 assignExpr, returnNV, compiler->currentFunctionReturnTV.TypeName)
@@ -6834,14 +7047,17 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                         returnNV.BaseType, returnNV.Storage, (uint32_t)i);
                     auto* raw = compiler->CreateLoad(pointerField);
                     compiler->builder->CreateStore(
-                        llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(raw->getType())),
+                        llvm::Constant::getNullValue(raw->getType()),
                         pointerField);
                     compiler->RecordNullSet(returnNV.CallerName);
                     compiler->lastOwningResult = true;
+                    aliasedInterfaceOwnerReturn = uniqueData.StructFields[i].IsInterface
+                        && SourceIsDanglingAliasBorrow(compiler, returnNV);
                     returnNV.Primary = raw;
                     returnNV.TypeAndValue.TypeName = MangledGenericArgument(
                         *compiler, returnNV.TypeAndValue.TypeName);
-                    returnNV.TypeAndValue.Pointer = true;
+                    returnNV.TypeAndValue.IsInterface = uniqueData.StructFields[i].IsInterface;
+                    returnNV.TypeAndValue.Pointer = !returnNV.TypeAndValue.IsInterface;
                     returnNV.TypeAndValue.IsMove = true;
                     returnNV.IsOwning = true;
                     break;
@@ -7315,7 +7531,10 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
         }
         // A conditional of desugared unique<T> values yields the wrapper by value. Unwrap its
         // selected pointee for the existing owning-interface return boxing path.
-        if (compiler->currentFunctionReturnTV.IsInterface
+        if (right != nullptr && returnNV.Storage == nullptr && right->getType()->isStructTy()
+            && LendReturnedOwnerAsInterface(errCtx, returnNV, right, aliasRefReturn))
+            ownerLentByReturn = true;
+        else if (compiler->currentFunctionReturnTV.IsInterface
             && right != nullptr && right->getType()->isStructTy()
             && compiler->IsCoreUniqueType(returnNV.TypeAndValue.TypeName))
         {
@@ -7325,9 +7544,12 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                 {
                     right = compiler->builder->CreateExtractValue(
                         right, {(unsigned)i}, "unique_return_ptr");
+                    aliasedInterfaceOwnerReturn = uniqueData.StructFields[i].IsInterface
+                        && SourceIsDanglingAliasBorrow(compiler, returnNV);
                     returnNV.TypeAndValue.TypeName = MangledGenericArgument(
                         *compiler, returnNV.TypeAndValue.TypeName);
-                    returnNV.TypeAndValue.Pointer = true;
+                    returnNV.TypeAndValue.IsInterface = uniqueData.StructFields[i].IsInterface;
+                    returnNV.TypeAndValue.Pointer = !returnNV.TypeAndValue.IsInterface;
                     returnNV.TypeAndValue.IsMove = true;
                     returnNV.IsOwning = true;
                     compiler->lastOwningResult = true;
@@ -7620,6 +7842,7 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
             && right->getType()->isPointerTy())
         {
             bool returnIsOwned = compiler->IsOwningValue(right)
+                || compiler->CoalesceArmsOwned(right, true)
                 || compiler->lastCallReturnsOwned
                 || compiler->lastOwningResult;
             // A `move` of a BORROW sets lastOwningResult like any real transfer, so
@@ -7926,7 +8149,7 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
         }
         if (!frameLocalPointerReturn && !compiler->currentFunctionReturnTV.IsAlias
             && !cxxReferenceResultTernaryJoin
-            && (((SourceIsDanglingAliasBorrow(compiler, returnNV)
+            && (((SourceIsDanglingAliasBorrow(compiler, returnNV) || aliasedInterfaceOwnerReturn
                     || returnNV.PointsToAliasBorrow)
                  && !aliasBorrowRootExcused)
                 || cflatAliasJoinArm))
@@ -8427,8 +8650,12 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                 owner != nullptr && owner->OwnsProducedInterfaceBox)
                 LogInterfaceReturnDangle(errCtx, BoxedStructNameOfFatValue(right, compiler),
                                          compiler->currentFunctionReturnTypeName);
+        // A '?:' / '??' over a local owner lends an object that is freed before the caller sees it.
+        if (std::unordered_set<llvm::Value*> visited; right != nullptr && right->getType() == compiler->GetFatPtrType()
+            && !aliasRefReturn && !compiler->currentFunctionReturnTV.IsMove && ValueReadsFrameOwner(right, visited))
+            LogFrameOwnerReturnedAsInterface(errCtx, returnNV.CallerName);
         // T522: an interface produced by a non-'move' call borrows that call's pointer arguments.
-        if (right != nullptr && returnedFatFrameSlot == nullptr && llvm::isa<llvm::CallBase>(right)
+        if (right != nullptr && !ownerLentByReturn && returnedFatFrameSlot == nullptr && llvm::isa<llvm::CallBase>(right)
             && compiler->currentFunction != nullptr
             && compiler->currentFunction->getReturnType() == compiler->GetFatPtrType()
             && right->getType() == compiler->GetFatPtrType())
@@ -12288,7 +12515,8 @@ bool MainListener::ConvertBoundDefaultFormal(LLVMBackend::NamedVariable& bound,
         value = compiler.CreateLoad(bound.BaseType, bound.Storage);
     if (value == nullptr) return bound.Storage != nullptr;
     llvm::Type* valueType = value->getType();
-    if (valueType == formalType) return true;
+    if (valueType == formalType && (!valueFormal.IsFatInterfaceValue() || !bound.TypeAndValue.IsInterface
+            || bound.TypeAndValue.TypeName == valueFormal.TypeName)) return true;
     auto& builder = *compiler.builder;
     if (formalType->isIntegerTy() && valueType->isIntegerTy())
         value = formalType->getIntegerBitWidth() == 1 ? compiler.CoerceToBoolCondition(value)
@@ -12303,6 +12531,8 @@ bool MainListener::ConvertBoundDefaultFormal(LLVMBackend::NamedVariable& bound,
     else if (!valueFormal.Pointer && valueFormal.TypeName == "string" && valueType->isPointerTy()
              && !bound.TypeAndValue.IsFunctionPointer)
         value = compiler.CoerceCharPointerToString(value);   // a non-owning borrow, as a declaration
+    else if (valueFormal.IsFatInterfaceValue())
+        value = compiler.ViewAsInterface(value, bound.TypeAndValue, bound.Storage, valueFormal.TypeName);
     else
         return false;
     if (value == nullptr || value->getType() != formalType) return false;
@@ -12310,6 +12540,37 @@ bool MainListener::ConvertBoundDefaultFormal(LLVMBackend::NamedVariable& bound,
     bound.BaseType = value->getType();
     bound.Storage = nullptr;
     return true;
+}
+
+// The arms of `I p = c ? a() : b()` are owned and converted as those of a written argument are.
+bool MainListener::IsInterfaceJoinDefault(const LLVMBackend::TypeAndValue& parameter,
+                                          CFlatParser::AssignmentExpressionContext* expression)
+{
+    if (SoleTernaryExpression(expression) == nullptr) return false;
+    if (parameter.IsFatInterfaceValue()) return true;
+    return !parameter.Pointer && compilerLLVM->IsCoreUniqueType(parameter.TypeName)
+        && compilerLLVM->IsInterfaceType(MangledGenericArgument(*compilerLLVM, parameter.TypeName));
+}
+
+// `I p = c ? new A() : new B()`: the join names no class, so it is boxed as a written argument's is.
+void MainListener::BoxClassJoinDefault(LLVMBackend::NamedVariable& value, LLVMBackend::TypeAndValue parameter)
+{
+    if (!value.TypeAndValue.TypeName.empty()) return;
+    if (!parameter.Pointer && compilerLLVM->IsCoreUniqueType(parameter.TypeName))
+    {
+        parameter.TypeName = MangledGenericArgument(*compilerLLVM, parameter.TypeName);
+        parameter.IsInterface = compilerLLVM->IsInterfaceType(parameter.TypeName);
+    }
+    if (!parameter.IsFatInterfaceValue()) return;
+    parameter.Pointer = false;   // set by `I?`, which is no pointer
+    std::string interfaceName;
+    llvm::Value* fat = BoxPointerJoinArgument({ &parameter }, value.Primary, interfaceName);
+    if (fat == nullptr) return;
+    value.Primary = fat;
+    value.BaseType = fat->getType();
+    value.TypeAndValue.TypeName = interfaceName;
+    value.TypeAndValue.IsInterface = true;
+    value.TypeAndValue.Pointer = false;
 }
 
 LLVMBackend::NamedVariable MainListener::EvaluateCFlatDefaultArgument(
@@ -12354,6 +12615,26 @@ LLVMBackend::NamedVariable MainListener::EvaluateCFlatDefaultArgument(
     } restoreExpectedType{ declExpectedType, declExpectedType };
     declExpectedType = compiler->IsCoreUniqueType(parameterType.TypeName)
         ? LLVMBackend::TypeAndValue{} : parameterType;
+    // `new W(1)`: the slot waiting for the W must not be taken by an object the default creates.
+    struct HoldPendingResultSlot
+    {
+        LLVMBackend* Backend;
+        llvm::Value* Dest = std::exchange(Backend->pendingCxxSretDest_, nullptr);
+        llvm::Value* TargetDest = std::exchange(Backend->pendingCxxSretTargetDest_, nullptr);
+        const void* CallSite = std::exchange(Backend->pendingCxxSretCallSite_, nullptr);
+        std::string TypeName = std::exchange(Backend->pendingCxxSretTypeName_, {});
+        bool ForFixedArray = std::exchange(Backend->pendingCxxSretForFixedArray_, false);
+        bool Return = std::exchange(Backend->pendingCxxSretReturn_, false);
+        ~HoldPendingResultSlot()
+        {
+            Backend->pendingCxxSretDest_ = Dest;
+            Backend->pendingCxxSretTargetDest_ = TargetDest;
+            Backend->pendingCxxSretCallSite_ = CallSite;
+            Backend->pendingCxxSretTypeName_ = std::move(TypeName);
+            Backend->pendingCxxSretForFixedArray_ = ForFixedArray;
+            Backend->pendingCxxSretReturn_ = Return;
+        }
+    } holdPendingResultSlot{ compiler };
     auto savedSubstitutions = std::move(activeTypeSubstitutions);
     activeTypeSubstitutions = TypeSubstitutionMap{};
     for (const auto& [name, type] : defaultContext.TypeSubstitutions)
@@ -12556,7 +12837,14 @@ LLVMBackend::NamedVariable MainListener::EvaluateCFlatDefaultArgument(
             ternarySlot != nullptr ? false : compiler->pendingCxxTernaryDeclConsumed_);
         llvm::SaveAndRestore<bool> ternaryFailed(compiler->pendingCxxTernaryDeclFailed_,
             ternarySlot != nullptr ? false : compiler->pendingCxxTernaryDeclFailed_);
+        std::optional<CallArgumentScope> joinDefaultScope;
+        if (IsInterfaceJoinDefault(parameterType, initializer->assignmentExpression()))
+        {
+            declExpectedType = parameterType;
+            joinDefaultScope.emplace(inCallArgument_, ternaryCallArgumentDepth_, callArgDestinationUnique_, true);
+        }
         auto parsed = ParseAssignmentExpressionNamed(initializer->assignmentExpression());
+        joinDefaultScope.reset();
         // A literal default keeps its identity: `P a = 0` ranks the constructors as `P(0)` does.
         LLVMBackend::StampLiteralIdentity(parsed, initializer->assignmentExpression()->getText());
         if (ternarySlot != nullptr && compiler->pendingCxxTernaryDeclConsumed_
@@ -12620,6 +12908,27 @@ LLVMBackend::NamedVariable MainListener::EvaluateCFlatDefaultArgument(
             parsed.IsDefaultParamForward = true;
             return parsed;
         }
+        if (parameterType.IsFatInterfaceValue()
+            && llvm::isa_and_nonnull<llvm::ConstantPointerNull>(parsed.Primary))
+        {
+            LLVMBackend::NamedVariable none;
+            none.TypeAndValue = parameterType;
+            if (!none.TypeAndValue.Pointer) none.TypeAndValue.IsAlias = false;
+            none.Primary = compiler->NullInterfaceValue();
+            none.BaseType = none.Primary->getType();
+            none.IsRvalue = true;
+            return none;
+        }
+        // A written argument arrives with its value read; a pointer slot must not stand in for the pointer.
+        if (parsed.Primary == nullptr && parsed.Storage != nullptr
+            && (parameterType.IsFatInterfaceValue()
+                || (parameterType.Pointer && !parameterType.IsAlias && !parameterType.IsCxxRefToPointer
+                    && parsed.TypeAndValue.Pointer)))
+        {
+            parsed.Primary = LoadNamedVariable(parsed);
+            if (parsed.Primary != nullptr) parsed.BaseType = parsed.Primary->getType();
+        }
+        BoxClassJoinDefault(parsed, parameterType);
         return parsed;
     }
 
@@ -13063,7 +13372,12 @@ void MainListener::GenerateDefaultParamOverloads(
                                     defaultParamNeedsWrapper[i] = true;
                                     if (!formalBinding) defaultParamReadsContext[i] = true;
                                 };
+                        std::optional<CallArgumentScope> joinDefaultScope;
+                        if (IsInterfaceJoinDefault(params[i], ae))
+                            joinDefaultScope.emplace(inCallArgument_, ternaryCallArgumentDepth_,
+                                                     callArgDestinationUnique_, true);
                         defNV = ParseAssignmentExpressionNamed(ae);
+                        joinDefaultScope.reset();
                         // Converting-ctor plan part B: a native struct default of another type is
                         // the spelled `T(expr)`, as at the call argument it fills.
                         if (compiler->NativeConvertingCtorArgument(defNV, params[i], ae->getText()))
@@ -13091,6 +13405,15 @@ void MainListener::GenerateDefaultParamOverloads(
                     }
                     defaultArg = defNV;
                     defaultVal = LoadNamedVariable(defNV);
+                    if (params[i].IsFatInterfaceValue()
+                        && llvm::isa_and_nonnull<llvm::ConstantPointerNull>(defaultVal))
+                    {
+                        defaultVal = compiler->NullInterfaceValue();
+                        defNV = {};
+                        defNV.TypeAndValue = params[i];
+                        defNV.Primary = defaultVal;
+                        defaultArg = defNV;
+                    }
                     defaultIsUnsigned = defNV.TypeAndValue.IsUnsignedInteger() != -1;
                     // A default that yields a borrow (an alias-returning call, a computed pointer)
                     // stays in the wrapper: a call-site factory would return it past its referent.
@@ -13334,6 +13657,36 @@ void MainListener::GenerateDefaultParamOverloads(
                 // The default is a value bound to the alias parameter, not an alias itself: the
                 // call materializes and owns its slot as for an explicit `fa(N(5))`.
                 if (params[i].IsAlias && !params[i].Pointer) namedVar.TypeAndValue.IsAlias = false;
+                // Every call that omits the argument would free what the global still names.
+                if (initCtx->assignmentExpression() != nullptr && !params[i].Pointer
+                    && compiler->IsCoreUniqueType(params[i].TypeName) && !defaultArg.IsExplicitMove
+                    && llvm::isa_and_nonnull<llvm::Constant>(defaultArg.Storage)
+                    && (defaultArg.TypeAndValue.Pointer || defaultArg.TypeAndValue.IsInterface)
+                    && compiler->IsInterfaceType(MangledGenericArgument(*compiler, params[i].TypeName)))
+                    compiler->LogErrorMessage(
+                        "cannot {} {} from borrowed value '{}' - the source still owns it; use 'new', "
+                        "a 'move' expression, or a move-returning call",
+                        { "initialize", SpellType(*compiler, params[i]), defaultArg.CallerName.empty()
+                            ? defaultArg.TypeAndValue.VariableName : defaultArg.CallerName.get() });
+                // The call boxes, lends or takes the default of an interface parameter as it does a
+                // written argument, and unwraps an owner for a pointer one: it needs the default's own type.
+                if (defaultVal != nullptr && initCtx->assignmentExpression() != nullptr
+                    && (params[i].IsFatInterfaceValue()
+                        || (!params[i].Pointer && compiler->IsCoreUniqueType(params[i].TypeName)
+                            && defaultVal->getType() != compiler->GetType(params[i])
+                            && (defaultArg.TypeAndValue.IsInterface
+                                || compiler->IsCoreUniqueType(defaultArg.TypeAndValue.TypeName)
+                                || !llvm::isa_and_nonnull<llvm::GlobalVariable>(defaultArg.Storage)))
+                        || (params[i].Pointer && !defaultArg.TypeAndValue.Pointer
+                            && compiler->IsCoreUniqueType(defaultArg.TypeAndValue.TypeName))))
+                {
+                    namedVar = defaultArg;
+                    namedVar.Primary = defaultVal;
+                    namedVar.BaseType = defaultVal->getType();
+                    if (namedVar.CallerName.empty()) namedVar.CallerName = namedVar.TypeAndValue.VariableName;
+                    namedVar.TypeAndValue.VariableName.clear();
+                    BoxClassJoinDefault(namedVar, params[i]);
+                }
                 // A raw pointer default of a unique<T> parameter binds like a raw pointer argument:
                 // the call constructs the owner, so it must keep the pointer's own type.
                 if (!params[i].Pointer && compiler->IsCoreUniqueType(params[i].TypeName)
@@ -13372,16 +13725,23 @@ void MainListener::GenerateDefaultParamOverloads(
                     bound.Primary = defaultVal;
                     bound.BaseType = defaultVal->getType();
                     bound.Storage = namedVar.Storage;
+                    const auto formalView = bound.TypeAndValue;
+                    if (params[i].IsFatInterfaceValue())   // the default's own type says how to view it
+                    {
+                        bound.TypeAndValue = namedVar.TypeAndValue;
+                        bound.Primary = namedVar.Primary;
+                    }
                     // A default still needing a call conversion (a converting constructor) stays
                     // unbound: a later default naming it reports it undefined.
                     if (ConvertBoundDefaultFormal(bound, params[i], defaultIsUnsigned))
                     {
+                        bound.TypeAndValue = formalView;
                         if (bound.Storage == nullptr && bound.Primary->getType()->isStructTy())
                         {
                             bound.Storage = compiler->CreateAlloca(bound.Primary->getType());
                             compiler->builder->CreateStore(bound.Primary, bound.Storage);
                             // Forward what the slot holds after later defaults (a `move` empties it).
-                            if (callArgs.back().Primary == defaultVal)
+                            if (callArgs.back().Primary == defaultVal && bound.Primary == defaultVal)
                                 reloadDefaultArgs.push_back(
                                     { callArgs.size() - 1, bound.Storage, params[i].VariableName });
                         }

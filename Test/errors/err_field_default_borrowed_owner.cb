@@ -1,0 +1,19 @@
+// A field default that takes a named owner's arm (`gate ?? make()`) borrows it: the field would
+// free the gate's object again at scope exit. A local refuses the same initializer; so does a field.
+interface IIfdBorrow { int k(); };
+class IfdBorrowN : IIfdBorrow { int v = 0; IfdBorrowN(int a) { v = a; } int k() { return v; } };
+unique IfdBorrowN* ifdBorrowGate = nullptr;
+unique IfdBorrowN* ifdBorrowMake(int a) { return new IfdBorrowN(a); }
+
+expect_error("cannot initialize unique field 'IfdBorrowHolder.w' from a borrowed value") {
+    class IfdBorrowHolder { unique IIfdBorrow w = ifdBorrowGate ?? ifdBorrowMake(5); };
+}
+
+expect_error("cannot initialize unique field 'IfdBorrowPtr.p' from a borrowed value") {
+    class IfdBorrowPtr { unique IfdBorrowN* p = ifdBorrowGate ?? ifdBorrowMake(6); };
+}
+
+extern int main()
+{
+    return 0;
+}
