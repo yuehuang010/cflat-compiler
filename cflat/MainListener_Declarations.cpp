@@ -955,9 +955,9 @@ std::string MainListener::ResolveTypeArgEntryRaw(CFlatParser::TypeParameterEntry
                              return FoldCompileTimeValueArgSpelling(Compiler(entry), typeSpec->genericIdentifier());
                          }())
                     return *folded;
-                else if (auto member = FoldQualifiedEnumMemberTypeArg(Compiler(entry),
+                else if (auto folded = FoldQualifiedValueArgSpelling(Compiler(entry),
                              typeSpec->qualifiedGenericIdentifier()))
-                    return std::to_string(*member);
+                    return *folded;
                 else if ((typeSpec->qualifiedGenericIdentifier() != nullptr || forceRootType)
                          && !Compiler(entry)->IsCxxForeignTypeRegistered(base))
                     // Silent: a dotted argument may be a value (`ns.Dir.Right`) folded later.
@@ -2985,6 +2985,11 @@ static llvm::Constant* FoldConstructedValueToConstantImpl(
     const llvm::DenseMap<const llvm::Value*, llvm::Constant*>& frameArgs,
     llvm::DenseMap<const llvm::Value*, llvm::Constant*>& frameMemo,
     FoldConstructedValueState& state);
+static llvm::Constant* FoldSretConstructorImage(
+    llvm::CallBase* call,
+    const llvm::DenseMap<const llvm::Value*, llvm::Constant*>& frameArgs,
+    llvm::DenseMap<const llvm::Value*, llvm::Constant*>& frameMemo,
+    FoldConstructedValueState& state);
 
 /*
  * Memoizing front door for the fold walk. The memo is PER FRAME: the same instruction folds to
@@ -3008,6 +3013,175 @@ static llvm::Constant* FoldConstructedValueToConstant(
     state.ValueDepth--;
     frameMemo[value] = folded;
     return folded;
+}
+
+// `image` with the constant `value` written at byte `offset`; null when no member sits exactly there.
+static llvm::Constant* WriteConstantAtOffset(llvm::Constant* image, uint64_t offset,
+    llvm::Constant* value, const llvm::DataLayout& layout)
+{
+    if (image == nullptr || value == nullptr) return nullptr;
+    if (offset == 0 && image->getType() == value->getType()) return value;
+    llvm::Type* type = image->getType();
+    std::vector<llvm::Constant*> elements;
+    unsigned index = 0;
+    uint64_t inner = 0;
+    if (auto* structType = llvm::dyn_cast<llvm::StructType>(type))
+    {
+        const llvm::StructLayout* sl = layout.getStructLayout(structType);
+        if (offset >= sl->getSizeInBytes()) return nullptr;
+        index = sl->getElementContainingOffset(offset);
+        inner = offset - sl->getElementOffset(index);
+        for (unsigned i = 0; i < structType->getNumElements(); ++i)
+            elements.push_back(image->getAggregateElement(i));
+    }
+    else if (auto* arrayType = llvm::dyn_cast<llvm::ArrayType>(type))
+    {
+        const uint64_t size = layout.getTypeAllocSize(arrayType->getElementType()).getFixedValue();
+        if (size == 0 || offset / size >= arrayType->getNumElements()) return nullptr;
+        index = static_cast<unsigned>(offset / size);
+        inner = offset % size;
+        for (uint64_t i = 0; i < arrayType->getNumElements(); ++i)
+            elements.push_back(image->getAggregateElement(static_cast<unsigned>(i)));
+    }
+    else
+        return nullptr;
+    if (index >= elements.size() || elements[index] == nullptr) return nullptr;
+    elements[index] = WriteConstantAtOffset(elements[index], inner, value, layout);
+    if (elements[index] == nullptr) return nullptr;
+    if (auto* structType = llvm::dyn_cast<llvm::StructType>(type))
+        return llvm::ConstantStruct::get(structType, elements);
+    return llvm::ConstantArray::get(llvm::cast<llvm::ArrayType>(type), elements);
+}
+
+/*
+ * Replay a single-block in-place (sret) constructor into the constant image of its slot. Only
+ * constant-offset stores, zero fills and nested in-place constructor calls into the slot, plus
+ * effect-free values feeding them, are accepted; anything else declines the fold.
+ */
+static llvm::Constant* FoldSretConstructorImage(
+    llvm::CallBase* call,
+    const llvm::DenseMap<const llvm::Value*, llvm::Constant*>& frameArgs,
+    llvm::DenseMap<const llvm::Value*, llvm::Constant*>& frameMemo,
+    FoldConstructedValueState& state)
+{
+    llvm::Function* callee = call->getCalledFunction();
+    if (!MaterializeFoldCalleeIfLazy(callee)) return nullptr;
+    if (callee == nullptr || callee->isDeclaration() || callee->isMaterializable()
+        || callee->isVarArg() || callee->size() != 1 || callee->arg_size() == 0
+        || call->arg_size() != callee->arg_size() || !callee->hasParamAttribute(0, llvm::Attribute::StructRet)
+        || !callee->getReturnType()->isVoidTy())
+        return nullptr;
+    llvm::Type* slotType = callee->getParamStructRetType(0);
+    if (slotType == nullptr || !slotType->isSized()) return nullptr;
+    const bool argless = call->arg_size() == 1;
+    if (argless)
+        if (auto memoIt = state.FoldedFunctions.find(callee); memoIt != state.FoldedFunctions.end())
+            return memoIt->second;
+    if (!state.ActiveFunctions.insert(callee).second) return nullptr;
+    if (state.ConstructorFrames >= FoldConstructedValueState::MaxConstructorFrames)
+    {
+        state.ActiveFunctions.erase(callee);
+        return nullptr;
+    }
+    state.ConstructorFrames++;
+    const llvm::DataLayout& layout = callee->getParent()->getDataLayout();
+    llvm::DenseMap<const llvm::Value*, llvm::Constant*> calleeArgs;
+    llvm::DenseMap<const llvm::Value*, llvm::Constant*> calleeMemo;
+    llvm::DenseMap<const llvm::Value*, uint64_t> offsets;
+    llvm::Constant* image = llvm::Constant::getNullValue(slotType);
+    bool ok = true;
+    for (unsigned i = 1; ok && i < call->arg_size(); ++i)
+    {
+        auto* actual = FoldConstructedValueToConstant(call->getArgOperand(i), frameArgs, frameMemo, state);
+        if (actual == nullptr) ok = false;
+        else calleeArgs[callee->getArg(i)] = actual;
+    }
+    offsets[callee->getArg(0)] = 0;
+    for (llvm::Instruction& inst : callee->front())
+    {
+        if (!ok) break;
+        if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(&inst))
+        {
+            auto base = offsets.find(gep->getPointerOperand());
+            llvm::APInt delta(layout.getIndexTypeSizeInBits(gep->getType()), 0);
+            if (base == offsets.end() || !gep->accumulateConstantOffset(layout, delta) || delta.isNegative())
+                ok = false;
+            else
+                offsets[gep] = base->second + delta.getZExtValue();
+            continue;
+        }
+        if (auto* store = llvm::dyn_cast<llvm::StoreInst>(&inst))
+        {
+            auto target = offsets.find(store->getPointerOperand());
+            llvm::Constant* value = target == offsets.end() || store->isVolatile() || store->isAtomic()
+                ? nullptr
+                : FoldConstructedValueToConstant(store->getValueOperand(), calleeArgs, calleeMemo, state);
+            image = value == nullptr ? nullptr : WriteConstantAtOffset(image, target->second, value, layout);
+            ok = image != nullptr;
+            continue;
+        }
+        if (auto* memset = llvm::dyn_cast<llvm::MemSetInst>(&inst))
+        {
+            auto target = offsets.find(memset->getDest());
+            auto* byte = llvm::dyn_cast<llvm::ConstantInt>(memset->getValue());
+            auto* length = llvm::dyn_cast<llvm::ConstantInt>(memset->getLength());
+            ok = target != offsets.end() && target->second == 0 && byte != nullptr && byte->isZero()
+                && length != nullptr && length->getZExtValue() == layout.getTypeAllocSize(slotType);
+            if (ok) image = llvm::Constant::getNullValue(slotType);
+            continue;
+        }
+        if (auto* intrinsic = llvm::dyn_cast<llvm::IntrinsicInst>(&inst))
+        {
+            ok = intrinsic->isLifetimeStartOrEnd()
+                || !(intrinsic->mayWriteToMemory() || intrinsic->mayHaveSideEffects());
+            continue;
+        }
+        if (auto* inner = llvm::dyn_cast<llvm::CallBase>(&inst))
+        {
+            // A nested in-place constructor fills a member; any other call must be effect-free
+            // (its value folds where a store uses it).
+            auto target = inner->arg_size() > 0 ? offsets.find(inner->getArgOperand(0)) : offsets.end();
+            if (target != offsets.end() && inner->paramHasAttr(0, llvm::Attribute::StructRet))
+            {
+                for (unsigned i = 1; ok && i < inner->arg_size(); ++i)
+                    if (offsets.count(inner->getArgOperand(i))) ok = false;
+                auto* member = ok ? FoldSretConstructorImage(inner, calleeArgs, calleeMemo, state) : nullptr;
+                image = member == nullptr ? nullptr : WriteConstantAtOffset(image, target->second, member, layout);
+                ok = image != nullptr;
+                continue;
+            }
+            for (llvm::Value* arg : inner->args())
+                if (offsets.count(arg)) ok = false;
+            if (ok && CalleeHasSideEffectsSafe(inner->getCalledFunction(), state.EffectVisiting, state.EffectMemo))
+                ok = false;
+            continue;
+        }
+        if (auto* ret = llvm::dyn_cast<llvm::ReturnInst>(&inst))
+        {
+            ok = ret->getReturnValue() == nullptr;
+            continue;
+        }
+        // Pure value instructions fold on demand; reads, writes and escapes of the slot decline.
+        if (llvm::isa<llvm::LoadInst>(inst) || llvm::isa<llvm::AllocaInst>(inst)
+            || inst.mayWriteToMemory() || inst.mayHaveSideEffects())
+            ok = false;
+        for (llvm::Value* operand : inst.operands())
+            if (offsets.count(operand)) ok = false;
+    }
+    state.ConstructorFrames--;
+    state.ActiveFunctions.erase(callee);
+    if (!ok) image = nullptr;
+    if (image != nullptr && argless) state.FoldedFunctions[callee] = image;
+    return image;
+}
+
+const llvm::Constant* LLVMBackend::SretCallImage(const llvm::CallBase* call)
+{
+    if (SretWriteDestination(call) == nullptr) return nullptr;
+    FoldConstructedValueState state;
+    llvm::DenseMap<const llvm::Value*, llvm::Constant*> frameArgs;
+    llvm::DenseMap<const llvm::Value*, llvm::Constant*> frameMemo;
+    return FoldSretConstructorImage(const_cast<llvm::CallBase*>(call), frameArgs, frameMemo, state);
 }
 
 static llvm::Constant* FoldConstructedValueToConstantImpl(
@@ -3114,6 +3288,33 @@ static llvm::Constant* FoldConstructedValueToConstantImpl(
     // An enum member is an immutable named constant (tagged at registration): its load is its value.
     if (auto* load = llvm::dyn_cast<llvm::LoadInst>(value))
     {
+        // A load of a fresh slot one in-place (sret) constructor call filled is that call's image.
+        if (auto* slot = llvm::dyn_cast<llvm::AllocaInst>(load->getPointerOperand()))
+        {
+            llvm::CallBase* filler = nullptr;
+            bool shape = !load->isVolatile();
+            for (llvm::User* user : slot->users())
+            {
+                if (user == load) continue;
+                if (auto* intrinsic = llvm::dyn_cast<llvm::IntrinsicInst>(user);
+                    intrinsic != nullptr && intrinsic->isLifetimeStartOrEnd())
+                    continue;
+                auto* call = llvm::dyn_cast<llvm::CallBase>(user);
+                if (call == nullptr || filler != nullptr || call->arg_size() == 0
+                    || call->getArgOperand(0) != slot || !call->paramHasAttr(0, llvm::Attribute::StructRet)
+                    || call->getParent() != load->getParent() || !call->comesBefore(load))
+                {
+                    shape = false;
+                    break;
+                }
+                for (unsigned i = 1; i < call->arg_size(); ++i)
+                    if (call->getArgOperand(i) == slot) shape = false;
+                filler = call;
+            }
+            if (!shape || filler == nullptr) return nullptr;
+            auto* image = FoldSretConstructorImage(filler, frameArgs, frameMemo, state);
+            return image != nullptr && image->getType() == load->getType() ? image : nullptr;
+        }
         auto* member = llvm::dyn_cast<llvm::GlobalVariable>(
             load->getPointerOperand()->stripPointerCasts());
         if (member == nullptr || !member->hasMetadata("cflat.enum_member") || !member->hasInitializer()
@@ -5636,6 +5837,7 @@ void MainListener::enterExternalDeclaration(CFlatParser::ExternalDeclarationCont
 
 void MainListener::ParseFunctionDefinition(CFlatParser::FunctionDefinitionContext* func, const std::string& structName, const std::string& namespaceName, const std::string& nameOverride, std::optional<std::string> bodyNamespace) {
         auto* compiler = Compiler(func);
+        ScanNamedLambdaLeaves(func);
         if (!namespaceName.empty() && structName.empty() && func->compoundStatement() != nullptr)
         {
             std::vector<antlr4::tree::ParseTree*> pending{ func->compoundStatement() };
@@ -6221,8 +6423,9 @@ void MainListener::ParseFunctionDefinition(CFlatParser::FunctionDefinitionContex
             && (!compiler->IsCxxRecord(returnType.TypeName)
                 || compiler->IsForeignNontrivialCxxClass(returnType.TypeName))
             && compiler->IsDataStructure(returnType.TypeName)
-            && compiler->HasForeignNontrivialCxxField(returnType.TypeName)
-            && compiler->ReturnsViaCxxSret(returnType.TypeName))
+            && ((compiler->HasForeignNontrivialCxxField(returnType.TypeName)
+                    && compiler->ReturnsViaCxxSret(returnType.TypeName))
+                || compiler->ReturnsViaNativeSret(returnType.TypeName)))
         {
             // The body scan runs only for a function that can elide its return.
             auto nrvoDeclarators = ClassifyNamedLocalReturnCandidates(func);
@@ -6380,12 +6583,14 @@ void MainListener::ParseFunctionDefinition(CFlatParser::FunctionDefinitionContex
             auto* currentBlock = compilerLLVM->builder->GetInsertBlock();
             if (!blockUnreachable && currentBlock == expectErrorRecoveryBlock_ && currentBlock->empty())
                 blockUnreachable = true;
-            if (returnType.TypeName != "void" && !compiler->IsBlockTerminated() && !blockUnreachable)
+            // `void*` is a pointer return: TypeName alone is "void", so test Pointer too.
+            const bool voidReturn = returnType.TypeName == "void" && !returnType.Pointer;
+            if (!voidReturn && !compiler->IsBlockTerminated() && !blockUnreachable)
                 LogErrorContext(func, std::format("Function '{}' with non-void return type is missing a return statement.",
                     SpellFunctionSymbol(*compiler, name)));
 
             // if return is void, then this might need a implicit return;
-            if (returnType.TypeName == "void")
+            if (voidReturn)
             {
                 compiler->CreateReturnCall(nullptr);
             }
@@ -9050,6 +9255,28 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                             leafTargetTypes[leaves.front()] = shared;
                         }
                     }
+                /*
+                 * BRACEVAL F2: a sole element a constructor may bind by reference stays in the caller.
+                 * Deferred into the wrapper it would die there, before the caller's full expression
+                 * ends (`T{K{4}}.get()`); built in the caller it is the bound temporary, as in clang.
+                 */
+                bool soleReferenceParameter = false;
+                if (soleElement && !aggregateClass && !hasInitializerListConstructor)
+                    if (const auto* info = compiler->GetCxxClassInfoWithConstructors(typeName); info != nullptr)
+                    {
+                        soleReferenceParameter = info->hasCtorTemplate;
+                        for (const auto& ctor : info->constructors)
+                        {
+                            if (ctor.isCopyCtor || ctor.isMoveCtor || ctor.params.size() < 2) continue;
+                            bool arityFits = true;
+                            for (size_t extra = 2; arityFits && extra < ctor.params.size(); ++extra)
+                                arityFits = extra < ctor.defaultArgs.size() && !ctor.defaultArgs[extra].kind.empty();
+                            const auto& parameter = ctor.params[1];
+                            if (arityFits && (parameter.IsAlias || parameter.IsRvalueRef || parameter.IsCxxRef()
+                                    || parameter.CxxConstRef()))
+                                soleReferenceParameter = true;
+                        }
+                    }
                 // MIXRES3: a call whose every overload returns one other class R targets R: the wrapper
                 // spells `T{ f(args) }`, so clang builds the parameter from the prvalue.
                 if (soleElement && !aggregateClass
@@ -9204,7 +9431,7 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                     const bool callTernary = expression != nullptr
                         && quietCallTernary(expression, leafTargetTypes[leaf]);
                     quietCallTernaryByLeaf[i] = callTernary;
-                    potentialDeferrableByLeaf[i] = expression != nullptr
+                    potentialDeferrableByLeaf[i] = expression != nullptr && !soleReferenceParameter
                         && (!positionalConstructorList || (byValueConstructorLeaves.count(leaf) != 0
                             && !HasCxxClassPrvalueArgument(expression)))
                         && (!referenceMemberAggregate || valueMemberLeaves.count(leaf) != 0)
@@ -10914,8 +11141,12 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                     {
                         bool suffixedLiteral = false;
                         if (elementNV.LiteralIdentity.empty())
+                        {
+                            bool wideDecimal = false;
                             elementNV.LiteralIdentity = LLVMBackend::LiteralIdentityForOverload(
-                                expression->getText(), &suffixedLiteral);
+                                expression->getText(), &suffixedLiteral, &wideDecimal);
+                            elementNV.LiteralIdentityWideDecimal = wideDecimal;
+                        }
                         TypeUntypedCtorArg(elementNV.TypeAndValue, elementValue,
                             suffixedLiteral ? elementNV.LiteralIdentity.get() : std::string());
                     }
@@ -11067,7 +11298,8 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
              */
             LLVMBackend::UnwindPartialScope boundTempUnwind(*compiler);
             std::unordered_set<const llvm::Value*> notedBoundTemps;
-            for (size_t i = braceReferenceTempMark; i < compiler->aliasDeclTemps_.size(); ++i)
+            const bool braceValueForm = RuleAs<CFlatParser::BraceConstructionContext>(errorContext) != nullptr;
+            for (size_t i = braceReferenceTempMark; !braceValueForm && i < compiler->aliasDeclTemps_.size(); ++i)
             {
                 const llvm::Value* alias = compiler->aliasDeclTemps_[i].Alloca;
                 auto exact = std::find_if(compiler->pendingOwnedStructTemps.begin(),
@@ -11152,7 +11384,8 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                 }
             }
             const uint64_t settleFirstSeq = compiler->nextDeclSequence;
-            compiler->SettleAliasDeclTemps(braceReferenceTempMark, true);
+            // BRACEVAL: a `T{..}` value binds no declaration; its temporaries end with the statement.
+            compiler->SettleAliasDeclTemps(braceReferenceTempMark, !braceValueForm);
             if (compiler->nextDeclSequence != settleFirstSeq)
                 compiler->RequeueLocalAboveSettledTemps(slotValue, settleFirstSeq);
             compiler->SetCurrentDebugLocation(errorContext->getStart()->getLine());
@@ -11274,8 +11507,10 @@ bool MainListener::EmitCxxClassBraceElementsToArray(
                             if (auto* literal = literalPostfix->primaryExpression()->Constant())
                             {
                                 nestedValue.TypeAndValue = ParseLiteralTypeAndValue(literal->getText());
+                                bool wideDecimal = false;
                                 nestedValue.LiteralIdentity = LLVMBackend::LiteralIdentityForOverload(
-                                    literal->getText(), &nestedValue.LiteralIdentitySuffixed);
+                                    literal->getText(), &nestedValue.LiteralIdentitySuffixed, &wideDecimal);
+                                nestedValue.LiteralIdentityWideDecimal = wideDecimal;
                             }
                     llvm::Value* nestedPrimary = nestedValue.Primary
                         ? nestedValue.Primary : LoadNamedVariable(nestedValue);
@@ -11367,8 +11602,10 @@ bool MainListener::EmitCxxClassBraceElementsToArray(
                         && !element.IsCxxDirectConstruction)
                     {
                         bool suffixed = false;
+                        bool wideDecimal = false;
                         element.LiteralIdentity = LLVMBackend::LiteralIdentityForOverload(
-                            expression->getText(), &suffixed);
+                            expression->getText(), &suffixed, &wideDecimal);
+                        element.LiteralIdentityWideDecimal = wideDecimal;
                     }
                     element.TypeAndValue.VariableName.clear();
                     std::string elementError;
@@ -11481,8 +11718,10 @@ bool MainListener::TryEmitNamedCxxInitializerListLocal(const std::string& typeNa
                         if (auto* literal = literalPostfix->primaryExpression()->Constant())
                         {
                             element.TypeAndValue = ParseLiteralTypeAndValue(literal->getText());
+                            bool wideDecimal = false;
                             element.LiteralIdentity = LLVMBackend::LiteralIdentityForOverload(
-                                literal->getText(), &element.LiteralIdentitySuffixed);
+                                literal->getText(), &element.LiteralIdentitySuffixed, &wideDecimal);
+                            element.LiteralIdentityWideDecimal = wideDecimal;
                         }
                 auto* slot = compiler->builder->CreateInBoundsGEP(arrayTy, array,
                     { compiler->builder->getInt64(0), compiler->builder->getInt64(index) },
@@ -11590,7 +11829,8 @@ bool MainListener::TryEmitNamedCxxInitializerListLocal(const std::string& typeNa
                         integerValue = element.RarePtrs.get().CxxConstantValue->getValue();
                         hasIntegerConstant = true;
                     }
-                    else if (element.ConstFoldInt.has_value() && value->getType()->isIntegerTy())
+                    if (!hasIntegerConstant && element.ConstFoldInt.has_value() && value->getType()->isIntegerTy()
+                        && InScannerInt32Range(*element.ConstFoldInt))
                     {
                         integerValue = llvm::APInt(value->getType()->getIntegerBitWidth(),
                             static_cast<uint64_t>(*element.ConstFoldInt));
@@ -11891,8 +12131,10 @@ bool MainListener::EmitCxxParenConstructorArgs(const std::string& typeName,
                                 && literalPostfix->primaryExpression() != nullptr)
                                 if (auto* literal = literalPostfix->primaryExpression()->Constant())
                                 {
+                                    bool wideDecimal = false;
                                     elementVar.LiteralIdentity = LLVMBackend::LiteralIdentityForOverload(
-                                        literal->getText(), &elementVar.LiteralIdentitySuffixed);
+                                        literal->getText(), &elementVar.LiteralIdentitySuffixed, &wideDecimal);
+                                    elementVar.LiteralIdentityWideDecimal = wideDecimal;
                                     elementVar.TypeAndValue = ParseLiteralTypeAndValue(literal->getText());
                                 }
                         brace.elements.push_back(std::move(elementVar));
@@ -12304,8 +12546,12 @@ bool MainListener::EmitCxxParenConstructorArgs(const std::string& typeName,
             // Same literal identity the call-argument builder records (integer -> enum refusal).
             bool suffixedLiteral = false;
             if (nv.LiteralIdentity.empty())
+            {
+                bool wideDecimal = false;
                 nv.LiteralIdentity = LLVMBackend::LiteralIdentityForOverload(
-                    argAssign->getText(), &suffixedLiteral);
+                    argAssign->getText(), &suffixedLiteral, &wideDecimal);
+                nv.LiteralIdentityWideDecimal = wideDecimal;
+            }
             // A nontrivial C++ result was constructed into a caller-owned sret temp whose
             // address only lives here; the NamedVariable itself carries the loaded struct.
             llvm::Value* cxxRetTemp = compiler->lastCxxRetTemp_;
@@ -13216,6 +13462,9 @@ cxx_dtor_ready:
         if (declarationBraceList != nullptr && !declarationBraceList->fieldInit().empty()
             && TryEmitNamedCxxInitializerListLocal(typeName, declarationBraceList, direct, slotValue))
             return true;
+        if (declarationBraceList != nullptr && braceCallElement == nullptr
+            && TryEmitSoleBraceElementInPlace(typeName, declarationBraceList, slotValue))
+            return true;
         // MIXRES3: a sole mixed-class `?:` element is built whole in the constructor wrapper.
         if (declarationBraceList != nullptr && declarationBraceList->fieldInit().size() == 1
             && braceCallElement == nullptr)
@@ -13709,6 +13958,30 @@ cxx_dtor_ready:
                 }
             }
         }
+
+        // ---- a `T{..}` brace value of this class -------------------------------------------
+        // Built in this slot, exactly as the declaration `T v{..}` is (C++17 guaranteed elision).
+        if (auto* braceValue = SoleBraceConstruction(assign);
+            braceValue != nullptr && !hasParsedArrayInitializer && !declType.Pointer && !declType.IsAlias)
+            if (auto* braceType = BraceConstructionTypeSpecifier(braceValue);
+                braceType != nullptr
+                && compiler->ResolveTypeAlias(ParseTypeSpecifierName(braceType, nullptr))
+                    == compiler->ResolveTypeAlias(typeName))
+            {
+                compiler->lastCxxRetTemp_ = nullptr;
+                compiler->lastCxxRetValue_ = nullptr;
+                compiler->pendingCxxSretDest_ = slot;
+                compiler->pendingCxxSretTypeName_ = compiler->ResolveTypeAlias(typeName);
+                pendingBraceSretSite_ = braceValue;
+                compiler->SetCurrentDebugLocation(line);
+                ParseAssignmentExpressionNamed(assign);
+                pendingBraceSretSite_ = nullptr;
+                compiler->pendingCxxSretDest_ = nullptr;
+                compiler->pendingCxxSretTypeName_.clear();
+                compiler->lastCxxRetTemp_ = nullptr;
+                compiler->lastCxxRetValue_ = nullptr;
+                return true;
+            }
 
         // ---- a call returning T by value ---------------------------------------------------
         // A matching result call may construct in this slot; otherwise store or move from its result.
@@ -16437,6 +16710,16 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                         || (isStaticLocal && compiler->IsCxxRecord(typeAndValue.TypeName)))
                                     && !typeAndValue.Pointer && !global_scope
                                     && SoleTernaryExpression(assignmentExpression) != nullptr;
+                                auto ternaryTypeAndValue = typeAndValue;
+                                if (typeAndValue.TypeName == "auto" && !typeAndValue.Pointer
+                                    && !typeAndValue.IsAlias && !global_scope
+                                    && SoleTernaryExpression(assignmentExpression) != nullptr)
+                                {
+                                    const std::string inferredType =
+                                        NativeTernaryInferredType(assignmentExpression);
+                                    if (!inferredType.empty())
+                                        ternaryTypeAndValue.TypeName = inferredType;
+                                }
                                 if (typeAndValue.TypeName == "auto" && !typeAndValue.Pointer
                                     && !typeAndValue.IsAlias && !global_scope)
                                     trivialCxxMoveSite_ = TopLevelMoveExpression(assignmentExpression);
@@ -16449,12 +16732,22 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                     && compiler->IsImmovableCFlatStruct(typeAndValue.TypeName)
                                     && FieldInitializerIsSingleCall(assignmentExpression)
                                     && compiler->pendingCxxSretDest_ == nullptr;
+                                const bool autoTernaryInPlace = typeAndValue.TypeName == "auto"
+                                    && ternaryTypeAndValue.TypeName != "auto"
+                                    && (compiler->IsImmovableCFlatStruct(ternaryTypeAndValue.TypeName)
+                                        || compiler->ReturnsViaNativeSret(ternaryTypeAndValue.TypeName))
+                                    && NativeTernaryArmsBuildInPlace(
+                                        assignmentExpression, ternaryTypeAndValue.TypeName);
                                 const bool armImmovableTernary = !global_scope && !isStaticLocal
                                     && !typeAndValue.Pointer && !typeAndValue.IsAlias
                                     && typeAndValue.ConstArraySize == 0
                                     && typeAndValue.AliasArraySize == 0
                                     && typeAndValue.ArraySize == nullptr
-                                    && compiler->IsImmovableCFlatStruct(typeAndValue.TypeName)
+                                    && (autoTernaryInPlace
+                                        || (typeAndValue.TypeName != "auto"
+                                            && compiler->IsImmovableCFlatStruct(typeAndValue.TypeName))
+                                        || (compiler->ReturnsViaNativeSret(typeAndValue.TypeName)
+                                            && NativeTernaryArmsBuildInPlace(assignmentExpression, typeAndValue.TypeName)))
                                     && SoleTernaryExpression(assignmentExpression) != nullptr
                                     && compiler->pendingCxxTernaryDeclDest_ == nullptr;
                                 auto* immovableCallSlot = armImmovableCall
@@ -16462,7 +16755,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                         std::format("{}.immovable.sret", name))
                                     : nullptr;
                                 auto* immovableTernarySlot = armImmovableTernary
-                                    ? compiler->AllocaAtEntry(compiler->GetType(typeAndValue), nullptr,
+                                    ? compiler->AllocaAtEntry(compiler->GetType(ternaryTypeAndValue), nullptr,
                                         std::format("{}.immovable.ternary", name))
                                     : nullptr;
                                 LLVMBackend::NamedVariable rightNV;
@@ -16504,7 +16797,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                             compiler->pendingCxxTernaryDeclFailed_ = failed;
                                         }
                                     } restoreTernary(compiler, immovableTernarySlot,
-                                                       typeAndValue.TypeName);
+                                                       ternaryTypeAndValue.TypeName);
                                     struct RestorePendingSret
                                     {
                                         LLVMBackend* compiler;
@@ -16583,10 +16876,10 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                     armedImmovableSretStorage = immovableTernarySlot;
                                     srcCxxRetTemp = immovableTernarySlot;
                                     rightNV = {};
-                                    rightNV.TypeAndValue = typeAndValue;
+                                    rightNV.TypeAndValue = ternaryTypeAndValue;
                                     rightNV.TypeAndValue.VariableName.clear();
                                     rightNV.Primary = compiler->CreateLoad(
-                                        compiler->GetType(typeAndValue), immovableTernarySlot);
+                                        compiler->GetType(ternaryTypeAndValue), immovableTernarySlot);
                                     rightNV.Storage = immovableTernarySlot;
                                     rightNV.BaseType = immovableTernarySlot->getType();
                                     rightNV.IsRvalue = true;
@@ -19172,7 +19465,10 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                             && typeAndValue.ConstArraySize == 0
                             && typeMatchesReturn
                             && compiler->IsDataStructure(typeAndValue.TypeName)
-                            && compiler->HasForeignNontrivialCxxField(typeAndValue.TypeName)
+                            && (compiler->HasForeignNontrivialCxxField(typeAndValue.TypeName)
+                                // A `move` initializer relocates bytes; that local keeps its husk dtor.
+                                || (compiler->ReturnsViaNativeSret(typeAndValue.TypeName)
+                                    && !initializerHasTopLevelMove))
                             && recipe.hasLowering
                             && recipe.retSlot.kind == LLVMBackend::AbiSlot::SRetReturn
                             && recipe.retSlot.structTy == localType
@@ -19315,8 +19611,10 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                     return ParseDeclarationSpecifiers(d);
                                 };
                             LexicalConstParserScope lexicalScope(&parseType);
-                            if (auto folded = FoldCompileTimeInt(compiler, initializer->assignmentExpression());
-                                folded && ConstLocalFoldFits(intTy, *folded))
+                            if (auto folded = FoldCompileTimeIntWide(compiler,
+                                    initializer->assignmentExpression());
+                                folded && ConstLocalFoldFits(intTy, *folded,
+                                    typeAndValue.IsUnsignedInteger() != -1))
                                 compiler->GetOrCreateStackVariable(name).ConstFoldInt = *folded;
                         }
                     // A native constructor's default result is adopted like `T x = T()`: the
@@ -20549,6 +20847,10 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                             local.IsCoreUniqueRelease = compiler->IsCoreUniqueReleaseResult(right);
                             compiler->StoreRawArrayLength(
                                 local, isRawArray ? srcRawArrayLength : nullptr);
+                            compiler->StorePointeeRawArrayLength(local,
+                                haveInitializerSourceNV
+                                    ? compiler->LoadPointeeRawArrayLength(initializerSourceNV)
+                                    : nullptr);
                             // `Wrap* p = &w;` carries the by-value parameter's borrow contract onto
                             // `p`, so a later `p.b` still roots at the parameter.
                             local.PointsToBorrowedByValueParam = srcPointsToBorrowedByValueParam;
@@ -22733,6 +23035,15 @@ void MainListener::CopyWrittenCopyableParams(CFlatParser::FunctionDefinitionCont
             continue;
         llvm::Type* ty = compiler->GetType(it->second.TypeAndValue);
         if (ty == nullptr || !ty->isStructTy() || !ty->isSized()) continue;
+        // An in-place parameter is the caller's slot: a written copy moves into a callee-local slot
+        // (a bitwise copy, as master's entry copy), so the caller's object is not rewritten.
+        if (compiler->ParameterUsesInPlaceStorage(p))
+        {
+            auto* local = compiler->AllocaAtEntry(ty, nullptr, p.VariableName);
+            compiler->RaiseAllocaAlignment(local, compiler->GetEffectiveAlignmentForType(p.TypeName, ty));
+            compiler->builder->CreateStore(compiler->builder->CreateLoad(ty, it->second.Storage), local);
+            it->second.Storage = local;
+        }
         // `w = v` / `w += k` drops what w holds, and the caller still owns that: write a copy.
         llvm::Value* current = compiler->builder->CreateLoad(ty, it->second.Storage);
         llvm::Value* copy = EmitCopyableOwnerCopy(it->second, current, func);

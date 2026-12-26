@@ -28,6 +28,21 @@ expect_error("missing return statement") {
     }
 }
 
+expect_error("missing a return statement") {
+    void* test_missing_return_void_ptr(int x)
+    {
+        int y = x * 2;
+    }
+}
+
+expect_error("missing return statement") {
+    int test_lambda_void_ptr_missing_return()
+    {
+        function<void*()> f = () => { int y = 1; };
+        return 0;
+    }
+}
+
 expect_error("enum value must be a constant integer expression") {
     enum BadEnum : int { A = 1, B = "hello" };
 }

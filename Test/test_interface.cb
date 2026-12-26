@@ -7277,6 +7277,17 @@ class IstrTmpU : IIstrTmpVal
     int val() { return v; }
 };
 IstrTmpT istrTmpMake(int x) { IstrTmpT t = IstrTmpT(x); return t; }
+int gIstrTmpAllocDead = 0;
+class IstrTmpClassAlloc : IString
+{
+    int v = 0;
+    static void* operator new(i64 n) { return malloc(n); }
+    static void operator delete(void* p) { free(p); }
+    IstrTmpClassAlloc(int x) { v = x; }
+    ~IstrTmpClassAlloc() { gIstrTmpAllocDead++; }
+    string ToString() { return "A{v}"; }
+};
+IstrTmpClassAlloc istrTmpMakeClassAlloc(int x) { IstrTmpClassAlloc t = IstrTmpClassAlloc(x); return t; }
 // Value-type counterpart: no destructor, so only the reassigned value is observable.
 class IstrTmpP : IString { int v = 0; IstrTmpP(int x) { v = x; } string ToString() { return "P{v}"; } };
 IstrTmpP istrTmpP(int x) { IstrTmpP p = IstrTmpP(x); return p; }
@@ -7412,6 +7423,9 @@ bool testClassTempAsInterfaceDestroyed()
     // Reassigning an interface local from a produced class temp: each object is destroyed once.
     { IString r = IstrTmpT(20); r = istrTmpMake(21); }
     result &= Test("istrtmp_reassign_dead", istrTmpDeadSince(), 2);
+    { IString r = IstrTmpClassAlloc(20); r = istrTmpMakeClassAlloc(21); v = r.ToString() == "A21" ? 1 : 0; }
+    result &= Test("istrtmp_class_allocator_reassign_value", v, 1);
+    result &= Test("istrtmp_class_allocator_reassign_dtors", gIstrTmpAllocDead, 2);
     { IString r = IstrTmpT(22); r = istrTmpMake(23); r = istrTmpMake(24); }
     result &= Test("istrtmp_reassign_twice_dead", istrTmpDeadSince(), 3);
     { IString r = IstrTmpT(25); IstrTmpT n = IstrTmpT(26); r = n; }

@@ -63,7 +63,8 @@ extern int main()
         int tv = cpp_krseg.KrsegEI(ce, {1, 2}).v;
     }
     // CLNARROW: a const constant that does not fit the int ctor stays refused.
-    expect_error("non-constant-expression cannot be narrowed from type 'long long' to 'int'") {
+    // CONSTU64: a local const folds like C++ (clang: "constant expression evaluates to ... cannot be narrowed").
+    expect_error("constant expression evaluates to 5000000000 which cannot be narrowed to type 'int'") {
         const long long big = 5000000000;
         cpp_krseg.LvrefII k{big};
     }

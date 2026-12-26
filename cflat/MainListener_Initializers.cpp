@@ -2793,8 +2793,12 @@ llvm::Value* MainListener::ParseFieldDefaultInitializer(
             // A literal is typed the way the local and new-expression paths type it.
             bool suffixedLiteral = false;
             if (source.LiteralIdentity.empty())
+            {
+                bool wideDecimal = false;
                 source.LiteralIdentity = LLVMBackend::LiteralIdentityForOverload(
-                    ae->getText(), &suffixedLiteral);
+                    ae->getText(), &suffixedLiteral, &wideDecimal);
+                source.LiteralIdentityWideDecimal = wideDecimal;
+            }
             TypeUntypedCtorArg(source.TypeAndValue, val,
                                suffixedLiteral ? source.LiteralIdentity.get() : std::string(), nullptr);
             llvm::Value* slot = intoSlot;
@@ -7504,13 +7508,16 @@ llvm::ConstantInt* MainListener::TryFoldArrayDim(CFlatParser::AssignmentExpressi
         auto* compiler = Compiler(expr);
         // Macros and imported enumerators fold here (and only here), see IsFoldingArrayDim.
         compiler->SetFoldingArrayDim(true);
-        auto constFold = FoldCompileTimeIntWide(compiler, expr);
+        bool unsigned64 = false;
+        auto constFold = FoldCompileTimeIntWide(compiler, expr, &unsigned64);
         compiler->SetFoldingArrayDim(false);
         if (constFold)
         {
-            if (*constFold <= 0)
+            // An unsigned 64-bit size at or above 2^63 is a positive, too-large size (C: "array is too large").
+            const bool hugeUnsigned = unsigned64 && *constFold < 0;
+            if (!hugeUnsigned && *constFold <= 0)
                 LogErrorContext(expr, "array size must be greater than zero");
-            if (*constFold > INT32_MAX)
+            if (hugeUnsigned || *constFold > INT32_MAX)
                 LogErrorContext(expr, "array size exceeds the maximum supported element count");
             auto* i64Ty = llvm::Type::getInt64Ty(*compiler->context);
             return llvm::ConstantInt::get(i64Ty, (uint64_t)*constFold);

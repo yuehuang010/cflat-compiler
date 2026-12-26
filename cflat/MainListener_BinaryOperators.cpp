@@ -2480,9 +2480,7 @@ llvm::Value* MainListener::EmitArenaChannelShellAlloc(LLVMBackend* compiler) {
         auto* arenaRaw  = compiler->builder->CreateCall(
             mallocFn->getFunctionType(), mallocFn, {arenaSize}, "arena_shell_raw");
         auto* arenaPtr  = compiler->builder->CreateBitCast(arenaRaw, arenaPtrTy, "arena_shell_ptr");
-        auto* arenaZero = compiler->builder->CreateCall(
-            ctorFn->getFunctionType(), ctorFn, {}, "arena_shell_zero");
-        compiler->builder->CreateStore(arenaZero, arenaPtr);
+        CallNoArgCtorInto(compiler, ctorFn, arenaPtr, "arena_shell_zero");
         return arenaPtr;
     }
 
@@ -2555,8 +2553,7 @@ void MainListener::EmitProgramToProgramStreamWire(const std::string& producerNam
 
         // Hidden stream local: alloca at entry, default-construct, init().
         auto* streamStorage = compiler->AllocaAtEntry(streamTy, nullptr, "pipe_stream");
-        auto* zeroVal = compiler->builder->CreateCall(ctorFn->getFunctionType(), ctorFn, {}, "pipe_stream_zero");
-        compiler->builder->CreateStore(zeroVal, streamStorage);
+        CallNoArgCtorInto(compiler, ctorFn, streamStorage, "pipe_stream_zero");
         compiler->builder->CreateCall(initFn->getFunctionType(), initFn, {streamStorage});
 
         // Mark _autoClose = true so the producer trampoline closes it after main() returns.
@@ -3509,7 +3506,9 @@ LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::Addit
                 lhsArithIdentity = CxxScalarOperandIdentity(
                     Compiler(ctx), {}, lv.sourceTypeName, lv.value);
             std::string lhsNativeArithmeticTypeName;
-            std::string leftLiteralIdentity = CxxLiteralOperandIdentity(nextCtxs[0]);
+            std::string leftLiteralIdentity = inCxxCallArgument_
+                ? CxxArithmeticLiteralIdentity(nextCtxs[0])
+                : CxxLiteralOperandIdentity(nextCtxs[0]);
             bool lu = lv.isUnsigned;
             llvm::Type* elemType = lv.elemType;
             bool unsignedStorage = false;
@@ -3612,9 +3611,9 @@ LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::Addit
                 bool isPointerDifference = false;
                 // Set again only by the built-in arithmetic arm below.
                 // A literal lhs keeps its own spelling identity (2.5f float, 2.5 double).
-                const std::string leftArith = !lhsArithIdentity.empty() ? lhsArithIdentity : leftLiteralIdentity;
-                const std::string leftIdentity = !lhsArithIdentity.empty() ? lhsArithIdentity
-                    : !leftLiteralIdentity.empty() ? leftLiteralIdentity : lhsSourceTypeName;
+                const std::string leftArith = !leftLiteralIdentity.empty() ? leftLiteralIdentity : lhsArithIdentity;
+                const std::string leftIdentity = !leftLiteralIdentity.empty() ? leftLiteralIdentity
+                    : !lhsArithIdentity.empty() ? lhsArithIdentity : lhsSourceTypeName;
                 const std::string leftNativeIdentity = !lhsNativeArithmeticTypeName.empty()
                     ? lhsNativeArithmeticTypeName
                     : !lhsSourceTypeName.empty() ? lhsSourceTypeName
@@ -4069,8 +4068,10 @@ LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::Addit
                         lhsSourceTypeName = lhsNativeArithmeticTypeName;
                         if (lvalue != nullptr)
                         {
-                            std::string rightIdentity = rv.cxxArithIdentity;
-                            if (rightIdentity.empty()) rightIdentity = CxxLiteralOperandIdentity(nextCtxs[i]);
+                    std::string rightIdentity = inCxxCallArgument_
+                        ? CxxArithmeticLiteralIdentity(nextCtxs[i])
+                        : CxxLiteralOperandIdentity(nextCtxs[i]);
+                    if (rightIdentity.empty()) rightIdentity = rv.cxxArithIdentity;
                             if (rightIdentity.empty()) rightIdentity = rv.sourceTypeName;
                             lhsArithIdentity = ScalarArithmeticResultName(Compiler(ctx), leftIdentity,
                                 rightIdentity, lvalue->getType());
@@ -10969,10 +10970,12 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                 if (std::string identity = CxxLiteralOperandIdentity(operandContexts[1]);
                     !identity.empty())
                     rightNV.CxxArithIdentity = identity;
+                bool wideDecimal = false;
                 rightNV.LiteralIdentity = LLVMBackend::LiteralIdentityForOverload(
-                    operandContexts[1]->getText(), &rightNV.LiteralIdentitySuffixed);
+                    operandContexts[1]->getText(), &rightNV.LiteralIdentitySuffixed, &wideDecimal);
                 rightNV.LiteralSigned = LLVMBackend::LiteralTextHasSign(
                     operandContexts[1]->getText());
+                rightNV.LiteralIdentityWideDecimal = wideDecimal;
             }
             if (ctx->children.size() == 3 && operandContexts.size() == 3
                 && RuleAs<CFlatParser::AssignmentOperatorContext>(ctx->children[1]) != nullptr)
@@ -11729,15 +11732,17 @@ LLVMBackend::TypedValue MainListener::ParseMultiplicativeExpression(CFlatParser:
             std::string lhsArithIdentity = CxxScalarOperandIdentity(
                 Compiler(ctx), firstNV.CxxArithIdentity, firstNV.TypeAndValue.TypeName, lvalue);
             std::string lhsNativeArithmeticTypeName;
-            std::string leftLiteralIdentity = CxxLiteralOperandIdentity(nextCtxs[0]);
+            std::string leftLiteralIdentity = inCxxCallArgument_
+                ? CxxArithmeticLiteralIdentity(nextCtxs[0])
+                : CxxLiteralOperandIdentity(nextCtxs[0]);
             bool unsignedStorage = false;
 
             for (size_t i = 1; i < nextCtxs.size(); i++)
             {
                 // Set again only by the built-in arithmetic arm below.
-                std::string leftArith = !lhsArithIdentity.empty() ? lhsArithIdentity : leftLiteralIdentity;
-                std::string leftIdentity = !lhsArithIdentity.empty() ? lhsArithIdentity
-                    : !leftLiteralIdentity.empty() ? leftLiteralIdentity : lhsSourceTypeName;
+                std::string leftArith = !leftLiteralIdentity.empty() ? leftLiteralIdentity : lhsArithIdentity;
+                std::string leftIdentity = !leftLiteralIdentity.empty() ? leftLiteralIdentity
+                    : !lhsArithIdentity.empty() ? lhsArithIdentity : lhsSourceTypeName;
                 std::string leftNativeIdentity = !lhsNativeArithmeticTypeName.empty()
                     ? lhsNativeArithmeticTypeName : lhsSourceTypeName;
                 leftLiteralIdentity.clear();
@@ -11850,8 +11855,10 @@ LLVMBackend::TypedValue MainListener::ParseMultiplicativeExpression(CFlatParser:
                     lhsSourceTypeName = lhsNativeArithmeticTypeName;
                     if (lvalue != nullptr)
                     {
-                        std::string rightIdentity = rightNV.CxxArithIdentity;
-                        if (rightIdentity.empty()) rightIdentity = CxxLiteralOperandIdentity(nextCtxs[i]);
+                        std::string rightIdentity = inCxxCallArgument_
+                            ? CxxArithmeticLiteralIdentity(nextCtxs[i])
+                            : CxxLiteralOperandIdentity(nextCtxs[i]);
+                        if (rightIdentity.empty()) rightIdentity = rightNV.CxxArithIdentity;
                         if (rightIdentity.empty()) rightIdentity = rightNV.TypeAndValue.TypeName;
                         lhsArithIdentity = ScalarArithmeticResultName(Compiler(ctx), leftIdentity,
                             rightIdentity, lvalue->getType());

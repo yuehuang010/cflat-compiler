@@ -192,4 +192,27 @@ DSFViewHolder accepts_view_overwrite(int[] p) {
 DSFViewOuter accepts_view_nested_global() { DSFViewOuter o = default; o.h.v = dsfViewGlobal; o.w = dsfViewGlobal; return o; }
 DSFViewHolder accepts_view_param_relay(int[] p) { DSFViewHolder h = default; h.v = dsfIdv(p); return h; }
 
+// INRET: a dtor- or ctor-bearing struct is returned through the hidden result slot; the returned
+// local IS that slot, and its frame fields are refused the same.
+struct DSFSlotDtor { int* p = nullptr; ~DSFSlotDtor() { } };
+struct DSFSlotCtor { int* p = nullptr; DSFSlotCtor() { } };
+struct DSFSlotView { int[3] a = default; int[] v = default; ~DSFSlotView() { } };
+struct DSFSlotViewCtor { int[] v = default; DSFSlotViewCtor() { } };
+DSFSlotViewCtor dsfSlotId(DSFSlotViewCtor x) { return x; }
+void dsfSlotReset(DSFSlotDtor* m) { m->p = &dsfGlobal; }
+expect_error("cannot return 'm': its field 'p' holds the address of 'x'") {
+    DSFSlotDtor slot_dtor_brace() { int x = 5; DSFSlotDtor m = { p = &x }; return m; }
+}
+expect_error("cannot return 'm': its field 'p' holds the address of 'x'") {
+    DSFSlotCtor slot_ctor_store() { int x = 5; DSFSlotCtor m = default; m.p = &x; return m; }
+}
+expect_error("cannot return 'DSFSlotView': its field 'v' holds the address of 'm'") {
+    DSFSlotView slot_dtor_brace_return() { int[3] m = default; return { v = m }; }
+}
+expect_error("cannot return 'h2': its field 'v' holds the address of 'm'") {
+    DSFSlotViewCtor slot_ctor_by_value_call() { int[3] m = default; DSFSlotViewCtor h = default; h.v = m; DSFSlotViewCtor h2 = dsfSlotId(h); return h2; }
+}
+DSFSlotDtor accepts_slot_call_reset() { int x = 5; DSFSlotDtor m = { p = &x }; dsfSlotReset(&m); return m; }
+DSFSlotDtor accepts_slot_alias_reset() { int x = 5; DSFSlotDtor m = { p = &x }; DSFSlotDtor* pm = &m; pm->p = &dsfGlobal; return m; }
+
 extern int main() { return 0; }

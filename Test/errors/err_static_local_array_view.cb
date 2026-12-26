@@ -245,3 +245,19 @@ extern int main()
     }
     return 0;
 }
+
+// A dtor-bearing holder is built in place by its ctor; a conditional rebind still tracks h.v.
+struct NescHolderDtor { int[] v = default; ~NescHolderDtor() { } };
+void nescDtorConditionalRebind()
+{
+    expect_error("cannot store a view of local 'm' (through 'h.v') into 'nescKeep'") {
+        int[2] m = default;
+        NescHolderDtor h = default;
+        NescHolderDtor h2 = default;
+        NescHolderDtor* hp = &h2;
+        int c = 0;
+        if (c == 0) { hp = &h; }
+        hp.v = m;
+        nescKeep = h.v;
+    }
+}

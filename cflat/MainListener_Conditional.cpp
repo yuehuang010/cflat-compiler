@@ -199,7 +199,13 @@ static std::string ConditionalLiteralIdentity(antlr4::tree::ParseTree* operand)
 {
     auto* context = TreeAs<antlr4::ParserRuleContext>(operand);
     if (context == nullptr || !IsConditionalLiteralShape(operand)) return {};
-    return LLVMBackend::LiteralIdentityForOverload(context->getText());
+    return CxxLiteralOperandIdentity(context);
+}
+static std::string ConditionalArithmeticLiteralIdentity(antlr4::tree::ParseTree* operand)
+{
+    auto* context = TreeAs<antlr4::ParserRuleContext>(operand);
+    if (context == nullptr || !IsConditionalLiteralShape(operand)) return {};
+    return CxxArithmeticLiteralIdentity(context);
 }
 
 // C typing of a native integer `?:` arm: a literal beside an int-or-wider non-literal arm is its C
@@ -219,7 +225,8 @@ static std::string NativeIntegerArmTypeName(LLVMBackend* compiler,
     {
         const bool otherWide = otherShape.value != nullptr && otherShape.value->getType()->isIntegerTy()
             && otherShape.value->getType()->getIntegerBitWidth() >= 32;
-        return otherWide && integerLiteralIdentity(otherArm).empty() ? literal : std::string();
+        const std::string otherLiteral = integerLiteralIdentity(otherArm);
+        return otherWide && (otherLiteral.empty() || otherLiteral == literal) ? literal : std::string();
     }
     if (shape.cxxArithIdentity.empty() || shape.value == nullptr) return std::string();
     LLVMBackend::TypeAndValue identity;
@@ -296,6 +303,102 @@ static void JoinConditionalStackCharBufferBorrow(LLVMBackend::TypedValue& result
     result.stackCharBufferScopeDepth = std::max(
         trueArm.stackCharBufferBorrow ? trueArm.stackCharBufferScopeDepth : 0,
         falseArm.stackCharBufferBorrow ? falseArm.stackCharBufferScopeDepth : 0);
+}
+
+// Calls (postfix `(`) anywhere under node; an inner call of the same type would take the armed slot.
+static int CountCallPostfixes(antlr4::tree::ParseTree* node)
+{
+    int count = 0;
+    if (auto* postfix = RuleAs<CFlatParser::PostfixExpressionContext>(node);
+        postfix != nullptr && !postfix->LeftParen().empty())
+        ++count;
+    if (auto* rule = TreeAs<antlr4::ParserRuleContext>(node))
+        for (auto* child : rule->children)
+            count += CountCallPostfixes(child);
+    return count;
+}
+
+// A ternary arm that is exactly one call `f(..)` / `T(..)` with no wrapping operator and no nested call.
+static bool TernaryArmIsSoleCall(antlr4::ParserRuleContext* arm)
+{
+    antlr4::tree::ParseTree* node = arm;
+    while (auto* rule = TreeAs<antlr4::ParserRuleContext>(node))
+    {
+        if (rule->children.size() != 1) break;
+        node = rule->children[0];
+    }
+    auto* postfix = RuleAs<CFlatParser::PostfixExpressionContext>(node);
+    return postfix != nullptr && !postfix->RightParen().empty()
+        && postfix->children.back() == postfix->RightParen().back()
+        && CountCallPostfixes(arm) == 1;
+}
+
+// A sole-call arm whose callee returns, or a ctor-shaped `T(..)` constructs, exactly the declared type.
+bool MainListener::SoleCallArmBuildsType(antlr4::ParserRuleContext* arm, const std::string& declaredType)
+{
+    auto* compiler = Compiler();
+    const std::string want = compiler->ResolveTypeAlias(declaredType);
+    const std::string inferred = SoleCallArmInferredType(arm);
+    return !inferred.empty() && compiler->ResolveTypeAlias(inferred) == want;
+}
+
+std::string MainListener::SoleCallArmInferredType(antlr4::ParserRuleContext* arm)
+{
+    if (!TernaryArmIsSoleCall(arm)) return {};
+    auto* compiler = Compiler();
+    auto* node = static_cast<antlr4::tree::ParseTree*>(arm);
+    while (auto* rule = TreeAs<antlr4::ParserRuleContext>(node))
+    {
+        if (rule->children.size() != 1) break;
+        node = rule->children[0];
+    }
+    auto* postfix = RuleAs<CFlatParser::PostfixExpressionContext>(node);
+    if (postfix == nullptr || postfix->primaryExpression() == nullptr
+        || postfix->primaryExpression()->genericIdentifier() == nullptr
+        || postfix->primaryExpression()->genericIdentifier()->Identifier() == nullptr
+        || postfix->primaryExpression()->genericIdentifier()->genericTypeParameters() != nullptr
+        || !postfix->Dot().empty() || !postfix->Arrow().empty() || !postfix->QuestionDot().empty()
+        || !postfix->LeftBracket().empty())
+        return {};
+    const std::string callee = postfix->primaryExpression()->genericIdentifier()->Identifier()->getText();
+    if (compiler->IsCFlatVariableBinding(callee)
+        || compiler->FindScopedLocalOrArgumentNV(callee) != nullptr)
+        return {};
+    if (compiler->IsDataStructure(callee))
+        return compiler->ResolveTypeAlias(callee);
+    const auto* overloads = compiler->FindCFlatCallCandidates(callee);
+    if (overloads == nullptr || overloads->empty()) return {};
+    std::string result;
+    for (const auto& candidate : *overloads)
+    {
+        if (candidate.ReturnType.Pointer || candidate.ReturnType.IsAlias
+            || candidate.ReturnType.TypeName.empty())
+            return {};
+        const std::string candidateType = compiler->ResolveTypeAlias(candidate.ReturnType.TypeName);
+        if (result.empty()) result = candidateType;
+        else if (result != candidateType) return {};
+    }
+    return result;
+}
+
+std::string MainListener::NativeTernaryInferredType(antlr4::ParserRuleContext* arm)
+{
+    if (auto* cond = SoleTernaryExpression(arm))
+    {
+        const std::string trueType = NativeTernaryInferredType(cond->expression());
+        const std::string falseType = NativeTernaryInferredType(cond->conditionalExpression());
+        return !trueType.empty() && trueType == falseType ? trueType : std::string{};
+    }
+    return SoleCallArmInferredType(arm);
+}
+
+bool MainListener::NativeTernaryArmsBuildInPlace(antlr4::ParserRuleContext* arm,
+                                                 const std::string& declaredType)
+{
+    if (auto* cond = SoleTernaryExpression(arm))
+        return NativeTernaryArmsBuildInPlace(cond->expression(), declaredType)
+            && NativeTernaryArmsBuildInPlace(cond->conditionalExpression(), declaredType);
+    return SoleCallArmBuildsType(arm, declaredType);
 }
 
 // A `move x` ternary arm: the moved value, carrying any stack-buffer borrow of a nested ?:.
@@ -5919,9 +6022,11 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                     compiler->pendingCxxSretTypeName_ = std::move(savedType);
                 }
             } pendingSret(compiler, cxxTernaryDeclDest, cxxTernaryDeclType,
-                cxxTernaryDecl && (IsDefaultOnlyExpression(arm)
+                (cxxTernaryDecl && (IsDefaultOnlyExpression(arm)
                         || IsSameTypeCastOfDefault(arm, cxxTernaryDeclType))
-                    && compiler->ReturnsViaInPlaceSret(cxxTernaryDeclType));
+                    && compiler->ReturnsViaInPlaceSret(cxxTernaryDeclType))
+                || (cxxTernaryDecl && compiler->ReturnsViaNativeSret(cxxTernaryDeclType)
+                    && SoleCallArmBuildsType(arm, cxxTernaryDeclType)));
             auto value = parse();
             const bool builtInPlace = pendingSret.Consumed();
             if (builtInPlace)
@@ -6511,7 +6616,8 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             if (trueValue != nullptr && trueValue == compiler->lastLoweredRetValue_)
                 if (auto* st = llvm::dyn_cast<llvm::StructType>(trueValue->getType());
                     st != nullptr && st->hasName()
-                    && compiler->NeedsCxxLoweringType(st->getName().str()))
+                    && (compiler->NeedsCxxLoweringType(st->getName().str())
+                        || compiler->ReturnsViaNativeSret(st->getName().str())))
                     trueLoweredRetTemp =
                         llvm::dyn_cast_or_null<llvm::AllocaInst>(compiler->lastLoweredRetTemp_);
             trueJoinSlot = loweredJoinSlotOf(trueValue);
@@ -6739,7 +6845,8 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             if (falseValue != nullptr && falseValue == compiler->lastLoweredRetValue_)
                 if (auto* st = llvm::dyn_cast<llvm::StructType>(falseValue->getType());
                     st != nullptr && st->hasName()
-                    && compiler->NeedsCxxLoweringType(st->getName().str()))
+                    && (compiler->NeedsCxxLoweringType(st->getName().str())
+                        || compiler->ReturnsViaNativeSret(st->getName().str())))
                     falseLoweredRetTemp =
                         llvm::dyn_cast_or_null<llvm::AllocaInst>(compiler->lastLoweredRetTemp_);
             falseJoinSlot = loweredJoinSlotOf(falseValue);
@@ -9874,7 +9981,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                                   antlr4::ParserRuleContext* arm) {
                 if (inCxxCallArgument_)
                 {
-                    const std::string literal = ConditionalLiteralIdentity(arm);
+                    const std::string literal = ConditionalArithmeticLiteralIdentity(arm);
                     if (!literal.empty())
                     {
                         LLVMBackend::TypeAndValue type;

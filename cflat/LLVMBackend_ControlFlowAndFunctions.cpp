@@ -61,30 +61,95 @@ bool LLVMBackend::IsNativeValueConstructor(
         || !IsDataStructure(functionName) || programTable.contains(functionName)
         || IsCppStructName(functionName))
         return false;
-    const auto data = GetDataStructure(functionName);
-    const bool storesClosure = std::any_of(data.StructFields.begin(), data.StructFields.end(),
-        [this](const TypeAndValue& field) {
-            if (field.TypeName == "__closure_fat_ptr" || IsFatEncodedClosureType(field.TypeName))
-                return true;
-            if (field.Pointer || field.ElemPointer || field.IsArrayView || field.IsAlias)
-                return false;
-            return !ThisClosureStoringType(field.TypeName).empty();
-        });
     // A nested type only propagates this ABI when its ctor actually stores a this-closure.
-    if (!storesClosure) return false;
+    if (!StructStoresClosureField(functionName) && !IsInPlaceConstructedStruct(functionName))
+        return false;
     return arguments.empty() || arguments.front().VariableName != functionName + "__"
         || !arguments.front().Pointer;
 }
 
-LLVMBackend::AbiRecipe LLVMBackend::NativeValueConstructorRecipe(
-    const TypeAndValue& returnType, size_t parameterCount)
+bool LLVMBackend::StructStoresClosureField(const std::string& typeName) const
 {
-    AbiRecipe recipe;
+    auto found = dataStructures.find(typeName);
+    if (found == dataStructures.end()) return false;
+    const auto& fields = found->second.StructFields;
+    return std::any_of(fields.begin(), fields.end(), [this](const TypeAndValue& field) {
+        if (field.TypeName == "__closure_fat_ptr" || IsFatEncodedClosureType(field.TypeName))
+            return true;
+        if (field.Pointer || field.ElemPointer || field.IsArrayView || field.IsAlias)
+            return false;
+        return !ThisClosureStoringType(field.TypeName).empty();
+    });
+}
+
+bool LLVMBackend::IsInPlaceConstructedStruct(const std::string& typeName) const
+{
+    if (ReturnsViaInPlaceSret(typeName)) return false;
+    auto found = dataStructures.find(typeName);
+    if (found == dataStructures.end()) return false;
+    if (found->second.InPlaceConstruct) return true;
+    if (found->second.InPlaceDecided) return false;
+    // A generic instance takes its answer from the template, so the first declaration of the
+    // instance (scanner, queue, deferred unique shell) already has the in-place ABI.
+    const std::string base(MangledBase(typeName));
+    // core unique<T> stays by-value: in-place would zero-store an uninitialized local and change
+    // the 'never assigned' diagnostic (err_iface_field_missing.cb).
+    if (base != typeName && !IsCoreUniqueTemplate(base))
+    {
+        auto* templateCtx = const_cast<LLVMBackend*>(this)->MaterializeGenericStruct(base);
+        const auto* selfTy = found->second.StructType;
+        if (templateCtx != nullptr && TemplateStructNeedsInPlace(templateCtx)
+            && selfTy != nullptr && !selfTy->isOpaque())
+        {
+            auto& cached = const_cast<StructData&>(found->second);
+            cached.InPlaceDecided = true;
+            cached.InPlaceConstruct = true;
+            return true;
+        }
+    }
+    std::unordered_set<std::string> seen;
+    std::function<bool(const std::string&)> walk = [&](const std::string& name) {
+        if (!seen.insert(name).second) return false;
+        auto it = dataStructures.find(name);
+        if (it == dataStructures.end() || it->second.IsUnion || IsCppStructName(name)
+            || IsCxxRecord(name))
+            return false;
+        if (it->second.InPlaceConstruct) return true;
+        for (const auto& field : it->second.StructFields)
+        {
+            if (field.Pointer || field.ElemPointer || field.IsArrayView || field.IsAlias
+                || field.IsInterface || field.IsFunctionPointer)
+                continue;
+            if (walk(field.TypeName)) return true;
+        }
+        return false;
+    };
+    const bool inPlace = walk(typeName);
+    /*
+     * A shell's fields are not known yet: answer for now. Once the type itself is complete its
+     * ctor ABI is fixed (the synthesized ctor is emitted with the definition), so the answer is
+     * frozen there and cached by --init. A member type still a shell then (fields unknown, no
+     * syntactic in-place mark) cannot flip it later: the type stays by-value.
+     */
+    const auto* self = found->second.StructType;
+    if (!inPlace && (self == nullptr || self->isOpaque())) return false;
+    auto& cached = const_cast<StructData&>(found->second);
+    cached.InPlaceDecided = true;
+    cached.InPlaceConstruct = inPlace;
+    return inPlace;
+}
+
+LLVMBackend::AbiRecipe LLVMBackend::NativeValueConstructorRecipe(
+    const TypeAndValue& returnType, const std::vector<TypeAndValue>& parameters)
+{
+    // By-value C++-holder params keep their indirect slots; only the return becomes sret.
+    AbiRecipe recipe = ComputeCxxReturnAbiRecipe(returnType, parameters);
     auto data = GetDataStructure(returnType.TypeName);
     recipe.retSlot.kind = AbiSlot::SRetReturn;
     recipe.retSlot.structTy = data.StructType;
-    recipe.retSlot.align = module->getDataLayout().getABITypeAlign(data.StructType).value();
-    recipe.paramSlots.resize(parameterCount);
+    // The helper preserves scanned alignment for opaque prototypes without querying their layout.
+    recipe.retSlot.align = GetEffectiveAlignmentForType(returnType.TypeName, data.StructType);
+    recipe.paramSlots.resize(parameters.size());
     recipe.hasLowering = true;
     return recipe;
 }
@@ -725,6 +790,14 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
         if (argNVs != nullptr)
             RequireKnownFuncPtrViewArguments(funcPtrType, *argNVs);
         const llvm::Function* ownershipTarget = nullptr;
+        TypeAndValue indirectReturn;
+        std::vector<TypeAndValue> indirectParams;
+        UnpackFuncPtrSignature(funcPtrType, indirectReturn, indirectParams);
+        // The callee is unknown: a result that may hold a pointer or interface may borrow from any
+        // argument, so its temps stay (today's behaviour); a void / scalar / pointer-free result releases.
+        const bool resultMayBorrow = indirectReturn.Pointer || indirectReturn.IsAlias
+            || indirectReturn.IsInterface
+            || (indirectReturn.TypeName != "void" && TypeHoldsPointer(GetType(indirectReturn)));
         if (checkUnknownTempLifetime)
         {
             std::vector<TypeAndValue> params;
@@ -766,12 +839,22 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
             if (retentionTarget != nullptr && !retentionTarget->isDeclaration()
                 && FunctionBodyIsComplete(retentionTarget))
                 ownershipTarget = retentionTarget;
+            // A proven non-retaining target set: an owned pointer temp in a non-sink slot is released
+            // at the end of the full expression (C++ temporary rule), unless the result may borrow,
+            // or some target takes it by a sink parameter (that target owns it).
+            if (ownershipTarget != nullptr && !resultMayBorrow)
+                for (size_t i = 0; i < args.size() && i < funcPtrType.Rare.get().FuncPtrParams.size(); ++i)
+                {
+                    const TypeAndValue param = FuncPtrParamAsTypeAndValue(funcPtrType.Rare.get().FuncPtrParams[i], i);
+                    const bool sinkSlot = param.IsMove || param.IsUnique || param.IsInterfaceSink
+                        || (OwningSinkConsumesConcrete(param)
+                            && (param.Pointer || IsOwningValueOrClosureType(param.TypeName)));
+                    if (!sinkSlot && args[i] != nullptr && IsOwningPtrTempValue(args[i]))
+                        RegisterFunctionValueReleaseGate(args[i], targetStorage, static_cast<unsigned>(i));
+                }
         }
         if (argNVs != nullptr)
         {
-            TypeAndValue indirectReturn;
-            std::vector<TypeAndValue> indirectParams;
-            UnpackFuncPtrSignature(funcPtrType, indirectReturn, indirectParams);
             for (size_t i = 0; i < argNVs->size() && i < funcPtrType.Rare.get().FuncPtrParams.size(); ++i)
             {
                 const auto& fp = funcPtrType.Rare.get().FuncPtrParams[i];
@@ -787,7 +870,16 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
                 // A borrowing slot: no target destroys an rvalue temp, so it ends with the full
                 // expression - brace and call-produced temps alike, as on the direct path.
                 if (!paramTakesOwnership)
-                    RegisterBorrowedByValueArgTemp((*argNVs)[i], param);
+                {
+                    // An in-place prvalue is owned by its caller slot (registered at the argument site).
+                    if (!ParameterUsesInPlaceStorage(param))
+                        RegisterBorrowedByValueArgTemp((*argNVs)[i], param);
+                    // Owned interface temp in a plain borrow slot: released at statement end unless the
+                    // result may borrow from it or a target of the function value owns it.
+                    if (!resultMayBorrow && targetStorage != nullptr)
+                        RegisterBorrowedInterfaceArgTemp((*argNVs)[i], param, nullptr, static_cast<unsigned>(i),
+                                                         targetStorage);
+                }
             }
         }
         // Pointer references were checked at their referent depth by FuncPtrArgDepthMismatch.
@@ -820,7 +912,7 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
         auto prepareCxxSret = [&](const TypeAndValue& retTV)
             -> std::pair<llvm::Type*, llvm::Value*> {
             if (retTV.Pointer || retTV.IsAlias
-                || !ReturnsViaInPlaceSret(retTV.TypeName))
+                || !ReturnsViaSretAbi(retTV.TypeName))
                 return { nullptr, nullptr };
             auto* structTy = GetType(retTV);
             if (structTy == nullptr || !structTy->isStructTy()) return { nullptr, nullptr };
@@ -845,8 +937,12 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
                 const uint64_t align = module->getDataLayout().getABITypeAlign(structTy).value();
                 dest = AllocaAtEntry(structTy, nullptr, "cxx.indirect.rettemp", align);
                 // A classified CFlat-only result keeps by-value ownership (see the direct call).
-                if (IsLoweredCFlatOnlyStruct(retTV.TypeName))
+                if (IsCFlatSretValue(retTV.TypeName))
+                {
                     lastLoweredRetTemp_ = dest;
+                    // A native in-place result is adopted by its declaration like a ctor result.
+                    if (ReturnsViaNativeSret(retTV.TypeName)) lastLoweredInPlaceRetTemp_ = dest;
+                }
                 else
                 {
                     RegisterOwnedStructTemp(dest, retTV.TypeName);
@@ -878,7 +974,7 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
                 call->setMetadata("cflat.borrowed-pointer-return", llvm::MDNode::get(*context, {}));
         };
         auto publishIndirectSretValue = [&](const TypeAndValue& retTV, llvm::Value* value) {
-            if (IsLoweredCFlatOnlyStruct(retTV.TypeName))
+            if (IsCFlatSretValue(retTV.TypeName))
             {
                 lastLoweredRetValue_ = value;
                 nullConditionalTempResults_.push_back(value);
@@ -1067,6 +1163,10 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
             auto cxxSret = prepareCxxSret(retTV);
             const bool cxxSretReturn = cxxSret.first != nullptr;
             const AbiRecipe& cxxSretRecipe = cxxIndirectRecipe;
+            // Native aggregates in the signature: the C ABI of the signature (AAPCS / Win64 per
+            // target), the same recipe a C caller would use. Shared lowering: LowerAbiArgs.
+            AbiRecipe thinCRecipe;
+            const bool thinCAbi = ThinFnPtrUsesCAbi(cxxRecipeRet, cxxRecipeParams, thinCRecipe);
             std::vector<llvm::Type*> paramTypes;
             if (cxxSretReturn) paramTypes.push_back(cflat_llvm::PointerTo(cxxSret.first));
             for (size_t i = 0; i < funcPtrType.Rare.get().FuncPtrParams.size(); ++i)
@@ -1074,7 +1174,10 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
                 const auto& p = funcPtrType.Rare.get().FuncPtrParams[i];
                 TypeAndValue pTV = FuncPtrParamAsTypeAndValue(p, i);
                 // An alias closure param takes its caller slot by address, as the callee declares it.
-                paramTypes.push_back((ParameterIsAliasByPointer(pTV) || (!p.Pointer && (IsForeignNontrivialCxxClass(p.TypeName)
+                // The C ABI (thinCAbi) passes an in-place param by value, as a C caller does.
+                paramTypes.push_back((ParameterIsAliasByPointer(pTV)
+                    || (!thinCAbi && ParameterUsesInPlaceStorage(pTV))
+                    || (!p.Pointer && (IsForeignNontrivialCxxClass(p.TypeName)
                         || HasForeignNontrivialCxxField(p.TypeName))))
                     ? cflat_llvm::PointerTo(GetType(pTV)) : GetType(pTV));
                 if (ParameterCarriesRawArrayCount(pTV))
@@ -1101,15 +1204,12 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
                              loweredVariadicTail);
             }
             auto* retTy   = cxxSretReturn ? builder->getVoidTy() : GetFunctionReturnABIType(retTV);
-            // Native aggregates in the signature: the C ABI of the signature (AAPCS / Win64 per
-            // target), the same recipe a C caller would use. Shared lowering: LowerAbiArgs.
-            AbiRecipe thinCRecipe;
-            const bool thinCAbi = ThinFnPtrUsesCAbi(cxxRecipeRet, cxxRecipeParams, thinCRecipe);
+            std::vector<TypeAndValue> thinCallParams = cxxRecipeParams;
             // The return type is the lowered one; the parameter list is re-derived from the
             // lowered values at the call (raw array counts ride behind their argument).
             const bool variadicSig = funcPtrType.FuncPtrVariadic;
             auto* cFnTy   = thinCAbi
-                ? BuildExternFunctionType(cxxRecipeRet, cxxRecipeParams, variadicSig, thinCRecipe)
+                ? BuildExternFunctionType(cxxRecipeRet, thinCallParams, variadicSig, thinCRecipe)
                 : llvm::FunctionType::get(retTy, paramTypes, variadicSig);
             auto* fnPtr   = builder->CreateBitCast(funcPtr, cflat_llvm::PointerTo(cFnTy), "cfn_ptr");
             std::vector<llvm::Value*> abiArgs;
@@ -1138,9 +1238,11 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
                     continue;
                 }
                 auto* strTy  = llvm::StructType::getTypeByName(*context, "string");
+                TypeAndValue pTV = FuncPtrParamAsTypeAndValue(
+                    funcPtrType.Rare.get().FuncPtrParams[i], i);
                 if (strTy && destTy == strTy && args[i]->getType()->isPointerTy())
                     args[i] = WrapStringLiteralAsString(args[i]);
-                else
+                else if (!ParameterUsesInPlaceStorage(pTV))
                     args[i] = ConvertIntegerCallArgument(args[i], destTy,
                         IndirectArgIsUnsigned(argNVs, i),
                         SpellType(*this, TypeAndValue{ .TypeName = funcPtrType.Rare.get().FuncPtrParams[i].TypeName }),
@@ -1149,9 +1251,51 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
                         argNVs != nullptr && i < argNVs->size()
                             && IntegerLiteralFitsParameter((*argNVs)[i], ScalarArgumentReferent(
                                 FuncPtrParamAsTypeAndValue(funcPtrType.Rare.get().FuncPtrParams[i], i))));
+                if (ParameterUsesInPlaceStorage(pTV) && args[i] != nullptr
+                    && args[i]->getType()->isStructTy())
+                {
+                    llvm::Value* sourceSlot = argNVs != nullptr && i < argNVs->size()
+                        ? (*argNVs)[i].Storage : nullptr;
+                    if (sourceSlot == nullptr && argNVs != nullptr && i < argNVs->size())
+                        if (auto* load = llvm::dyn_cast<llvm::LoadInst>((*argNVs)[i].Primary))
+                            sourceSlot = load->getPointerOperand();
+                    const bool prvalueArgument = argNVs != nullptr && i < argNVs->size()
+                        && ((*argNVs)[i].IsCFlatBraceInitTemp
+                            || (*argNVs)[i].TernaryTempAlreadyRegistered
+                            || ((*argNVs)[i].Primary != nullptr
+                                && IsProducedTempValue((*argNVs)[i].Primary)));
+                    if (prvalueArgument && sourceSlot != nullptr
+                        && sourceSlot->getType()->isPointerTy())
+                    {
+                        const bool alreadyTracked = std::any_of(pendingOwnedStructTemps.begin(),
+                            pendingOwnedStructTemps.end(), [&](const PendingOwnedStructTemp& temp) {
+                                return temp.Alloca == sourceSlot;
+                            });
+                        if (auto* ctorLoad = llvm::dyn_cast_or_null<llvm::LoadInst>((*argNVs)[i].Primary))
+                            MarkNativeCtorResultPassedInPlace(ctorLoad);
+                        if (OwningSinkConsumesConcrete(pTV) && IsOwningValueType(pTV.TypeName))
+                            ReleaseOwnedStructTempInPlace(sourceSlot);
+                        else if (!alreadyTracked) RegisterOwnedStructTemp(sourceSlot, pTV.TypeName);
+                        args[i] = sourceSlot;
+                    }
+                    else
+                    {
+                        auto* slot = AllocaAtEntry(args[i]->getType(), nullptr, "inplace.fnarg");
+                        RaiseAllocaAlignment(slot, GetEffectiveAlignmentForType(
+                            pTV.TypeName, args[i]->getType()));
+                        builder->CreateStore(args[i], slot);
+                        args[i] = slot;
+                        if (argNVs != nullptr && i < argNVs->size() && !OwningSinkConsumesConcrete(pTV))
+                            RegisterBorrowedByValueArgTemp((*argNVs)[i], pTV);
+                    }
+                }
+                // The C ABI passes the in-place value by value; the caller's slot (registered above)
+                // is still destroyed by the caller after the call, as the callee only borrows it.
+                if (thinCAbi && ParameterUsesInPlaceStorage(pTV) && args[i] != nullptr
+                    && args[i]->getType()->isPointerTy())
+                    args[i] = builder->CreateLoad(GetType(pTV), args[i], "inplace.byval");
                 CheckIndirectCallArgShape(args[i], destTy, i, funcPtrType.Rare.get().FuncPtrParams[i].TypeName);
                 abiArgs.push_back(args[i]);
-                TypeAndValue pTV = FuncPtrParamAsTypeAndValue(funcPtrType.Rare.get().FuncPtrParams[i], i);
                 extParams.emplace_back((unsigned)(abiArgs.size() - 1), pTV);
                 if (ParameterCarriesRawArrayCount(pTV))
                 {
@@ -1272,7 +1416,8 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
             if (cxxSretReturn) publishIndirectSretValue(retTV, value);
             recordOpaqueReturn(result);
             RegisterRawArrayCallResult(value, rawReturnCountSlot,
-                                       retTV.AllocAlignValue, retTV.IsArrayView, retTV.IsMove);
+                                       retTV.AllocAlignValue, retTV.IsArrayView, retTV.IsMove,
+                                       retTV.PointerDepth > 1 && !retTV.IsArrayView);
             return value;
         }
 
@@ -1296,6 +1441,7 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
             const auto& p = funcPtrType.Rare.get().FuncPtrParams[i];
             TypeAndValue pTV = FuncPtrParamAsTypeAndValue(p, i);
             const bool byAddress = ParameterIsAliasByPointer(pTV)
+                || ParameterUsesInPlaceStorage(pTV)
                 || (!p.Pointer && (IsForeignNontrivialCxxClass(p.TypeName)
                     || HasForeignNontrivialCxxField(p.TypeName)));
             paramTypes.push_back(byAddress
@@ -1351,9 +1497,11 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
                 continue;
             }
             auto* strTy  = llvm::StructType::getTypeByName(*context, "string");
+            TypeAndValue pTV = FuncPtrParamAsTypeAndValue(
+                funcPtrType.Rare.get().FuncPtrParams[i], i);
             if (strTy && destTy == strTy && args[i]->getType()->isPointerTy())
                 args[i] = WrapStringLiteralAsString(args[i]);
-            else
+            else if (!ParameterUsesInPlaceStorage(pTV))
                 args[i] = ConvertIntegerCallArgument(args[i], destTy,
                         IndirectArgIsUnsigned(argNVs, i),
                         SpellType(*this, TypeAndValue{ .TypeName = funcPtrType.Rare.get().FuncPtrParams[i].TypeName }),
@@ -1362,9 +1510,47 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
                         argNVs != nullptr && i < argNVs->size()
                             && IntegerLiteralFitsParameter((*argNVs)[i], ScalarArgumentReferent(
                                 FuncPtrParamAsTypeAndValue(funcPtrType.Rare.get().FuncPtrParams[i], i))));
+            if (ParameterUsesInPlaceStorage(pTV) && args[i] != nullptr
+                && args[i]->getType()->isStructTy())
+            {
+                llvm::Value* sourceSlot = argNVs != nullptr && i < argNVs->size()
+                    ? (*argNVs)[i].Storage : nullptr;
+                if (sourceSlot == nullptr && argNVs != nullptr && i < argNVs->size())
+                    if (auto* load = llvm::dyn_cast<llvm::LoadInst>((*argNVs)[i].Primary))
+                        sourceSlot = load->getPointerOperand();
+                const bool prvalueArgument = argNVs != nullptr && i < argNVs->size()
+                    && ((*argNVs)[i].IsCFlatBraceInitTemp
+                        || (*argNVs)[i].TernaryTempAlreadyRegistered
+                        || ((*argNVs)[i].Primary != nullptr
+                            && IsProducedTempValue((*argNVs)[i].Primary)));
+                if (prvalueArgument && sourceSlot != nullptr
+                    && sourceSlot->getType()->isPointerTy())
+                {
+                    const bool alreadyTracked = std::any_of(pendingOwnedStructTemps.begin(),
+                        pendingOwnedStructTemps.end(), [&](const PendingOwnedStructTemp& temp) {
+                            return temp.Alloca == sourceSlot;
+                        });
+                    if (auto* ctorLoad = llvm::dyn_cast_or_null<llvm::LoadInst>((*argNVs)[i].Primary))
+                        MarkNativeCtorResultPassedInPlace(ctorLoad);
+                    if (OwningSinkConsumesConcrete(pTV) && IsOwningValueType(pTV.TypeName))
+                        ReleaseOwnedStructTempInPlace(sourceSlot);
+                    else if (!alreadyTracked)
+                        RegisterOwnedStructTemp(sourceSlot, pTV.TypeName);
+                    args[i] = sourceSlot;
+                }
+                else
+                {
+                    auto* slot = AllocaAtEntry(args[i]->getType(), nullptr, "inplace.fnarg");
+                    RaiseAllocaAlignment(slot, GetEffectiveAlignmentForType(
+                        pTV.TypeName, args[i]->getType()));
+                    builder->CreateStore(args[i], slot);
+                    args[i] = slot;
+                    if (argNVs != nullptr && i < argNVs->size() && !OwningSinkConsumesConcrete(pTV))
+                        RegisterBorrowedByValueArgTemp((*argNVs)[i], pTV);
+                }
+            }
             CheckIndirectCallArgShape(args[i], destTy, i, funcPtrType.Rare.get().FuncPtrParams[i].TypeName);
             userArgs.push_back(args[i]);
-            TypeAndValue pTV = FuncPtrParamAsTypeAndValue(funcPtrType.Rare.get().FuncPtrParams[i], i);
             if (ParameterCarriesRawArrayCount(pTV))
             {
                 llvm::Value* count = rawArrayCounts != nullptr && i < rawArrayCounts->size()
@@ -1403,7 +1589,8 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
         if (cxxSretReturn) publishIndirectSretValue(retTV, value);
         recordOpaqueReturn(result);
         RegisterRawArrayCallResult(value, rawReturnCountSlot,
-                                   retTV.AllocAlignValue, retTV.IsArrayView, retTV.IsMove);
+                                   retTV.AllocAlignValue, retTV.IsArrayView, retTV.IsMove,
+                                   retTV.PointerDepth > 1 && !retTV.IsArrayView);
         return value;
     }
 
@@ -2088,8 +2275,8 @@ LLVMBackend::AbiRecipe LLVMBackend::ComputeCxxReturnAbiRecipe(
     const TypeAndValue& retType, const std::vector<TypeAndValue>& params)
 {
         AbiRecipe recipe;
-        const bool cxxReturn = !retType.Pointer && !retType.IsAlias
-            && ReturnsViaInPlaceSret(retType.TypeName);
+        const bool cxxReturn = !retType.Pointer && !retType.IsAlias && !retType.IsArrayView
+            && ReturnsViaSretAbi(retType.TypeName);
         // The by-value param an 'alias' return hands back is passed as its caller's slot
         // (ParamIsAliasReturnSlot), never as a C++ by-value object the caller copies.
         auto cxxValueParam = [&](const TypeAndValue& param) {
@@ -2106,15 +2293,22 @@ LLVMBackend::AbiRecipe LLVMBackend::ComputeCxxReturnAbiRecipe(
             if (it == dataStructures.end() || it->second.StructType == nullptr) return {};
             recipe.retSlot.kind = AbiSlot::SRetReturn;
             recipe.retSlot.structTy = it->second.StructType;
-            if (!recipe.retSlot.structTy->isSized())
+            // The helper preserves scanned alignment if this native type is still opaque.
+            if (ReturnsViaNativeSret(retType.TypeName))
+                recipe.retSlot.align = GetEffectiveAlignmentForType(retType.TypeName,
+                                                                    recipe.retSlot.structTy);
+            else
             {
-                if (!RejectUnsizedCxxLayout(recipe.retSlot.structTy))
-                    LogError(std::format("cannot compute C++ ABI alignment for unsized type '{}'",
-                                         SpellType(*this, retType)));
-                return {};
+                if (!recipe.retSlot.structTy->isSized())
+                {
+                    if (!RejectUnsizedCxxLayout(recipe.retSlot.structTy))
+                        LogError(std::format("cannot compute C++ ABI alignment for unsized type '{}'",
+                                             SpellType(*this, retType)));
+                    return {};
+                }
+                recipe.retSlot.align = module->getDataLayout().getABITypeAlign(
+                    recipe.retSlot.structTy).value();
             }
-            recipe.retSlot.align = module->getDataLayout().getABITypeAlign(
-                recipe.retSlot.structTy).value();
         }
         recipe.paramSlots.resize(params.size());
         for (size_t i = 0; i < params.size(); ++i)
@@ -2485,7 +2679,9 @@ llvm::FunctionType* LLVMBackend::BuildCFlatSRetFunctionType(
     const TypeAndValue& retType, const std::vector<TypeAndValue>& params,
     bool varargs, const AbiRecipe& recipe)
     {
-        auto* natural = GetFunctionType(retType, params, varargs, false);
+        // The sret slot replaces the natural return, so an opaque return type is no blocker.
+        auto* natural = GetFunctionType(retType, params, varargs, false,
+                                        recipe.retSlot.kind == AbiSlot::SRetReturn);
         std::vector<llvm::Type*> ptypes;
         ptypes.reserve(natural->getNumParams() + 1);
         size_t naturalIndex = 0;
@@ -2694,14 +2890,27 @@ llvm::CallBase* LLVMBackend::RewriteCallToSret(llvm::CallBase* call, llvm::Funct
                                                llvm::Value* callee, unsigned sretIndex,
                                                llvm::Type* structTy, uint64_t align)
 {
+        align = std::max(align, GetEffectiveAlignmentForType(
+            llvm::cast<llvm::StructType>(structTy)->getName().str(), structTy));
         auto* invoke = llvm::dyn_cast<llvm::InvokeInst>(call);
         if (invoke != nullptr && invoke->getNormalDest()->getSinglePredecessor() == nullptr)
             return nullptr;
         auto* caller = call->getFunction();
         llvm::IRBuilder<> entry(&caller->getEntryBlock(),
                                 caller->getEntryBlock().getFirstInsertionPt());
-        auto* slot = entry.CreateAlloca(structTy, nullptr, "sret.repair");
-        slot->setAlignment(llvm::Align(std::max<uint64_t>(1, align)));
+        // A by-value member still a shell: no layout query yet (LLVM caches the first one).
+        const bool unsized = !structTy->isSized();
+        llvm::AllocaInst* slot = nullptr;
+        if (unsized)
+        {
+            slot = new llvm::AllocaInst(structTy, module->getDataLayout().getAllocaAddrSpace(),
+                                        nullptr, llvm::Align(1), "sret.repair",
+                                        entry.GetInsertPoint());
+            RecordUnsizedAlignFixup(slot, structTy);
+        }
+        else
+            slot = entry.CreateAlloca(structTy, nullptr, "sret.repair");
+        if (align != 0) slot->setAlignment(llvm::Align(align));
         std::vector<llvm::Value*> args(call->arg_begin(), call->arg_end());
         args.insert(args.begin() + std::min<size_t>(sretIndex, args.size()), slot);
         llvm::IRBuilder<> rb(call);
@@ -2711,14 +2920,11 @@ llvm::CallBase* LLVMBackend::RewriteCallToSret(llvm::CallBase* call, llvm::Funct
             : static_cast<llvm::CallBase*>(rb.CreateCall(newType, callee, args));
         fixed->setCallingConv(call->getCallingConv());
         fixed->addParamAttr(sretIndex, llvm::Attribute::getWithStructRetType(*context, structTy));
-        llvm::Value* value = nullptr;
-        if (invoke != nullptr)
-        {
-            llvm::IRBuilder<> lb(&*invoke->getNormalDest()->getFirstInsertionPt());
-            value = lb.CreateLoad(call->getType(), slot);
-        }
-        else
-            value = rb.CreateLoad(call->getType(), slot);
+        llvm::IRBuilder<> lb(invoke != nullptr ? &*invoke->getNormalDest()->getFirstInsertionPt()
+                                               : static_cast<llvm::Instruction*>(call));
+        llvm::LoadInst* value = unsized ? lb.CreateAlignedLoad(call->getType(), slot, llvm::Align(1))
+                                        : lb.CreateLoad(call->getType(), slot);
+        if (unsized) RecordUnsizedAlignFixup(value, call->getType());
         for (auto& site : opaqueReturnDiscardSites_)
             if (static_cast<llvm::Value*>(site.call) == call)
             {
@@ -2729,6 +2935,25 @@ llvm::CallBase* LLVMBackend::RewriteCallToSret(llvm::CallBase* call, llvm::Funct
         call->eraseFromParent();
         return fixed;
     }
+
+void LLVMBackend::RecordUnsizedAlignFixup(llvm::Instruction* inst, llvm::Type* type)
+{
+    unsizedAlignFixups_.emplace_back(llvm::WeakVH(inst), type);
+}
+
+void LLVMBackend::ApplyUnsizedAlignFixups()
+{
+    std::erase_if(unsizedAlignFixups_, [this](auto& fixup) {
+        auto* inst = llvm::dyn_cast_or_null<llvm::Instruction>(static_cast<llvm::Value*>(fixup.first));
+        if (inst == nullptr) return true;
+        if (!fixup.second->isSized()) return false;
+        const llvm::Align align = module->getDataLayout().getABITypeAlign(fixup.second);
+        if (auto* alloca = llvm::dyn_cast<llvm::AllocaInst>(inst)) alloca->setAlignment(align);
+        else if (auto* load = llvm::dyn_cast<llvm::LoadInst>(inst)) load->setAlignment(align);
+        else if (auto* store = llvm::dyn_cast<llvm::StoreInst>(inst)) store->setAlignment(align);
+        return true;
+    });
+}
 
 void LLVMBackend::RecordOpaqueReturnCall(llvm::Value* value, const std::string& typeName,
                                          const std::string& functionName)
@@ -2807,7 +3032,8 @@ void LLVMBackend::RepairOpaqueReturnDiscardSites()
                 llvm::IRBuilder<> entry(&caller->getEntryBlock(),
                     caller->getEntryBlock().getFirstInsertionPt());
                 auto* alloca = entry.CreateAlloca(structTy, nullptr, "discarded.opaque.return");
-                alloca->setAlignment(module->getDataLayout().getABITypeAlign(structTy));
+                alloca->setAlignment(llvm::Align(GetEffectiveAlignmentForType(
+                    site.typeName, structTy)));
                 storage = alloca;
             }
             auto* dtor = GetOrCreateFullDestructor(site.typeName);
@@ -2867,6 +3093,7 @@ void LLVMBackend::RepairOpaqueReturnIndirectCalls()
 
 void LLVMBackend::FlushPendingFunctionDeclarations(bool force)
 {
+        if (!unsizedAlignFixups_.empty()) ApplyUnsizedAlignFixups();
         RepairOpaqueReturnIndirectCalls();
         if (flushingPendingDeclarations_) return;
         if (pendingFunctionDeclarations_.empty() || (!force && PendingDeclarationsUnchanged()))
@@ -2956,7 +3183,7 @@ void LLVMBackend::FlushPendingFunctionDeclarations(bool force)
                 {
                     recipe = ComputeCxxReturnAbiRecipe(d.ReturnType, d.Arguments);
                     if (IsNativeValueConstructor(d.FunctionName, d.ReturnType, d.Arguments))
-                        recipe = NativeValueConstructorRecipe(d.ReturnType, d.Arguments.size());
+                        recipe = NativeValueConstructorRecipe(d.ReturnType, d.Arguments);
                     useRecipe = recipe.hasLowering;
                 }
                 const bool cflatAbiLowering = !d.External && recipe.hasLowering;
@@ -3091,6 +3318,12 @@ void LLVMBackend::CreateFunctionDeclaration(const std::string& functionName, con
         // PROVISIONAL signature and re-derived by FlushPendingFunctionDeclarations once the main
         // pass sets the real body. Registration order in functionTable is unchanged.
         bool provisional = FindIncompleteByValueAggregate(returnType, arguments, external, external && !isCxx) != nullptr;
+        // An in-place native ctor returns through its sret slot, which needs no layout: only a
+        // by-value parameter keeps it provisional, so a member built before its type is complete
+        // still gets the slot (`Outer { Inner i = default; }` declared before Inner).
+        if (provisional && !external && IsNativeValueConstructor(functionName, returnType, arguments))
+            provisional = FindIncompleteByValueAggregate(TypeAndValue{ .TypeName = "void" }, arguments,
+                external, false) != nullptr;
 
         if (external)
         {
@@ -3140,7 +3373,7 @@ void LLVMBackend::CreateFunctionDeclaration(const std::string& functionName, con
         {
             recipe = ComputeCxxReturnAbiRecipe(returnType, arguments);
             if (IsNativeValueConstructor(functionName, returnType, arguments))
-                recipe = NativeValueConstructorRecipe(returnType, arguments.size());
+                recipe = NativeValueConstructorRecipe(returnType, arguments);
             useRecipe = recipe.hasLowering;
         }
 
@@ -3384,7 +3617,7 @@ llvm::Type* LLVMBackend::BuildThinFnPtrType(const TypeAndValue& tv) const
         {
             const auto& p = tv.Rare.get().FuncPtrParams[i];
             TypeAndValue pTV = FuncPtrParamAsTypeAndValue(p, i);
-            if (ParameterIsAliasByPointer(pTV)
+            if (ParameterIsAliasByPointer(pTV) || ParameterUsesInPlaceStorage(pTV)
                 || (!p.Pointer && (IsForeignNontrivialCxxClass(p.TypeName)
                     || HasForeignNontrivialCxxField(p.TypeName))))
                 paramTypes.push_back(cflat_llvm::PointerTo(GetType(pTV)));
@@ -3402,7 +3635,7 @@ llvm::Type* LLVMBackend::BuildThinFnPtrType(const TypeAndValue& tv) const
             paramTypes.push_back(cflat_llvm::PointerTo(builder->getInt64Ty()));
         llvm::Type* returnType = GetFunctionReturnABIType(retTV);
         if (!retTV.Pointer && !retTV.IsAlias && !retTV.IsArrayView
-            && ReturnsViaInPlaceSret(retTV.TypeName))
+            && ReturnsViaSretAbi(retTV.TypeName))
         {
             auto* structTy = GetType(retTV);
             if (structTy != nullptr && structTy->isStructTy())
@@ -3438,6 +3671,18 @@ llvm::Value* LLVMBackend::RawArrayCountArgument(const NamedVariable& arg)
             && !llvm::isa<llvm::GlobalVariable>(arg.Storage))
             return builder->getInt64(-1);
         llvm::Value* count = LoadRawArrayLength(arg);
+        llvm::Value* pointeeCount = arg.TypeAndValue.PointerDepth > 1
+            && !arg.TypeAndValue.IsArrayView
+            ? LoadPointeeRawArrayLength(arg) : nullptr;
+        if (count == nullptr)
+            count = pointeeCount;
+        else if (pointeeCount != nullptr)
+        {
+            auto* known = builder->CreateICmpSGE(count, builder->getInt64(0),
+                "raw_array_count_known");
+            count = builder->CreateSelect(known, count, pointeeCount,
+                "raw_array_abi_count");
+        }
         return count != nullptr ? Upconvert(count, builder->getInt64Ty()) : builder->getInt64(-1);
     }
 
@@ -3449,12 +3694,16 @@ llvm::Value* LLVMBackend::CreateRawArrayReturnCountSlot()
     }
 
 void LLVMBackend::RegisterRawArrayCallResult(llvm::Value* result, llvm::Value* countSlot,
-                                             uint64_t allocAlign, bool isArrayView, bool owns)
+                                             uint64_t allocAlign, bool isArrayView, bool owns,
+                                             bool countIsPointee)
 {
         if (result == nullptr || countSlot == nullptr) return;
         RegisterRawArrayResult(result,
             builder->CreateLoad(builder->getInt64Ty(), countSlot, "raw_array_return_count"),
             allocAlign, owns, nullptr, isArrayView);
+        if (countIsPointee)
+            if (auto* raw = const_cast<RawArrayResult*>(FindRawArrayResult(result)))
+                raw->CountIsPointee = true;
     }
 
 llvm::Argument* LLVMBackend::CurrentRawArrayReturnCountArgument() const
@@ -3607,7 +3856,8 @@ llvm::FunctionType* LLVMBackend::GetFunctionType(const LLVMBackend::TypeAndValue
 
         for (const LLVMBackend::TypeAndValue& arg : arguments)
         {
-            if (!externC && (ParameterIsAliasByPointer(arg) || ParamIsAliasReturnSlot(returnType, arg)))
+            if (!externC && (ParameterIsAliasByPointer(arg) || ParameterUsesInPlaceStorage(arg)
+                || ParamIsAliasReturnSlot(returnType, arg)))
                 types.emplace_back(cflat_llvm::PointerTo(GetType(arg)));
             else
                 types.emplace_back(sized(externC ? GetCCompatibleType(arg) : GetType(arg)));
@@ -3672,6 +3922,20 @@ bool LLVMBackend::ParameterIsAliasByPointer(const TypeAndValue& param) const
             || (encodedClosure != nullptr && encodedClosure->IsThinFnPtr());
         return valueType != nullptr && !valueType->isVoidTy()
             && (!valueType->isPointerTy() || isFunctionPointerValue);
+}
+
+bool LLVMBackend::ParameterUsesInPlaceStorage(const TypeAndValue& param) const
+{
+        if (param.Pointer || param.IsAlias || param.IsMove || param.IsArrayView
+            || param.IsInterface || param.IsFunctionPointer || param.IsCxxRefToPointer)
+            return false;
+        const std::string resolved = ResolveTypeAlias(param.TypeName);
+        // A declared unique type keeps the by-value ABI: its sink and move ledger is tracked on the
+        // callee's own slot, which an in-place caller slot does not provide.
+        if (HasTypeAnnotation(resolved, "unique") || IsCoreUniqueType(resolved)) return false;
+        return IsInPlaceConstructedStruct(resolved)
+            && !IsForeignNontrivialCxxClass(resolved)
+            && !HasForeignNontrivialCxxField(resolved);
 }
 
 std::string LLVMBackend::ComputeMangledName(const std::string& functionName, const LLVMBackend::TypeAndValue& returnType, const std::vector<LLVMBackend::TypeAndValue>& arguments, bool varargs)
@@ -3802,7 +4066,7 @@ llvm::Function* LLVMBackend::CreateFunctionDefinition(const std::string& functio
         {
             recipe = ComputeCxxReturnAbiRecipe(returnType, arguments);
             if (IsNativeValueConstructor(functionName, returnType, arguments))
-                recipe = NativeValueConstructorRecipe(returnType, arguments.size());
+                recipe = NativeValueConstructorRecipe(returnType, arguments);
             useRecipe = recipe.hasLowering;
         }
         const bool cflatAbiLowering = !external && recipe.hasLowering;
@@ -3937,14 +4201,17 @@ llvm::Function* LLVMBackend::CreateFunctionDefinition(const std::string& functio
 
         // Thin `int[]` array-view params carry a noalias contract (distinct views point at
         // distinct whole allocations). Stamp LLVM noalias so the loop vectorizer can drop its
-        // runtime alias check. Native params map 1:1 to fn args (no sret/byval reordering);
+        // runtime alias check. Native params map 1:1 to fn args except a hidden sret slot;
         // skipped for extern C, where pointers alias freely.
         if (!external)
         {
+            const unsigned sretArg = useRecipe && recipe.retSlot.kind == AbiSlot::SRetReturn
+                ? SRetArgIndex(recipe) : ~0u;
             unsigned ai = 0;
             for (const auto& a : arguments)
             {
-                if (a.IsArrayView && ai < fn->arg_size())
+                if (ai == sretArg) ++ai;
+                if (a.IsArrayView && ai < fn->arg_size() && fn->getArg(ai)->getType()->isPointerTy())
                     fn->addParamAttr(ai, llvm::Attribute::NoAlias);
                 ai += ParameterCarriesRawArrayCount(a) ? 2u : 1u;
             }

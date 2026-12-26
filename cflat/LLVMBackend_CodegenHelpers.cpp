@@ -128,6 +128,8 @@ void LLVMBackend::createFunctionBlock(llvm::Function* fn, const std::string& fri
             if (llvmArgIt == fn->arg_end()) break;
             auto* incomingArg = &*llvmArgIt++;
             incomingArg->setName(itr_nameArg->VariableName);
+            const bool inPlaceStorageParam = (functionSymbol == nullptr || !functionSymbol->External)
+                && ParameterUsesInPlaceStorage(*itr_nameArg);
 
             const AbiSlot* abiSlot = nullptr;
             llvm::Argument* secondAbiArg = nullptr;
@@ -258,10 +260,20 @@ void LLVMBackend::createFunctionBlock(llvm::Function* fn, const std::string& fri
                 namedVar.RawArrayLengthStorage =
                     AllocaAtEntry(builder->getInt64Ty(), nullptr,
                                   itr_nameArg->VariableName + ".raw_array_count");
+                namedVar.PointeeRawArrayLengthStorage = AllocaAtEntry(
+                    builder->getInt64Ty(), nullptr,
+                    itr_nameArg->VariableName + ".pointee_raw_array_count");
+                builder->CreateStore(builder->getInt64(-1),
+                    namedVar.PointeeRawArrayLengthStorage);
                 builder->CreateStore(rawArrayCountArg != nullptr
                     ? static_cast<llvm::Value*>(rawArrayCountArg)
                     : static_cast<llvm::Value*>(builder->getInt64(-1)),
                     namedVar.RawArrayLengthStorage);
+                if (itr_nameArg->PointerDepth > 1 && !itr_nameArg->IsArrayView)
+                    builder->CreateStore(rawArrayCountArg != nullptr
+                        ? static_cast<llvm::Value*>(rawArrayCountArg)
+                        : static_cast<llvm::Value*>(builder->getInt64(-1)),
+                        namedVar.PointeeRawArrayLengthStorage);
                 RawArrayLengthState lengthState{ !itr_nameArg->IsArrayView, true, {} };
                 if (itr_nameArg->IsArrayView)
                     lengthState.SourceParams.push_back(functionParamIndex);
@@ -297,6 +309,9 @@ void LLVMBackend::createFunctionBlock(llvm::Function* fn, const std::string& fri
                 auto* slotTy = unsizedShell ? (llvm::Type*)builder->getInt8Ty() : structTy;
                 auto* alloc = builder->CreateAlloca(slotTy, nullptr, itr_nameArg->VariableName);
                 if (!unsizedShell)
+                    RaiseAllocaAlignment(alloc, (GetEffectiveAlignmentForType(
+                        itr_nameArg->TypeName, structTy)));
+                if (!unsizedShell)
                     builder->CreateStore(argValue, alloc);
                 NamedVariable namedVar{
                     .TypeAndValue = *itr_nameArg,
@@ -317,10 +332,14 @@ void LLVMBackend::createFunctionBlock(llvm::Function* fn, const std::string& fri
                 auto* slotTy = unsizedShell ? (llvm::Type*)builder->getInt8Ty() : structTy;
                 // An alias-return source param arrives as the caller's copy slot
                 // (ParamIsAliasReturnSlot): that slot IS the parameter, so `return w` names it.
-                const bool callerSlot = abiSlot == nullptr && !unsizedShell
-                    && argValue->getType()->isPointerTy();
+                // An in-place param arrives as the caller's slot address: it IS the parameter.
+                const bool callerSlot = inPlaceStorageParam || (abiSlot == nullptr && !unsizedShell
+                    && argValue->getType()->isPointerTy());
                 llvm::Value* alloc = callerSlot ? argValue
                     : builder->CreateAlloca(slotTy, nullptr, itr_nameArg->VariableName);
+                if (!unsizedShell && !callerSlot)
+                    RaiseAllocaAlignment(llvm::cast<llvm::AllocaInst>(alloc), (
+                        GetEffectiveAlignmentForType(itr_nameArg->TypeName, structTy)));
                 if (!unsizedShell && !callerSlot)
                     builder->CreateStore(argValue, alloc);
                 NamedVariable namedVar{
@@ -378,6 +397,16 @@ void LLVMBackend::createFunctionBlock(llvm::Function* fn, const std::string& fri
                 {
                     namedVar.IsBorrowed = true;
                     namedVar.BorrowedOrigin = itr_nameArg->VariableName;
+                    namedVar.PointeeRawArrayLengthStorage = AllocaAtEntry(
+                        builder->getInt64Ty(), nullptr,
+                        itr_nameArg->VariableName + ".pointee_raw_array_count");
+                    builder->CreateStore(rawArrayCountArg != nullptr
+                            && itr_nameArg->ValuePointerDepth() > 1
+                            && !itr_nameArg->IsMove
+                            && !itr_nameArg->IsArrayView
+                        ? static_cast<llvm::Value*>(rawArrayCountArg)
+                        : static_cast<llvm::Value*>(builder->getInt64(-1)),
+                        namedVar.PointeeRawArrayLengthStorage);
                 }
                 if (itr_nameArg->IsArrayView && rawArrayCountArg != nullptr)
                 {
@@ -1724,7 +1753,7 @@ void LLVMBackend::ResolvePendingAliasReturnInference()
                     {
                         inferredRecipe = ComputeCxxReturnAbiRecipe(sym.ReturnType, sym.Parameters);
                         if (IsNativeValueConstructor(p.FunctionName, sym.ReturnType, sym.Parameters))
-                            inferredRecipe = NativeValueConstructorRecipe(sym.ReturnType, sym.Parameters.size());
+                            inferredRecipe = NativeValueConstructorRecipe(sym.ReturnType, sym.Parameters);
                     }
                     const bool staleRecipe = !sym.External
                         && (sym.Recipe.hasLowering || inferredRecipe.hasLowering);

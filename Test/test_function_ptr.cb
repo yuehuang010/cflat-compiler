@@ -8339,6 +8339,38 @@ int fpTmpDeadSince()
     return d;
 }
 
+// IFACEFP: an owned interface / pointer temp passed to a non-move slot of a function value is released
+// at the end of the statement (C++ temporary rule); a result that may hold a pointer keeps today's leak.
+int gIfpMade = 0;
+int gIfpDead = 0;
+interface IfpV { int val(); };
+class IfpA : IfpV { IfpA() { gIfpMade++; } int val() { return 1; } ~IfpA() { gIfpDead++; } };
+move IfpV ifpMk() { return new IfpA(); }
+int ifpUse(IfpV v) { return v.val(); }
+int ifpEarly(IfpV v) { if (v.val() > 0) return 3; return 4; }
+void ifpVoid(IfpV v) { gIfpDead = gIfpDead + 0; }
+int ifpUsePtr(IfpA* p) { return p->val(); }
+move IfpA* ifpMkPtr() { return new IfpA(); }
+
+// IFACEFP r2: a store to the function value that comes AFTER the call (a later loop iteration, or a later
+// function for a global) binds a `move int*` overload, which owns the temp: the caller must not free it.
+int ifpSinkN = 0;
+void ifpPlainP(int* p) { ifpSinkN += 10; }
+void ifpOdP(int value) { ifpSinkN += 100; }
+void ifpOdP(move int* value) { delete value; ifpSinkN += 1; }
+function<void(int*)> ifpGfp = ifpPlainP;
+void ifpRun() { ifpGfp(new int(1)); }
+void ifpSetSink() { ifpGfp = ifpOdP; }
+
+// Destructor runs since the last call; counters reset.
+int ifpLiveSince()
+{
+    int live = gIfpMade - gIfpDead;
+    gIfpMade = 0;
+    gIfpDead = 0;
+    return live;
+}
+
 bool testFunctionValueByValueTempDestroyedOnce()
 {
     bool result = true;
@@ -8379,6 +8411,42 @@ bool testFunctionValueByValueTempDestroyedOnce()
     { function<int(move FpTmpN)> m = fpTmpTake; v = m(FpTmpN(3)); }
     result &= Test("fptmp_move_value", v, 3);
     result &= Test("fptmp_move_dead", fpTmpDeadSince(), 1);
+    // IFACEFP: made is read before live resets the counters; live 0 = the temp was released.
+    ifpLiveSince();
+    { function<int(IfpV)> fi = ifpUse; v = fi(ifpMk()); }
+    result &= Test("ifacefp_funcptr_value", v, 1);
+    result &= Test("ifacefp_funcptr_made", gIfpMade, 1);
+    result &= Test("ifacefp_funcptr_live", ifpLiveSince(), 0);
+    { Lambda<int(IfpV)> c = (IfpV w) => w.val(); v = c(ifpMk()); }
+    result &= Test("ifacefp_lambda_value", v, 1);
+    result &= Test("ifacefp_lambda_made", gIfpMade, 1);
+    result &= Test("ifacefp_lambda_live", ifpLiveSince(), 0);
+    { function<int(IfpV)> fe = ifpEarly; v = fe(ifpMk()); }
+    result &= Test("ifacefp_early_value", v, 3);
+    result &= Test("ifacefp_early_live", ifpLiveSince(), 0);
+    { function<void(IfpV)> fvv = ifpVoid; fvv(ifpMk()); }
+    result &= Test("ifacefp_void_made", gIfpMade, 1);
+    result &= Test("ifacefp_void_live", ifpLiveSince(), 0);
+    { function<int(IfpV)> fl = ifpUse; int s = 0; for (int j = 0; j < 3; j++) s = s + fl(ifpMk()); v = s; }
+    result &= Test("ifacefp_loop_value", v, 3);
+    result &= Test("ifacefp_loop_made", gIfpMade, 3);
+    result &= Test("ifacefp_loop_live", ifpLiveSince(), 0);
+    { function<int(IfpA*)> fpp = ifpUsePtr; v = fpp(ifpMkPtr()); }
+    result &= Test("ifacefp_ptr_factory_value", v, 1);
+    result &= Test("ifacefp_ptr_factory_made", gIfpMade, 1);
+    result &= Test("ifacefp_ptr_factory_live", ifpLiveSince(), 0);
+    { function<int(IfpA*)> fpn = ifpUsePtr; v = fpn(new IfpA()); }
+    result &= Test("ifacefp_ptr_new_value", v, 1);
+    result &= Test("ifacefp_ptr_new_made", gIfpMade, 1);
+    result &= Test("ifacefp_ptr_new_live", ifpLiveSince(), 0);
+    // Later-store repros: the temp is deleted once, by the overload that took it (sink count), never twice.
+    ifpSinkN = 0;
+    { function<void(int*)> lp = ifpPlainP; for (int i = 0; i < 2; i++) { lp(new int(1)); lp = ifpOdP; } }
+    result &= Test("ifacefp_loop_later_sink", ifpSinkN, 11);
+    ifpSinkN = 0;
+    ifpSetSink();
+    ifpRun();
+    result &= Test("ifacefp_global_later_sink", ifpSinkN, 1);
     return result;
 }
 
@@ -8816,19 +8884,342 @@ bool testLamcapUniqueFieldHolder()
     return result;
 }
 
+// LAMMOVE3: a named closure's captures move at literal creation when the local later leaves.
+Lambda<int()> lammove3ReturnDtor()
+{
+    LamcapDtor x = LamcapDtor(7);
+    Lambda<int()> f = () => { return x.id; };
+    return f;
+}
+void lammove3GlobalDtor()
+{
+    LamcapDtor x = LamcapDtor(7);
+    Lambda<int()> f = () => { return x.id; };
+    lamcapGlobal = f;
+}
+int lammove3StaticDtor()
+{
+    static Lambda<int()> keep = default;
+    LamcapDtor x = LamcapDtor(7);
+    Lambda<int()> f = () => { return x.id; };
+    keep = f;
+    return keep();
+}
+int lammove3FieldDtor()
+{
+    LamcapDtor x = LamcapDtor(7);
+    Lambda<int()> f = () => { return x.id; };
+    LamcapFnHolder hold = default;
+    LamcapFnHolder* p = &hold;
+    p->fn = f;
+    return p->fn();
+}
+Lambda<int()> lammove3BranchDtor(bool leave)
+{
+    LamcapDtor x = LamcapDtor(7);
+    Lambda<int()> f = () => { return x.id; };
+    if (leave) return f;
+    return default;
+}
+Lambda<int()> lammove3CopyBeforeDtor()
+{
+    LamcapDtor x = LamcapDtor(7);
+    Lambda<int()> f = () => { return x.id; };
+    Lambda<int()> g = f;
+    return f;
+}
+Lambda<int()> lammove3TwoLeavesDtor()
+{
+    LamcapDtor x = LamcapDtor(7);
+    Lambda<int()> f = () => { return x.id; };
+    lamcapGlobal = f;
+    return f;
+}
+Lambda<int()> lammove3ReturnList()
+{
+    list<int> xs = default;
+    xs.add(7);
+    Lambda<int()> f = () => { return xs.count() * 10 + xs[0]; };
+    return f;
+}
+Lambda<int()> lammove3ShadowedReturn()
+{
+    LamcapDtor outer = LamcapDtor(7);
+    Lambda<int()> f = () => { return outer.id; };
+    {
+        LamcapDtor inner = LamcapDtor(9);
+        Lambda<int()> f = () => { return inner.id; };
+    }
+    return f;
+}
+
+bool testLammove3NamedDtors()
+{
+    bool result = true;
+    lamcapDtors = 0;
+    { Lambda<int()> f = lammove3ReturnDtor(); result &= Test("lammove3_p31_q10_named_return", f(), 7); }
+    result &= Test("lammove3_named_return_dtor_count", lamcapDtors, 1);
+
+    lamcapDtors = 0;
+    lammove3GlobalDtor();
+    result &= Test("lammove3_named_global", lamcapGlobal(), 7);
+    lamcapGlobal = default;
+    result &= Test("lammove3_named_global_dtor_count", lamcapDtors, 2);
+
+    lamcapDtors = 0;
+    result &= Test("lammove3_named_static", lammove3StaticDtor(), 7);
+    result &= Test("lammove3_named_static_dtor_count", lamcapDtors, 1);
+
+    lamcapDtors = 0;
+    result &= Test("lammove3_named_field", lammove3FieldDtor(), 7);
+    result &= Test("lammove3_named_field_dtor_count", lamcapDtors, 2);
+
+    lamcapDtors = 0;
+    { Lambda<int()> f = lammove3BranchDtor(true); result &= Test("lammove3_named_branch", f(), 7); }
+    result &= Test("lammove3_named_branch_dtor_count", lamcapDtors, 1);
+
+    lamcapDtors = 0;
+    { Lambda<int()> f = lammove3CopyBeforeDtor(); result &= Test("lammove3_named_copy_before", f(), 7); }
+    result &= Test("lammove3_named_copy_before_dtor_count", lamcapDtors, 2);
+
+    lamcapDtors = 0;
+    { Lambda<int()> f = lammove3TwoLeavesDtor(); result &= Test("lammove3_named_two_leaves", f() + lamcapGlobal(), 14); }
+    lamcapGlobal = default;
+    result &= Test("lammove3_named_two_leaves_dtor_count", lamcapDtors, 2);
+
+    lamcapDtors = 0;
+    { Lambda<int()> f = lammove3ShadowedReturn(); result &= Test("lammove3_named_shadowed", f(), 7); }
+    result &= Test("lammove3_named_shadowed_dtor_count", lamcapDtors, 2);
+    return result;
+}
+
+bool testLammove3NamedList()
+{
+    Lambda<int()> f = lammove3ReturnList();
+    bool result = Test("lammove3_named_list_return", f() + f(), 34);
+    f = default;
+    return result;
+}
+
+bool testLammove3LocalMoveCapture()
+{
+    bool result = true;
+    lamcapDtors = 0;
+    {
+        LamcapDtor x = LamcapDtor(7);
+        Lambda<int()> f = () => { return x.id; };
+        Lambda<int()> h = move f;
+        x.id = 9;
+        result &= Test("lammove3_local_move_keeps_capture_reference", h(), 9);
+    }
+    result &= Test("lammove3_local_move_capture_dtor_count", lamcapDtors, 1);
+
+    lamArrItemDtors = 0;
+    {
+        LamArrItem[1] items = default;
+        items[0].text = "first";
+        Lambda<int(int)> f = (int i) => { return items[i].text.length(); };
+        Lambda<int(int)> h = move f;
+        items[0].text = "second";
+        result &= Test("lammove3_local_move_keeps_array_reference", h(0), 6);
+    }
+    result &= Test("lammove3_local_move_array_dtor_count", lamArrItemDtors, 1);
+    return result;
+}
+
+expect_error("use of moved variable 'f'") {
+    int lammove3UseAfterLeave()
+    {
+        LamcapDtor x = LamcapDtor(7);
+        Lambda<int()> f = () => { return x.id; };
+        int value = lamcapEat(move f);
+        return value + f();
+    }
+}
+expect_error("write 'move f'") {
+    int lammove3MissingMove()
+    {
+        LamcapDtor x = LamcapDtor(7);
+        Lambda<int()> f = () => { return x.id; };
+        return lamcapEat(f);
+    }
+}
+
 // LAMR5: a local closure that shadows a global still binds the local; a closure held in a global is
 // deep-copied (not shared) when copied into a local.
 Lambda<int()> lamr5GlobalSrc = default;
 Lambda<int()> lamr5G = default;
 int lamr5ShadowPlain() { LamcapPlain s = default; s.id = 1; Lambda<int()> lamr5G = default; lamr5G = () => { return s.id; }; s.id = 5; return lamr5G() * 10 + s.id; }
 int lamr5ShadowDtor() { LamcapDtor s = LamcapDtor(1); Lambda<int()> lamr5G = default; lamr5G = () => { return s.id; }; s.id = 5; return lamr5G() * 10 + s.id; }
+Lambda<int()> lam3RetMutating() { LamcapPlain c = default; c.id = 1; Lambda<int()> f = () => { c.id = c.id + 1; return c.id; }; return f; }
+Lambda<int()> lam3RetMutatingList() { list<int> xs = default; Lambda<int()> f = () => { xs.add(1); return xs.count(); }; return f; }
 void lamr5MakeGlobalSrc() { LamcapDtor x = LamcapDtor(7); lamr5GlobalSrc = () => { return x.id; }; }
+int lamr7EarlyReturnValue = 0;
+void lamr7EarlyReturn(int branch)
+{
+    LamcapDtor s = LamcapDtor(7);
+    Lambda<int()> k = () => { return s.id; };
+    if (branch == 1) { lamcapGlobal = () => { return s.id; }; return; }
+    lamr7EarlyReturnValue = k();
+}
+int lamr7ReassignAfterLeave()
+{
+    LamcapDtor s = LamcapDtor(7);
+    Lambda<int()> k = () => { return s.id; };
+    lamcapGlobal = () => { return s.id; };
+    k = () => { return 1; };
+    return k() * 10 + lamcapGlobal();
+}
+int lamr8RebindFallthroughValue = 0;
+void lamr8RebindBeforeEarlyReturn(int branch)
+{
+    LamcapDtor s = LamcapDtor(7);
+    Lambda<int()> k = () => { return s.id; };
+    if (branch == 1)
+    {
+        lamcapGlobal = () => { return s.id; };
+        k = () => { return 1; };
+        return;
+    }
+    lamr8RebindFallthroughValue = k() * 10 + s.id;
+}
+int lamr7ScopeShadow()
+{
+    LamcapDtor s = LamcapDtor(7);
+    Lambda<int()> k = () => { return s.id; };
+    lamcapGlobal = () => { return s.id; };
+    int innerValue = 0;
+    {
+        Lambda<int()> k = () => { return 5; };
+        innerValue = k();
+    }
+    return innerValue;
+}
+
+bool testLam3LeaveBeforeLaterLiteral()
+{
+    lamcapDtors = 0;
+    bool result = true;
+    {
+        LamcapDtor s = LamcapDtor(7);
+        Lambda<int()> f = () => { return 1; };
+        lamcapGlobal = f;
+        f = () => { return s.id; };
+        s.id = 9;
+        result &= Test("lam3_leave_before_later_literal", f(), 9) != 0;
+        result &= Test("lam3_leave_before_later_literal_global", lamcapGlobal(), 1) != 0;
+    }
+    result &= Test("lam3_leave_before_later_literal_dtor_once", lamcapDtors, 1) != 0;
+    lamcapGlobal = default;
+    return result;
+}
+
+int lam3ReassignFirstPreservesBorrow()
+{
+    LamcapDtor s = LamcapDtor(7);
+    Lambda<int()> f = () => { return s.id; };
+    int first = f();
+    s.id = 9;
+    f = () => { return 3; };
+    return first * 100 + s.id * 10 + f();
+}
+
+Lambda<int()> lam3BranchReturn(int branch)
+{
+    LamcapDtor s = LamcapDtor(7);
+    if (branch == 1) return () => { return s.id + 1; };
+    return () => { return s.id; };
+}
+
+bool testLam3SharedCaptureAcceptsDeadUses()
+{
+    bool result = true;
+    lamcapDtors = 0;
+    Lambda<int()> first = lam3BranchReturn(1);
+    Lambda<int()> second = lam3BranchReturn(0);
+    result &= Test("lam3_branch_return_shared_capture_first", first(), 8) != 0;
+    result &= Test("lam3_branch_return_shared_capture_second", second(), 7) != 0;
+    first = default;
+    second = default;
+    result &= Test("lam3_branch_return_shared_capture_dtors", lamcapDtors, 2) != 0;
+
+    lamcapDtors = 0;
+    int innerValue = 0;
+    int globalValue = 0;
+    {
+        LamcapDtor s = LamcapDtor(7);
+        {
+            Lambda<int()> k = () => { return s.id; };
+            innerValue = k();
+        }
+        lamcapGlobal = () => { return s.id; };
+        globalValue = lamcapGlobal();
+    }
+    result &= Test("lam3_inner_block_dead_shared_capture", innerValue * 10 + globalValue, 77) != 0;
+    lamcapGlobal = default;
+    result &= Test("lam3_inner_block_dead_shared_capture_dtor", lamcapDtors, 1) != 0;
+
+    lamcapDtors = 0;
+    {
+        LamcapDtor s = LamcapDtor(7);
+        Lambda<int()> k = () => { return s.id; };
+        innerValue = k();
+        lamcapGlobal = () => { return s.id; };
+        globalValue = lamcapGlobal();
+    }
+    result &= Test("lam3_k_called_before_shared_capture", innerValue * 10 + globalValue, 77) != 0;
+    lamcapGlobal = default;
+    result &= Test("lam3_k_called_before_shared_capture_dtor", lamcapDtors, 1) != 0;
+    return result;
+}
 
 bool testLamr5Shadow()
 {
     bool result = Test("lamr5_shadow_plain", lamr5ShadowPlain(), 55) != 0;
     lamcapDtors = 0;
     result &= Test("lamr5_shadow_dtor", lamr5ShadowDtor(), 55) != 0;
+    result &= testLam3LeaveBeforeLaterLiteral();
+    lamcapDtors = 0;
+    result &= Test("lam3_reassign_first_preserves_borrow", lam3ReassignFirstPreservesBorrow(), 793) != 0;
+    result &= Test("lam3_reassign_first_dtor_once", lamcapDtors, 1) != 0;
+    result &= testLam3SharedCaptureAcceptsDeadUses();
+    // Phase 3 (was err_bond_lambda_escape `escape()`): a named local closure that leaves owns its plain capture; writes persist.
+    Lambda<int()> inc = lam3RetMutating();
+    inc();
+    result &= Test("lam3_returned_named_closure_mutates_own_capture", inc(), 3) != 0;
+    Lambda<int()> listInc = lam3RetMutatingList();
+    result &= Test("lam3_returned_named_closure_mutates_own_list_capture_1", listInc(), 1) != 0;
+    result &= Test("lam3_returned_named_closure_mutates_own_list_capture_2", listInc(), 2) != 0;
+
+    lamcapDtors = 0;
+    lamr7EarlyReturn(0);
+    result &= Test("lamr7_early_return_local_path", lamr7EarlyReturnValue, 7) != 0;
+    lamr7EarlyReturn(1);
+    result &= Test("lamr7_early_return_global_path", lamcapGlobal(), 7) != 0;
+    lamcapGlobal = default;
+    result &= Test("lamr7_early_return_capture_dtors", lamcapDtors, 2) != 0;
+
+    lamcapDtors = 0;
+    lamr8RebindBeforeEarlyReturn(0);
+    result &= Test("lamr8_rebind_fallthrough_value", lamr8RebindFallthroughValue, 77) != 0;
+    result &= Test("lamr8_rebind_fallthrough_dtor", lamcapDtors, 1) != 0;
+
+    lamcapDtors = 0;
+    lamr8RebindBeforeEarlyReturn(1);
+    result &= Test("lamr8_return_branch_capture", lamcapGlobal(), 7) != 0;
+    lamcapGlobal = default;
+    result &= Test("lamr8_rebind_return_capture_dtors", lamcapDtors, 1) != 0;
+
+    lamcapDtors = 0;
+    result &= Test("lamr7_reassign_after_leave_value", lamr7ReassignAfterLeave(), 17) != 0;
+    lamcapGlobal = default;
+    result &= Test("lamr7_reassign_after_leave_capture_dtors", lamcapDtors, 1) != 0;
+
+    lamcapDtors = 0;
+    result &= Test("lamr7_scope_shadow_inner_value", lamr7ScopeShadow(), 5) != 0;
+    result &= Test("lamr7_scope_shadow_outer_value", lamcapGlobal(), 7) != 0;
+    lamcapGlobal = default;
+    result &= Test("lamr7_scope_shadow_capture_dtors", lamcapDtors, 1) != 0;
     return result;
 }
 
@@ -9498,6 +9889,9 @@ extern int main(int argc, char** argv)
     total++; passed += Test("lamcap_heap_list_balance", lamselfBalance(testLamcapHeapPointerHolder), 0) ? 1 : 0;
     total++; passed += Test("lamcap_unique_field_balance", lamselfBalance(testLamcapUniqueFieldHolder), 0) ? 1 : 0;
     total++; passed += testLamcapListStatic() ? 1 : 0;
+    total++; passed += testLammove3NamedDtors() ? 1 : 0;
+    total++; passed += Test("lammove3_named_list_balance", lamselfBalance(testLammove3NamedList), 0) ? 1 : 0;
+    total++; passed += testLammove3LocalMoveCapture() ? 1 : 0;
     total++; passed += Test("cloret_conditional_factory", cloretFactoryConditional(true)(2), 32) ? 1 : 0;
     total++; passed += Test("cloret_value_capture_conditional", cloretValueCaptureConditional(false)(2), 62) ? 1 : 0;
     total++; passed += Test("cloret_call_conditional_in_place", cloretCallConditionalInPlace(true), 72) ? 1 : 0;

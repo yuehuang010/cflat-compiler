@@ -1,6 +1,6 @@
 # Lambda captures: borrow while it stays, move when it leaves (design, 2026-12-16)
 
-Status: PHASES 0-2 LANDED (box 22 LAMSELF, LAMMOVE), 3 READY BY ASSUMPTION, 4-5 HELD. Fable design 2026-12-16, main-session reviewed. The section 7 questions were put to the
+Status: PHASES 0-3 LANDED (box 22 LAMSELF, LAMMOVE, LAMMOVE3; phase 3 by assumption), 4-5 HELD. Fable design 2026-12-16, main-session reviewed. The section 7 questions were put to the
 maintainer the same day; answer: "I don't have time to answer questions. Carry on what can do." Nothing here is a maintainer ruling
 except the fixed direction below. Working assumptions (main session, veto open), chosen so that no program that compiles today
 changes its result: (1) a plain-data struct MOVES into a leaving closure; (2) closure `.copy()` unchanged until phase 5; then a compile
@@ -162,6 +162,16 @@ here`. Otherwise at run time, for `Lambda<>` only: `call through a null Lambda<i
 
 Phases 2-5 change no TypeAndValue / StructData field if the capture kind stays on `CaptureInfo` [I], so no --init serializer work.
 Phase 4 is the only one that silently changes a running program (a staying closure now sees outer string writes); land it alone.
+
+### Phase 3 as landed (box 22 LAMMOVE3)
+
+A literal bound to a named local f moves its captures when f reaches a leave after that binding and before any rebinding
+(per-binding scan, declaration-keyed). Kept refused: any reference to a captured variable between the binding and the leave;
+leaves in a loop or a nested lambda; fixed-array captures; `take(move f)`. Another closure k capturing the same variable is
+dead after the move: a later reachable use of k (copy, call, store, capture) is refused "use of moved variable 's' through
+another closure"; a plain rebind of k ends it; only `return` exits the function for reachability. Accepted false refusal
+(conservative, main-session assumption, veto open): a `return` reached only inside a loop body after the move does not count
+as an exit, so `if (b) { g = () => s.id; for (..) { switch (c) { default: return; } } } k();` is refused (master runs it).
 
 ## 7. Questions for the maintainer
 

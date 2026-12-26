@@ -7,7 +7,8 @@ report. Pre-existing on master.
 - Severity: MEDIUM (item 1), LOW (items 2, 3)
 
 1. CLOSED (Box 19 ISTRLOCAL e00e61cbb, landed 2026-12-06: produced temp heap-boxed and owned by the local; moves/conditional moves
-   balanced). Residue not filed: a class-scope operator new shape still aborts; a borrowed-start local reassigned in a loop leaks;
+   balanced). Residue not filed: a class-scope operator new shape still aborted (FIXED box 22 ISTRRES: the produced temp is boxed
+   with the global operator new/delete pair, never the class pair); a borrowed-start local reassigned in a loop leaks;
    global/static IString reassign runs no dtor. Was: Reassigning an interface local that was initialized from a class temporary aborts at scope exit: the reassigned local deletes a
    stack-boxed temporary.
 ```cflat

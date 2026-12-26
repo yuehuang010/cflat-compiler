@@ -210,3 +210,9 @@ PTagBox2 gpb = default;
 
 expect_error("member access on null interface value 'gpb.c' - 'gpb.c' has not been assigned an implementation since it was last set to null, so 'gpb.c.tag' would resolve its address through a null 'PTagged' vtable");
 int gpbNullGlobalFieldRead() { return gpb.c.tag; }
+
+// A dtor-bearing holder is built in place by its ctor; the null-field proof still holds.
+struct PTagBoxDtor { PTagged c = default; ~PTagBoxDtor() { } };
+expect_error("method call on null interface value 'ph.c'") {
+    int phDtorNullFieldCall() { PTagBoxDtor ph = default; return ph.c.kind(); }
+}

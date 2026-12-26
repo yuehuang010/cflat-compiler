@@ -158,3 +158,16 @@ extern int main()
 
     return 0;
 }
+
+// BRACEVAL: a qualified or generic CFlat struct is a value (plan brace-value-expression phases 3-4);
+// it compiles here, and its value and destructor legs are in Test/test_initializer_list.cb.
+namespace pbins { struct PbiQ { int a = default; }; }
+struct PbiBox<T> { T value = default; };
+int pbiQualifiedBraceValue() { return pbins.PbiQ{a = 1}.a; }
+int pbiGenericBraceValue() { return PbiBox<int>{value = 1}.value; }
+
+// BRACEVAL: a borrowed local arm joined with a brace arm is refused, as with a call-result arm.
+namespace pbmx { struct PbmH { int* p = default; string s = default; int a = default; ~PbmH() { if (p != nullptr) { delete p; } } }; }
+expect_error("'?:' arms") {
+    int pbiMixedBraceArm(int k) { pbmx.PbmH v{p = new int(5)}; pbmx.PbmH w = k > 0 ? v : pbmx.PbmH{p = new int(6)}; return 0; }
+}

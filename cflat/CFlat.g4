@@ -98,6 +98,20 @@ primaryExpression
     | TypeOf '(' typeSpecifier multiWordTypeSuffix? ')'
     | IidOf '(' typeSpecifier multiWordTypeSuffix? ')'
     | WinrtDelegate '(' typeSpecifier multiWordTypeSuffix? ',' assignmentExpression ')'
+    | braceConstruction                          // T{...}: a temporary built like `T tmp{...}`; last, so older alternatives win
+    ;
+
+// `T{...}` as a value (ruling 2026-12-05). No statement form has a type directly followed by `{` in
+// expression position, so this adds parses without changing any existing one.
+braceConstruction
+    : braceConstructionType '{' (initializerList ','?)? '}'
+    ;
+
+braceConstructionType
+    : qualifiedGenericIdentifier
+    | Identifier genericTypeParameters
+    | memberTypeSpecifier
+    | rootQualifiedTypeName
     ;
 
 tupleExpression

@@ -329,10 +329,38 @@ llvm::GlobalVariable* LLVMBackend::CreateGlobalVariable(TypeAndValue typeValue, 
 
 llvm::AllocaInst* LLVMBackend::AllocaAtEntry(llvm::Type* type, llvm::Value* arraySize, const llvm::Twine& name, uint64_t align)
 {
+        // A requested alignment below the type's preferred one (a recipe computed while the struct
+        // was a shell) falls back to LLVM's default; a higher slot alignment is always safe.
+        if (align != 0 && type->isSized()
+            && align < module->getDataLayout().getPrefTypeAlign(type).value())
+            align = 0;
+        llvm::Type* alignedType = type;
+        while (auto* arrayType = llvm::dyn_cast_or_null<llvm::ArrayType>(alignedType))
+            alignedType = arrayType->getElementType();
+        if (auto* structType = llvm::dyn_cast_or_null<llvm::StructType>(alignedType))
+        {
+            const std::string typeName = structType->getName().str();
+            // Raise only above LLVM's preferred alignment (alignas); 0 keeps the default and the
+            // deferred fixup for a struct that is not sized yet.
+            if (dataStructures.contains(typeName) && type->isSized())
+            {
+                const uint64_t effective = GetEffectiveAlignmentForType(typeName, structType);
+                if (effective > module->getDataLayout().getPrefTypeAlign(type).value())
+                    align = std::max(align, effective);
+            }
+        }
+        // A struct whose by-value member is still a shell: no layout query yet (LLVM caches the
+        // first one), alignment 1 until it is sized.
+        const bool unsized = !type->isSized();
+        auto create = [&](auto& b, llvm::Value* count) -> llvm::AllocaInst* {
+            if (!unsized) return b.CreateAlloca(type, count, name);
+            return b.Insert(new llvm::AllocaInst(type, module->getDataLayout().getAllocaAddrSpace(),
+                                                 count, llvm::Align(1)), name);
+        };
         llvm::AllocaInst* a;
         if (arraySize != nullptr)
         {
-            a = builder->CreateAlloca(type, arraySize, name);
+            a = create(*builder, arraySize);
         }
         else
         {
@@ -340,18 +368,35 @@ llvm::AllocaInst* LLVMBackend::AllocaAtEntry(llvm::Type* type, llvm::Value* arra
             auto* entryBlock = &currentBlock->getParent()->getEntryBlock();
             if (currentBlock == entryBlock)
             {
-                a = builder->CreateAlloca(type, nullptr, name);
+                a = create(*builder, nullptr);
             }
             else
             {
                 llvm::IRBuilder<> eb(entryBlock, entryBlock->begin());
-                a = eb.CreateAlloca(type, nullptr, name);
+                a = create(eb, nullptr);
             }
         }
         if (align != 0)
             a->setAlignment(llvm::Align(align));
+        else if (unsized)
+            RecordUnsizedAlignFixup(a, type);
         if (unwindScratchAllocas_ != nullptr) unwindScratchAllocas_->push_back(a);
         return a;
+    }
+
+void LLVMBackend::NoteStructBodySet(llvm::StructType* type)
+{
+        if (!type->isSized())
+        {
+            unsizedStructBodies_.push_back(type);
+            return;
+        }
+        if (unsizedStructBodies_.empty()) return;
+        std::erase_if(unsizedStructBodies_, [](llvm::StructType* t) { return t->isSized(); });
+        // A layout taken while a member was a shell is cached with it empty: drop the cache, every
+        // layout is recomputed on its next query.
+        llvm::DataLayout fresh(module->getDataLayout());
+        module->setDataLayout(fresh);
     }
 
 void LLVMBackend::CreateOwnOriginSlot(llvm::Value* storage)
@@ -594,6 +639,9 @@ llvm::Value* LLVMBackend::CreateLocalVariable(const TypeAndValue& typeValue, llv
                 staticVariable.RawArrayLengthStorage = new llvm::GlobalVariable(
                     *module, builder->getInt64Ty(), false, llvm::GlobalValue::InternalLinkage,
                     builder->getInt64(-1), gv->getName() + ".raw_array_count");
+                staticVariable.PointeeRawArrayLengthStorage = new llvm::GlobalVariable(
+                    *module, builder->getInt64Ty(), false, llvm::GlobalValue::InternalLinkage,
+                    builder->getInt64(-1), gv->getName() + ".pointee_raw_array_count");
             }
             RecordMoveGenBind(typeValue.VariableName);
             if (symbolSink_ && !typeValue.VariableName.empty())
@@ -631,6 +679,10 @@ llvm::Value* LLVMBackend::CreateLocalVariable(const TypeAndValue& typeValue, llv
                 AllocaAtEntry(builder->getInt64Ty(), nullptr,
                               typeValue.VariableName + ".raw_array_count");
             builder->CreateStore(builder->getInt64(-1), namedVariable.RawArrayLengthStorage);
+            namedVariable.PointeeRawArrayLengthStorage =
+                AllocaAtEntry(builder->getInt64Ty(), nullptr,
+                              typeValue.VariableName + ".pointee_raw_array_count");
+            builder->CreateStore(builder->getInt64(-1), namedVariable.PointeeRawArrayLengthStorage);
             // `unique T*` keeps its own compile-time ownership and drop-old; it never holds `&x`.
             if (typeValue.IsArrayView || !typeValue.IsUnique)
             {
@@ -2075,57 +2127,113 @@ bool LLVMBackend::FieldsNeedAlignmentPadding(const std::vector<DeclTypeAndValue>
 std::vector<LLVMBackend::DeclTypeAndValue> LLVMBackend::PadFieldsForAlignment(
         const std::vector<DeclTypeAndValue>& in,
         uint64_t& outMaxAlign,
-        std::vector<BitfieldInfo>* bitfields)
+        std::vector<BitfieldInfo>* bitfields,
+        uint64_t declaredAlign)
 {
         outMaxAlign = 0;
-        if (in.empty() || !FieldsNeedAlignmentPadding(in))
+        if (in.empty() || (declaredAlign <= 1 && !FieldsNeedAlignmentPadding(in)))
             return in;
 
         const llvm::DataLayout& dl = module->getDataLayout();
-        std::vector<llvm::Type*> types;
-        types.reserve(in.size());
-        for (const auto& f : in)
-        {
-            llvm::Type* t = GetType(f);
-            // An unsized (opaque/incomplete) field has no layout; the struct is already
-            // ill-formed and CreateStructType reports it. Leave the field list untouched.
-            if (t == nullptr || !t->isSized())
-                return in;
-            types.push_back(t);
-        }
-
         std::vector<DeclTypeAndValue> out;
         out.reserve(in.size() * 2);
         std::vector<unsigned> oldToNew(in.size(), 0);
-        uint64_t offset = 0;
+        // Position: exact (mod == 0, off is the offset) while every field so far is sized. An opaque
+        // by-value member (defined later in the file) has no size yet, but its size is a multiple of
+        // its alignment, so the offset is then known only modulo mod (off == offset % mod).
+        uint64_t off = 0;
+        uint64_t mod = 0;
+        auto residue = [&](uint64_t m) -> std::optional<uint64_t> {
+            if (mod == 0 || m <= mod) return off % m;
+            return std::nullopt;
+        };
         int padIdx = 0;
+        auto addPad = [&](uint64_t bytes) {
+            // [N x i8] has alignment 1, so it lands exactly at the current offset.
+            DeclTypeAndValue pad;
+            pad.TypeName       = "u8";
+            pad.VariableName   = "__pad" + std::to_string(padIdx++);
+            pad.ConstArraySize = bytes;
+            pad.IsPadding      = true;
+            out.push_back(pad);
+            off = mod == 0 ? off + bytes : (off + bytes) % mod;
+        };
+        bool sawScannedOpaque = false;
         for (size_t i = 0; i < in.size(); i++)
         {
-            uint64_t abi  = dl.getABITypeAlign(types[i]).value();
-            uint64_t want = GetFieldSlotAlignment(in[i], types[i]);
+            llvm::Type* t = GetType(in[i]);
+            bool sized = t != nullptr && t->isSized();
+            uint64_t size = sized ? dl.getTypeAllocSize(t).getFixedValue() : 0;
+            uint64_t abi = sized ? dl.getABITypeAlign(t).value() : 1;
+            if (!sized)
+            {
+                // An opaque member (defined later) whose layout the scan recorded: size and alignment are exact.
+                std::vector<std::string> inProgress;
+                if (auto known = ScannedFieldLayout(in[i], inProgress))
+                {
+                    sized = true;
+                    size = known->Size;
+                    abi = known->Natural;
+                    sawScannedOpaque = true;
+                    if (known->Align > outMaxAlign) outMaxAlign = known->Align;
+                }
+            }
+            const uint64_t want = GetFieldSlotAlignment(in[i], t);
             if (want > outMaxAlign) outMaxAlign = want;
 
-            uint64_t natural = (offset + abi - 1) / abi * abi;
-            uint64_t target  = (offset + want - 1) / want * want;
-            if (target > natural)
+            // Explicit padding is needed only when the slot is over-aligned past its natural
+            // alignment; LLVM places everything else itself.
+            bool padded = false;
+            if (want > abi)
             {
-                // [N x i8] has alignment 1, so it lands exactly at `offset` and the real
-                // field that follows starts at `target` (a multiple of its own ABI align).
-                DeclTypeAndValue pad;
-                pad.TypeName       = "u8";
-                pad.VariableName   = "__pad" + std::to_string(padIdx++);
-                pad.ConstArraySize = target - offset;
-                pad.IsPadding      = true;
-                out.push_back(pad);
-                offset = target;
+                auto rw = residue(want);
+                auto ra = residue(abi);
+                // The bytes to the next `want` boundary cannot be known: report, leave the struct as is.
+                if (!rw || !ra) { outMaxAlign = 0; return in; }
+                const uint64_t toAlign = (want - *rw) % want;
+                const uint64_t naturalGap = (abi - *ra) % abi;
+                if (toAlign > naturalGap)
+                {
+                    addPad(toAlign);
+                    padded = true;
+                }
             }
-            else
+            if (!padded)
             {
-                offset = natural;
+                // LLVM aligns the field to its ABI alignment itself.
+                if (auto ra = residue(abi))
+                {
+                    const uint64_t gap = (abi - *ra) % abi;
+                    off = mod == 0 ? off + gap : (off + gap) % mod;
+                }
+                else
+                {
+                    off = 0;   // abi > mod: the aligned start is a multiple of mod
+                }
             }
             oldToNew[i] = (unsigned)out.size();
             out.push_back(in[i]);
-            offset += dl.getTypeAllocSize(types[i]);
+            if (sized)
+            {
+                off = mod == 0 ? off + size : (off + size) % mod;
+            }
+            else
+            {
+                // Its start is a multiple of want, and its size a multiple of its real alignment (>= want).
+                mod = want > 1 ? want : 1;
+                off = 0;
+            }
+        }
+
+        // Inexact tail: the struct size must reach its alignment, which only the residue can tell.
+        // The owner's own alignas (declaredAlign) is honoured here too: CreateStructType skips its
+        // natural tail when a member is opaque.
+        const uint64_t tailAlign = std::max(outMaxAlign, declaredAlign);
+        if ((mod != 0 || sawScannedOpaque) && tailAlign > 1)
+        {
+            auto rt = residue(tailAlign);
+            if (!rt) { outMaxAlign = 0; return in; }
+            if (const uint64_t tail = (tailAlign - *rt) % tailAlign; tail != 0) addPad(tail);
         }
 
         if (bitfields != nullptr)
@@ -2135,6 +2243,54 @@ std::vector<LLVMBackend::DeclTypeAndValue> LLVMBackend::PadFieldsForAlignment(
 
         return out;
     }
+
+std::optional<LLVMBackend::ScannedLayout> LLVMBackend::ScannedFieldLayout(
+        const DeclTypeAndValue& field, std::vector<std::string>& inProgress)
+{
+        const llvm::DataLayout& dl = module->getDataLayout();
+        llvm::Type* t = GetType(field);
+        if (t != nullptr && t->isSized())
+        {
+            const uint64_t natural = dl.getABITypeAlign(t).value();
+            return ScannedLayout{ dl.getTypeAllocSize(t).getFixedValue(), natural, natural };
+        }
+        if (field.Pointer || field.ElemPointer || field.IsInterface || field.IsInterfacePointer
+            || field.IsFunctionPointer || field.IsArrayView)
+            return std::nullopt;
+        auto aggregate = ScannedAggregateLayout(field.TypeName, inProgress);
+        if (!aggregate) return std::nullopt;
+        // GetType gave [N x opaque] for an array, so the count is still on the field.
+        const uint64_t count = field.ConstArraySize > 0 ? field.ConstArraySize : 1;
+        return ScannedLayout{ aggregate->Size * count, aggregate->Align, aggregate->Natural };
+}
+
+// Layout of a plain aggregate from its recorded members, mirroring PadFieldsForAlignment: each field
+// sits at a multiple of its slot alignment (its own alignas or its aggregate's), else its natural one.
+std::optional<LLVMBackend::ScannedLayout> LLVMBackend::ScannedAggregateLayout(
+        const std::string& name, std::vector<std::string>& inProgress)
+{
+        auto it = scannedAggregates_.find(name);
+        if (it == scannedAggregates_.end() || !it->second.Plain) return std::nullopt;
+        if (std::find(inProgress.begin(), inProgress.end(), name) != inProgress.end()) return std::nullopt;
+        const ScannedAggregate aggregate = it->second;
+        inProgress.push_back(name);
+        uint64_t off = 0;
+        uint64_t align = std::max<uint64_t>(1, aggregate.DeclaredAlign);
+        uint64_t natural = 1;
+        bool ok = true;
+        for (const auto& member : aggregate.Members)
+        {
+                auto fieldLayout = ScannedFieldLayout(member, inProgress);
+                if (!fieldLayout) { ok = false; break; }
+                const uint64_t place = std::max(fieldLayout->Natural, GetFieldSlotAlignment(member, GetType(member)));
+                off = llvm::alignTo(off, place) + fieldLayout->Size;
+                align = std::max(align, std::max(place, fieldLayout->Align));
+                natural = std::max(natural, fieldLayout->Natural);
+        }
+        inProgress.pop_back();
+        if (!ok) return std::nullopt;
+        return ScannedLayout{ llvm::alignTo(off, align), align, natural };
+}
 
 bool LLVMBackend::UniqueChainReaches(const std::string& from, const std::string& target,
                                      const std::string& currentName,
@@ -2307,7 +2463,11 @@ llvm::StructType* LLVMBackend::CreateStructType(const std::string& name,
             // sees the synthetic trailing field. Computed BEFORE any setBody call
             // so we only set the body once (LLVM asserts on resetting non-opaque
             // structs).
-            if (userAlign > 1)
+            // An opaque by-value member has no size yet: PadFieldsForAlignment already sized the tail
+            // from its alignment, and the natural size cannot be computed here.
+            const bool allMembersSized = std::all_of(types.begin(), types.end(),
+                [](llvm::Type* ty) { return ty->isSized(); });
+            if (userAlign > 1 && allMembersSized)
             {
                 auto* tmp = llvm::StructType::get(*context, types, isPacked);
                 uint64_t natural = module->getDataLayout().getTypeAllocSize(tmp);
@@ -2345,6 +2505,7 @@ llvm::StructType* LLVMBackend::CreateStructType(const std::string& name,
                     dataStructures[name].UserRequestedAlignment = userAlign;
 
                 RejectUniqueDestructionCycles(name, typeAndValues);
+                NoteStructBodySet(myStruct);
                 FlushPendingFunctionDeclarations();
                 return myStruct;
             }
@@ -2362,6 +2523,7 @@ llvm::StructType* LLVMBackend::CreateStructType(const std::string& name,
                 structData.UserRequestedAlignment = userAlign;
 
             RejectUniqueDestructionCycles(name, typeAndValues);
+            NoteStructBodySet(structData.StructType);
             FlushPendingFunctionDeclarations();
             return structData.StructType;
         }

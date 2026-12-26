@@ -410,16 +410,29 @@ inline std::string CxxLiteralOperandIdentity(antlr4::ParserRuleContext* operand)
         || operand->getStop()->getTokenIndex() < operand->getStart()->getTokenIndex()
         || operand->getStop()->getTokenIndex() - operand->getStart()->getTokenIndex() > 4)
         return std::string();
-    return LLVMBackend::LiteralIdentityForOverload(operand->getText());
+    bool wideDecimal = false;
+    const std::string identity = LLVMBackend::LiteralIdentityForOverload(operand->getText(), nullptr,
+                                                                          &wideDecimal);
+    return wideDecimal && LLVMBackend::longBits_ == 64 ? "ulong" : identity;
+}
+inline std::string CxxArithmeticLiteralIdentity(antlr4::ParserRuleContext* operand)
+{
+    if (operand == nullptr || operand->getStart() == nullptr || operand->getStop() == nullptr
+        || operand->getStop()->getTokenIndex() < operand->getStart()->getTokenIndex()
+        || operand->getStop()->getTokenIndex() - operand->getStart()->getTokenIndex() > 4)
+        return std::string();
+    return LLVMBackend::LiteralIdentityForOverload(operand->getText(), nullptr, nullptr);
 }
 inline void StampOverloadLiteralIdentity(LLVMBackend::NamedVariable& argument,
                                          antlr4::ParserRuleContext* operand)
 {
     if (operand == nullptr) return;
     const std::string text = operand->getText();
+    bool wideDecimal = false;
     argument.LiteralIdentity = LLVMBackend::LiteralIdentityForOverload(
-        text, &argument.LiteralIdentitySuffixed);
+        text, &argument.LiteralIdentitySuffixed, &wideDecimal);
     argument.LiteralSigned = LLVMBackend::LiteralTextHasSign(text);
+    argument.LiteralIdentityWideDecimal = wideDecimal;
 }
 // A float literal operand keeps its spelling type (2.5f float, 2.5 double): CFlat stores both as float.
 inline void StampFloatLiteralIdentity(LLVMBackend::TypedValue& lv, antlr4::ParserRuleContext* operand)

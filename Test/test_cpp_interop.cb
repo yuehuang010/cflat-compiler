@@ -9852,6 +9852,13 @@ struct natlong_S
     int m(long v) { return 1; }
     int m(long long v) { return 2; }
 };
+int CxxWideIdLegs()
+{
+    if (cpp_wideid_pick(9223372036854775808) != 2) return 301580;
+    if (cpp_wideid_pick(18446744073709551615) != 2) return 301581;
+    if (cf(9223372036854775808 + 1) != 8) return 301582;
+    return 0;
+}
 
 // CGRREF: a const global read is an lvalue for `int&&`; by-value overloads, a move of a non-const
 // global and a literal keep binding (clang oracle: 5, 6, 6, 5).
@@ -11309,8 +11316,44 @@ int wholeArrayCxxLegs()
     return waCxxCheck(302707, g, gs, w, ws);
 }
 
+// BRACEVAL helpers: `return T{..}` builds in the result slot; a CFlat by-value parameter.
+braceval.K BracevalMake() { return braceval.K{1, 2}; }
+int BracevalTakeCflat(braceval.K k) { return k.v; }
+struct BracevalHoldK { braceval.K k = default; int z = 0; };
+
+struct CppGvalnsI64<i64 N> { i64 get() { return N; } };
+struct CppGvalnsU32<u32 N> { u32 get() { return N; } };
+struct CppGvalnsU64<u64 N> { u64 get() { return N; } };
+struct CppGvalnsBool<bool N> { int get() { return (int)N; } };
+struct CppGvalnsChar<char N> { char get() { return N; } };
+struct CppGvalnsInt<int N> { int get() { return N; } };
+int CppQualifiedConstValueArgs()
+{
+    CppGvalnsI64<cppi.gvalns.K> intValue = default;
+    CppGvalnsI64<cppi.gvalns.K * 2> expressionValue = default;
+    CppGvalnsU32<cppi.gvalns.U32> u32Value = default;
+    CppGvalnsI64<cppi.gvalns.I64> i64Value = default;
+    CppGvalnsU64<cppi.gvalns.U64> u64Value = default;
+    CppGvalnsBool<cppi.gvalns.Flag> boolValue = default;
+    CppGvalnsChar<cppi.gvalns.Letter> charValue = default;
+    CppGvalnsInt<cppi.gvalns.EnumValue> enumValue = default;
+    if (intValue.get() != 4) return 1;
+    if (expressionValue.get() != 8) return 2;
+    if (u32Value.get() != 3000000000) return 3;
+    if (i64Value.get() != 5000000000) return 4;
+    if (u64Value.get() != 18446744073709551615) return 5;
+    if (!boolValue.get()) return 6;
+    if (charValue.get() != 'Q') return 7;
+    if (enumValue.get() != 7) return 8;
+    return 0;
+}
+
 extern int main()
 {
+    int wideidCode = CxxWideIdLegs();
+    if (wideidCode != 0) return wideidCode;
+    int gvalnsCode = CppQualifiedConstValueArgs();
+    if (gvalnsCode != 0) return 37000 + gvalnsCode;
     int litargCode = litargCppCallLegs();
     if (litargCode != 0) return litargCode;
     int wholeArrayCode = wholeArrayCxxLegs();
@@ -29256,6 +29299,101 @@ extern int main()
                 || cppfnptr.null_ctor_multi_int_pick != 0) return 3310;
         }
         if (cppfnptr.null_ctor_born != 2 || cppfnptr.null_ctor_died != 2) return 3311;
+    }
+    // ---- BRACEVAL: `T{...}` as a value expression of an imported C++ class ----------------------
+    // Counts (born*1000 + copied*100 + moved*10 + died) are clang++ -std=c++20's for the same code.
+    {
+        braceval.reset();
+        {
+            braceval.K bvInit = braceval.K{3};
+            auto bvAuto = braceval.K{4};
+            if (bvInit.v + bvAuto.v != 7 || braceval.counts() != 2000) return 3000;
+        }
+        if (braceval.counts() != 2002) return 3001;
+        braceval.reset();
+        if (braceval.take(braceval.K{5}) != 5) return 3002;
+        if (braceval.counts() != 1001) return 3003;
+        braceval.reset();
+        if (braceval.takeRef(braceval.K{6}) != 6) return 3004;
+        if (braceval.counts() != 1001) return 3005;
+        braceval.reset();
+        if (braceval.K{8}.get() * 100 + braceval.died != 800) return 3006;
+        if (braceval.counts() != 1001) return 3007;
+        braceval.reset();
+        braceval.K{9};
+        if (braceval.counts() != 1001) return 3008;
+        braceval.reset();
+        if (braceval.K{}.get() != 7 || braceval.K{1, 2}.get() != 12) return 3009;
+        if (braceval.counts() != 2002) return 3010;
+        braceval.reset();
+        {
+            braceval.K bvNested = braceval.K{braceval.K{6}};
+            if (bvNested.v != 6 || braceval.counts() != 1000) return 3011;
+        }
+        braceval.reset();
+        {
+            braceval.K bvRet = BracevalMake();
+            if (bvRet.v != 12 || braceval.counts() != 1000) return 3012;
+        }
+        if (braceval.Agg{1, 2}.a * 10 + braceval.Agg{3, 4}.b != 14) return 3013;
+        braceval.reset();
+        if (braceval.Box<int>{5}.get() != 5 || braceval.counts() != 1000) return 3014;
+        if (fnzero.G{nullptr}.value != 0) return 3015;
+        braceval.reset();
+        if (BracevalTakeCflat(braceval.K{5}) != 5) return 3016;
+        if (braceval.counts() != 1001) return 3017;
+        // An element `T{..}` of an enclosing brace list is built in place, as `T(..)` there is.
+        braceval.reset();
+        {
+            braceval.Pair bvPair{braceval.K{1}, braceval.K{2}};
+            if (bvPair.a.v * 10 + bvPair.b.v != 12 || braceval.counts() != 2000) return 3018;
+        }
+        if (braceval.counts() != 2002) return 3019;
+        braceval.reset();
+        if (braceval.Pair{braceval.K{1}, braceval.K{braceval.K{2}}}.b.v != 2) return 3020;
+        if (braceval.counts() != 2002) return 3021;
+        braceval.reset();
+        {
+            braceval.W bvW{braceval.K{3}};
+            if (bvW.k.v != 3) return 3022;
+        }
+        if (braceval.counts() != 1012) return 3023;
+        braceval.reset();
+        {
+            BracevalHoldK bvHold{k = braceval.K{5}};
+            if (bvHold.k.v != 5) return 3024;
+        }
+        if (braceval.counts() != 1001) return 3025;
+        braceval.reset();
+        {
+            braceval.MP bvMp{braceval.M{6}};
+            braceval.MP bvMpValue = braceval.MP{braceval.M{7}};
+            if (bvMp.a.v + bvMpValue.a.v != 13) return 3026;
+        }
+        if (braceval.counts() != 2002) return 3027;
+        braceval.reset();
+        {
+            braceval.MH bvMh{braceval.M{8}};
+            if (bvMh.m.v != 8) return 3028;
+        }
+        if (braceval.counts() != 1012) return 3029;
+        // An element bound to a reference parameter or member lives to the end of the full expression;
+        // only a declaration `RA x{K{..}}` extends it (clang).
+        braceval.reset();
+        if (braceval.Ref{braceval.K{4}}.get() != 4) return 3030;
+        if (braceval.counts() != 1001) return 3031;
+        braceval.reset();
+        if (braceval.Ref{braceval.K(4)}.get() != 4 || braceval.Ref(braceval.K{4}).get() != 4) return 3032;
+        if (braceval.counts() != 2002) return 3033;
+        braceval.reset();
+        if (braceval.RA{braceval.K{5}}.get() != 5) return 3034;
+        if (braceval.counts() != 1001) return 3035;
+        braceval.reset();
+        {
+            braceval.RA bvRa{braceval.K{6}};
+            if (bvRa.get() != 6 || braceval.counts() != 1000) return 3036;
+        }
+        if (braceval.counts() != 1001) return 3037;
     }
     // ---- Global C typedefs and macros through `import cpp` ---------------------------------------
     {

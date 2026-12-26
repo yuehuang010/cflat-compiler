@@ -2014,6 +2014,35 @@ void LLVMBackend::StoreRawArrayLength(const NamedVariable& namedVar, llvm::Value
         builder->CreateStore(count, namedVar.RawArrayLengthStorage);
     }
 
+llvm::Value* LLVMBackend::LoadPointeeRawArrayLength(const NamedVariable& namedVar)
+{
+        auto* i64Ty = builder->getInt64Ty();
+        llvm::Value* storage = namedVar.PointeeRawArrayLengthStorage;
+        if (storage == nullptr && namedVar.Storage != nullptr)
+            if (const auto* binding = FindVariableByStorage(namedVar.Storage))
+                storage = binding->PointeeRawArrayLengthStorage;
+        if (storage != nullptr)
+            return builder->CreateLoad(i64Ty, storage,
+                "pointee_raw_array_count");
+        llvm::Value* count = namedVar.RarePtrs.get().PointeeRawArrayLength;
+        if (count == nullptr && namedVar.TypeAndValue.PointerDepth > 1
+            && !namedVar.TypeAndValue.IsArrayView)
+            if (const auto* result = FindRawArrayResult(namedVar.Primary);
+                result != nullptr && result->CountIsPointee)
+                count = result->Count;
+        return count != nullptr ? Upconvert(count, i64Ty) : nullptr;
+}
+
+void LLVMBackend::StorePointeeRawArrayLength(const NamedVariable& namedVar,
+        llvm::Value* rawArrayLength)
+{
+        if (namedVar.PointeeRawArrayLengthStorage == nullptr) return;
+        auto* count = rawArrayLength != nullptr
+            ? Upconvert(rawArrayLength, builder->getInt64Ty())
+            : builder->getInt64(-1);
+        builder->CreateStore(count, namedVar.PointeeRawArrayLengthStorage);
+}
+
 bool LLVMBackend::HasRawNewArrayProvenance(const NamedVariable& namedVar) const
 {
         return namedVar.AllocatedByRawNewArray
@@ -4972,7 +5001,7 @@ llvm::Value* LLVMBackend::BoxProducedClassTempOnHeap(llvm::Value* structVal, con
                                                      const std::string& ifaceName)
 {
         if (structVal == nullptr || !structVal->getType()->isStructTy() || IsCxxRecord(structName)
-            || CxxClassUsesCxxAllocator(structName) || HasCflatClassAllocFunction(structName, "operator new")
+            || CxxClassUsesCxxAllocator(structName)
             || GetFunction("operator new") == nullptr)
             return nullptr;
         auto* sizeVal = llvm::ConstantInt::get(llvm::Type::getInt64Ty(*context),
@@ -5428,6 +5457,9 @@ bool LLVMBackend::IsProducedTempValue(llvm::Value* value) const
 {
         if (value == nullptr) return false;
         if (llvm::isa<llvm::CallBase>(value)) return true;
+        if (auto* load = llvm::dyn_cast<llvm::LoadInst>(value);
+            load != nullptr && load->getMetadata("cflat.native.ctor.result") != nullptr)
+            return true;
         return std::find(nullConditionalTempResults_.begin(), nullConditionalTempResults_.end(),
                          value) != nullConditionalTempResults_.end();
 }
@@ -6932,6 +6964,8 @@ bool LLVMBackend::MemoryOutlivesCall(const llvm::Value* ptr, std::string& destKi
         }
         if (const auto* arg = llvm::dyn_cast<llvm::Argument>(obj))
         {
+            // An in-place ctor's result slot is its return value, answered by the return walk.
+            if (arg == InPlaceCtorSretArg(arg->getParent())) return false;
             destKind = std::format("memory the caller supplied through {}",
                 DescribeCalleeParameter(arg->getParent(), arg->getArgNo()));
             return true;
@@ -7002,7 +7036,8 @@ bool LLVMBackend::SlotHoldsOutlivingPointer(const llvm::Value* ptr, std::string&
             const auto* st = llvm::dyn_cast<llvm::StoreInst>(u);
             if (st == nullptr || st->getPointerOperand() != slot) continue;
             const llvm::Value* sv = st->getValueOperand();
-            if (const auto* arg = llvm::dyn_cast<llvm::Argument>(sv))
+            if (const auto* arg = llvm::dyn_cast<llvm::Argument>(sv);
+                arg != nullptr && arg != InPlaceCtorSretArg(arg->getParent()))
             {
                 destKind = std::format("memory the caller supplied through {}",
                     DescribeCalleeParameter(arg->getParent(), arg->getArgNo()));
@@ -7128,7 +7163,7 @@ bool LLVMBackend::ParameterMayReachReturn(const llvm::Function* fn, unsigned arg
             if (leaves != nullptr) leaves->Unresolved = true;
             return false;
         }
-        if (fn->getReturnType()->isVoidTy()) return false;
+        if (fn->getReturnType()->isVoidTy() && InPlaceCtorSretArg(fn) == nullptr) return false;
         // A body still to come (declared later in the file, or the function being emitted) cannot
         // be read yet: record it, and let the end-of-module resolve answer once it is complete.
         if (leaves != nullptr && TypeHoldsPointer(fn->getReturnType()) && !FunctionBodyIsComplete(fn))
@@ -7535,8 +7570,55 @@ const llvm::Function* LLVMBackend::FunctionPointerNonRetainingTargetFromStorage(
         return targets.front();
     }
 
+void LLVMBackend::RegisterFunctionValueReleaseGate(llvm::Value* value, const llvm::Value* storage,
+                                                   unsigned argIndex)
+{
+        if (value == nullptr || storage == nullptr) return;
+        auto* gateSlot = AllocaAtEntry(builder->getInt1Ty(), nullptr, "fnval.release.gate");
+        llvm::StoreInst* init = nullptr;
+        {
+            llvm::IRBuilderBase::InsertPointGuard guard(*builder);
+            builder->SetInsertPoint(gateSlot->getParent(), std::next(gateSlot->getIterator()));
+            init = builder->CreateStore(builder->getInt1(false), gateSlot);
+        }
+        functionValueReleaseGates_.push_back({ init, storage, argIndex });
+        RegisterOwnedPtrTemp(value, gateSlot);
+}
+
+void LLVMBackend::ResolveFunctionValueReleaseGates()
+{
+        // Module end: the target set now holds every store, including those emitted after the call
+        // (a later loop iteration, a later function). Any target that is not a complete body with a
+        // non-sink parameter at the argument keeps the leak.
+        for (const auto& gate : functionValueReleaseGates_)
+        {
+            auto* init = llvm::dyn_cast_or_null<llvm::StoreInst>(gate.Init);
+            if (init == nullptr) continue;
+            bool complete = false;
+            const auto targets = FunctionPointerTargetsFromStorage(gate.Storage, complete);
+            if (!complete || targets.empty()) continue;
+            bool takesNoSink = true;
+            for (const llvm::Function* target : targets)
+            {
+                if (target == nullptr || target->isDeclaration() || !FunctionBodyIsComplete(target))
+                { takesNoSink = false; break; }
+                const FunctionSymbol* targetSymbol = FindSymbolForFunction(target);
+                if (targetSymbol == nullptr) { takesNoSink = false; break; }
+                if (gate.ArgIndex >= targetSymbol->Parameters.size()) continue;
+                const TypeAndValue& targetParam = targetSymbol->Parameters[gate.ArgIndex];
+                if (targetParam.IsMove || targetParam.IsUnique || targetParam.IsInterfaceSink
+                    || (OwningSinkConsumesConcrete(targetParam)
+                        && (targetParam.Pointer || IsOwningValueOrClosureType(targetParam.TypeName))))
+                { takesNoSink = false; break; }
+            }
+            if (takesNoSink) init->setOperand(0, llvm::ConstantInt::getTrue(init->getContext()));
+        }
+        functionValueReleaseGates_.clear();
+}
+
 void LLVMBackend::ResolveFunctionPointerTargetSets()
 {
+        ResolveFunctionValueReleaseGates();
         for (auto& pending : deferredFunctionPointerTargetCalls_)
         {
             pending.Refuse = false;
@@ -7851,6 +7933,8 @@ bool LLVMBackend::ValueMayReachReturn(const llvm::Value* root, int depth,
                     {
                         if (visited.insert(slot).second) work.push_back(slot);
                     }
+                    // An in-place ctor's result object IS its return value.
+                    else if (obj == InPlaceCtorSretArg(st->getFunction())) return true;
                     // Deferred proof of a callee body: a store to a global, argument or heap may
                     // be read back and returned (`g = p; return g;`), so it counts as reaching.
                     else if (leaves != nullptr && pendingReturnValue == nullptr) return true;
@@ -8123,10 +8207,12 @@ std::string LLVMBackend::BorrowedSourceDisplayName(const NamedVariable& nv) cons
     }
 
 void LLVMBackend::RecordTempUniqueFieldArgs(llvm::Value* callResult, const std::string& functionName,
-                                            const std::vector<NamedVariable>& args)
+                                            const std::vector<NamedVariable>& args,
+                                            llvm::CallBase* producingCall)
 {
-        auto* call = llvm::dyn_cast_or_null<llvm::CallBase>(callResult);
-        if (call == nullptr) return;
+        // An in-place ctor's result is its slot or a load of it: ledger THAT, read the call's args.
+        auto* call = producingCall != nullptr ? producingCall : ProducingCallOf(callResult);
+        if (call == nullptr || callResult == nullptr) return;
         const llvm::Function* callee = call->getCalledFunction();
         if (callee == nullptr) return;
         for (unsigned i = 0; i < call->arg_size(); ++i)
@@ -8159,8 +8245,8 @@ void LLVMBackend::RecordTempUniqueFieldArgs(llvm::Value* callResult, const std::
             // existing escape guards see the laundered value as the temp field it still is.
             if (carries && bodyReadable && ParameterMayReachReturn(callee, i))
             {
-                RegisterOwningTempUniqueField(call);
-                RegisterLaunderedTempUniqueField(call, functionName, innerAccess);
+                RegisterOwningTempUniqueField(callResult);
+                RegisterLaunderedTempUniqueField(callResult, functionName, innerAccess);
             }
             else
             {
@@ -8171,7 +8257,7 @@ void LLVMBackend::RecordTempUniqueFieldArgs(llvm::Value* callResult, const std::
                                           : std::vector<std::pair<const llvm::Function*, unsigned>>{};
                 if (!bodyReadable) conds.push_back({ callee, i });
                 else if (!ParameterMayReachReturn(callee, i)) conds.clear();
-                RegisterPendingLaunderTempUniqueField(call, conds, functionName, innerAccess);
+                RegisterPendingLaunderTempUniqueField(callResult, conds, functionName, innerAccess);
             }
             std::string destKind;
             // Answer NOW when the body already proves it AND the argument is already known to be
@@ -11739,7 +11825,8 @@ void LLVMBackend::RegisterBorrowedOwningStructTemp(const NamedVariable& arg, boo
     }
 
 bool LLVMBackend::RegisterBorrowedInterfaceArgTemp(const NamedVariable& arg, const TypeAndValue& param,
-                                                   const llvm::Function* lateCallee, unsigned argIndex)
+                                                   const llvm::Function* lateCallee, unsigned argIndex,
+                                                   const llvm::Value* fnValueStorage)
 {
         // An unadopted `move IFace` result into a plain BORROW interface slot: nothing else frees it.
         if (!param.IsFatInterfaceValue() || param.IsMove || param.IsAdopt || param.IsUnique
@@ -11747,6 +11834,7 @@ bool LLVMBackend::RegisterBorrowedInterfaceArgTemp(const NamedVariable& arg, con
             || InterfaceParamConsumesOwnership(param) || !IsOwningInterfaceTempValue(arg.Primary))
             return false;
         if (lateCallee != nullptr) RegisterDeferredCallReleaseGate(arg.Primary, *lateCallee, argIndex);
+        else if (fnValueStorage != nullptr) RegisterFunctionValueReleaseGate(arg.Primary, fnValueStorage, argIndex);
         else RegisterOwnedPtrTemp(arg.Primary);
         return true;
     }
@@ -13881,6 +13969,14 @@ void LLVMBackend::ReportThisClosureCopySite(const ThisClosureCopySite& site)
                 "example from 'new') instead", { type, ownerType });
             break;
         case ThisClosureCopyKind::CtorReturn:
+            if (InPlaceCtorRefusesThisEscape(site.TypeName))
+            {
+                LogErrorMessage("the constructor of '{}' lets 'this' escape into storage that "
+                    "outlives the object; the object may move later ('this' captured in {}'s "
+                    "constructor); declare a 'Lambda' field directly in '{}' or hold the value by "
+                    "pointer", { type, ownerType, type });
+                break;
+            }
             LogErrorMessage("the constructor of '{}' returns the object by value, which would leave "
                 "its stored closure pointing at the constructor's temporary ('this' captured in "
                 "{}'s constructor); declare a 'Lambda' field directly in '{}' so it is built in "
@@ -13888,6 +13984,19 @@ void LLVMBackend::ReportThisClosureCopySite(const ThisClosureCopySite& site)
             break;
         }
 }
+
+void LLVMBackend::MarkNativeCtorResultPassedInPlace(llvm::Value* load)
+{
+        for (auto it = pendingNativeCtorResults_.begin(); it != pendingNativeCtorResults_.end(); ++it)
+            if (static_cast<llvm::Value*>(it->first) == load)
+            {
+                ThisClosureCopySite site = it->second;
+                site.Kind = ThisClosureCopyKind::FreshArgument;
+                pendingNativeCtorResults_.erase(it);
+                PushThisClosureCopySite(site);
+                return;
+            }
+    }
 
 void LLVMBackend::NoteNativeCtorResultRelocations()
 {

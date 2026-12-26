@@ -89,3 +89,9 @@ template<class U> inline int free_non_template_better(U, long) { return 1408; }
 // LITARG: unsigned literal arguments that fit the parameter.
 inline unsigned char litargCppU8(unsigned char value) { return value; }
 inline unsigned short litargCppU16(unsigned short value) { return value; }
+
+// WIDEID: a wide unsigned literal picks the unsigned long long overload (exact match).
+inline int cpp_wideid_pick(long long) { return 1; }
+inline int cpp_wideid_pick(unsigned long long) { return 2; }
+inline int cf(unsigned long) { return 3; }
+inline int cf(unsigned long long) { return 8; }

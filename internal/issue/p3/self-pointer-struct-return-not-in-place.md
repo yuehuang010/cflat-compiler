@@ -33,7 +33,10 @@ heap-use-after-free in list.add (Test/test_move.cb --asan -g). Needs a ruling on
 (scope: dtor-bearing only vs every struct with a user ctor) and a planned rollout, not a point fix.
 Acceptance: the repro prints d=1 c=14; test_move --asan -g clean.
 
-## `new T()` also copies (2026-10-25)
+## FIXED (box 22 INPLACE): `new T()` also copies (2026-10-25)
+
+Fixed: `new T(..)` and `new T[n]` construct in the heap slot (sret ctor ABI for ctor- or dtor-bearing native structs).
+
 
 `new T()` constructs T in the constructor's frame and copies the value into the heap allocation, so a constructor that
 stores `&this->field` leaves the heap object pointing into a dead frame (clang constructs in place). The T498Res/T510Res
@@ -41,7 +44,11 @@ test_move fixtures relied on this and read stale stack memory (passed on arm64 b
 moved them to global pools. The same ruling (in-place construction for dtor-bearing / self-pointing structs) covers
 `new T()`.
 
-## Same root: field-default self address (FIELDINIT, 2026-10-29)
+## FIXED (box 22 INPLACE): field-default self address (FIELDINIT, 2026-10-29)
+
+Fixed: declarations, `= default`, field defaults, nested members and array elements build in the destination slot;
+Test/test_basic.cb "in-place ..." legs pin the addresses.
+
 
 `struct S { int* q = &pp.k; P pp = default; };` then `S x = default; x.pp.k = 3; *x.q` reads the stale 6 (clang++ 3): the default
 constructor builds a temporary and copies it into x, so an address taken in a field default (also `&s.a.b`, `&pp.v[1]`, a transparent
@@ -49,7 +56,11 @@ anonymous member `&o.as_int`) or a C++ member ctor storing `this` inside a nativ
 default construction (sret / destination slot) fixes both. Legs that pin only value-at-default / non-null until then:
 Test/test_basic.cb TFieldInitMemberAddress*, Test/test_c_interop.cb TFieldInitAnonAddr.
 
-## Optimized builds print garbage for the plainest shape (2026-12-16, box 22)
+## FIXED (box 22 INPLACE) except returns: optimized builds print garbage (2026-12-16, box 22)
+
+Fixed for every construction site in the probe (local and `new`, field default, ctor body, dtor, nested, array element,
+`this` stored in a global); test_basic runs at -O1/-O2. Still open: the function-return rows below.
+
 
 `struct FA { int* p = &v; int v = 3; }; FA a = default; printf("%d\n", *a.p);` prints 3 without `-O` (the dead frame is still intact) and
 garbage at `-O1` / `-O2`, for a local and for `new FA()`. `Test/test_basic.cb -O2` stops with rc 133 after "typed local self address
@@ -66,3 +77,51 @@ extern int main() { E* he = new E(); printf("%d\n", last == (void*)he); delete h
 ```
 
 The scope for construction therefore has to include a struct whose only "constructor" is a field default that takes an address.
+
+## FIXED (box 22 INRET): function returns
+
+A function returning an in-place type returns through a native hidden result slot (plan internal/plan/native-inplace-returns.md):
+`return T(..)`, `T r = mk()`, return of a local (NRVO), nested / recursive / method / function<> / Lambda / interface returns and
+the repro's `mk2().heap` keep the self pointer; dtor counts unchanged. Still open: by-value PARAMETERS of in-place types (copied,
+C++ constructs in place), `B r = c ? B(4) : B(5)` declarations, generic instance types, and the transitive out-of-order chain
+below.
+
+## FIXED (box 22 INPARAM): by-value parameters
+
+A by-value parameter of an in-place type is passed as a pointer to a caller-owned slot; a prvalue argument (`take(B(4))`,
+`take(mk())`) is constructed in that slot, so the callee sees its self pointer (direct, method, generic, interface calls).
+Destructor count and order equal master (prvalue destroyed once where master destroyed the temporary; named-local args
+copied as before). The parameter now IS the temporary, so a callee write is visible to its destructor (C++ behaviour).
+Still by value (copy, as master): `function<>` / Lambda calls (thin pointers are C-callable, the C ABI stays by value),
+`[unique]` types and `unique<T>` (by-value ABI kept: pointer form broke definition/call agreement and the move ledger).
+
+## FIXED (box 22 INPTERD): explicit-type ternary declarations
+
+`B r = c ? B(4) : B(5);` (also call arms, mixed, nested, in a loop) builds the selected arm in r's slot; dtor counts
+unchanged. `auto r = c ? B(4) : B(5);` (also call / mixed / nested arms) builds in place since box 22 INPAUTO (arm type resolved
+type-only before the arms are emitted). Still open: arms that are not a single call
+(nested call inside an arm, lvalue arm) - copied as before.
+
+## FIXED (box 22 INPLACE2): generic instances
+
+A generic instance whose template has a ctor body or a dtor is in-place (decided from the template once the body is
+complete, before any ctor is declared): direct, `new`, return, ternary return, nested member. Core `unique<T>` stays by-value
+(in-place changes the uninitialized-local diagnostic: `unique PTagged quv; quv.kind();` says null, not uninitialized,
+err_iface_field_missing.cb). `B r = c ? B(4) : B(5)` declarations: 3 Luna attempts failed (arm claim via helper,
+ReturnsViaSretAbi, forwarded sret destination for every arm - self still 0 at -O0); still open.
+
+## Was open: function returns (box 22 notes)
+
+`return T(..)`, `T r = mk()` and the repro's `mk2().heap` still copy the ctor's result out of the callee frame (garbage
+at -O1/-O2). An attempt needs: a native sret recipe for EVERY function returning an in-place type (IsInPlaceConstructedStruct),
+agreed by declaration, definition, function pointers / Lambda / interface vtables / indirect calls; the return statement
+arming the caller's slot (prvalue `return T(..)` and NRVO-free `return local` copy); ownership ledgers keyed on the call
+value (owned-return, launder, produced-temp) seeing the slot instead. The box-22 spike that routed returns through
+ReturnsViaInPlaceSret (the C++ route) crashed new/nested/return shapes (rc 139/133), so a native recipe is the way in.
+Generic instances (unique<T>, list<T> elements) also keep the by-value ctor ABI.
+
+A struct's in-place answer is fixed when the struct itself is defined (its synthesized ctor body is emitted
+there). A member type that is still a shell then and has no in-place mark of its own (fields unknown) leaves
+the container by-value: in `struct A { B b; }; struct B { D d; }; struct D { int v; int* p; D() { p = &v; } };`
+A's ctor builds B in a temp, so `a.b.d.p != &a.b.d.v` (same as before this change). Closing it needs the
+synthesized ctor body deferred until every transitive member type is complete.

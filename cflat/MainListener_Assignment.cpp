@@ -203,6 +203,11 @@ bool MainListener::AllowBondedClosureFieldStore(
         const std::vector<std::string>& sources,
         antlr4::ParserRuleContext* /*errCtx*/) {
         if (destination.FieldPathThroughPointer || sources.empty()) return false;
+        // A local, or a native NRVO local living in the hidden result slot (scoped all the same).
+        auto isFrameHolderStorage = [](const llvm::Value* storage) {
+            const auto* argument = llvm::dyn_cast<llvm::Argument>(storage);
+            return llvm::isa<llvm::AllocaInst>(storage) || (argument != nullptr && argument->hasStructRetAttr());
+        };
 
         for (const auto& source : sources)
         {
@@ -238,7 +243,7 @@ bool MainListener::AllowBondedClosureFieldStore(
                 rootStorage = gep->getPointerOperand();
             while (auto* bitcast = llvm::dyn_cast<llvm::BitCastInst>(rootStorage))
                 rootStorage = bitcast->getOperand(0);
-            if (!llvm::isa<llvm::AllocaInst>(rootStorage)) return false;
+            if (!isFrameHolderStorage(rootStorage)) return false;
             holderName = compiler->FindVariableNameByStorage(rootStorage);
             if (holderName.empty()) return false;
             for (const auto& frame : std::ranges::reverse_view(compiler->stackNamedVariable))
@@ -253,7 +258,7 @@ bool MainListener::AllowBondedClosureFieldStore(
         }
 
         if (holder == nullptr || holder->Storage == nullptr
-            || !llvm::isa<llvm::AllocaInst>(holder->Storage)
+            || !isFrameHolderStorage(holder->Storage)
             || holder->TypeAndValue.Pointer)
             return false;
 
@@ -10304,20 +10309,9 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                 }
                 // A raw-pointer source (`x.u = new R()`, a call) resets the field here, never at the whole-value
                 // door below. Only a shallow copy is refused: an `alias T x` IS the owner's live slot.
-                if (destinationIsField && !nullSource && namedVar.RootIsAliasBorrowLocal)
-                {
-                    const auto* root = compiler->FindInnermostNamedVariable(FieldPathRootName(namedVar));
-                    auto* rebound = root != nullptr ? root->RarePtrs.get().ConditionalDropFlag : nullptr;
-                    // `x = mk();` on some path so far made x an owner there: its run-time flag decides, not this.
-                    const bool mayOwn = rebound != nullptr && std::ranges::any_of(rebound->users(), [](llvm::User* user) {
-                        auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
-                        auto* value = store != nullptr ? llvm::dyn_cast<llvm::ConstantInt>(store->getValueOperand()) : nullptr;
-                        return store != nullptr && (value == nullptr || !value->isZero());
-                    });
-                    if (root != nullptr && !mayOwn && !root->TypeAndValue.IsAlias && IsAliasBorrowLocalBinding(*root)
-                        && RejectStoreIntoBorrowedField(compiler, namedVar, ctx))
-                        return finishStore(right);
-                }
+                if (destinationIsField && IsUnreboundAliasCopyRoot(compiler, namedVar)
+                    && RejectStoreIntoBorrowedField(compiler, namedVar, ctx))
+                    return finishStore(right);
                 if (srcIsOwnedForCoreUnique || sourceIsUniqueField || nullSource || unprovenRawValue)
                 {
                     LLVMBackend::NamedVariable resetArg = rightNV;
@@ -11148,6 +11142,11 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                         destTV.Pointer && !destTV.IsArrayView));
                 return finishStore(right);
             }
+
+            if (operatorText == "+=" && namedVar.TypeAndValue.TypeName == "string"
+                && !namedVar.FieldName.empty() && IsUnreboundAliasCopyRoot(compiler, namedVar)
+                && RejectStoreIntoBorrowedField(compiler, namedVar, ctx))
+                return finishStore(right);
 
             // A string LITERAL is a 'const char*', never a 'T*': catch it here or the slot points
             // at character data and the first member access through it faults.
@@ -11982,7 +11981,9 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                     GlobalSlotDescription(namedVar),
                     ctx, false, "global");
 
-            if (operatorText == "=" && destIsStructField
+            // An element of a fixed-array field of an alias copy (`x.arr[0] = mk()`) drops a value the origin owns.
+            if (operatorText == "="
+                && (destIsStructField || (destIsFixedArrayElem && IsUnreboundAliasCopyRoot(compiler, namedVar)))
                 && !SourceIsDanglingAliasBorrow(compiler, rightNV)
                 && RejectStoreIntoBorrowedField(compiler, namedVar, ctx))
                 return finishStore(right);
@@ -13935,6 +13936,9 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                     namedVar.CallerName,
                     !namedVar.TypeAndValue.IsArrayView && rhsIsRawArray,
                     rhsCount);
+                if (namedVar.TypeAndValue.Pointer)
+                    compiler->StorePointeeRawArrayLength(namedVar,
+                        compiler->LoadPointeeRawArrayLength(rightNV));
                 // Re-derive the block's allocation alignment the same way. The declaration path
                 // consumes lastAllocAlignment; a local assigned only after its declaration has no
                 // such door, so its free site would use the wrong deallocator.

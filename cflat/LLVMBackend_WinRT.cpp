@@ -6531,7 +6531,7 @@ llvm::Value* LLVMBackend::CallInterfaceMethod(llvm::Value* ifacePtr, const std::
         const bool cxxSretReturn = !methodInfo->ReturnType.Pointer
             && !methodInfo->ReturnType.IsAlias
             && !methodInfo->ReturnType.IsArrayView
-            && ReturnsViaInPlaceSret(methodInfo->ReturnType.TypeName);
+            && ReturnsViaSretAbi(methodInfo->ReturnType.TypeName);
         std::vector<TypeAndValue> interfaceRecipeParams;
         TypeAndValue receiver;
         receiver.TypeName = ifaceName;
@@ -6561,8 +6561,13 @@ llvm::Value* LLVMBackend::CallInterfaceMethod(llvm::Value* ifacePtr, const std::
                 const uint64_t align = module->getDataLayout().getABITypeAlign(structTy).value();
                 cxxSretDest = AllocaAtEntry(structTy, nullptr, "cxx.interface.rettemp", align);
                 // A lowered CFlat-only result keeps CFlat by-value ownership: not ledger-owned.
-                if (IsLoweredCFlatOnlyStruct(methodInfo->ReturnType.TypeName))
+                if (IsCFlatSretValue(methodInfo->ReturnType.TypeName))
+                {
                     lastLoweredRetTemp_ = cxxSretDest;
+                    // A native in-place result is adopted by its declaration like a ctor result.
+                    if (ReturnsViaNativeSret(methodInfo->ReturnType.TypeName))
+                        lastLoweredInPlaceRetTemp_ = cxxSretDest;
+                }
                 else
                 {
                     RegisterOwnedStructTemp(cxxSretDest, methodInfo->ReturnType.TypeName);
@@ -6584,7 +6589,7 @@ llvm::Value* LLVMBackend::CallInterfaceMethod(llvm::Value* ifacePtr, const std::
             const bool byVal = recipeIndex < cxxSretRecipe.paramSlots.size()
                 && cxxSretRecipe.paramSlots[recipeIndex].kind == AbiSlot::ByVal;
             // Match the definition's ByVal recipe and alias-borrow lowering.
-            paramTypes.push_back(byVal
+            paramTypes.push_back(byVal || ParameterUsesInPlaceStorage(p)
                 ? cflat_llvm::PointerTo(GetType(p))
                 : (ParameterIsAliasByPointer(p) ? cflat_llvm::PointerTo(GetType(p))
                                                 : GetType(p)));
@@ -6686,6 +6691,7 @@ llvm::Value* LLVMBackend::CallInterfaceMethod(llvm::Value* ifacePtr, const std::
             const size_t recipeIndex = i + 1; // slot zero is the interface receiver
             const bool byValSlot = recipeIndex < cxxSretRecipe.paramSlots.size()
                 && cxxSretRecipe.paramSlots[recipeIndex].kind == AbiSlot::ByVal;
+            const bool inPlaceParam = ParameterUsesInPlaceStorage(param);
             // A derived value whose base subobject is ambiguous has no slice (clang refuses it).
             if (!nv.TypeAndValue.Pointer && !param.Pointer && !param.IsAlias && !param.IsRvalueRef
                 && IsCxxAmbiguousBase(nv.TypeAndValue.TypeName, param.TypeName)
@@ -6730,6 +6736,44 @@ llvm::Value* LLVMBackend::CallInterfaceMethod(llvm::Value* ifacePtr, const std::
                     paramCallArgIndexes.push_back(firstCallArg);
                     continue;
                 }
+            }
+
+            if (inPlaceParam)
+            {
+                llvm::Value* sourceSlot = nv.Storage;
+                if (sourceSlot == nullptr)
+                    if (auto* load = llvm::dyn_cast<llvm::LoadInst>(nv.Primary))
+                        sourceSlot = load->getPointerOperand();
+                const bool prvalueArgument = nv.IsRvalue || nv.IsCFlatBraceInitTemp
+                    || nv.TernaryTempAlreadyRegistered
+                    || (nv.Primary != nullptr && IsProducedTempValue(nv.Primary));
+                if (prvalueArgument && sourceSlot != nullptr && sourceSlot->getType()->isPointerTy())
+                {
+                    const bool alreadyTracked = std::any_of(pendingOwnedStructTemps.begin(),
+                        pendingOwnedStructTemps.end(), [&](const PendingOwnedStructTemp& temp) {
+                            return temp.Alloca == sourceSlot;
+                        });
+                    if (auto* ctorLoad = llvm::dyn_cast_or_null<llvm::LoadInst>(nv.Primary))
+                        MarkNativeCtorResultPassedInPlace(ctorLoad);
+                    // An interface sink: the implementation destroys the slot, so the caller must not.
+                    if (transferParams[i].IsInterfaceSink) ReleaseOwnedStructTempInPlace(sourceSlot);
+                    else if (!alreadyTracked) RegisterOwnedStructTemp(sourceSlot, param.TypeName);
+                    callArgs.push_back(sourceSlot);
+                }
+                else
+                {
+                    llvm::Value* value = nv.Primary != nullptr ? nv.Primary : LoadArgStorage(nv);
+                    auto* slot = AllocaAtEntry(GetType(param), nullptr, "inplace.interface.arg");
+                    RaiseAllocaAlignment(slot, GetEffectiveAlignmentForType(param.TypeName,
+                                                                            GetType(param)));
+                    builder->CreateStore(value, slot);
+                    if (!transferParams[i].IsInterfaceSink) RegisterBorrowedByValueArgTemp(nv, param);
+                    callArgs.push_back(slot);
+                }
+                if (ParameterCarriesRawArrayCount(param))
+                    callArgs.push_back(RawArrayCountArgument(nv));
+                paramCallArgIndexes.push_back(firstCallArg);
+                continue;
             }
 
             if (byValSlot)
@@ -7087,7 +7131,7 @@ llvm::Value* LLVMBackend::CallInterfaceMethod(llvm::Value* ifacePtr, const std::
         if (cxxSretReturn)
         {
             resultValue = CreateLoad(cxxSretDest);
-            if (IsLoweredCFlatOnlyStruct(methodInfo->ReturnType.TypeName))
+            if (IsCFlatSretValue(methodInfo->ReturnType.TypeName))
             {
                 lastLoweredRetValue_ = resultValue;
                 nullConditionalTempResults_.push_back(resultValue);
@@ -7098,7 +7142,9 @@ llvm::Value* LLVMBackend::CallInterfaceMethod(llvm::Value* ifacePtr, const std::
         RegisterRawArrayCallResult(callResult, rawReturnCountSlot,
                                    methodInfo->ReturnType.AllocAlignValue,
                                    methodInfo->ReturnType.IsArrayView,
-                                   methodInfo->ReturnType.IsMove);
+                                   methodInfo->ReturnType.IsMove,
+                                   methodInfo->ReturnType.PointerDepth > 1
+                                       && !methodInfo->ReturnType.IsArrayView);
         std::vector<llvm::Value*> aliasCallArgs;
         aliasCallArgs.reserve(methodInfo->Parameters.size());
         for (size_t i = 0; i < methodInfo->Parameters.size(); ++i)

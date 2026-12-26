@@ -118,6 +118,16 @@ new one. Scalar field stores (`x.n = 4`) stay accepted and stay local to `x`. Re
 owning store (the origin `a` still frees the same block). Test consequence: c02 becomes an err_ leg beside the ALIASRET
 "cannot read 'x' after 'a.u' was reassigned" legs; the fix is `T x = move f(a);` or a store through `a`. Turns a compiling
 program into an error (one that aborts today). NOT decided: stores through a pointer field of `x` (`x.p->u = ...`).
+FIXED: c02 itself and field stores (`x.u = call / new / move call / join`) by OWNRET ec3cb5d56; ALIASC02 adds an
+owning store into an ELEMENT of a fixed-array field (`x.arr[0] = mk()`, `x.arr[i] = move t`, `= default`, string elements;
+master rc 133). ALIASC03 refuses null owning stores (`x.u = nullptr`, `x.arr[0].u = nullptr`) and string compound appends
+(`x.s += "d"`, `x.ss[0] += "d"`) into an alias-return copy; both have no old value the copy may drop. ALIASC04 extends
+the refusal to the same stores reached through a local pointer whose only reaching target is the copy (`A* p = &x;
+p->arr[0] = mk()`) and through an `alias` binding of it (`alias A y = x; y.u = ...`); multi-target / escaped pointers keep master's path. ALIASC05 adds a pointer held in a field of a local struct
+value (`h.p = &x; h.p->u = ...`, nested and constant-index holders); pointer fields of pointer roots (`hp->p->u`) stay out. Still open, not
+ruled: an element store into a by-value PARAMETER `w.arr[0] = mk()` (rc 133), a distinct root kind.
+The ruling's spelled fix `T x = move f(a);` does not compile ("cannot 'move' the 'alias' value 'f'"); the refusal keeps
+OWNRET's text (rebind the whole borrow local or assign through the owner).
 
 c02, measured 2026-12-16 on master f68c2f7cd (-o): compiles, run rc 133 (abort, double free).
 ```cflat

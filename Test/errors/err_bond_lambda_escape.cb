@@ -8,13 +8,9 @@ import cpp "functional";
 struct Counter {
     int value = default;
 };
+Lambda<int()> lammove3GlobalRef = default;
 
-Lambda<void()> escape() {
-    expect_error("bonded value whose source 'c' is not a 'bond' parameter");
-    Counter c;
-    Lambda<void()> inc = () => { c.value = c.value + 1; };
-    return inc;
-}
+// Phase 3: escapeList is covered by lam3_returned_named_closure_mutates_own_list_capture.
 
 Lambda<void()> id(Lambda<void()> f) { return f; }
 Lambda<void()> gEscapedThroughIdentity = default;
@@ -245,17 +241,6 @@ void t529R3RejectEarlierSameScopeDestination() {
     unique<T529SetterRes> owner = unique<T529SetterRes>(new T529SetterRes());
     Lambda<int()> closure = () => { return owner->value; };
     receiver.set(closure);
-}
-
-// A list<T> is a non-pointer struct, so it reference-captures like the Counter above and the
-// closure is bonded to it. Pre-fix the list was deep-copied into the env, the return compiled,
-// and the body's mutations were silently discarded. One leg per function: the bare-semicolon
-// form arms the expectation for the rest of the enclosing scope.
-Lambda<void()> escapeList() {
-    expect_error("bonded value whose source 'xs' is not a 'bond' parameter");
-    list<int> xs = default;
-    Lambda<void()> add = () => { xs.add(1); };
-    return add;
 }
 
 // Same for a dictionary, and through an ASSIGNMENT to a wider scope rather than a return.
@@ -669,7 +654,7 @@ Lambda<int()> clpfxCtorGlobal = default;
 namespace _closure_fat_ptr {
     void dtorClpfx(Lambda<int()> value) { clpfxCtorGlobal = value; }
 }
-expect_error("the constructor of 'ClpfxCtorValue' returns the object by value") {
+expect_error("the constructor of 'ClpfxCtorValue' lets 'this' escape into storage") {
     struct ClpfxCtorValue {
         int value = default;
         ClpfxCtorValue(int initial) {
@@ -710,4 +695,52 @@ void lamr5NestedRet() {
     LamR5T x = default;
     Lambda<Lambda<int()>()> mk = () => { return () => { return x.id; }; };
     Lambda<int()> a = mk();
+}
+
+// LAMMOVE3 r5: writes and earlier borrowing closures keep these captures bonded.
+expect_error("returning bonded value whose source 's' is not a 'bond' parameter") {
+    Lambda<int()> lammove3BetweenWrite()
+    {
+        Counter s = default;
+        s.value = 7;
+        Lambda<int()> f = () => { return s.value; };
+        s.value = 9;
+        return f;
+    }
+}
+
+expect_error("returning bonded value whose source 's' is not a 'bond' parameter") {
+    Lambda<int()> lammove3EarlierBorrowerPhase3()
+    {
+        Counter s = default;
+        s.value = 7;
+        Lambda<int()> k = () => { return s.value; };
+        Lambda<int()> g = () => { return s.value; };
+        return g;
+    }
+}
+
+expect_error("cannot store a lambda with a by-reference capture of non-static local 's' into program-lifetime storage") {
+    void lammove3EarlierBorrowerPhase2()
+    {
+        Counter s = default;
+        s.value = 7;
+        Lambda<int()> k = () => { return s.value; };
+        lammove3GlobalRef = () => { return s.value; };
+    }
+}
+
+expect_error("use of moved variable 's'") {
+    void lammove3SwitchBreakDoesNotEndFunction(int branch)
+    {
+        Counter s = default;
+        s.value = 7;
+        Lambda<int()> k = () => { return s.value; };
+        switch (branch)
+        {
+            case 1: lammove3GlobalRef = () => { return s.value; }; break;
+            default: break;
+        }
+        k();
+    }
 }

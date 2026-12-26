@@ -6527,11 +6527,13 @@ void LLVMBackend::StampLiteralIdentity(NamedVariable& source, std::string_view t
 {
         if (text.empty() || !source.LiteralIdentity.empty()) return;
         bool suffixed = false;
-        const std::string identity = LiteralIdentityForOverload(text, &suffixed);
+        bool wideDecimal = false;
+        const std::string identity = LiteralIdentityForOverload(text, &suffixed, &wideDecimal);
         if (identity.empty()) return;
         source.LiteralIdentity = identity;
         source.LiteralIdentitySuffixed = suffixed;
         source.LiteralSigned = LiteralTextHasSign(text);
+        source.LiteralIdentityWideDecimal = wideDecimal;
 }
 
 /*

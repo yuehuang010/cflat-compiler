@@ -1529,8 +1529,38 @@ int OpconvB11Legs()
     return 0;
 }
 
+int wideid_native_pick(int x) { return 1; }
+int wideid_native_pick(long x) { return 2; }
+int wideid_native_pick(ulong x) { return 3; }
+int wideid_native_pick(u64 x) { return 4; }
+int wideid_regress_f3(i64 x) { return 4; }
+int wideid_regress_f3(u64 x) { return 5; }
+int wideid_regress_f6(long x) { return 2; }
+int wideid_regress_f6(u64 x) { return 5; }
+int WideIdNativeAddLegs(int argc)
+{
+    if (wideid_native_pick(argc + 9223372036854775808) != 3) return 301564;
+    if (wideid_native_pick(9223372036854775808 + 1) != 3) return 301565;
+    if (wideid_native_pick(argc > 0 ? 9223372036854775808 : 9223372036854775809) != 3) return 301566;
+    return 0;
+}
+int WideIdNativeLegs()
+{
+    int expected = 3;
+    if const (__WINDOWS__) expected = 4;
+    if (wideid_native_pick(9223372036854775808) != expected) return 301560;
+    if (wideid_native_pick(18446744073709551615) != expected) return 301561;
+    if (wideid_regress_f3(9223372036854775808) != 5) return 301562;
+    if (wideid_regress_f6(9223372036854775808) != 5) return 301563;
+    return 0;
+}
+
 extern int main()
 {
+    int wideidCode = WideIdNativeLegs();
+    if (wideidCode != 0) return wideidCode;
+    int wideidAddCode = WideIdNativeAddLegs(0);
+    if (wideidAddCode != 0) return wideidAddCode;
     int litargCode = litargCallLegs();
     if (litargCode != 0) return litargCode;
     int opconvB11Code = OpconvB11Legs();

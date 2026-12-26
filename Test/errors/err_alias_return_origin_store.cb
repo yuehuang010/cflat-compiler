@@ -390,3 +390,117 @@ expect_error("cannot assign owning field 'AroT.u' through 'alias' borrow 'x'") {
 expect_error("through 'alias' borrow 'x'") {
     int aroStoreIntoNestedCopy() { AroH h = default; h.t = aroMk(1); AroH x = aroGeneric<AroH>(h); x.t.u = aroNew(9); return h.t.u->v; }
 }
+
+// ALIASC02: an owning store into an ELEMENT of a fixed-array field of the shallow copy drops a value 'a'
+// still owns, as a store into the field itself does (accept set in Test/test_move.cb, arf_c02_element_*).
+struct AroSA { string ss[2]; unique AroR* u = nullptr; };
+AroSA aroSAPass(AroSA w) { return w; }
+expect_error("cannot assign owning field 'AroA.arr' through 'alias' borrow 'x'") {
+    int aroStoreElementCallIntoCopy() { AroA a = aroMkA(); AroA x = aroAPass(a); x.arr[0] = aroMkI(9); return a.arr[0].u->v; }
+}
+expect_error("cannot assign owning field 'AroA.arr' through 'alias' borrow 'x'") {
+    int aroStoreElementMoveIntoCopy() { AroA a = aroMkA(); AroA x = aroAPass(a); AroI t = aroMkI(9); x.arr[1] = move t; return a.arr[1].u->v; }
+}
+expect_error("cannot assign owning field 'AroA.arr' through 'alias' borrow 'x'") {
+    int aroStoreElementDefaultIntoCopy() { AroA a = aroMkA(); AroA x = aroAPass(a); x.arr[0] = default; return a.arr[0].u->v; }
+}
+expect_error("cannot assign owning field 'AroA.arr' through 'alias' borrow 'x'") {
+    int aroStoreElementIndexIntoCopy() { AroA a = aroMkA(); AroA x = aroAPass(a); int i = 1; x.arr[i] = aroMkI(9); return a.arr[1].u->v; }
+}
+expect_error("cannot assign owning field 'AroSA.ss' through 'alias' borrow 'x'") {
+    int aroStoreStringElementIntoCopy() { AroSA a = default; a.ss[0] = "q"; AroSA x = aroSAPass(a); x.ss[0] = "abc"; return (int)a.ss[0].length(); }
+}
+expect_error("cannot assign owning field 'AroUA.us' through 'alias' borrow 'x'") {
+    int aroStoreUniqueElementIntoCopy() { AroUA a = aroMkUA(); AroUA x = aroUAPass(a); x.us[0] = aroNew(9); return a.us[0]->v; }
+}
+// ALIASC03: null is still an owning store into the shallow copy; no prior value may be dropped.
+expect_error("cannot assign owning field 'AroT.u' through 'alias' borrow 'x'") {
+    int aroStoreNullIntoCopy() { AroT a = aroMk(1); AroT x = aroPass(a); x.u = nullptr; return 0; }
+}
+expect_error("cannot assign owning field 'AroI.u' through 'alias' borrow 'x'") {
+    int aroStoreNullIntoElementCopy() { AroA a = aroMkA(); AroA x = aroAPass(a); x.arr[0].u = nullptr; return 0; }
+}
+expect_error("cannot assign owning field 'AroP.s' through 'alias' borrow 'x'") {
+    int aroAppendStringIntoCopy() { AroP a = aroMkP(); AroP x = aroPPass(a); x.s += "d"; return 0; }
+}
+expect_error("cannot assign owning field 'AroSA.ss' through 'alias' borrow 'x'") {
+    int aroAppendStringElementIntoCopy() { AroSA a = default; a.ss[0] = "abc"; a.u = aroNew(1);
+        AroSA x = aroSAPass(a); x.ss[0] += "d"; return 0; }
+}
+// ALIASC04: indirect spellings still name the unrebound copy, so owning stores are refused.
+expect_error("through 'alias' borrow") {
+    int aroPointerFieldStore() { AroT a = aroMk(1); AroT x = aroPass(a); AroT* p = &x;
+        p->u = aroNew(9); return 0; }
+}
+expect_error("through 'alias' borrow") {
+    int aroPointerElementStore() { AroA a = aroMkA(); AroA x = aroAPass(a); AroA* p = &x;
+        p->arr[0] = aroMkI(9); return 0; }
+}
+expect_error("through 'alias' borrow") {
+    int aroPointerRuntimeElementStore() { AroA a = aroMkA(); AroA x = aroAPass(a); AroA* p = &x; int i = 1;
+        p->arr[i] = aroMkI(9); return 0; }
+}
+expect_error("through 'alias' borrow") {
+    int aroPointerNullStore() { AroT a = aroMk(1); AroT x = aroPass(a); AroT* p = &x;
+        p->u = nullptr; return 0; }
+}
+expect_error("through 'alias' borrow") {
+    int aroPointerStringAppend() { AroP a = aroMkP(); AroP x = aroPPass(a); AroP* p = &x;
+        p->s += "d"; return 0; }
+}
+expect_error("through 'alias' borrow") {
+    int aroPointerStringElementAppend() { AroSA a = default; a.ss[0] = "abc"; AroSA x = aroSAPass(a); AroSA* p = &x;
+        p->ss[0] += "d"; return 0; }
+}
+expect_error("through 'alias' borrow") {
+    int aroAliasFieldStore() { AroT a = aroMk(1); AroT x = aroPass(a); alias AroT y = x;
+        y.u = aroNew(9); return 0; }
+}
+expect_error("through 'alias' borrow") {
+    int aroAliasElementStore() { AroA a = aroMkA(); AroA x = aroAPass(a); alias AroA y = x;
+        y.arr[0] = aroMkI(9); return 0; }
+}
+expect_error("through 'alias' borrow") {
+    int aroAliasRuntimeElementStore() { AroA a = aroMkA(); AroA x = aroAPass(a); alias AroA y = x; int i = 1;
+        y.arr[i] = aroMkI(9); return 0; }
+}
+expect_error("through 'alias' borrow") {
+    int aroAliasNullStore() { AroT a = aroMk(1); AroT x = aroPass(a); alias AroT y = x;
+        y.u = nullptr; return 0; }
+}
+expect_error("through 'alias' borrow") {
+    int aroAliasStringAppend() { AroP a = aroMkP(); AroP x = aroPPass(a); alias AroP y = x;
+        y.s += "d"; return 0; }
+}
+expect_error("through 'alias' borrow") {
+    int aroAliasStringElementAppend() { AroSA a = default; a.ss[0] = "abc"; AroSA x = aroSAPass(a); alias AroSA y = x;
+        y.ss[0] += "d"; return 0; }
+}
+// ALIASC05: a local holder's pointer field carries the same single reaching target as a local pointer.
+struct AroPtrH { AroT* p = nullptr; AroP* sp = nullptr; };
+struct AroAPtrH { AroA* p = nullptr; };
+struct AroNestedPtrH { AroPtrH inner = default; };
+expect_error("through 'alias' borrow") {
+    int aroHolderPointerFieldStore() { AroT a = aroMk(1); AroT x = aroPass(a); AroPtrH h = default;
+        h.p = &x; h.p->u = aroNew(9); return 0; }
+}
+expect_error("through 'alias' borrow") {
+    int aroHolderPointerElementStore() { AroA a = aroMkA(); AroA x = aroAPass(a); AroAPtrH h = default;
+        h.p = &x; h.p->arr[0] = aroMkI(9); return 0; }
+}
+expect_error("through 'alias' borrow") {
+    int aroHolderPointerNullStore() { AroT a = aroMk(1); AroT x = aroPass(a); AroPtrH h = default;
+        h.p = &x; h.p->u = nullptr; return 0; }
+}
+expect_error("through 'alias' borrow") {
+    int aroHolderPointerStringAppend() { AroP a = aroMkP(); AroP x = aroPPass(a); AroPtrH h = default;
+        h.sp = &x; h.sp->s += "d"; return 0; }
+}
+expect_error("through 'alias' borrow") {
+    int aroNestedHolderPointerStore() { AroT a = aroMk(1); AroT x = aroPass(a); AroNestedPtrH h = default;
+        h.inner.p = &x; h.inner.p->u = aroNew(9); return 0; }
+}
+expect_error("through 'alias' borrow") {
+    int aroArrayHolderPointerStore() { AroT a = aroMk(1); AroT x = aroPass(a); AroPtrH[1] h = default;
+        h[0].p = &x; h[0].p->u = aroNew(9); return 0; }
+}

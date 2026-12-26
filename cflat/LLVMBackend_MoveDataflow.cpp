@@ -1379,6 +1379,14 @@ bool LLVMBackend::InterfaceSlotIsFrameLocal(const llvm::Value* slot) const
                     continue;
                 }
                 if (const auto* call = llvm::dyn_cast<llvm::CallBase>(u))
+                {
+                    // An in-place ctor filling the slot writes it, like a store.
+                    if (SretWriteDestination(call) == cur
+                        && std::none_of(call->arg_begin() + 1, call->arg_end(),
+                               [&](const llvm::Use& arg) { return arg.get() == cur; }))
+                        continue;
+                }
+                if (const auto* call = llvm::dyn_cast<llvm::CallBase>(u))
                     if (const llvm::Function* f = call->getCalledFunction(); f != nullptr
                         && (f->getName().starts_with("llvm.dbg.")
                             || f->getName().starts_with("llvm.lifetime.")
@@ -1390,14 +1398,17 @@ bool LLVMBackend::InterfaceSlotIsFrameLocal(const llvm::Value* slot) const
         return true;
     }
 
-bool LLVMBackend::StoreWritesInterfaceLoc(const llvm::StoreInst* st, const llvm::AllocaInst* base,
+bool LLVMBackend::StoreWritesInterfaceLoc(const llvm::Instruction* st, const llvm::AllocaInst* base,
                                         llvm::ArrayRef<uint64_t> path,
                                         llvm::SmallVectorImpl<uint64_t>& storePath)
 {
         // The declaration's zero splat is compiler-emitted storage hygiene, not an assignment of
         // an implementation; hiding it keeps every proof answering what it answered without it.
         if (st->getMetadata(kIfaceDeclSplatMD) != nullptr) return false;
-        auto* dest = const_cast<llvm::Value*>(st->getPointerOperand());
+        const auto* store = llvm::dyn_cast<llvm::StoreInst>(st);
+        auto* dest = const_cast<llvm::Value*>(store != nullptr ? store->getPointerOperand()
+                                                               : SretWriteDestination(st));
+        if (dest == nullptr) return false;
         if (ResolveIfaceStorageLoc(dest, storePath) != base) return false;
         const size_t common = std::min(storePath.size(), path.size());
         for (size_t i = 0; i < common; ++i)
@@ -1425,14 +1436,21 @@ const llvm::Constant* LLVMBackend::NullIfaceStoredConstant(const llvm::Value* v)
         return result;
     }
 
-bool LLVMBackend::NullIfaceStoreAffectsLoc(const llvm::StoreInst* st, const llvm::AllocaInst* base,
+const llvm::Constant* LLVMBackend::NullIfaceWrittenConstant(const llvm::Instruction* write)
+{
+        if (const auto* store = llvm::dyn_cast<llvm::StoreInst>(write))
+            return NullIfaceStoredConstant(store->getValueOperand());
+        return SretCallImage(llvm::dyn_cast<llvm::CallBase>(write));
+    }
+
+bool LLVMBackend::NullIfaceStoreAffectsLoc(const llvm::Instruction* st, const llvm::AllocaInst* base,
                                          llvm::ArrayRef<uint64_t> path, bool& leavesNull)
 {
         leavesNull = false;
         llvm::SmallVector<uint64_t, 4> storePath;
         if (!StoreWritesInterfaceLoc(st, base, path, storePath)) return false;
         if (storePath.size() > path.size()) return true;
-        const llvm::Constant* stored = NullIfaceStoredConstant(st->getValueOperand());
+        const llvm::Constant* stored = NullIfaceWrittenConstant(st);
         for (size_t i = storePath.size(); stored != nullptr && i < path.size(); ++i)
             stored = stored->getAggregateElement(static_cast<unsigned>(path[i]));
         leavesNull = (stored != nullptr && stored->isNullValue());
@@ -1446,8 +1464,8 @@ std::vector<LLVMBackend::NullIfaceLocFacts> LLVMBackend::CollectNullIfaceLocFact
         for (llvm::BasicBlock& BB : *F)
             for (llvm::Instruction& inst : BB)
             {
-                const auto* st = llvm::dyn_cast<llvm::StoreInst>(&inst);
-                if (st == nullptr) continue;
+                const llvm::Instruction* st = &inst;
+                if (!llvm::isa<llvm::StoreInst>(st) && SretWriteDestination(st) == nullptr) continue;
                 for (size_t i = 0; i < live.size(); ++i)
                 {
                     bool leavesNull = false;
@@ -1485,8 +1503,8 @@ bool LLVMBackend::CrossBlockProvesNullIface(llvm::Function* F, const PendingNull
         for (llvm::Instruction& inst : *anchorBB)
         {
             if (&inst == rec.Anchor) break;
-            const auto* st = llvm::dyn_cast<llvm::StoreInst>(&inst);
-            if (st == nullptr) continue;
+            const llvm::Instruction* st = &inst;
+            if (!llvm::isa<llvm::StoreInst>(st) && SretWriteDestination(st) == nullptr) continue;
             bool leavesNull = false;
             if (NullIfaceStoreAffectsLoc(st, rec.Base, rec.Path, leavesNull) && !leavesNull)
                 return false;
@@ -1556,22 +1574,22 @@ bool LLVMBackend::CrossBlockProvesNullIface(llvm::Function* F, const PendingNull
 bool LLVMBackend::SameBlockProvesNullIface(const PendingNullIfaceDispatch& rec) const
 {
         llvm::BasicBlock* bb = rec.Anchor->getParent();
-        const llvm::StoreInst* last = nullptr;
+        const llvm::Instruction* last = nullptr;
         llvm::SmallVector<uint64_t, 4> storePath, lastPath;
         bool reachedAnchor = false;
         for (const llvm::Instruction& inst : *bb)
         {
             if (&inst == rec.Anchor) { reachedAnchor = true; break; }
-            if (const auto* st = llvm::dyn_cast<llvm::StoreInst>(&inst))
-                if (StoreWritesInterfaceLoc(st, rec.Base, rec.Path, storePath))
-                { last = st; lastPath = storePath; }
+            if (llvm::isa<llvm::StoreInst>(inst) || SretWriteDestination(&inst) != nullptr)
+                if (StoreWritesInterfaceLoc(&inst, rec.Base, rec.Path, storePath))
+                { last = &inst; lastPath = storePath; }
         }
         if (!reachedAnchor || last == nullptr) return false;
         // A write reaching only PART of the receiver (e.g. just the vtable half of the fat
         // pointer) leaves the rest unaccounted for. A write covering a strict PREFIX of the
         // path - a whole-struct or whole-array store - is a full write of the sub-location.
         if (lastPath.size() > rec.Path.size()) return false;
-        const llvm::Constant* stored = NullIfaceStoredConstant(last->getValueOperand());
+        const llvm::Constant* stored = NullIfaceWrittenConstant(last);
         for (size_t i = lastPath.size(); stored != nullptr && i < rec.Path.size(); ++i)
             stored = stored->getAggregateElement(static_cast<unsigned>(rec.Path[i]));
         return stored != nullptr && stored->isNullValue();

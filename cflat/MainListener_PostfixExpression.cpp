@@ -2244,8 +2244,12 @@ int MainListener::TryEmitCxxParenAggregateMembers(const std::string& sourceTypeN
                 {
                     bool suffixedLiteral = false;
                     if (element.LiteralIdentity.empty())
+                    {
+                        bool wideDecimal = false;
                         element.LiteralIdentity = LLVMBackend::LiteralIdentityForOverload(
-                            expression->getText(), &suffixedLiteral);
+                            expression->getText(), &suffixedLiteral, &wideDecimal);
+                        element.LiteralIdentityWideDecimal = wideDecimal;
+                    }
                     TypeUntypedCtorArg(element.TypeAndValue, value,
                         suffixedLiteral ? element.LiteralIdentity.get() : std::string());
                 }
@@ -2309,7 +2313,24 @@ static bool IsLiteralOnlyTree(antlr4::tree::ParseTree* node)
 
 bool MainListener::IsCxxBraceDeferrableConstruction(antlr4::tree::ParseTree* node) const
 {
-    return compilerLLVM != nullptr && IsSoleCxxClassConstruction(*compilerLLVM, node);
+    return compilerLLVM != nullptr
+        && (IsSoleCxxClassConstruction(*compilerLLVM, node) || !BraceValueCxxClass(node).empty());
+}
+
+std::string MainListener::BraceValueCxxClass(antlr4::tree::ParseTree* node) const
+{
+    auto* brace = compilerLLVM != nullptr ? SoleBraceConstruction(node) : nullptr;
+    if (brace == nullptr) return {};
+    // The synthetic type node is cached per brace context; reading it does not change the tree.
+    auto* self = const_cast<MainListener*>(this);
+    auto* typeSpec = self->BraceConstructionTypeSpecifier(brace);
+    std::string genericBase;
+    if (typeSpec == nullptr || (GenericSpecOf(typeSpec, genericBase) != nullptr
+            && (compilerLLVM->AnyGenericTypeTemplateNamed(genericBase)
+                || compilerLLVM->AnyGenericTypeTemplateNamed(compilerLLVM->ResolveQualifiedName(genericBase)))))
+        return {};
+    const std::string typeName = compilerLLVM->ResolveTypeAlias(self->ParseTypeSpecifierName(typeSpec, nullptr));
+    return compilerLLVM->IsForeignCxxClassWithConstructors(typeName) ? typeName : std::string();
 }
 
 /*
@@ -2356,6 +2377,15 @@ bool MainListener::HasCxxClassPrvalueArgument(antlr4::tree::ParseTree* node) con
                 && compiler->IsCxxRecord(compiler->ResolveTypeAlias(symbol.ReturnType.TypeName));
         });
     };
+    if (auto* brace = SoleBraceConstruction(node))
+    {
+        auto* list = brace->initializerList();
+        for (auto* field : list != nullptr ? list->fieldInit() : std::vector<CFlatParser::FieldInitContext*>{})
+            if (field->assignmentExpression().size() != 1
+                || classResult(classResult, field->assignmentExpression(0)))
+                return true;
+        return false;
+    }
     for (auto* list : SoleCxxConstructionPostfix(node)->argumentExpressionList())
         for (auto* argument : list->argumentNamedExpression())
             if (classResult(classResult, argument->assignmentExpression()))
@@ -2366,6 +2396,7 @@ bool MainListener::HasCxxClassPrvalueArgument(antlr4::tree::ParseTree* node) con
 std::string MainListener::CxxBraceDeferrableConstructionClass(antlr4::tree::ParseTree* node) const
 {
     if (!IsCxxBraceDeferrableConstruction(node)) return {};
+    if (SoleBraceConstruction(node) != nullptr) return BraceValueCxxClass(node);
     auto* postfix = SoleCxxConstructionPostfix(node);
     auto* generic = postfix->primaryExpression() != nullptr
         ? postfix->primaryExpression()->genericIdentifier() : nullptr;
@@ -2388,6 +2419,16 @@ bool MainListener::IsQuietCxxBraceElement(antlr4::tree::ParseTree* node) const
     if (node == nullptr) return false;
     if (IsLiteralOnlyTree(node)) return true;
     if (!IsCxxBraceDeferrableConstruction(node)) return false;
+    if (auto* brace = SoleBraceConstruction(node))
+    {
+        auto* list = brace->initializerList();
+        for (auto* field : list != nullptr ? list->fieldInit() : std::vector<CFlatParser::FieldInitContext*>{})
+            if (field->Identifier() != nullptr || field->Colon() != nullptr
+                || field->assignmentExpression().size() != 1
+                || !IsQuietCxxBraceElement(field->assignmentExpression(0)))
+                return false;
+        return true;
+    }
     auto* postfix = SoleCxxConstructionPostfix(node);
     for (auto* list : postfix->argumentExpressionList())
         for (auto* argument : list->argumentNamedExpression())
@@ -4057,7 +4098,7 @@ void MainListener::MaterializeDefaultArgument(antlr4::ParserRuleContext* ctx, LL
                     return;
                 // Lowered sret prvalues already own their result slot, which the ABI can pass
                 // directly to the callee. Do not register a second copy beside that slot.
-                if (directLoweredSret)
+                if (directLoweredSret && !Compiler(ctx)->NativeCtorResultIsPlainValue(dest.TypeName))
                     if (auto* source = Compiler(ctx)->LoweredSretTempOf(
                             argNV.Primary, Compiler(ctx)->GetType(dest)))
                     {
@@ -8127,6 +8168,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             if (stringFunctional)
                                 namedVar = ParseStringFunctionalConstruction(prevPrimary,
                                     childLimit == 1 ? use : ResultUse::Value);
+                            else if (auto* braceValue = prevPrimary->braceConstruction())
+                                namedVar = ParseBraceConstruction(braceValue);
                             else
                             {
                                 namedVar.Primary = ParsePrimaryExpression(
@@ -8139,8 +8182,10 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 if (!literalType.TypeName.empty())
                                 {
                                     namedVar.TypeAndValue = literalType;
+                                    bool wideDecimal = false;
                                     namedVar.LiteralIdentity = LLVMBackend::LiteralIdentityForOverload(
-                                        literal->getText(), &namedVar.LiteralIdentitySuffixed);
+                                        literal->getText(), &namedVar.LiteralIdentitySuffixed, &wideDecimal);
+                                    namedVar.LiteralIdentityWideDecimal = wideDecimal;
                                 }
                                 namedVar.IsRvalue = true;
                             }
@@ -8763,8 +8808,10 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             else if (rvalue->getType()->isIntegerTy() && !idxNamed.TypeAndValue.Pointer)
                             {
                                 idxNV.InferSourceTypeName = idxNamed.TypeAndValue.TypeName;
+                                bool wideDecimal = false;
                                 idxNV.LiteralIdentity = LLVMBackend::LiteralIdentityForOverload(
-                                    expressCtx->assignmentExpression()->getText());
+                                    expressCtx->assignmentExpression()->getText(), nullptr, &wideDecimal);
+                                idxNV.LiteralIdentityWideDecimal = wideDecimal;
                                 if (idxNamed.TypeAndValue.IsScopedEnum
                                     || Compiler(ctx)->IsScopedEnumTypeName(idxNamed.TypeAndValue.TypeName))
                                 {
@@ -13682,11 +13729,13 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     argVar.Primary = argValue;
                                     argVar.BaseType = argValue->getType();
                                     // Same literal identity rule as a direct-class call.
+                                    bool wideDecimal = false;
                                     argVar.LiteralIdentity = LLVMBackend::LiteralIdentityForOverload(
                                         namedArgument->assignmentExpression()->getText(),
-                                        &argVar.LiteralIdentitySuffixed);
+                                        &argVar.LiteralIdentitySuffixed, &wideDecimal);
                                     argVar.LiteralSigned = LLVMBackend::LiteralTextHasSign(
                                         namedArgument->assignmentExpression()->getText());
+                                    argVar.LiteralIdentityWideDecimal = wideDecimal;
                                     argVar.IsCxxMacroGlobal = argNV.IsCxxMacroGlobal;
                                     argVar.IsCxxNullIntegerMacro = argNV.IsCxxNullIntegerMacro;
                                     argVar.IsCxxMacroJoin = argNV.IsCxxMacroJoin;
@@ -13710,8 +13759,15 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     argVar.IsOwningStruct = argNV.IsOwningStruct;
                                     argVar.AllocatedByRawNewArray = argNV.AllocatedByRawNewArray;
                                     argVar.IsCoreUniqueRelease = argNV.IsCoreUniqueRelease;
-                                    if (argNV.RarePtrs.engaged() || argVar.RarePtrs.engaged()) argVar.RarePtrs.mut().RawArrayLength = argNV.RarePtrs.get().RawArrayLength;
+                                    if (argNV.RarePtrs.engaged() || argVar.RarePtrs.engaged())
+                                    {
+                                        argVar.RarePtrs.mut().RawArrayLength = argNV.RarePtrs.get().RawArrayLength;
+                                        argVar.RarePtrs.mut().PointeeRawArrayLength =
+                                            argNV.RarePtrs.get().PointeeRawArrayLength;
+                                    }
                                     argVar.RawArrayLengthStorage = argNV.RawArrayLengthStorage;
+                                    argVar.PointeeRawArrayLengthStorage =
+                                        argNV.PointeeRawArrayLengthStorage;
                                     // Explicit 'move' at the call site: drives move-overload selection
                                     // and the borrow-param diagnostic after overload resolution.
                                     argVar.IsExplicitMove = argNV.IsExplicitMove;
@@ -15118,10 +15174,12 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                         elementVar.Storage = nullptr;
                                                     elementVar.BaseType = elementValue->getType();
                                                     // A literal element keeps its C++ identity (4 is int).
+                                                    bool wideDecimal = false;
                                                     elementVar.LiteralIdentity =
                                                         LLVMBackend::LiteralIdentityForOverload(
                                                             expression->getText(),
-                                                            &elementVar.LiteralIdentitySuffixed);
+                                                            &elementVar.LiteralIdentitySuffixed, &wideDecimal);
+                                                    elementVar.LiteralIdentityWideDecimal = wideDecimal;
                                                     elementVar.TypeAndValue.VariableName.clear();
                                                     if (!cxxClassElement && !scalarLvalue && !elementVar.IsExplicitMove)
                                                         elementVar.IsRvalue = true;
@@ -17276,8 +17334,15 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     argVar.IsOwningStruct = argNV.IsOwningStruct;
                                     argVar.AllocatedByRawNewArray = argNV.AllocatedByRawNewArray;
                                     argVar.IsCoreUniqueRelease = argNV.IsCoreUniqueRelease;
-                                    if (argNV.RarePtrs.engaged() || argVar.RarePtrs.engaged()) argVar.RarePtrs.mut().RawArrayLength = argNV.RarePtrs.get().RawArrayLength;
+                                    if (argNV.RarePtrs.engaged() || argVar.RarePtrs.engaged())
+                                    {
+                                        argVar.RarePtrs.mut().RawArrayLength = argNV.RarePtrs.get().RawArrayLength;
+                                        argVar.RarePtrs.mut().PointeeRawArrayLength =
+                                            argNV.RarePtrs.get().PointeeRawArrayLength;
+                                    }
                                     argVar.RawArrayLengthStorage = argNV.RawArrayLengthStorage;
+                                    argVar.PointeeRawArrayLengthStorage =
+                                        argNV.PointeeRawArrayLengthStorage;
                                     // Explicit 'move' at the call site: drives move-overload selection
                                     // and the borrow-param diagnostic after overload resolution.
                                     argVar.IsExplicitMove = argNV.IsExplicitMove;
@@ -17438,9 +17503,11 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     }
                                     // Preserve source literal identity across lowered-width inference.
                                     const std::string operandText = namedArgument->assignmentExpression()->getText();
+                                    bool wideDecimal = false;
                                     argVar.LiteralIdentity = LLVMBackend::LiteralIdentityForOverload(
-                                        operandText, &argVar.LiteralIdentitySuffixed);
+                                        operandText, &argVar.LiteralIdentitySuffixed, &wideDecimal);
                                     argVar.LiteralSigned = LLVMBackend::LiteralTextHasSign(operandText);
+                                    argVar.LiteralIdentityWideDecimal = wideDecimal;
                                     // Preserve unsigned-integer TypeName so Upconvert can choose ZExt over SExt.
                                     if (argNV.TypeAndValue.Rare.engaged() || argVar.TypeAndValue.Rare.engaged())
                                         argVar.TypeAndValue.Rare.mut().EnumBacking = argNV.TypeAndValue.Rare.get().EnumBacking;
@@ -21186,6 +21253,18 @@ static bool IsDirectLambdaValuePath(antlr4::tree::ParseTree* lambda,
     return node == value;
 }
 
+static CFlatParser::InitDeclaratorContext* LambdaLocalInitializer(
+    CFlatParser::LambdaExpressionContext* lambda)
+{
+    antlr4::tree::ParseTree* node = lambda;
+    while (RuleAs<CFlatParser::InitializerContext>(node) == nullptr
+        && node->parent != nullptr && node->parent->children.size() == 1)
+        node = node->parent;
+    if (RuleAs<CFlatParser::InitializerContext>(node) == nullptr || node->parent == nullptr)
+        return nullptr;
+    return RuleAs<CFlatParser::InitDeclaratorContext>(node->parent);
+}
+
 static bool ContainsArrowToken(antlr4::tree::ParseTree* tree)
 {
     if (tree == nullptr) return false;
@@ -21919,21 +21998,43 @@ LLVMBackend::NamedVariable MainListener::ParseLambdaExpression(CFlatParser::Lamb
             cap.OuterBorrowOrigin = (outer.IsRangeForBorrow || paramBorrow || outer.BorrowedOrigin.empty())
                 ? cap.Name : outer.BorrowedOrigin.get();
         }
+        auto* lambdaSource = ctx->getStart()->getInputStream();
+        const std::string lambdaLocation = std::format("{}:{}:{}",
+            lambdaSource == nullptr ? "" : lambdaSource->getSourceName(),
+            ctx->getStart()->getLine(), ctx->getStart()->getCharPositionInLine());
+        const bool hasNamedClosureDecision = namedLambdaLeaves_.contains(lambdaLocation);
         const bool moveCaptures = compiler->GetFunction("__closure_env_new") != nullptr
             && !LambdaLiteralInNestedOrLoop(ctx)
-            && LambdaLiteralIsLeaving(ctx, compiler, lambdaExpectedType, boundAsCallArgument);
+            && !namedLambdaMoveBlocked_.contains(lambdaLocation)
+            && (hasNamedClosureDecision || LambdaLiteralIsLeaving(ctx, compiler, lambdaExpectedType, boundAsCallArgument));
         if (moveCaptures)
             for (auto& cap : captures)
+            {
                 // A borrowed by-value parameter (its caller owns it) stays refused, as on master. Only a
                 // `move` parameter (IsOwning, or IsOwningStruct for a struct with a destructor) may move.
-                if (!cap.IsThis && !cap.OuterBorrow
+                auto* outerCapture = compiler->FindScopedLocalOrArgumentNV(cap.Name);
+                llvm::Value* captureStorage = outerCapture == nullptr ? cap.OuterStorage
+                    : (outerCapture->Storage != nullptr ? outerCapture->Storage : outerCapture->Primary);
+                const bool sameLiteralAlreadySeen = captureStorage != nullptr
+                    && lambdaCaptureStorageByLocation_[lambdaLocation].contains(captureStorage);
+                if (!cap.IsThis && !sameLiteralAlreadySeen && !cap.OuterBorrow
                     && !IsBorrowedParameterCapture(compiler, cap.Name)
+                    && cap.TV.ConstArraySize == 0
                     && cap.TV.TypeName != "string" && cap.TV.TypeName != "__closure_fat_ptr"
                     && cap.ByReference && !compiler->ClosureCaptureHasNoCopy(cap.TV.TypeName))
                 {
                     cap.ByReference = false;
                     cap.MoveIntoEnv = true;
                 }
+            }
+        for (const auto& cap : captures)
+        {
+            auto* outerCapture = compiler->FindScopedLocalOrArgumentNV(cap.Name);
+            llvm::Value* captureStorage = outerCapture == nullptr ? cap.OuterStorage
+                : (outerCapture->Storage != nullptr ? outerCapture->Storage : outerCapture->Primary);
+            if (captureStorage != nullptr)
+                lambdaCaptureStorageByLocation_[lambdaLocation].insert(captureStorage);
+        }
         // A by-value capture of an owning value type is DEEP-COPIED into the env, which then OWNS
         // it (its cleanup fn frees it exactly once); the invoker's unpacked local only BORROWS it.
         // Both the deep-copy-at-store and the borrow-in-body decisions key off this one predicate.
@@ -22163,8 +22264,9 @@ LLVMBackend::NamedVariable MainListener::ParseLambdaExpression(CFlatParser::Lamb
             && (!compiler->IsCxxRecord(returnType.TypeName)
                 || compiler->IsForeignNontrivialCxxClass(returnType.TypeName))
             && compiler->IsDataStructure(returnType.TypeName)
-            && compiler->HasForeignNontrivialCxxField(returnType.TypeName)
-            && compiler->ReturnsViaCxxSret(returnType.TypeName))
+            && ((compiler->HasForeignNontrivialCxxField(returnType.TypeName)
+                    && compiler->ReturnsViaCxxSret(returnType.TypeName))
+                || compiler->ReturnsViaNativeSret(returnType.TypeName)))
         {
             auto nrvoDeclarators = ClassifyNamedLocalReturnCandidates(ctx);
             if (!nrvoDeclarators.empty())
@@ -22540,9 +22642,10 @@ LLVMBackend::NamedVariable MainListener::ParseLambdaExpression(CFlatParser::Lamb
         // with 'unreachable' for module validity.
         bool lambdaBlockUnreachable = compiler->IsCurrentBlockUnreachable();
 
-        if (returnType.TypeName == "void" && !compiler->IsBlockTerminated())
+        const bool lambdaVoidReturn = returnType.TypeName == "void" && !returnType.Pointer;
+        if (lambdaVoidReturn && !compiler->IsBlockTerminated())
             compiler->CreateReturnCall(nullptr);
-        else if (returnType.TypeName != "void" && !compiler->IsBlockTerminated() && !lambdaBlockUnreachable)
+        else if (!lambdaVoidReturn && !compiler->IsBlockTerminated() && !lambdaBlockUnreachable)
             LogErrorContext(ctx, std::format("Lambda '{}' missing return statement.", lambdaName));
 
         compiler->CreateBlockBreak(nullptr, true);
@@ -23830,7 +23933,16 @@ LLVM_ATTRIBUTE_NOINLINE void MainListener::CarryStringViewConstructionBorrow(
             || !NamedVarIsStringView(namedVar) || namedVar.TypeAndValue.Pointer
             || !Compiler(ctx)->IsDataStructure(namedVar.TypeAndValue.TypeName))
             return;
-        auto* call = llvm::dyn_cast_or_null<llvm::CallBase>(namedVar.Primary);
+        auto* call = LLVMBackend::ProducingCallOf(namedVar.Primary);
+        // Built straight into an armed slot (a return's sret): the value is that slot.
+        if (call == nullptr && namedVar.Primary != nullptr && namedVar.Primary->getType()->isPointerTy())
+            for (llvm::User* user : namedVar.Primary->users())
+                if (auto* writer = llvm::dyn_cast<llvm::CallBase>(user);
+                    writer != nullptr && LLVMBackend::SretWriteDestination(writer) == namedVar.Primary)
+                {
+                    call = writer;   // users() lists the newest first
+                    break;
+                }
         llvm::Function* callee = call != nullptr ? call->getCalledFunction() : nullptr;
         if (call != nullptr && callee == nullptr)
             callee = llvm::dyn_cast<llvm::Function>(call->getCalledOperand()->stripPointerCasts());
@@ -23853,6 +23965,400 @@ LLVM_ATTRIBUTE_NOINLINE void MainListener::CarryStringViewConstructionBorrow(
         });
         CarryStackCharBufferBorrow(namedVar, sourceBorrow);
 }
+
+CFlatParser::TypeSpecifierContext* MainListener::BraceConstructionTypeSpecifier(
+        CFlatParser::BraceConstructionContext* ctx) {
+        auto* typeCtx = ctx != nullptr ? ctx->braceConstructionType() : nullptr;
+        if (typeCtx == nullptr || typeCtx->children.empty()) return nullptr;
+        auto& owned = braceConstructionTypeSpecs_[ctx];
+        auto* first = typeCtx->children.front();
+        if (owned.typeSpec != nullptr && !owned.typeSpec->children.empty()
+            && (owned.generic != nullptr ? owned.generic->children.front() : owned.typeSpec->children.front()) == first)
+            return owned.typeSpec.get();
+        // The same children the typeSpecifier alternative would hold; the tree itself is not edited.
+        owned.typeSpec = std::make_unique<CFlatParser::TypeSpecifierContext>(ctx, typeCtx->invokingState);
+        owned.generic.reset();
+        antlr4::tree::ParseTree* child = first;
+        if (typeCtx->genericTypeParameters() != nullptr)
+        {
+            // `Name<args>`: the genericIdentifier alternative.
+            owned.generic = std::make_unique<CFlatParser::GenericIdentifierContext>(
+                owned.typeSpec.get(), typeCtx->invokingState);
+            owned.generic->children = typeCtx->children;
+            owned.generic->start = typeCtx->start;
+            owned.generic->stop = typeCtx->stop;
+            child = owned.generic.get();
+        }
+        else if (typeCtx->children.size() != 1 || TreeAs<antlr4::ParserRuleContext>(first) == nullptr)
+            return nullptr;
+        owned.typeSpec->children.push_back(child);
+        owned.typeSpec->start = typeCtx->start;
+        owned.typeSpec->stop = typeCtx->stop;
+        return owned.typeSpec.get();
+    }
+
+bool MainListener::TryEmitSoleBraceElementInPlace(const std::string& typeName,
+        CFlatParser::InitializerListContext* list, llvm::Value* slot) {
+        if (list == nullptr || slot == nullptr || list->fieldInit().size() != 1) return false;
+        auto* field = list->fieldInit().front();
+        if (field->Identifier() != nullptr || field->Colon() != nullptr || field->Assign() != nullptr
+            || field->LeftBrace() != nullptr || field->assignmentExpression().size() != 1)
+            return false;
+        auto* inner = SoleBraceConstruction(field->assignmentExpression(0));
+        auto* innerType = inner != nullptr ? BraceConstructionTypeSpecifier(inner) : nullptr;
+        if (innerType == nullptr) return false;
+        auto* compiler = Compiler(inner);
+        const std::string resolved = compiler->ResolveTypeAlias(typeName);
+        if (compiler->ResolveTypeAlias(ParseTypeSpecifierName(innerType, nullptr)) != resolved) return false;
+        // An initializer_list constructor may take the element instead (C++ list-init phase 1).
+        if (compiler->CxxClassHasInitializerListConstructor(resolved)) return false;
+        CxxCallArgumentParseStateScope innerScope(compiler);
+        compiler->pendingCxxSretDest_ = slot;
+        compiler->pendingCxxSretTypeName_ = resolved;
+        auto* savedSite = pendingBraceSretSite_;
+        pendingBraceSretSite_ = inner;
+        ParseBraceConstruction(inner);
+        pendingBraceSretSite_ = savedSite;
+        return true;
+    }
+
+// The brace value is its initializer's whole operand: no postfix, operator or call argument above.
+static bool BraceValueIsWholeInitializer(CFlatParser::BraceConstructionContext* ctx)
+{
+    antlr4::tree::ParseTree* node = ctx;
+    while (node->parent != nullptr)
+    {
+        auto* parent = TreeAs<antlr4::ParserRuleContext>(node->parent);
+        if (parent == nullptr || parent->children.size() != 1) break;
+        node = parent;
+    }
+    auto* top = RuleAs<CFlatParser::AssignmentExpressionContext>(node);
+    return top != nullptr && RuleAs<CFlatParser::ArgumentNamedExpressionContext>(top->parent) == nullptr;
+}
+
+/*
+ * BRACEVAL r2: `T{..}` armed as an element of an enclosing brace list or construction becomes a
+ * deferred construction the enclosing wrapper spells `T{..}` (built in its slot, as clang does).
+ * Returns false with failed unset when it does not defer (the caller builds a temporary).
+ */
+bool MainListener::TryDeferBraceConstruction(CFlatParser::BraceConstructionContext* ctx,
+        const std::string& typeName, llvm::Type* objectType, LLVMBackend::NamedVariable& deferred,
+        bool& failed)
+{
+        auto* compiler = Compiler(ctx);
+        if (!cxxDirectConstructionCanDefer_ || cxxDirectConstructionHasLaterSibling_
+            || (cxxDirectConstructionCallOrderSafe_ != nullptr && !*cxxDirectConstructionCallOrderSafe_))
+            return false;
+        if (!cxxDirectConstructionTargetType_.TypeName.empty()
+            && cxxDirectConstructionTargetType_.TypeName != "auto")
+        {
+            auto target = cxxDirectConstructionTargetType_;
+            if (target.Pointer)
+            {
+                if (target.ElemPointer || target.IsAlias || target.IsCxxRefToPointer || target.PointerDepth > 1)
+                    return false;
+                target.Pointer = false;
+                target.PointerDepth = 0;
+            }
+            if (compiler->GetType(target) != objectType) return false;
+        }
+        auto* list = ctx->initializerList();
+        const auto fields = list != nullptr ? list->fieldInit() : std::vector<CFlatParser::FieldInitContext*>{};
+        for (auto* field : fields)
+            if (field->Identifier() != nullptr || field->Colon() != nullptr
+                || (field->LeftBrace() == nullptr && field->assignmentExpression().size() != 1))
+                return false;
+        const bool braceElement = cxxDirectConstructionBraceElement_;
+        deferred.Primary = llvm::UndefValue::get(objectType);
+        deferred.BaseType = objectType;
+        deferred.TypeAndValue.TypeName = typeName;
+        deferred.IsRvalue = true;
+        deferred.IsCxxDirectConstruction = true;
+        deferred.CxxDirectConstructionUsesBraces = true;
+        deferred.CxxDirectConstructionListInit = true;
+        deferred.RareFields.mut().CxxDirectConstructionType = typeName;
+        for (size_t i = 0; i < fields.size(); ++i)
+        {
+            auto* field = fields[i];
+            LLVMBackend::NamedVariable element;
+            if (field->LeftBrace() != nullptr)
+            {
+                if (!BuildCxxNestedBraceElement(field, element)) { failed = true; return false; }
+                deferred.RareFields.mut().CxxDirectConstructionArguments.push_back(std::move(element));
+                continue;
+            }
+            auto* expression = field->assignmentExpression(0);
+            // A nested construction defers too when nothing after it could observe the reorder.
+            bool armed = IsCxxBraceDeferrableConstruction(expression);
+            for (size_t j = i + 1; armed && j < fields.size(); ++j)
+                armed = fields[j]->assignmentExpression().size() == 1
+                    && IsQuietCxxBraceElement(fields[j]->assignmentExpression(0));
+            {
+                CxxCallArgumentScope cxxArgumentScope(inCxxCallArgument_, true);
+                CxxCallArgumentParseStateScope argumentState(compiler);
+                llvm::SaveAndRestore<CFlatParser::AssignmentExpressionContext*> argument(
+                    cxxDirectConstructionArgument_, armed ? expression : nullptr);
+                llvm::SaveAndRestore<bool> canDefer(cxxDirectConstructionCanDefer_, armed);
+                llvm::SaveAndRestore<bool> laterSibling(cxxDirectConstructionHasLaterSibling_, false);
+                llvm::SaveAndRestore<bool*> orderSafe(cxxDirectConstructionCallOrderSafe_, nullptr);
+                llvm::SaveAndRestore<LLVMBackend::TypeAndValue> target(cxxDirectConstructionTargetType_,
+                    LLVMBackend::TypeAndValue{});
+                llvm::SaveAndRestore<bool> nestedBraceElement(cxxDirectConstructionBraceElement_, armed);
+                compiler->lastCxxRetTemp_ = nullptr;
+                compiler->lastCxxRetValue_ = nullptr;
+                element = ParseAssignmentExpressionNamed(expression);
+            }
+            // Not deferred: the evaluated temporary moves in, as a paren-form argument's does.
+            if (!element.IsCxxDirectConstruction && compiler->lastCxxRetTemp_ != nullptr
+                && (element.Storage == compiler->lastCxxRetTemp_
+                    || element.Primary == compiler->lastCxxRetValue_))
+            {
+                element.Storage = compiler->lastCxxRetTemp_;
+                element.IsRvalue = true;
+                element.IsCxxPrvalueTemp = !element.IsExplicitMove;
+            }
+            if (!element.IsCxxDirectConstruction)
+            {
+                llvm::Value* value = element.Primary != nullptr ? element.Primary : LoadNamedVariable(element);
+                if (value == nullptr) { failed = true; return false; } // the parse reported it
+                if (element.TypeAndValue.TypeName.empty())
+                {
+                    bool suffixedLiteral = false;
+                    if (element.LiteralIdentity.empty())
+                    {
+                        bool wideDecimal = false;
+                        element.LiteralIdentity = LLVMBackend::LiteralIdentityForOverload(
+                            expression->getText(), &suffixedLiteral, &wideDecimal);
+                        element.LiteralIdentityWideDecimal = wideDecimal;
+                    }
+                    TypeUntypedCtorArg(element.TypeAndValue, value,
+                        suffixedLiteral ? element.LiteralIdentity.get() : std::string());
+                }
+                element.CxxLvalueKind = CxxArgumentLvalueKind(expression);
+                std::vector<std::string> unusedTargetTypes;
+                PrepareCxxBraceElement(element, value, false, false, std::string(), unusedTargetTypes);
+            }
+            deferred.RareFields.mut().CxxDirectConstructionArguments.push_back(std::move(element));
+        }
+        const auto& arguments = deferred.RareFields.get().CxxDirectConstructionArguments;
+        const bool movedScalarArgument = std::any_of(arguments.begin(), arguments.end(),
+            [&](const auto& a) { return compiler->IsCxxMovedScalarBraceObject(a); });
+        if (!movedScalarArgument && (!braceElement || compiler->CanSpellCxxBraceDeferredConstruction(deferred)))
+        {
+            RefuseDeferredCxxConstructionNarrowing(deferred, ctx);
+            return true;
+        }
+        // The elements are evaluated already: build the temporary from them here instead.
+        llvm::Value* slot = compiler->CreateAlloca(objectType);
+        std::string error;
+        if (!compiler->EmitCxxBraceElementToSlot(deferred, typeName, slot, "into a temporary", error, false))
+        {
+            LogErrorContext(ctx, error.empty() ? std::format("cannot build C++ class '{}' from this brace list",
+                compiler->DisplayCxxClassName(typeName)) : error);
+            failed = true;
+            return false;
+        }
+        if (compiler->IsForeignNontrivialCxxClass(typeName)) compiler->RegisterOwnedStructTemp(slot, typeName);
+        LLVMBackend::NamedVariable built;
+        built.Primary = compiler->CreateLoad(slot);
+        built.Storage = slot;
+        built.BaseType = objectType;
+        built.TypeAndValue.TypeName = typeName;
+        built.IsRvalue = true;
+        built.IsCxxPrvalueTemp = true;
+        compiler->lastOwningResult = true;
+        compiler->lastCxxRetTemp_ = slot;
+        compiler->lastCxxRetValue_ = built.Primary;
+        deferred = std::move(built);
+        return true;
+}
+
+// `T{a = 1}` for a CFlat struct or generic instance: the temporary `T tmp{a = 1};` builds, same
+// field pass. A lowered struct (dtor or owning field) is a call-result temporary: owned by the
+// consumer, destroyed at full-expression end unless a declaration adopts it.
+LLVMBackend::NamedVariable MainListener::ParseCflatBraceValue(
+    CFlatParser::BraceConstructionContext* ctx, const std::string& typeName) {
+        auto* compiler = Compiler(ctx);
+        LLVMBackend::NamedVariable result;
+        llvm::Type* objectType = compiler->GetType(LLVMBackend::TypeAndValue{ .TypeName = typeName });
+        if (objectType == nullptr || !objectType->isStructTy())
+        {
+            LogErrorContext(ctx, compiler->LocalizeMessage("unknown type '{}'",
+                { ctx->braceConstructionType()->getText() }));
+            return result;
+        }
+        // A declaration `T v = T{..};` armed this slot: build in place (C++17 guaranteed elision).
+        const bool armedHere = pendingBraceSretSite_ == ctx;
+        if (armedHere) pendingBraceSretSite_ = nullptr;
+        const bool direct = armedHere && compiler->pendingCxxSretDest_ != nullptr
+            && compiler->ResolveTypeAlias(compiler->pendingCxxSretTypeName_) == typeName;
+        llvm::Value* slot = direct ? compiler->pendingCxxSretDest_ : compiler->CreateAlloca(objectType);
+        if (direct)
+        {
+            compiler->pendingCxxSretDest_ = nullptr;
+            compiler->pendingCxxSretTypeName_.clear();
+        }
+        compiler->SetCurrentDebugLocation(ctx->getStart()->getLine());
+        auto* list = ctx->initializerList();
+        // The declaration zero-fills its slot before the field pass (owning fields start null).
+        compiler->builder->CreateStore(llvm::Constant::getNullValue(objectType), slot);
+        if (list == nullptr || list->fieldInit().empty())
+            EmitStructDefaultInto(slot, typeName);
+        else if (!EmitFreshBraceInitializeAggregate(slot, typeName, list))
+            EmitFieldInitializer(slot, typeName, list);
+        result.Primary = compiler->CreateLoad(slot);
+        result.Storage = slot;
+        result.BaseType = objectType;
+        result.TypeAndValue.TypeName = typeName;
+        result.IsRvalue = true;
+        compiler->lastOwningResult = true;
+        // An owning temporary is a produced value, as a call result is: its consumer destroys it at the
+        // end of the full expression unless a declaration adopted the slot.
+        if (!direct && compiler->IsOwningValueType(typeName))
+        {
+            compiler->nullConditionalTempResults_.push_back(result.Primary);
+            // Ledgered as a by-value owning call result, so a '?:' join scores the arm owning.
+            compiler->RegisterOwnedReturnTemp(result.Primary, typeName,
+                LLVMBackend::TypeAndValue{ .TypeName = typeName }, false);
+            result.Storage = nullptr;
+            result.IsCFlatBraceInitTemp = true;
+        }
+        if (!direct && compiler->IsLoweredCFlatOnlyStruct(typeName))
+        {
+            // Published like a lowered in-place tuple temporary (sret slot owned here).
+            compiler->RegisterOwnedStructTemp(slot, typeName);
+            compiler->lastLoweredRetTemp_ = slot;
+            compiler->lastLoweredRetValue_ = result.Primary;
+            compiler->lastLoweredInPlaceRetTemp_ = slot;
+        }
+        return result;
+}
+
+LLVMBackend::NamedVariable MainListener::ParseBraceConstruction(CFlatParser::BraceConstructionContext* ctx) {
+        auto* compiler = Compiler(ctx);
+        LLVMBackend::NamedVariable result;
+        auto* typeSpec = BraceConstructionTypeSpecifier(ctx);
+        if (typeSpec == nullptr)
+        {
+            LogErrorContext(ctx, compiler->LocalizeMessage("unknown type '{}'",
+                { ctx->braceConstructionType()->getText() }));
+            return result;
+        }
+        const std::string spelled = ctx->braceConstructionType()->getText();
+        std::string genericBase;
+        const bool cflatGeneric = GenericSpecOf(typeSpec, genericBase) != nullptr
+            && (compiler->AnyGenericTypeTemplateNamed(genericBase)
+                || compiler->AnyGenericTypeTemplateNamed(compiler->ResolveQualifiedName(genericBase)));
+        std::string typeName = compiler->ResolveTypeAlias(ParseTypeSpecifierName(typeSpec, nullptr));
+        if (!cflatGeneric && (compiler->IsScopedEnumTypeName(typeName)
+                || !compiler->GetEnumBackingType(typeName).empty()))
+        {
+            LogErrorContext(ctx, std::format(
+                "'{}{{...}}' as a value needs a C++ class; '{}' is an enum, use a cast '({})value' instead",
+                spelled, spelled, spelled));
+            return result;
+        }
+        if (!cflatGeneric && !compiler->IsKnownTypeName(typeName))
+        {
+            // A C++ class template instance named only here: request it as a signature type does.
+            bool requestedPointer = false;
+            int requestedStars = 0;
+            const std::string requested = ResolveSigComponentCodegen(typeSpec, requestedPointer, requestedStars);
+            if (!requestedPointer && compiler->IsKnownTypeName(compiler->ResolveTypeAlias(requested)))
+                typeName = compiler->ResolveTypeAlias(requested);
+        }
+        if (!compiler->IsCxxRecord(typeName) && (cflatGeneric || compiler->IsDataStructure(typeName)))
+            return ParseCflatBraceValue(ctx, typeName);
+        llvm::Type* objectType = compiler->IsCxxRecord(typeName)
+            ? compiler->GetType(LLVMBackend::TypeAndValue{ .TypeName = typeName }) : nullptr;
+        if (objectType == nullptr || !objectType->isStructTy())
+        {
+            LogErrorContext(ctx, compiler->LocalizeMessage("unknown type '{}'", { spelled }));
+            return result;
+        }
+        // Like the declaration form: a nontrivial class needs a destructor cflat can call.
+        if (compiler->IsForeignNontrivialCxxClass(typeName) && !compiler->HasTrivialCxxDtor(typeName)
+            && compiler->GetOrCreateCxxClassDestructor(typeName) == nullptr)
+        {
+            compiler->TryBindRefusedCxxMember(typeName, "__dtor");
+            if (compiler->GetOrCreateCxxClassDestructor(typeName) == nullptr)
+            {
+                LogErrorContext(ctx, std::format(
+                    "cannot build a temporary of C++ class '{}': it has no destructor cflat can call "
+                    "(the destructor is implicit or defined inline in the header)",
+                    compiler->DisplayCxxClassName(typeName)));
+                return result;
+            }
+        }
+        // An armed declaration or return slot of this type is built in place (C++17 elision).
+        const bool armedHere = pendingBraceSretSite_ == ctx;
+        if (armedHere) pendingBraceSretSite_ = nullptr;
+        // An element of an enclosing brace list defers into its wrapper, as `T(..)` does there.
+        if (!armedHere && cxxDirectConstructionArgument_ != nullptr
+            && SoleBraceConstruction(cxxDirectConstructionArgument_) == ctx)
+        {
+            bool failed = false;
+            LLVMBackend::NamedVariable deferred;
+            if (TryDeferBraceConstruction(ctx, typeName, objectType, deferred, failed)) return deferred;
+            if (failed) return result;
+        }
+        const bool sameSlotType = compiler->pendingCxxSretDest_ != nullptr
+            && compiler->ResolveTypeAlias(compiler->pendingCxxSretTypeName_) == typeName;
+        // A field or element slot armed for its sole initializer (`{k = T{5}}`), as a call's sret.
+        const bool flagArmed = !armedHere && sameSlotType && BraceValueIsWholeInitializer(ctx)
+            && (compiler->pendingCxxSretForFixedArray_ || compiler->pendingCxxSretReturn_)
+            && PendingCxxSretCallSiteMatches(*compiler, ctx);
+        const bool direct = (armedHere && sameSlotType) || flagArmed;
+        llvm::Value* slot = direct ? compiler->pendingCxxSretDest_ : compiler->CreateAlloca(objectType);
+        if (direct)
+        {
+            if (flagArmed)
+            {
+                ClearConsumedCxxSretCallSite(*compiler);
+                compiler->pendingCxxSretForFixedArray_ = false;
+                compiler->pendingCxxSretReturn_ = false;
+            }
+            compiler->pendingCxxSretDest_ = nullptr;
+            compiler->pendingCxxSretTypeName_.clear();
+        }
+        bool built = false;
+        const size_t errorsBefore = compiler->emitErrorCount_;
+        {
+            // The elements are their own full expressions' operands: no outer slot is shown to them.
+            CxxCallArgumentParseStateScope elementScope(compiler);
+            compiler->SetCurrentDebugLocation(ctx->getStart()->getLine());
+            auto* list = ctx->initializerList();
+            built = list == nullptr || list->fieldInit().empty()
+                ? EmitCxxEmptyBraceConstruct(slot, typeName, ctx, false)
+                : (TryEmitSoleBraceElementInPlace(typeName, list, slot)
+                    || TryEmitForeignCxxAggregateBraceInit(typeName, list, ctx, slot, false));
+        }
+        if (!built)
+        {
+            if (compiler->emitErrorCount_ == errorsBefore)
+                LogErrorContext(ctx, std::format("cannot build C++ class '{}' from this brace list",
+                    compiler->DisplayCxxClassName(typeName)));
+            return result;
+        }
+        if (!direct && compiler->IsForeignNontrivialCxxClass(typeName))
+            compiler->RegisterOwnedStructTemp(slot, typeName);
+        result.Primary = compiler->CreateLoad(slot);
+        result.Storage = slot;
+        result.BaseType = objectType;
+        result.TypeAndValue.TypeName = typeName;
+        result.IsRvalue = true;
+        result.IsCxxPrvalueTemp = !direct
+            && (compiler->IsForeignNontrivialCxxClass(typeName)
+                || (compiler->IsCxxTriviallyCopyableRecord(typeName)
+                    && compiler->CxxMovePickNeedsClang(typeName)));
+        compiler->lastOwningResult = true;
+        if (!direct)
+        {
+            compiler->lastCxxRetTemp_ = slot;
+            compiler->lastCxxRetValue_ = result.Primary;
+        }
+        return result;
+    }
 
 LLVMBackend::NamedVariable MainListener::ParseStringFunctionalConstruction(
     CFlatParser::PrimaryExpressionContext* ctx, ResultUse use)
@@ -24132,6 +24638,16 @@ LLVMBackend::NamedVariable MainListener::ParseStringFunctionalConstruction(
 llvm::Value* MainListener::ParsePrimaryExpression(CFlatParser::PrimaryExpressionContext* ctx, ResultUse use) {
         auto* compiler = Compiler(ctx);
 
+        if (ctx->genericIdentifier() != nullptr && ctx->genericIdentifier()->Identifier() != nullptr)
+        {
+            auto* start = ctx->getStart();
+            auto* source = start == nullptr ? nullptr : start->getInputStream();
+            const std::string location = start == nullptr ? std::string() : std::format("{}:{}:{}",
+                source == nullptr ? "" : source->getSourceName(), start->getLine(), start->getCharPositionInLine());
+            if (const auto moved = namedLambdaInvalidUses_.find(location); moved != namedLambdaInvalidUses_.end())
+                LogErrorContext(ctx, std::format("use of moved variable '{}' through another closure", moved->second));
+        }
+
         if (auto* operatorCall = ctx->operatorCallName())
         {
             const std::string name = operatorCall->New() != nullptr
@@ -24143,6 +24659,9 @@ llvm::Value* MainListener::ParsePrimaryExpression(CFlatParser::PrimaryExpression
 
         if (auto* tupleCtx = ctx->tupleExpression())
             return ParseTupleExpression(tupleCtx).Primary;
+
+        if (auto* braceValue = ctx->braceConstruction())
+            return ParseBraceConstruction(braceValue).Primary;
 
         if (auto* lambdaCtx = ctx->lambdaExpression())
             return ParseLambdaExpression(lambdaCtx).Primary;
@@ -26265,6 +26784,8 @@ void MainListener::DiagnoseDiscardedOwningReturn(antlr4::ParserRuleContext* ctx,
 bool MainListener::IsDiscardedOwningStructResult(const LLVMBackend::NamedVariable& nv) {
         const std::string& t = nv.TypeAndValue.TypeName;
         if (nv.Primary == nullptr || nv.Storage != nullptr || nv.BaseType == nullptr) return false;
+        // A `T{..}` value is a temporary the discard destroys, not a call result that must be bound.
+        if (nv.IsCFlatBraceInitTemp) return false;
         if (nv.TypeAndValue.Pointer || nv.TypeAndValue.IsAlias || nv.FromOwningTempField) return false;
         if (t.empty() || t == "string" || t == "__closure_fat_ptr") return false;
         return Compiler()->IsOwningValueType(t);
@@ -26385,6 +26906,97 @@ void MainListener::ProcessPlusPlus() {
         }
     }
 
+// A CFlat (non-C++) generic template by this spelling; the queue sites share it.
+bool MainListener::IsCflatGenericTemplate(LLVMBackend* compiler, const std::string& baseName)
+{
+    const size_t dot = baseName.rfind('.');
+    if (dot != std::string::npos
+        && compiler->IsCxxNamespacePath(baseName.substr(0, dot)))
+        return false;
+    const std::string resolved = compiler->ResolveGenericTemplateBase(baseName);
+    return genericStructTemplates.count(resolved) != 0
+        || genericClassTemplates.count(resolved) != 0
+        || genericInterfaceTemplates.count(resolved) != 0;
+}
+
+// The generic-instance arm of the typeSpecifier queue, also reached by a brace value's type (`Box<long>{..}`).
+void MainListener::QueueGenericTypeSpecifierUse(CFlatParser::TypeSpecifierContext* typeSpec,
+    const std::unordered_set<std::string>* localEnumNames, bool insideScopedExpectation,
+    bool afterBareExpectation)
+{
+            std::string baseName;
+            // GenericSpecOf covers both spellings: bare 'Box<int>' and qualified 'NS.Box<int>'.
+            if (auto* genParams = GenericSpecOf(typeSpec, baseName))
+            {
+                auto* compiler = Compiler(typeSpec);
+                const std::string spelledBase = baseName;
+                const bool spelledGenericBaseAlias = compiler->IsGenericBaseAlias(spelledBase)
+                    && !compiler->HasCxxAliasTemplate(spelledBase);
+                const std::string enclosingScope = !structScopeStack.empty() ? structScopeStack.back()
+                    : EnclosingAggregateScopeFromContext(compiler, typeSpec);
+                baseName = ResolveGenericTemplateBaseAtScope(
+                    compiler, baseName, enclosingScope, typeSpec, spelledBase);
+                if (baseName.empty()) return;
+                if ((insideScopedExpectation || afterBareExpectation)
+                    && IsCflatGenericTemplate(Compiler(typeSpec), baseName))
+                    return;  // Let the source-order declaration drain this body under its expectation.
+                if (GenericArgumentsNeedFunctionLocalEnumDeferral(
+                        genParams, localEnumNames, Compiler(typeSpec),
+                        &Compiler(typeSpec)->gts.scannedNonLocalEnumNames,
+                        &Compiler(typeSpec)->gts.scannedTypeNames))
+                    return;  // Queue after the declaration registers the local enum.
+                bool deferForCountof = false;
+                for (auto* entry : genParams->typeParameterList()->typeParameterEntry())
+                    if (entry->shiftExpression() != nullptr && entry->typeSpecifier() == nullptr
+                        && HasUnfoldableCountofCall(compiler,
+                            entry->shiftExpression()))
+                    {
+                        deferForCountof = true;
+                        break;
+                    }
+                if (deferForCountof) return;
+                std::vector<std::string> typeArgs;
+                bool unresolvedTypeArgument = false;
+                // ResolveTypeArgEntry applies active substitutions AND recursively
+                // resolves/queues nested generics (e.g. list<int> inside list<list<int>>).
+                for (auto* entry : genParams->typeParameterList()->typeParameterEntry())
+                {
+                    bool unresolvedArgument = false;
+                    typeArgs.push_back(ResolveTypeArgEntry(
+                        entry, false, &unresolvedArgument));
+                    unresolvedTypeArgument |= unresolvedArgument;
+                }
+                if (unresolvedTypeArgument) return;
+                ResolveEnumTypeArguments(typeArgs);
+                compiler->CompleteCxxTemplateTypeArgs(baseName, typeArgs);
+                bool resolvesAsType = compiler->IsKnownTypeName(baseName)
+                    || compiler->AnyGenericTypeTemplateNamed(baseName)
+                    || compiler->IsGenericInterfaceTemplateName(baseName)
+                    || baseName == "function" || baseName == "Lambda";
+                if (!resolvesAsType)
+                {
+                    std::string candidate = MangledGenericName(baseName, typeArgs, typeSpec);
+                    std::string cxxError;
+                    resolvesAsType = compiler->TryRequestCxxType(
+                        baseName, typeArgs, candidate, cxxError);
+                }
+                if (!resolvesAsType)
+                    return;
+                // Queue PRE-SCAN: run R5 for an alias after it resolves to unique.
+                if (!spelledGenericBaseAlias || baseName == "unique")
+                    compiler->ResolveGenericAliasSpelling(baseName, typeArgs, false);
+                compiler->CompleteCxxTemplateTypeArgs(baseName, typeArgs);
+                // One queue funnel: it also pre-creates the opaque shell, so a LATER
+                // instantiation naming this one as a field type finds a type even when
+                // the forward scan spelled the shell differently (e.g. an alias arg).
+                QueueGenericInstantiation(baseName, typeArgs,
+                                          spelledGenericBaseAlias
+                                              ? MangleGenericInstance(*compiler, baseName, typeArgs)
+                                              : MangledGenericName(baseName, typeArgs, typeSpec), genParams,
+                                          IsPointerOnlyTypeUse(typeSpec));
+            }
+}
+
 void MainListener::ScanAndQueueGenericTypeUses(antlr4::RuleContext* ctx, bool topLevel,
     const std::unordered_set<std::string>* localEnumNames, bool insideScopedExpectation,
     bool afterBareExpectation) {
@@ -26427,16 +27039,6 @@ void MainListener::ScanAndQueueGenericTypeUses(antlr4::RuleContext* ctx, bool to
                 }
         ++memberTypeSilentDepth_;
         struct SilentExit { int& d; ~SilentExit() { --d; } } silentExit{memberTypeSilentDepth_};
-        auto isCflatTemplate = [&](LLVMBackend* compiler, const std::string& baseName) {
-            const size_t dot = baseName.rfind('.');
-            if (dot != std::string::npos
-                && compiler->IsCxxNamespacePath(baseName.substr(0, dot)))
-                return false;
-            const std::string resolved = compiler->ResolveGenericTemplateBase(baseName);
-            return genericStructTemplates.count(resolved) != 0
-                || genericClassTemplates.count(resolved) != 0
-                || genericInterfaceTemplates.count(resolved) != 0;
-        };
         if (ctx->getRuleIndex() == CFlatParser::RuleBlockItemList)
         {
             bool bareExpectationArmed = afterBareExpectation;
@@ -26639,77 +27241,17 @@ void MainListener::ScanAndQueueGenericTypeUses(antlr4::RuleContext* ctx, bool to
                         }
                         break;
                     }
-                    std::string baseName;
-                    // GenericSpecOf covers both spellings: bare 'Box<int>' and qualified 'NS.Box<int>'.
-                    if (auto* genParams = GenericSpecOf(typeSpec, baseName))
-                    {
-                        auto* compiler = Compiler(typeSpec);
-                        const std::string spelledBase = baseName;
-                        const bool spelledGenericBaseAlias = compiler->IsGenericBaseAlias(spelledBase)
-                            && !compiler->HasCxxAliasTemplate(spelledBase);
-                        const std::string enclosingScope = !structScopeStack.empty() ? structScopeStack.back()
-                            : EnclosingAggregateScopeFromContext(compiler, typeSpec);
-                        baseName = ResolveGenericTemplateBaseAtScope(
-                            compiler, baseName, enclosingScope, typeSpec, spelledBase);
-                        if (baseName.empty()) continue;
-                        if ((insideScopedExpectation || afterBareExpectation)
-                            && isCflatTemplate(Compiler(typeSpec), baseName))
-                            continue;  // Let the source-order declaration drain this body under its expectation.
-                        if (GenericArgumentsNeedFunctionLocalEnumDeferral(
-                                genParams, localEnumNames, Compiler(typeSpec),
-                                &Compiler(typeSpec)->gts.scannedNonLocalEnumNames,
-                                &Compiler(typeSpec)->gts.scannedTypeNames))
-                            continue;  // Queue after the declaration registers the local enum.
-                        bool deferForCountof = false;
-                        for (auto* entry : genParams->typeParameterList()->typeParameterEntry())
-                            if (entry->shiftExpression() != nullptr && entry->typeSpecifier() == nullptr
-                                && HasUnfoldableCountofCall(compiler,
-                                    entry->shiftExpression()))
-                            {
-                                deferForCountof = true;
-                                break;
-                            }
-                        if (deferForCountof) continue;
-                        std::vector<std::string> typeArgs;
-                        bool unresolvedTypeArgument = false;
-                        // ResolveTypeArgEntry applies active substitutions AND recursively
-                        // resolves/queues nested generics (e.g. list<int> inside list<list<int>>).
-                        for (auto* entry : genParams->typeParameterList()->typeParameterEntry())
-                        {
-                            bool unresolvedArgument = false;
-                            typeArgs.push_back(ResolveTypeArgEntry(
-                                entry, false, &unresolvedArgument));
-                            unresolvedTypeArgument |= unresolvedArgument;
-                        }
-                        if (unresolvedTypeArgument) continue;
-                        ResolveEnumTypeArguments(typeArgs);
-                        compiler->CompleteCxxTemplateTypeArgs(baseName, typeArgs);
-                        bool resolvesAsType = compiler->IsKnownTypeName(baseName)
-                            || compiler->AnyGenericTypeTemplateNamed(baseName)
-                            || compiler->IsGenericInterfaceTemplateName(baseName)
-                            || baseName == "function" || baseName == "Lambda";
-                        if (!resolvesAsType)
-                        {
-                            std::string candidate = MangledGenericName(baseName, typeArgs, typeSpec);
-                            std::string cxxError;
-                            resolvesAsType = compiler->TryRequestCxxType(
-                                baseName, typeArgs, candidate, cxxError);
-                        }
-                        if (!resolvesAsType)
-                            continue;
-                        // Queue PRE-SCAN: run R5 for an alias after it resolves to unique.
-                        if (!spelledGenericBaseAlias || baseName == "unique")
-                            compiler->ResolveGenericAliasSpelling(baseName, typeArgs, false);
-                        compiler->CompleteCxxTemplateTypeArgs(baseName, typeArgs);
-                        // One queue funnel: it also pre-creates the opaque shell, so a LATER
-                        // instantiation naming this one as a field type finds a type even when
-                        // the forward scan spelled the shell differently (e.g. an alias arg).
-                        QueueGenericInstantiation(baseName, typeArgs,
-                                                  spelledGenericBaseAlias
-                                                      ? MangleGenericInstance(*compiler, baseName, typeArgs)
-                                                      : MangledGenericName(baseName, typeArgs, typeSpec), genParams,
-                                                  IsPointerOnlyTypeUse(typeSpec));
-                    }
+                    QueueGenericTypeSpecifierUse(typeSpec, localEnumNames,
+                        insideScopedExpectation, afterBareExpectation);
+                    break;
+                }
+            case CFlatParser::RuleBraceConstruction:
+                {
+                    // `Box<long>{value = 3}`: its type is queued as the same spelling written as a type.
+                    if (auto* typeSpec = BraceConstructionTypeSpecifier(
+                            static_cast<CFlatParser::BraceConstructionContext*>(ruleCtx)))
+                        QueueGenericTypeSpecifierUse(typeSpec, localEnumNames,
+                            insideScopedExpectation, afterBareExpectation);
                     break;
                 }
             case CFlatParser::RulePrimaryExpression:
@@ -26726,7 +27268,7 @@ void MainListener::ScanAndQueueGenericTypeUses(antlr4::RuleContext* ctx, bool to
                             && !Compiler()->HasCxxAliasTemplate(spelledBase);
                         auto* compiler = Compiler(primaryExpr);
                         if (insideScopedExpectation
-                            && (isCflatTemplate(compiler, baseName)
+                            && (IsCflatGenericTemplate(compiler, baseName)
                                 || genericFunctionTemplates.count(compiler->ResolveGenericFunctionBase(baseName)) != 0))
                             continue;
                         auto* postfix = RuleAs<CFlatParser::PostfixExpressionContext>(primaryExpr->parent);
@@ -26824,10 +27366,12 @@ bool MainListener::BuildCxxNestedBraceElement(CFlatParser::FieldInitContext* nes
                     const auto literalType =
                         ParseLiteralTypeAndValue(literal->getText());
                     nestedValue.TypeAndValue = literalType;
+                    bool wideDecimal = false;
                     nestedValue.LiteralIdentity =
                         LLVMBackend::LiteralIdentityForOverload(
                             literal->getText(),
-                            &nestedValue.LiteralIdentitySuffixed);
+                            &nestedValue.LiteralIdentitySuffixed, &wideDecimal);
+                    nestedValue.LiteralIdentityWideDecimal = wideDecimal;
                 }
         llvm::Value* nestedPrimary = nestedValue.Primary
             ? nestedValue.Primary

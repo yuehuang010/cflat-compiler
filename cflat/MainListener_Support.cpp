@@ -272,6 +272,13 @@ CFlatParser::PostfixExpressionContext* SolePostfixExpressionShape(
         return SolePostfixExpressionShape(primary->expression());
     return nullptr;
 }
+CFlatParser::BraceConstructionContext* SoleBraceConstruction(antlr4::tree::ParseTree* node)
+{
+    auto* postfix = SolePostfixExpressionShape(node);
+    if (postfix == nullptr || postfix->children.size() != 1) return nullptr;
+    auto* primary = postfix->primaryExpression();
+    return primary != nullptr ? primary->braceConstruction() : nullptr;
+}
 std::optional<StringLiteralExpressionInfo> MainListener::StringLiteralExpressionValue(
     antlr4::tree::ParseTree* node)
 {
@@ -460,6 +467,8 @@ size_t CountCallParens(antlr4::tree::ParseTree* node)
 bool FieldInitializerIsSingleCall(CFlatParser::AssignmentExpressionContext* expr)
 {
     if (expr == nullptr) return true;
+    // BRACEVAL: a sole `T{..}` value is one construction too; it builds in an armed slot.
+    if (SoleBraceConstruction(expr) != nullptr) return true;
     antlr4::tree::ParseTree* node = UnwrapInitializerParens(expr);
     while (auto* rule = TreeAs<antlr4::ParserRuleContext>(node))
     {
@@ -1565,7 +1574,7 @@ std::optional<int64_t> FoldIfConstChecked(LLVMBackend* compiler, antlr4::tree::P
     const bool prevWide = gWideFoldMode;
     const int prevHits = gIfConstSignHits;
     gIfConstFoldMode = true;
-    gWideFoldMode = false;
+    gWideFoldMode = true;
     gIfConstSignHits = 0;
     auto folded = FoldCompileTimeInt(compiler, node);
     bool ok = folded.has_value();
@@ -1576,7 +1585,8 @@ std::optional<int64_t> FoldIfConstChecked(LLVMBackend* compiler, antlr4::tree::P
     return ok ? folded : std::nullopt;
 }
 
-std::optional<int64_t> FoldCompileTimeIntWide(LLVMBackend* compiler, antlr4::tree::ParseTree* node)
+std::optional<int64_t> FoldCompileTimeIntWide(LLVMBackend* compiler, antlr4::tree::ParseTree* node,
+    bool* unsigned64)
 {
     const bool prevMode = gIfConstFoldMode;
     const bool prevWide = gWideFoldMode;
@@ -1584,24 +1594,63 @@ std::optional<int64_t> FoldCompileTimeIntWide(LLVMBackend* compiler, antlr4::tre
     gIfConstFoldMode = false;
     gWideFoldMode = true;
     auto folded = FoldCompileTimeInt(compiler, node);
+    if (unsigned64 != nullptr) *unsigned64 = gFoldType.Unsigned && gFoldType.Bits == 64;
     gIfConstFoldMode = prevMode;
     gWideFoldMode = prevWide;
     gFoldType = prevType;
     return folded;
 }
 
-// `Col.G` in a type-argument position: an enum member of a qualified name with one member.
-std::optional<int64_t> FoldQualifiedEnumMemberTypeArg(LLVMBackend* compiler,
-    CFlatParser::QualifiedGenericIdentifierContext* qgid)
+// A qualified type-argument spelling can name a namespace constant or an enum member.
+static bool QualifierNamesValue(LLVMBackend* compiler, const std::string& name,
+    antlr4::tree::ParseTree* use, bool fromScanner);
+std::optional<std::string> FoldQualifiedValueArgSpelling(LLVMBackend* compiler,
+    CFlatParser::QualifiedGenericIdentifierContext* qgid, bool fromScanner)
 {
     if (compiler == nullptr || qgid == nullptr || qgid->genericTypeParameters() != nullptr
-        || qgid->memberNameToken().size() != 1 || qgid->Identifier() == nullptr)
+        || qgid->memberNameToken().empty() || qgid->Identifier() == nullptr)
+        return std::nullopt;
+    return FoldCompileTimeValueArgSpelling(compiler, qgid, fromScanner);
+}
+
+static std::optional<int64_t> FoldQualifiedConstGlobal(LLVMBackend* compiler,
+    const std::string& qualified)
+{
+    if (compiler == nullptr || qualified.empty()) return std::nullopt;
+    auto global = compiler->GetGlobalVariableNV(qualified);
+    auto* gv = llvm::dyn_cast_or_null<llvm::GlobalVariable>(global.Storage);
+    auto* ci = gv != nullptr && gv->hasInitializer()
+        ? llvm::dyn_cast<llvm::ConstantInt>(gv->getInitializer()) : nullptr;
+    if (ci != nullptr && ci->getBitWidth() <= 64 && global.TypeAndValue.IsConstObject())
+    {
+        auto type = ScannerFoldTypeOf(compiler, global.TypeAndValue.TypeName);
+        if (gWideFoldMode && type)
+        {
+            const int64_t raw = type->Unsigned || global.TypeAndValue.TypeName == "bool"
+                ? static_cast<int64_t>(ci->getZExtValue()) : ci->getSExtValue();
+            return FoldTyped(WideConvert(raw, *type), *type);
+        }
+    }
+    int64_t value = 0;
+    if (compiler->TryGetConstGlobalInt(qualified, value))
+        return FoldConstGlobalValue(compiler, qualified, value);
+    return std::nullopt;
+}
+
+static std::optional<int64_t> FoldQualifiedEnumValue(LLVMBackend* compiler,
+    const std::string& enumName, const std::string& member)
+{
+    if (compiler == nullptr || compiler->IsImportedCxxEnumType(enumName))
         return std::nullopt;
     int64_t value = 0;
-    if (!compiler->TryGetEnumMemberInt(qgid->Identifier()->getText(),
-                                       qgid->memberNameToken(0)->getText(), value))
+    if (!compiler->TryGetEnumMemberInt(enumName, member, value))
         return std::nullopt;
-    return value;
+    if (gWideFoldMode)
+        if (auto type = ScannerFoldTypeOf(compiler, enumName))
+            return FoldTyped(WideConvert(value, *type), *type);
+    if (!gWideFoldMode && !InScannerInt32Range(value) && value > 0 && value <= (int64_t)UINT32_MAX)
+        value = (int64_t)(int32_t)(uint32_t)value;
+    return FoldTyped(InScannerInt32Range(value) ? std::optional<int64_t>(value) : std::nullopt);
 }
 
 // A value argument's spelling: the wide fold in its own C type. A u64 above INT64_MAX is held as its bit
@@ -1935,25 +1984,203 @@ static std::optional<LLVMBackend::TypeAndValue> ScanTimeGlobalVariableType(
     return std::nullopt;
 }
 
+static std::optional<LLVMBackend::TypeAndValue> ScanTimeEnclosingFieldType(
+    LLVMBackend* compiler, antlr4::tree::ParseTree* node, const std::string& name)
+{
+    for (auto* parent = node; parent != nullptr; parent = parent->parent)
+    {
+        std::vector<CFlatParser::AggregateMemberContext*> members;
+        if (auto* structure = RuleAs<CFlatParser::StructDefinitionContext>(parent))
+            members = structure->aggregateMember();
+        else if (auto* classDefinition = RuleAs<CFlatParser::ClassDefinitionContext>(parent))
+            members = classDefinition->aggregateMember();
+        else
+            continue;
+        for (auto* member : members)
+        {
+            auto* declaration = member->declaration();
+            auto* list = declaration != nullptr ? declaration->initDeclaratorList() : nullptr;
+            if (list == nullptr) continue;
+            for (auto* item : list->initDeclarator())
+                if (item->declarator() != nullptr
+                    && getDirectDeclName(item->declarator()->directDeclarator()) == name)
+            {
+                LLVMBackend::ScanTimeVariableTypeScopeGuard scope(compiler);
+                SeedScanTimeLocalVariableTypes(compiler, declaration);
+                return compiler->GetScanTimeVariableType(name);
+            }
+        }
+        return std::nullopt;
+    }
+    return std::nullopt;
+}
+
+static void ResolveScanTimeAggregateTypeParameter(LLVMBackend* compiler,
+    antlr4::tree::ParseTree* node, LLVMBackend::TypeAndValue& type)
+{
+    if (compiler == nullptr || node == nullptr || type.TypeName.empty()) return;
+    for (auto* parent = node; parent != nullptr; parent = parent->parent)
+    {
+        if (RuleAs<CFlatParser::StructDefinitionContext>(parent) == nullptr
+            && RuleAs<CFlatParser::ClassDefinitionContext>(parent) == nullptr) continue;
+        auto thisValue = compiler->GetThisPointer();
+        std::string concreteName = thisValue.TypeAndValue.TypeName;
+        if (concreteName.empty()) return;
+        std::string argument;
+        if (compiler->TryGetScanTimeGenericTypeArgument(concreteName, type.TypeName, argument))
+            type.TypeName = std::move(argument);
+        return;
+    }
+}
+
+// Locals of the enclosing blocks, from the declarations that precede the operand's block item. The
+// ForwardRefScanner resolves type arguments before any block is walked, so the scan-time scope is
+// empty there; this rebuilds the visible locals from the tree, innermost block first.
+static std::optional<LLVMBackend::TypeAndValue> ScanTimeEnclosingLocalType(
+    LLVMBackend* compiler, antlr4::tree::ParseTree* node, const std::string& name)
+{
+    for (auto* parent = node; parent != nullptr; parent = parent->parent)
+    {
+        if (RuleAs<CFlatParser::FunctionDefinitionContext>(parent) != nullptr) break;
+        auto* compound = RuleAs<CFlatParser::CompoundStatementContext>(parent);
+        if (compound == nullptr || compound->blockItemList() == nullptr) continue;
+        auto* items = compound->blockItemList();
+        antlr4::tree::ParseTree* current = node;
+        while (current != nullptr && current->parent != items) current = current->parent;
+        if (current == nullptr) continue;
+        for (auto* item : items->blockItem())
+        {
+            if (static_cast<antlr4::tree::ParseTree*>(item) == current) break;
+            auto* declaration = item->declaration();
+            auto* list = declaration != nullptr ? declaration->initDeclaratorList() : nullptr;
+            if (list == nullptr) continue;
+            for (auto* init : list->initDeclarator())
+                if (init->declarator() != nullptr
+                    && getDirectDeclName(init->declarator()->directDeclarator()) == name)
+            {
+                LLVMBackend::ScanTimeVariableTypeScopeGuard scope(compiler);
+                SeedScanTimeLocalVariableTypes(compiler, declaration);
+                return compiler->GetScanTimeVariableType(name);
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+static std::optional<LLVMBackend::TypeAndValue> ScanTimeEnclosingParameterType(
+    LLVMBackend* compiler, antlr4::tree::ParseTree* node, const std::string& name)
+{
+    for (auto* parent = node; parent != nullptr; parent = parent->parent)
+    {
+        auto* function = RuleAs<CFlatParser::FunctionDefinitionContext>(parent);
+        if (function == nullptr) continue;
+        auto* params = function->parameterTypeList();
+        auto* list = params != nullptr ? params->parameterList() : nullptr;
+        if (list == nullptr) return std::nullopt;
+        for (auto* parameter : list->parameterDeclaration())
+        {
+            auto* declarator = parameter->declarator();
+            if (declarator == nullptr || declarator->directDeclarator() == nullptr
+                || getDirectDeclName(declarator->directDeclarator()) != name)
+                continue;
+            auto* specs = parameter->declarationSpecifiers();
+            auto* lastSpec = specs != nullptr
+                ? LastDeclarationTypeSpecifier(specs->declarationSpecifier()) : nullptr;
+            if (lastSpec == nullptr || lastSpec->typeSpecifier() == nullptr) return std::nullopt;
+            std::string base = CanonicalTypeSpecifierText(lastSpec->typeSpecifier());
+            base = compiler->ResolveTypeAlias(compiler->ResolveQualifiedName(base));
+            LLVMBackend::TypeAndValue type{ .TypeName = base };
+            for (auto* spec : specs->declarationSpecifier())
+                if (spec->pointer() != nullptr) type.Pointer = true;
+            if (auto* dimSpec = ArrayDimsOf(lastSpec); dimSpec != nullptr)
+            {
+                auto dimensions = dimSpec->assignmentExpression();
+                if (dimensions.empty())
+                {
+                    type.IsArrayView = true;
+                    type.Pointer = true;
+                }
+                else
+                {
+                    std::vector<uint64_t> extents;
+                    for (auto* dimension : dimensions)
+                    {
+                        auto folded = FoldCompileTimeIntWide(compiler, dimension);
+                        if (!folded || *folded <= 0) return std::nullopt;
+                        extents.push_back(static_cast<uint64_t>(*folded));
+                    }
+                    type.ConstArraySize = extents.front();
+                    if (extents.size() > 1)
+                        type.Rare.mut().ConstInnerDimensions.assign(extents.begin() + 1, extents.end());
+                }
+            }
+            ResolveScanTimeAggregateTypeParameter(compiler, node, type);
+            if (!type.Pointer && compiler->IsDataStructure(compiler->ResolveTypeAlias(type.TypeName)))
+            {
+                std::vector<std::string> inProgress;
+                if (!compiler->ScannedAggregateLayout(compiler->ResolveTypeAlias(type.TypeName), inProgress))
+                    return std::nullopt;
+            }
+            return type;
+        }
+        return std::nullopt;
+    }
+    return std::nullopt;
+}
+
 static std::optional<LLVMBackend::TypeAndValue> ScanTimeVariableType(
-    LLVMBackend* compiler, const std::string& name)
+    LLVMBackend* compiler, const std::string& name, antlr4::tree::ParseTree* node = nullptr)
 {
     if (compiler == nullptr || name.empty()) return std::nullopt;
+    if (gValueArgScanPhase)
+        if (auto scanType = compiler->GetScanTimeVariableType(name))
+        {
+            auto type = *scanType;
+            ResolveScanTimeAggregateTypeParameter(compiler, node, type);
+            return type;
+        }
     auto local = compiler->GetScopedLocalOrArgument(name);
     if (local.Storage != nullptr || !local.TypeAndValue.TypeName.empty())
-        return local.TypeAndValue;
+    {
+        auto type = local.TypeAndValue;
+        ResolveScanTimeAggregateTypeParameter(compiler, node, type);
+        return type;
+    }
     auto argument = compiler->GetFunctionArgument(name);
     if (argument.GetValue() != nullptr || !argument.TypeAndValue.TypeName.empty())
-        return argument.TypeAndValue;
+    {
+        auto type = argument.TypeAndValue;
+        ResolveScanTimeAggregateTypeParameter(compiler, node, type);
+        return type;
+    }
     if (name == "this")
     {
         auto thisValue = compiler->GetThisPointer();
         if (!thisValue.TypeAndValue.TypeName.empty()) return thisValue.TypeAndValue;
     }
-    // An implicit-this field is not typed here: FindImplicitThisField returns the `this` argument, and
-    // the ForwardRefScanner cannot see the field, so refuse (and never fall through to a global).
-    if (compiler->FindImplicitThisField(name, nullptr, nullptr) != nullptr) return std::nullopt;
-    if (auto scanType = compiler->GetScanTimeVariableType(name)) return scanType;
+    if (auto local = ScanTimeEnclosingLocalType(compiler, node, name))
+    {
+        ResolveScanTimeAggregateTypeParameter(compiler, node, *local);
+        return local;
+    }
+    if (auto parameter = ScanTimeEnclosingParameterType(compiler, node, name))
+        return parameter;
+    const LLVMBackend::StructData* owner = nullptr;
+    int fieldIndex = -1;
+    if (compiler->FindImplicitThisField(name, &owner, &fieldIndex) != nullptr)
+    {
+        if (owner == nullptr || fieldIndex < 0
+            || static_cast<size_t>(fieldIndex) >= owner->StructFields.size())
+            return std::nullopt;
+        return static_cast<const LLVMBackend::TypeAndValue&>(owner->StructFields[fieldIndex]);
+    }
+    if (auto field = ScanTimeEnclosingFieldType(compiler, node, name)) return field;
+    if (auto scanType = compiler->GetScanTimeVariableType(name))
+    {
+        auto type = *scanType;
+        ResolveScanTimeAggregateTypeParameter(compiler, node, type);
+        return type;
+    }
     return ScanTimeGlobalVariableType(compiler, name);
 }
 
@@ -1980,6 +2207,43 @@ static std::optional<int64_t> AgreeSizeofObjectFold(const antlr4::tree::ParseTre
     return value;
 }
 
+// One `[]` step on a fixed array: the element type, with the next inner dimension promoted.
+static bool ScanTimeStepArrayIndex(LLVMBackend::TypeAndValue& type)
+{
+    if (type.IsArrayView || (type.ConstArraySize == 0 && type.AliasArraySize == 0)) return false;
+    if (type.ConstArraySize != 0)
+    {
+        type.ConstArraySize = type.Rare.get().ConstInnerDimensions.empty()
+            ? 0 : type.Rare.get().ConstInnerDimensions.front();
+        if (!type.Rare.get().ConstInnerDimensions.empty())
+            type.Rare.mut().ConstInnerDimensions.erase(type.Rare.get().ConstInnerDimensions.begin());
+    }
+    else
+    {
+        type.ConstArraySize = type.Rare.get().AliasInnerDims.empty()
+            ? 0 : type.Rare.get().AliasInnerDims.front();
+        type.AliasArraySize = 0;
+        if (!type.Rare.get().AliasInnerDims.empty())
+            type.Rare.mut().AliasInnerDims.erase(type.Rare.get().AliasInnerDims.begin());
+    }
+    return true;
+}
+
+static std::optional<LLVMBackend::TypeAndValue> ScanTimeAggregateFieldType(
+    LLVMBackend* compiler, const LLVMBackend::TypeAndValue& owner, const std::string& name)
+{
+    if (compiler == nullptr || owner.TypeName.empty()) return std::nullopt;
+    const std::string typeName = compiler->ResolveTypeAlias(owner.TypeName);
+    auto structure = compiler->GetDataStructure(typeName);
+    for (const auto& field : structure.StructFields)
+        if (field.VariableName == name) return static_cast<const LLVMBackend::TypeAndValue&>(field);
+    auto scanned = compiler->scannedAggregates_.find(typeName);
+    if (scanned == compiler->scannedAggregates_.end()) return std::nullopt;
+    for (const auto& field : scanned->second.Members)
+        if (field.VariableName == name) return static_cast<const LLVMBackend::TypeAndValue&>(field);
+    return std::nullopt;
+}
+
 static std::optional<LLVMBackend::TypeAndValue> ScanTimeCountofOperandType(
     LLVMBackend* compiler, antlr4::tree::ParseTree* node)
 {
@@ -1998,7 +2262,7 @@ static std::optional<LLVMBackend::TypeAndValue> ScanTimeCountofOperandType(
             && generic->Identifier() != nullptr)
         {
             const std::string baseName = generic->Identifier()->getText();
-            auto resolved = ScanTimeVariableType(compiler, baseName);
+            auto resolved = ScanTimeVariableType(compiler, baseName, primary);
             if (!resolved)
             {
                 std::string qualifiedName = baseName;
@@ -2038,23 +2302,7 @@ static std::optional<LLVMBackend::TypeAndValue> ScanTimeCountofOperandType(
                 && RuleAs<CFlatParser::ExpressionContext>(children[i + 1]) != nullptr
                 && children[i + 2]->getText() == "]")
             {
-                if (type.IsArrayView || (type.ConstArraySize == 0 && type.AliasArraySize == 0))
-                    return std::nullopt;
-                if (type.ConstArraySize != 0)
-                {
-                    type.ConstArraySize = type.Rare.get().ConstInnerDimensions.empty()
-                        ? 0 : type.Rare.get().ConstInnerDimensions.front();
-                    if (!type.Rare.get().ConstInnerDimensions.empty())
-                        type.Rare.mut().ConstInnerDimensions.erase(type.Rare.get().ConstInnerDimensions.begin());
-                }
-                else
-                {
-                    type.ConstArraySize = type.Rare.get().AliasInnerDims.empty()
-                        ? 0 : type.Rare.get().AliasInnerDims.front();
-                    type.AliasArraySize = 0;
-                    if (!type.Rare.get().AliasInnerDims.empty())
-                        type.Rare.mut().AliasInnerDims.erase(type.Rare.get().AliasInnerDims.begin());
-                }
+                if (!ScanTimeStepArrayIndex(type)) return std::nullopt;
                 i += 2;
                 continue;
             }
@@ -2147,10 +2395,58 @@ static std::optional<int64_t> FoldScanTimeCountof(
 // fixed (nested) array of those. Structs and anything else stay undecidable.
 // `sizeof(a.b)` parses as a qualified type name; resolve the object path it spells (a local or global
 // head, then struct fields). A generic or abstract form is not an object path.
+// `sizeof(src[0])` parses as a type name whose abstract declarator is the index. When the head names an
+// object (not a type), the suffix is element indexing; an unsized or pointer suffix is a type, not an object.
+static std::optional<LLVMBackend::TypeAndValue> ScanTimeIndexedTypeNameObjectType(
+    LLVMBackend* compiler, CFlatParser::TypeNameContext* typeName)
+{
+    auto* abstractDecl = typeName->abstractDeclarator();
+    if (abstractDecl->pointer() != nullptr || abstractDecl->arrayTypeSuffix() == nullptr
+        || abstractDecl->arrayTypeSuffix()->arrayPtrSuffix() != nullptr) return std::nullopt;
+    auto* dimSpec = ArrayDimsOf(abstractDecl);
+    if (dimSpec == nullptr || dimSpec->assignmentExpression().empty()) return std::nullopt;
+    for (auto* dim : dimSpec->assignmentExpression())
+        if (dim == nullptr) return std::nullopt;
+    if (typeName->specifierQualifierList() == nullptr
+        || typeName->specifierQualifierList()->typeQualifier() != nullptr
+        || typeName->specifierQualifierList()->typeSpecifier().size() != 1)
+        return std::nullopt;
+    auto* spec = typeName->specifierQualifierList()->typeSpecifier(0);
+    // A bare name is a genericIdentifier; a dotted path (`q.a[0]`) is a qualifiedGenericIdentifier.
+    std::string head;
+    std::vector<CFlatParser::MemberNameTokenContext*> members;
+    if (auto* gid = spec->genericIdentifier(); gid != nullptr && gid->Identifier() != nullptr)
+    {
+        if (gid->genericTypeParameters() != nullptr) return std::nullopt;
+        head = gid->Identifier()->getText();
+    }
+    else if (auto* qgid = spec->qualifiedGenericIdentifier(); qgid != nullptr
+        && qgid->genericTypeParameters() == nullptr && qgid->Identifier() != nullptr)
+    {
+        head = qgid->Identifier()->getText();
+        members = qgid->memberNameToken();
+    }
+    else return std::nullopt;
+    if (compiler->IsKnownTypeName(head) || compiler->AnyGenericTypeTemplateNamed(head)) return std::nullopt;
+    auto object = ScanTimeVariableType(compiler, head, typeName);
+    if (!object) return std::nullopt;
+    for (auto* member : members)
+    {
+        auto field = ScanTimeAggregateFieldType(compiler, *object, member->getText());
+        if (!field) return std::nullopt;
+        *object = std::move(*field);
+    }
+    for (size_t i = 0; i < dimSpec->assignmentExpression().size(); ++i)
+        if (!ScanTimeStepArrayIndex(*object)) return std::nullopt;
+    return object;
+}
+
 static std::optional<LLVMBackend::TypeAndValue> ScanTimeQualifiedTypeNameObjectType(
     LLVMBackend* compiler, CFlatParser::TypeNameContext* typeName)
 {
-    if (compiler == nullptr || typeName == nullptr || typeName->abstractDeclarator() != nullptr
+    if (compiler != nullptr && typeName != nullptr && typeName->abstractDeclarator() != nullptr)
+        return ScanTimeIndexedTypeNameObjectType(compiler, typeName);
+    if (compiler == nullptr || typeName == nullptr
         || typeName->specifierQualifierList() == nullptr
         || typeName->specifierQualifierList()->typeQualifier() != nullptr
         || typeName->specifierQualifierList()->typeSpecifier().size() != 1)
@@ -2159,7 +2455,7 @@ static std::optional<LLVMBackend::TypeAndValue> ScanTimeQualifiedTypeNameObjectT
     if (qgid == nullptr || qgid->genericTypeParameters() != nullptr || qgid->Identifier() == nullptr)
         return std::nullopt;
     const std::string head = qgid->Identifier()->getText();
-    auto resolved = ScanTimeVariableType(compiler, head);
+    auto resolved = ScanTimeVariableType(compiler, head, typeName);
     if (!resolved)
     {
         std::string qualifiedName = head;
@@ -2170,18 +2466,9 @@ static std::optional<LLVMBackend::TypeAndValue> ScanTimeQualifiedTypeNameObjectT
     for (auto* member : qgid->memberNameToken())
     {
         const std::string owner = compiler->ResolveTypeAlias(type.TypeName);
-        auto structure = compiler->GetDataStructure(owner);
-        if (structure.StructType == nullptr) structure = compiler->GetDataStructure(type.TypeName);
-        if (structure.StructType == nullptr) return std::nullopt;
-        bool matched = false;
-        for (const auto& field : structure.StructFields)
-            if (field.VariableName == member->getText())
-            {
-                type = static_cast<const LLVMBackend::TypeAndValue&>(field);
-                matched = true;
-                break;
-            }
-        if (!matched) return std::nullopt;
+        auto field = ScanTimeAggregateFieldType(compiler, type, member->getText());
+        if (!field) return std::nullopt;
+        type = std::move(*field);
     }
     return type;
 }
@@ -2190,14 +2477,26 @@ static std::optional<int64_t> FoldScanTimeSizeofObjectType(
     LLVMBackend* compiler, const std::optional<LLVMBackend::TypeAndValue>& type)
 {
     if (compiler == nullptr || !type) return std::nullopt;
-    if (type->IsArrayView || type->IsUnique || type->IsSimd || type->IsCxxRef()
+    if (type->IsUnique || type->IsSimd || type->IsCxxRef()
         || type->IsFunctionPointer || type->IsInterface || type->IsInterfacePointer
         || compiler->IsCoreUniqueType(type->TypeName)
         || compiler->IsCoreUniqueType(compiler->ResolveTypeAlias(type->TypeName)))
         return std::nullopt;
     int64_t elementBytes = 0;
-    if (!compiler->TryGetScanTimeTypeSize(type->Pointer ? type->TypeName + "*" : type->TypeName, elementBytes))
-        return std::nullopt;
+    const bool hasTypeSize = compiler->TryGetScanTimeTypeSize(
+        type->Pointer ? type->TypeName + "*" : type->TypeName, elementBytes);
+    if (!type->Pointer && !type->ElemPointer && !type->TypeName.empty())
+    {
+        std::vector<std::string> inProgress;
+        auto layout = compiler->ScannedAggregateLayout(compiler->ResolveTypeAlias(type->TypeName), inProgress);
+        if (layout)
+        {
+            if (layout->Size > static_cast<uint64_t>(INT64_MAX)) return std::nullopt;
+            elementBytes = static_cast<int64_t>(layout->Size);
+        }
+        else if (!hasTypeSize) return std::nullopt;
+    }
+    else if (!hasTypeSize) return std::nullopt;
     const bool isArray = type->ConstArraySize != 0 || type->AliasArraySize != 0;
     std::vector<uint64_t> dims;
     if (isArray)
@@ -2297,17 +2596,114 @@ void SeedScanTimeLocalVariableTypes(
     }
 }
 
+static bool LexicalGenericValueParamNamed(CFlatParser::GenericTypeParametersContext* params,
+    const std::string& name)
+{
+    if (params == nullptr || params->typeParameterList() == nullptr) return false;
+    for (auto* entry : params->typeParameterList()->typeParameterEntry())
+    {
+        auto* value = entry->valueParameterDeclaration();
+        if (value != nullptr && value->Identifier() != nullptr
+            && value->Identifier()->getText() == name)
+            return true;
+    }
+    return false;
+}
+
+static bool LexicalGenericValueParamVisible(antlr4::tree::ParseTree* use,
+    const std::string& name)
+{
+    for (auto* node = use; node != nullptr; node = node->parent)
+    {
+        CFlatParser::GenericTypeParametersContext* params = nullptr;
+        if (auto* fn = RuleAs<CFlatParser::FunctionDefinitionContext>(node))
+            params = fn->genericTypeParameters();
+        else if (auto* structure = RuleAs<CFlatParser::StructDefinitionContext>(node))
+            params = structure->genericTypeParameters();
+        if (params != nullptr && LexicalGenericParamNamed(params, name))
+            return LexicalGenericValueParamNamed(params, name);
+    }
+    return false;
+}
+
+static bool EnclosingAggregateFieldNamed(antlr4::tree::ParseTree* use,
+    const std::string& name)
+{
+    for (auto* node = use; node != nullptr; node = node->parent)
+    {
+        std::vector<CFlatParser::AggregateMemberContext*> members;
+        if (auto* structure = RuleAs<CFlatParser::StructDefinitionContext>(node))
+            members = structure->aggregateMember();
+        else if (auto* classDefinition = RuleAs<CFlatParser::ClassDefinitionContext>(node))
+            members = classDefinition->aggregateMember();
+        if (members.empty()) continue;
+        for (auto* member : members)
+        {
+            auto* declaration = member->declaration();
+            auto* list = declaration != nullptr ? declaration->initDeclaratorList() : nullptr;
+            if (list == nullptr) continue;
+            for (auto* item : list->initDeclarator())
+                if (item->declarator() != nullptr
+                    && getDirectDeclName(item->declarator()->directDeclarator()) == name)
+                    return true;
+        }
+        return false;
+    }
+    return false;
+}
+
 // True when a name resolves to a value (local, parameter, implicit-this field, member, or
 // global) at this point, so `name.K` is member access, not a namespace-qualified lookup.
-static bool QualifierNamesValue(LLVMBackend* compiler, const std::string& name)
+static bool QualifierNamesValue(LLVMBackend* compiler, const std::string& name,
+    antlr4::tree::ParseTree* use, bool fromScanner)
 {
+    if (fromScanner && use == nullptr) return true;
     if (compiler->ScopedLocalOrArgumentStorage(name) != nullptr) return true;
     if (compiler->FunctionArgumentValue(name) != nullptr) return true;
     if (compiler->FindImplicitThisField(name, nullptr, nullptr) != nullptr) return true;
     if (compiler->GetMemberVariable(name).Storage != nullptr) return true;
     const std::string resolved = compiler->ResolveQualifiedName(name);
     if (compiler->GlobalVariableStorage(resolved) != nullptr) return true;
-    return compiler->GetScanTimeGlobalVariableType(resolved).has_value();
+    if (compiler->GetScanTimeGlobalVariableType(resolved).has_value()) return true;
+    if (EnclosingAggregateFieldNamed(use, name)) return true;
+
+    bool valueBinding = false;
+    WalkLexicalBindings(use, name, [&](const LexicalBindingEvent& event) {
+        switch (event.Kind)
+        {
+        case LexicalBindingEventKind::Block:
+            valueBinding = event.BlockBinding.Kind == LexicalBlockBindingKind::Value;
+            return valueBinding;
+        case LexicalBindingEventKind::FunctionParameter:
+        case LexicalBindingEventKind::LambdaParameter:
+        case LexicalBindingEventKind::CaseBinding:
+        case LexicalBindingEventKind::RangeBinding:
+        case LexicalBindingEventKind::ForDeclaration:
+            valueBinding = true;
+            return true;
+        case LexicalBindingEventKind::GenericParameter:
+            valueBinding = LexicalGenericValueParamVisible(use, name);
+            return valueBinding;
+        }
+        return false;
+    });
+    return valueBinding;
+}
+
+static bool QualifierNamesGenericTypeParam(const std::string& name, antlr4::tree::ParseTree* use)
+{
+    for (auto* node = use; node != nullptr; node = node->parent)
+    {
+        CFlatParser::GenericTypeParametersContext* params = nullptr;
+        if (auto* fn = RuleAs<CFlatParser::FunctionDefinitionContext>(node))
+            params = fn->genericTypeParameters();
+        else if (auto* structure = RuleAs<CFlatParser::StructDefinitionContext>(node))
+            params = structure->genericTypeParameters();
+        if (params != nullptr && LexicalGenericParamNamed(params, name)
+            && !LexicalGenericValueParamNamed(params, name))
+            return true;
+    }
+    return false;
 }
 
 std::optional<int64_t> FoldCompileTimeIntLeaf(LLVMBackend* compiler, antlr4::tree::ParseTree* node) {
@@ -2454,7 +2850,7 @@ std::optional<int64_t> FoldCompileTimeIntLeaf(LLVMBackend* compiler, antlr4::tre
                     if (compiler->IsKnownTypeName(bare->getText())
                         || compiler->AnyGenericTypeTemplateNamed(bare->getText()))
                         return std::nullopt;
-                    objectType = ScanTimeVariableType(compiler, bare->getText());
+                    objectType = ScanTimeVariableType(compiler, bare->getText(), n);
                 }
                 else objectType = ScanTimeQualifiedTypeNameObjectType(compiler, n->typeName());
                 auto object = FoldScanTimeSizeofObjectType(compiler, objectType);
@@ -2551,41 +2947,43 @@ std::optional<int64_t> FoldCompileTimeIntLeaf(LLVMBackend* compiler, antlr4::tre
             }
             // Only a bare primary folds - a call, index or non-enum member access does not.
             if (n->children.size() == 1) return FoldCompileTimeIntLeaf(compiler, n->primaryExpression());
-            // `Dir.Back`: an enum member is a compile-time constant, registered in both passes.
-            if (n->children.size() == 3 && n->Dot().size() == 1 && compiler != nullptr
-                && n->children[1] == n->Dot(0))
+            // Qualified constants and enum members fold only when the root is a namespace/type name.
+            if (n->children.size() >= 3 && n->children.size() % 2 == 1
+                && n->Dot().size() == (n->children.size() - 1) / 2 && compiler != nullptr)
             {
                 auto* prim = n->primaryExpression();
-                auto* member = RuleAs<CFlatParser::MemberNameTokenContext>(n->children[2]);
                 auto* gid = prim != nullptr ? prim->genericIdentifier() : nullptr;
-                if (member != nullptr && gid != nullptr && gid->genericTypeParameters() == nullptr
-                    && gid->Identifier() != nullptr)
+                std::vector<std::string> path;
+                bool simplePath = gid != nullptr && gid->genericTypeParameters() == nullptr
+                    && gid->Identifier() != nullptr;
+                if (simplePath)
                 {
-                    int64_t ev = 0;
-                    if (compiler->TryGetEnumMemberInt(gid->Identifier()->getText(),
-                                                      member->getText(), ev))
+                    path.push_back(gid->Identifier()->getText());
+                    for (size_t i = 1; i < n->children.size(); i += 2)
                     {
-                        // Wide mode folds at the enum's backing type; the legacy int32 fold keeps
-                        // a u32 member above INT32_MAX wrapped, as before zero-extension.
-                        if (gWideFoldMode)
-                            if (auto type = ScannerFoldTypeOf(compiler, gid->Identifier()->getText()))
-                                return FoldTyped(WideConvert(ev, *type), *type);
-                        if (!InScannerInt32Range(ev) && ev > 0 && ev <= (int64_t)UINT32_MAX)
-                            ev = (int64_t)(int32_t)(uint32_t)ev;
-                        return FoldTyped(InScannerInt32Range(ev) ? std::optional<int64_t>(ev) : std::nullopt);
+                        auto* member = RuleAs<CFlatParser::MemberNameTokenContext>(n->children[i + 1]);
+                        if (n->children[i] != n->Dot((i - 1) / 2) || member == nullptr)
+                        {
+                            simplePath = false;
+                            break;
+                        }
+                        path.push_back(member->getText());
                     }
                 }
-                // `A.K`: a namespace-qualified const folds like its unqualified spelling, unless
-                // `A` names a value (member access on it is not a qualified lookup).
-                if (member != nullptr && gid != nullptr && gid->genericTypeParameters() == nullptr
-                    && gid->Identifier() != nullptr
-                    && !QualifierNamesValue(compiler, gid->Identifier()->getText()))
+                if (simplePath && path.size() >= 2)
                 {
-                    int64_t cv = 0;
-                    const std::string qualified = compiler->ResolveQualifiedName(
-                        gid->Identifier()->getText() + "." + member->getText());
-                    if (compiler->TryGetConstGlobalInt(qualified, cv))
-                        return FoldConstGlobalValue(compiler, qualified, cv);
+                    std::string enumName = path.front();
+                    for (size_t i = 1; i + 1 < path.size(); ++i) enumName += "." + path[i];
+                    if (auto value = FoldQualifiedEnumValue(compiler, enumName, path.back()))
+                        return value;
+                    if (QualifierNamesValue(compiler, path.front(), n, gValueArgScanPhase)
+                        || QualifierNamesGenericTypeParam(path.front(), n))
+                        return std::nullopt;
+                    std::string qualified = path.front();
+                    for (size_t i = 1; i < path.size(); ++i) qualified += "." + path[i];
+                    if (auto value = FoldQualifiedConstGlobal(
+                            compiler, compiler->ResolveQualifiedName(qualified)))
+                        return value;
                 }
             }
             // C++ enum members keep their fully qualified spelling in the global registry, so
@@ -2614,6 +3012,29 @@ std::optional<int64_t> FoldCompileTimeIntLeaf(LLVMBackend* compiler, antlr4::tre
                 return FoldCompileTimeIdentifier(compiler, gid);
             return ScannerIntegerLiteralLeaf(n->getText());
         }
+        if (auto* qgid = RuleAs<CFlatParser::QualifiedGenericIdentifierContext>(node))
+        {
+            if (compiler == nullptr || qgid->Identifier() == nullptr
+                || qgid->genericTypeParameters() != nullptr || qgid->memberNameToken().empty())
+                return std::nullopt;
+            const std::string root = qgid->Identifier()->getText();
+            std::string path = root;
+            for (auto* member : qgid->memberNameToken()) path += "." + member->getText();
+            std::string enumName = root;
+            for (size_t i = 0; i + 1 < qgid->memberNameToken().size(); ++i)
+                enumName += "." + qgid->memberNameToken(i)->getText();
+            if (auto value = FoldQualifiedEnumValue(compiler, enumName,
+                    qgid->memberNameToken(qgid->memberNameToken().size() - 1)->getText()))
+                return value;
+            // Enum members fold first, unchecked as before; a value or generic type parameter of the
+            // root's name hides only a namespace constant.
+            if (QualifierNamesValue(compiler, root, qgid, gValueArgScanPhase)
+                || QualifierNamesGenericTypeParam(root, qgid))
+                return std::nullopt;
+            const std::string qualified = compiler->ResolveQualifiedName(path);
+            if (auto value = FoldQualifiedConstGlobal(compiler, qualified)) return value;
+            return std::nullopt;
+        }
         // A bare `genericIdentifier` node, which is what the generic-argument funnels hand us for
         // `Buf<int, CAP>` - it never reaches this folder wrapped in a primaryExpression.
         if (auto* gid = RuleAs<CFlatParser::GenericIdentifierContext>(node))
@@ -2622,9 +3043,13 @@ std::optional<int64_t> FoldCompileTimeIntLeaf(LLVMBackend* compiler, antlr4::tre
             return FoldCompileTimeInt(compiler, e);
         return std::nullopt;
     }
-bool ConstLocalFoldFits(llvm::IntegerType* type, int64_t value)
+bool ConstLocalFoldFits(llvm::IntegerType* type, int64_t value, bool isUnsigned)
 {
-    if (type == nullptr || type->getBitWidth() < 2 || !InScannerInt32Range(value)) return false;
+    if (type == nullptr || type->getBitWidth() < 2) return false;
+    if (type->getBitWidth() == 64) return true;
+    if (type->getBitWidth() == 32 && isUnsigned)
+        return value >= 0 && static_cast<uint64_t>(value) <= 0xFFFFFFFFull;
+    if (!InScannerInt32Range(value)) return false;
     return type->getBitWidth() >= 32
         || (value >= 0 && value < (int64_t(1) << (type->getBitWidth() - 1)));
 }
@@ -2865,9 +3290,11 @@ void RegisterLexicalStructNamesInDeclaration(LLVMBackend* compiler,
     }
 }
 std::optional<int64_t> FoldLexicalConstLocal(LLVMBackend* compiler, antlr4::tree::ParseTree* use,
-    const std::string& name, const LexicalConstTypeParser& parseType, bool* found)
+    const std::string& name, const LexicalConstTypeParser& parseType, bool* found,
+    ScannerFoldType* foldedType)
 {
     if (found != nullptr) *found = false;
+    if (foldedType != nullptr) *foldedType = {};
     auto shadow = [&]() -> std::optional<int64_t> {
         if (found != nullptr) *found = true;
         return std::nullopt;
@@ -2882,9 +3309,12 @@ std::optional<int64_t> FoldLexicalConstLocal(LLVMBackend* compiler, antlr4::tree
         if (type.Pointer || type.ConstArraySize != 0 || !compiler->IsNativeConstObject(type))
             return std::nullopt;
         auto* intTy = llvm::dyn_cast_or_null<llvm::IntegerType>(compiler->GetType(type));
+        const auto foldType = ScannerFoldTypeOf(compiler, type.TypeName);
         LexicalConstParserScope parserScope(&parseType);
-        auto folded = FoldCompileTimeInt(compiler, initializer->assignmentExpression());
-        if (!folded || !ConstLocalFoldFits(intTy, *folded)) return std::nullopt;
+        auto folded = FoldCompileTimeIntWide(compiler, initializer->assignmentExpression());
+        if (!folded || !ConstLocalFoldFits(intTy, *folded, type.IsUnsignedInteger() != -1))
+            return std::nullopt;
+        if (foldedType != nullptr && foldType) *foldedType = *foldType;
         return folded;
     };
     std::optional<int64_t> result;
@@ -2927,15 +3357,22 @@ std::optional<int64_t> FoldCompileTimeIdentifier(LLVMBackend* compiler,
     if (compiler == nullptr || gid == nullptr) return std::nullopt;
     if (gid->genericTypeParameters() != nullptr || gid->Identifier() == nullptr) return std::nullopt;
     const std::string name = gid->Identifier()->getText();
-    if (auto local = compiler->GetScopedLocalOrArgument(name); local.Storage != nullptr)
-        return local.ConstFoldInt;
+    auto local = compiler->GetScopedLocalOrArgument(name);
+    if (local.Storage != nullptr && local.ConstFoldInt)
+    {
+        if (auto type = ScannerFoldTypeOf(compiler, local.TypeAndValue.TypeName))
+            return FoldTyped(WideConvert(*local.ConstFoldInt, *type), *type);
+        return FoldTyped(local.ConstFoldInt);
+    }
+    if (local.Storage != nullptr && activeLexicalConstTypeParser == nullptr) return std::nullopt;
     // Inside a lexical const initializer a name resolves in that declaration's own scope first.
     if (activeLexicalConstTypeParser != nullptr)
     {
         bool lexicalBinding = false;
+        ScannerFoldType lexicalType{};
         auto lexical = FoldLexicalConstLocal(compiler, gid, name, *activeLexicalConstTypeParser,
-                                             &lexicalBinding);
-        if (lexicalBinding) return FoldTyped(lexical);
+                                             &lexicalBinding, &lexicalType);
+        if (lexicalBinding) return FoldTyped(lexical, gWideFoldMode ? lexicalType : ScannerFoldType{});
     }
     // An implicit-this field shadows a global constant of the same name.
     if (compiler->FindImplicitThisField(name, nullptr, nullptr) != nullptr) return std::nullopt;
@@ -5685,6 +6122,568 @@ static CFlatParser::InitDeclaratorContext* LocalLambdaBinding(antlr4::tree::Pars
         return nullptr;
     return AsRuleCtx<CFlatParser::InitDeclaratorContext>(node->parent);
 }
+
+static antlr4::tree::TerminalNode* NamedLambdaValueIdentifier(
+    antlr4::tree::ParseTree* node, bool allowMove, bool& moved)
+{
+    if (auto* terminal = TreeAs<antlr4::tree::TerminalNode>(node))
+        return terminal->getSymbol()->getType() == CFlatParser::Identifier ? terminal : nullptr;
+    if (auto* move = RuleAs<CFlatParser::MoveExpressionContext>(node))
+    {
+        if (!allowMove || move->unaryExpression() == nullptr) return nullptr;
+        moved = true;
+        return NamedLambdaValueIdentifier(move->unaryExpression(), false, moved);
+    }
+    if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node);
+        primary != nullptr && primary->expression() != nullptr
+        && primary->NameOf() == nullptr && primary->TypeOf() == nullptr)
+        return NamedLambdaValueIdentifier(primary->expression(), allowMove, moved);
+    if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node);
+        primary != nullptr && primary->genericIdentifier() != nullptr
+        && primary->genericIdentifier()->genericTypeParameters() == nullptr)
+        return primary->genericIdentifier()->Identifier();
+    if (node != nullptr && node->children.size() == 1)
+        return NamedLambdaValueIdentifier(node->children.front(), allowMove, moved);
+    return nullptr;
+}
+
+static bool NamedLambdaContainsToken(antlr4::tree::ParseTree* node, size_t tokenType)
+{
+    if (auto* terminal = TreeAs<antlr4::tree::TerminalNode>(node))
+        return terminal->getSymbol()->getType() == tokenType;
+    return node != nullptr && std::ranges::any_of(node->children,
+        [&](auto* child) { return NamedLambdaContainsToken(child, tokenType); });
+}
+
+static void NamedLambdaCollectIdentifiers(antlr4::tree::ParseTree* node,
+    std::vector<antlr4::tree::TerminalNode*>& identifiers)
+{
+    if (auto* terminal = TreeAs<antlr4::tree::TerminalNode>(node))
+    {
+        if (terminal->getSymbol()->getType() == CFlatParser::Identifier)
+            identifiers.push_back(terminal);
+        return;
+    }
+    if (node != nullptr)
+        for (auto* child : node->children) NamedLambdaCollectIdentifiers(child, identifiers);
+}
+
+static CFlatParser::LambdaExpressionContext* DirectLambdaValue(
+    antlr4::tree::ParseTree* node)
+{
+    if (auto* lambda = RuleAs<CFlatParser::LambdaExpressionContext>(node)) return lambda;
+    if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node);
+        primary != nullptr && primary->expression() != nullptr
+        && primary->NameOf() == nullptr && primary->TypeOf() == nullptr)
+        return DirectLambdaValue(primary->expression());
+    if (node != nullptr && node->children.size() == 1)
+        return DirectLambdaValue(node->children.front());
+    return nullptr;
+}
+
+static bool IsCallCalleeIdentifier(antlr4::tree::ParseTree* identifier);
+
+struct NamedLambdaLeaveScanner
+{
+    using Declaration = CFlatParser::InitDeclaratorContext;
+    struct Event { size_t token; bool uncertain; };
+    struct Reference
+    {
+        size_t token;
+        const Declaration* declaration;
+        const CFlatParser::LambdaExpressionContext* owner;
+        antlr4::tree::TerminalNode* identifier;
+        std::string location;
+    };
+    std::vector<std::unordered_map<std::string, Declaration*>> scopes;
+    std::unordered_set<const Declaration*> staticDeclarations;
+    std::unordered_map<const Declaration*, std::vector<Event>> leaves;
+    std::unordered_map<const Declaration*, std::vector<Event>> rebinds;
+    std::unordered_map<const Declaration*, std::vector<Event>> plainRebinds;
+    std::unordered_map<const Declaration*, std::unordered_set<const Declaration*>> shadowedDeclarations;
+    std::unordered_map<const CFlatParser::LambdaExpressionContext*, std::pair<Declaration*, size_t>> bindings;
+    std::unordered_map<const CFlatParser::LambdaExpressionContext*, size_t> directLeaves;
+    std::unordered_map<const CFlatParser::LambdaExpressionContext*, std::unordered_set<Declaration*>> captures;
+    std::vector<Reference> references;
+    int loopDepth = 0;
+
+    static size_t Token(antlr4::tree::ParseTree* node)
+    {
+        if (auto* context = dynamic_cast<antlr4::ParserRuleContext*>(node); context != nullptr
+            && context->getStart() != nullptr)
+            return static_cast<size_t>(context->getStart()->getTokenIndex());
+        return 0;
+    }
+
+    static std::string Location(const CFlatParser::LambdaExpressionContext* lambda)
+    {
+        if (lambda == nullptr || lambda->getStart() == nullptr) return {};
+        auto* source = lambda->getStart()->getInputStream();
+        return std::format("{}:{}:{}", source == nullptr ? "" : source->getSourceName(),
+            lambda->getStart()->getLine(), lambda->getStart()->getCharPositionInLine());
+    }
+
+    static bool Uncertain(antlr4::tree::ParseTree* node)
+    {
+        for (auto* parent = node; parent != nullptr; parent = parent->parent)
+        {
+            if (RuleAs<CFlatParser::SelectionStatementContext>(parent)
+                || RuleAs<CFlatParser::IterationStatementContext>(parent)) return true;
+            if (auto* conditional = RuleAs<CFlatParser::ConditionalExpressionContext>(parent);
+                conditional != nullptr && conditional->Question() != nullptr) return true;
+            if (auto* logical = RuleAs<CFlatParser::LogicalAndExpressionContext>(parent);
+                logical != nullptr && logical->children.size() > 1) return true;
+            if (auto* logical = RuleAs<CFlatParser::LogicalOrExpressionContext>(parent);
+                logical != nullptr && logical->children.size() > 1) return true;
+        }
+        return false;
+    }
+
+    void RecordReference(CFlatParser::PrimaryExpressionContext* primary,
+        const CFlatParser::LambdaExpressionContext* owner)
+    {
+        if (primary == nullptr || primary->genericIdentifier() == nullptr
+            || primary->genericIdentifier()->genericTypeParameters() != nullptr) return;
+        auto* identifier = primary->genericIdentifier()->Identifier();
+        if (identifier == nullptr) return;
+        if (auto* declaration = Resolve(identifier->getText()); declaration != nullptr)
+        {
+            auto* start = primary->getStart();
+            auto* source = start == nullptr ? nullptr : start->getInputStream();
+            const std::string location = start == nullptr ? std::string() : std::format("{}:{}:{}",
+                source == nullptr ? "" : source->getSourceName(), start->getLine(), start->getCharPositionInLine());
+            references.push_back({ Token(primary), declaration, owner, identifier, location });
+            if (owner != nullptr) captures[owner].insert(declaration);
+        }
+    }
+
+    void VisitReferences(antlr4::tree::ParseTree* node,
+        const CFlatParser::LambdaExpressionContext* owner = nullptr)
+    {
+        if (node == nullptr) return;
+        if (auto* lambda = RuleAs<CFlatParser::LambdaExpressionContext>(node))
+        {
+            scopes.emplace_back();
+            if (lambda->lambdaParamList() != nullptr)
+                for (auto* param : lambda->lambdaParamList()->lambdaParam())
+                    Bind(param->Identifier()->getText(), nullptr);
+            VisitReferences(lambda->lambdaBody(), lambda);
+            scopes.pop_back();
+            return;
+        }
+        if (auto* compound = RuleAs<CFlatParser::CompoundStatementContext>(node))
+        {
+            scopes.emplace_back();
+            for (auto* child : compound->children) VisitReferences(child, owner);
+            scopes.pop_back();
+            return;
+        }
+        if (auto* declaration = RuleAs<CFlatParser::DeclarationContext>(node))
+        {
+            auto* list = declaration->initDeclaratorList();
+            if (list != nullptr)
+                for (auto* item : list->initDeclarator())
+                {
+                    if (item->declarator() != nullptr && item->declarator()->directDeclarator() != nullptr)
+                        Bind(getDirectDeclName(item->declarator()->directDeclarator()), item);
+                    VisitReferences(item->initializer(), owner);
+                }
+            return;
+        }
+        if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node))
+            RecordReference(primary, owner);
+        for (auto* child : node->children) VisitReferences(child, owner);
+    }
+
+    Declaration* Resolve(const std::string& name) const
+    {
+        for (auto scope = scopes.rbegin(); scope != scopes.rend(); ++scope)
+            if (auto found = scope->find(name); found != scope->end()) return found->second;
+        return nullptr;
+    }
+
+    bool IsLocal(const std::string& name) const
+    {
+        for (auto scope = scopes.rbegin(); scope != scopes.rend(); ++scope)
+            if (scope->contains(name)) return true;
+        return false;
+    }
+
+    static bool InScopeAt(const Declaration* declaration, size_t token)
+    {
+        for (auto* node = declaration == nullptr ? nullptr : declaration->parent;
+             node != nullptr; node = node->parent)
+            if (auto* compound = RuleAs<CFlatParser::CompoundStatementContext>(node))
+                return compound->getStop() == nullptr || compound->getStop()->getTokenIndex() >= token;
+        return true;
+    }
+
+    static bool DefinitelyAbrupt(antlr4::tree::ParseTree* node)
+    {
+        if (auto* jump = RuleAs<CFlatParser::JumpStatementContext>(node))
+            return jump->Return() != nullptr;
+        if (auto* statement = RuleAs<CFlatParser::StatementContext>(node))
+        {
+            if (statement->jumpStatement() != nullptr) return DefinitelyAbrupt(statement->jumpStatement());
+            if (statement->compoundStatement() != nullptr) return DefinitelyAbrupt(statement->compoundStatement());
+            return false;
+        }
+        if (auto* compound = RuleAs<CFlatParser::CompoundStatementContext>(node))
+        {
+            auto* items = compound->blockItemList();
+            if (items == nullptr) return false;
+            for (auto it = items->blockItem().rbegin(); it != items->blockItem().rend(); ++it)
+                if ((*it)->statement() != nullptr) return DefinitelyAbrupt((*it)->statement());
+        }
+        return false;
+    }
+
+    bool UnreachableFrom(const CFlatParser::LambdaExpressionContext* lambda,
+        const Reference& reference) const
+    {
+        const size_t leaveToken = Token(const_cast<CFlatParser::LambdaExpressionContext*>(lambda));
+        for (antlr4::tree::ParseTree* node = const_cast<CFlatParser::LambdaExpressionContext*>(lambda);
+             node != nullptr; node = node->parent)
+        {
+            auto* compound = RuleAs<CFlatParser::CompoundStatementContext>(node);
+            if (compound == nullptr || compound->blockItemList() == nullptr) continue;
+            auto items = compound->blockItemList()->blockItem();
+            size_t leaveStatement = items.size();
+            for (size_t i = 0; i < items.size(); ++i)
+            {
+                auto* statement = items[i]->statement();
+                if (statement == nullptr || Token(statement) > leaveToken) continue;
+                auto* stop = statement->getStop();
+                if (stop != nullptr && static_cast<size_t>(stop->getTokenIndex()) >= leaveToken)
+                {
+                    leaveStatement = i;
+                    break;
+                }
+            }
+            if (leaveStatement == items.size()) continue;
+            for (size_t i = leaveStatement + 1; i < items.size(); ++i)
+            {
+                auto* statement = items[i]->statement();
+                if (statement == nullptr || !DefinitelyAbrupt(statement)) continue;
+                auto* start = statement->getStart();
+                if (start != nullptr && reference.token > static_cast<size_t>(start->getTokenIndex()))
+                    return true;
+                break;
+            }
+        }
+        return false;
+    }
+
+    void Bind(const std::string& name, Declaration* declaration)
+    {
+        if (name.empty() || scopes.empty()) return;
+        if (declaration != nullptr)
+            if (auto* previous = Resolve(name); previous != nullptr && previous != declaration)
+                shadowedDeclarations[previous].insert(declaration);
+        scopes.back()[name] = declaration;
+    }
+
+    void MarkValue(antlr4::tree::ParseTree* value, bool allowMove)
+    {
+        if (loopDepth != 0) return;
+        bool moved = false;
+        auto* identifier = NamedLambdaValueIdentifier(value, allowMove, moved);
+        if (identifier == nullptr) return;
+        if (Declaration* declaration = Resolve(identifier->getText()))
+        {
+            leaves[declaration].push_back({ Token(value), Uncertain(value) });
+        }
+    }
+
+    void MarkIdentifier(antlr4::tree::TerminalNode* identifier)
+    {
+        if (loopDepth == 0 && identifier != nullptr)
+            if (Declaration* declaration = Resolve(identifier->getText()))
+                leaves[declaration].push_back({ Token(identifier->parent), Uncertain(identifier) });
+    }
+
+    static bool IsPlainRebindTarget(const Reference& reference)
+    {
+        CFlatParser::AssignmentExpressionContext* assignment = nullptr;
+        for (antlr4::tree::ParseTree* node = reference.identifier; node != nullptr; node = node->parent)
+            if ((assignment = RuleAs<CFlatParser::AssignmentExpressionContext>(node)) != nullptr)
+                break;
+        if (assignment == nullptr || assignment->assignmentOperator() == nullptr
+            || assignment->assignmentOperator()->getStart()->getType() != CFlatParser::Assign)
+            return false;
+        bool ignoredMove = false;
+        return NamedLambdaValueIdentifier(assignment->unaryExpression(), false, ignoredMove)
+            == reference.identifier;
+    }
+
+    void Visit(antlr4::tree::ParseTree* node)
+    {
+        if (node == nullptr) return;
+        if (auto* lambda = RuleAs<CFlatParser::LambdaExpressionContext>(node))
+        {
+            VisitReferences(lambda);
+            return;
+        }
+        if (auto* compound = RuleAs<CFlatParser::CompoundStatementContext>(node))
+        {
+            scopes.emplace_back();
+            for (auto* child : compound->children) Visit(child);
+            scopes.pop_back();
+            return;
+        }
+        if (RuleAs<CFlatParser::IterationStatementContext>(node) != nullptr)
+        {
+            scopes.emplace_back();
+            ++loopDepth;
+            for (auto* child : node->children) Visit(child);
+            --loopDepth;
+            scopes.pop_back();
+            return;
+        }
+        if (auto* declaration = RuleAs<CFlatParser::DeclarationContext>(node))
+        {
+            const bool isStatic = NamedLambdaContainsToken(
+                declaration->declarationSpecifiers(), CFlatParser::Static);
+            auto* list = declaration->initDeclaratorList();
+            if (list == nullptr) return;
+            for (auto* item : list->initDeclarator())
+            {
+                if (item->declarator() != nullptr && item->declarator()->directDeclarator() != nullptr)
+                {
+                    Bind(getDirectDeclName(item->declarator()->directDeclarator()), item);
+                    if (isStatic) staticDeclarations.insert(item);
+                    if (item->initializer() != nullptr)
+                        if (auto* lambda = DirectLambdaValue(item->initializer()))
+                            bindings[lambda] = { item, Token(lambda) };
+                }
+                if (item->initializer() != nullptr) Visit(item->initializer());
+            }
+            return;
+        }
+        if (auto* forDeclaration = RuleAs<CFlatParser::ForDeclarationContext>(node))
+        {
+            auto* list = forDeclaration->initDeclaratorList();
+            if (list != nullptr)
+                for (auto* item : list->initDeclarator())
+                    if (item->declarator() != nullptr && item->declarator()->directDeclarator() != nullptr)
+                        Bind(getDirectDeclName(item->declarator()->directDeclarator()), item);
+            return;
+        }
+        if (auto* jump = RuleAs<CFlatParser::JumpStatementContext>(node);
+            jump != nullptr && jump->Return() != nullptr)
+        {
+            if (jump->expression() != nullptr)
+                if (auto* lambda = DirectLambdaValue(jump->expression()); lambda != nullptr)
+                {
+                    directLeaves[lambda] = Token(lambda);
+                    VisitReferences(lambda);
+                }
+            if (jump->expression() != nullptr) MarkValue(jump->expression(), true);
+            return;
+        }
+        if (auto* assignment = RuleAs<CFlatParser::AssignmentExpressionContext>(node);
+            assignment != nullptr && assignment->assignmentOperator() != nullptr
+            && assignment->assignmentExpression() != nullptr)
+        {
+            auto* target = assignment->unaryExpression();
+            bool ignoredMove = false;
+            auto* targetIdentifier = NamedLambdaValueIdentifier(target, false, ignoredMove);
+            if (auto* lambda = DirectLambdaValue(assignment->assignmentExpression()); lambda != nullptr
+                && targetIdentifier != nullptr)
+                if (Declaration* targetDeclaration = Resolve(targetIdentifier->getText()))
+                    bindings[lambda] = { targetDeclaration, Token(lambda) };
+
+            if (targetIdentifier != nullptr)
+                if (Declaration* targetDeclaration = Resolve(targetIdentifier->getText()))
+                {
+                    rebinds[targetDeclaration].push_back({ Token(assignment), Uncertain(assignment) });
+                    if (assignment->assignmentOperator()->getStart()->getType() == CFlatParser::Assign)
+                        plainRebinds[targetDeclaration].push_back({ Token(assignment), Uncertain(assignment) });
+                }
+
+            bool sourceMove = false;
+            auto* source = NamedLambdaValueIdentifier(assignment->assignmentExpression(), true, sourceMove);
+            const std::string targetName = targetIdentifier == nullptr ? "" : targetIdentifier->getText();
+            const bool targetIsStatic = targetIdentifier != nullptr
+                && staticDeclarations.contains(Resolve(targetName));
+            if (auto* lambda = DirectLambdaValue(assignment->assignmentExpression()); lambda != nullptr
+                && (targetIsStatic || (targetIdentifier != nullptr && !IsLocal(targetName))
+                    || (targetIdentifier == nullptr && NamedLambdaContainsToken(target, CFlatParser::Arrow))))
+                directLeaves[lambda] = Token(lambda);
+            if (source != nullptr && (targetIsStatic
+                || (targetIdentifier != nullptr && !IsLocal(targetName))
+                || (targetIdentifier == nullptr && NamedLambdaContainsToken(target, CFlatParser::Arrow))))
+                MarkValue(assignment->assignmentExpression(), true);
+        }
+        if (auto* argument = RuleAs<CFlatParser::ArgumentNamedExpressionContext>(node))
+        {
+            auto* value = argument->assignmentExpression();
+            bool moved = false;
+            auto* identifier = NamedLambdaValueIdentifier(value, true, moved);
+            if (moved && identifier != nullptr) MarkIdentifier(identifier);
+            else if (NamedLambdaContainsToken(value, CFlatParser::Move))
+            {
+                std::vector<antlr4::tree::TerminalNode*> identifiers;
+                NamedLambdaCollectIdentifiers(value, identifiers);
+                if (identifiers.size() == 1) MarkIdentifier(identifiers.front());
+            }
+        }
+        if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node))
+            RecordReference(primary, nullptr);
+        for (auto* child : node->children) Visit(child);
+    }
+};
+
+void MainListener::ScanNamedLambdaLeaves(CFlatParser::FunctionDefinitionContext* func)
+{
+    NamedLambdaLeaveScanner scan;
+    scan.scopes.emplace_back();
+    if (func != nullptr && func->parameterTypeList() != nullptr
+        && func->parameterTypeList()->parameterList() != nullptr)
+        for (auto* parameter : func->parameterTypeList()->parameterList()->parameterDeclaration())
+            if (parameter->declarator() != nullptr && parameter->declarator()->directDeclarator() != nullptr)
+                scan.Bind(getDirectDeclName(parameter->declarator()->directDeclarator()), nullptr);
+    if (func != nullptr && func->compoundStatement() != nullptr) scan.Visit(func->compoundStatement());
+    for (const auto& [lambda, _] : scan.captures)
+    {
+        const std::string location = NamedLambdaLeaveScanner::Location(lambda);
+        namedLambdaLeaves_.erase(location);
+        namedLambdaMoveBlocked_.erase(location);
+        lambdaCaptureStorageByLocation_.erase(location);
+    }
+    for (const auto& reference : scan.references)
+        namedLambdaInvalidUses_.erase(reference.location);
+    struct LeavingLambda
+    {
+        const CFlatParser::LambdaExpressionContext* lambda;
+        NamedLambdaLeaveScanner::Declaration* source;
+        size_t token;
+    };
+    std::vector<LeavingLambda> leavingLambdas;
+    for (const auto& [lambda, binding] : scan.bindings)
+    {
+        const auto [declaration, bindingToken] = binding;
+        const auto leaves = scan.leaves.find(declaration);
+        if (leaves == scan.leaves.end()) continue;
+        bool moves = false;
+        size_t leaveToken = 0;
+        const auto rebindEvents = scan.rebinds.find(declaration);
+        const bool uncertainRebind = rebindEvents != scan.rebinds.end()
+            && std::ranges::any_of(rebindEvents->second,
+                [&](const auto& rebind) { return rebind.token > bindingToken && rebind.uncertain; });
+        if (uncertainRebind) continue;
+        for (const auto& leave : leaves->second)
+        {
+            if (leave.token <= bindingToken) continue;
+            if (leave.uncertain && rebindEvents != scan.rebinds.end()
+                && std::ranges::any_of(rebindEvents->second,
+                    [&](const auto& rebind) { return rebind.token > bindingToken; })) continue;
+            bool blocked = false;
+            if (rebindEvents != scan.rebinds.end())
+                for (const auto& rebind : rebindEvents->second)
+                    if (rebind.token > bindingToken && rebind.token < leave.token)
+                    { blocked = true; break; }
+            if (!blocked) { moves = true; leaveToken = leave.token; break; }
+        }
+        if (moves)
+            for (auto* source : scan.captures[lambda])
+                if (std::ranges::any_of(scan.references, [&](const auto& reference) {
+                        return reference.declaration == source && reference.owner == nullptr
+                            && reference.token > bindingToken && reference.token < leaveToken;
+                    }))
+                {
+                    moves = false;
+                    break;
+                }
+        const std::string location = NamedLambdaLeaveScanner::Location(lambda);
+        if (moves) namedLambdaLeaves_[location] = true;
+        if (moves)
+            for (auto* source : scan.captures[lambda])
+                leavingLambdas.push_back({ lambda, source, bindingToken });
+    }
+    for (const auto& [lambda, token] : scan.directLeaves)
+        for (auto* source : scan.captures[lambda])
+            leavingLambdas.push_back({ lambda, source, token });
+
+    for (const auto& leaving : leavingLambdas)
+    {
+        bool escapedBeforeMove = false;
+        std::vector<const NamedLambdaLeaveScanner::Reference*> laterUses;
+        for (const auto& [otherLambda, otherBinding] : scan.bindings)
+        {
+            const auto [otherDeclaration, otherToken] = otherBinding;
+            if (otherLambda == leaving.lambda || otherToken >= leaving.token
+                || !NamedLambdaLeaveScanner::InScopeAt(otherDeclaration, leaving.token)
+                || !scan.captures[otherLambda].contains(leaving.source))
+                continue;
+            bool usedBeforeMove = false;
+            bool usedAfterMove = false;
+            bool shadowedUseAfterMove = false;
+            bool unreachableUseAfterMove = false;
+            const auto plainRebinds = scan.plainRebinds.find(otherDeclaration);
+            for (const auto& reference : scan.references)
+                if (reference.declaration == otherDeclaration && reference.token > otherToken
+                    && reference.token < leaving.token)
+                {
+                    usedBeforeMove = true;
+                    if (reference.owner != nullptr || !IsCallCalleeIdentifier(reference.identifier))
+                    {
+                        escapedBeforeMove = true;
+                        break;
+                    }
+                }
+            if (escapedBeforeMove) break;
+            for (const auto& reference : scan.references)
+                if (reference.declaration == otherDeclaration && reference.token > leaving.token
+                    && !NamedLambdaLeaveScanner::IsPlainRebindTarget(reference)
+                    && !scan.UnreachableFrom(leaving.lambda, reference))
+                {
+                    if (plainRebinds != scan.plainRebinds.end()
+                        && std::ranges::any_of(plainRebinds->second, [&](const auto& rebind) {
+                            return rebind.token > leaving.token && rebind.token <= reference.token
+                                && !rebind.uncertain;
+                        })) continue;
+                    usedAfterMove = true;
+                    laterUses.push_back(&reference);
+                }
+            if (const auto shadows = scan.shadowedDeclarations.find(otherDeclaration);
+                shadows != scan.shadowedDeclarations.end())
+                shadowedUseAfterMove = std::ranges::any_of(scan.references, [&](const auto& reference) {
+                    return shadows->second.contains(reference.declaration)
+                        && reference.token > leaving.token
+                        && !scan.UnreachableFrom(leaving.lambda, reference);
+                });
+            unreachableUseAfterMove = std::ranges::any_of(scan.references, [&](const auto& reference) {
+                return reference.declaration == otherDeclaration && reference.token > leaving.token
+                    && scan.UnreachableFrom(leaving.lambda, reference);
+            });
+            const bool reassignedAfterMove = plainRebinds != scan.plainRebinds.end()
+                && std::ranges::any_of(plainRebinds->second, [&](const auto& rebind) {
+                    if (rebind.token <= leaving.token || rebind.uncertain) return false;
+                    return std::ranges::any_of(scan.references, [&](const auto& reference) {
+                        return reference.declaration == otherDeclaration && reference.token == rebind.token
+                            && !scan.UnreachableFrom(leaving.lambda, reference);
+                    });
+                });
+            if (!usedBeforeMove && !usedAfterMove && !shadowedUseAfterMove
+                && !unreachableUseAfterMove && !reassignedAfterMove)
+            {
+                escapedBeforeMove = true;
+                break;
+            }
+        }
+        const std::string location = NamedLambdaLeaveScanner::Location(leaving.lambda);
+        if (escapedBeforeMove)
+        {
+            namedLambdaMoveBlocked_.insert(location);
+            continue;
+        }
+        const std::string sourceName = getDirectDeclName(leaving.source->declarator()->directDeclarator());
+        for (const auto* reference : laterUses)
+            namedLambdaInvalidUses_.try_emplace(reference->location, sourceName);
+    }
+}
+
 // True when the identifier is the callee of a postfix call: `name(...)`.
 static bool IsCallCalleeIdentifier(antlr4::tree::ParseTree* identifier)
 {
@@ -7481,6 +8480,46 @@ std::string RecordReceiverScan(LLVMBackend* compiler, CFlatParser::FunctionDefin
     compiler->RecordReceiverScanFacts(unique, std::move(facts));
     return unique;
 }
+static bool CtorTakesSretSlot(llvm::Function* ctorFn)
+{
+    return ctorFn->arg_size() == 1 && ctorFn->hasParamAttribute(0, llvm::Attribute::StructRet);
+}
+
+void MainListener::CallNoArgCtorInto(LLVMBackend* compiler, llvm::Function* ctorFn, llvm::Value* dest,
+                       const char* name)
+{
+    if (CtorTakesSretSlot(ctorFn))
+    {
+        auto* call = compiler->builder->CreateCall(ctorFn->getFunctionType(), ctorFn, {dest});
+        call->addParamAttr(0, ctorFn->getParamAttribute(0, llvm::Attribute::StructRet));
+        return;
+    }
+    auto* value = compiler->builder->CreateCall(ctorFn->getFunctionType(), ctorFn, {}, name);
+    compiler->builder->CreateStore(value, dest);
+}
+
+llvm::Value* MainListener::CallNoArgCtorValue(LLVMBackend* compiler, llvm::Function* ctorFn, const char* name)
+{
+    if (!CtorTakesSretSlot(ctorFn))
+        return compiler->builder->CreateCall(ctorFn->getFunctionType(), ctorFn, {}, name);
+    auto* structTy = ctorFn->getParamStructRetType(0);
+    auto* slot = compiler->AllocaAtEntry(structTy, nullptr, name);
+    CallNoArgCtorInto(compiler, ctorFn, slot, name);
+    return compiler->builder->CreateLoad(structTy, slot);
+}
+
+bool SubtreeTakesAddress(antlr4::tree::ParseTree* node)
+{
+    if (node == nullptr) return false;
+    if (auto* unary = dynamic_cast<CFlatParser::UnaryExpressionContext*>(node);
+        unary != nullptr && unary->unaryOperator() != nullptr
+        && unary->unaryOperator()->getText() == "&")
+        return true;
+    for (auto* child : node->children)
+        if (SubtreeTakesAddress(child)) return true;
+    return false;
+}
+
 bool FunctionDeclaresReturnType(CFlatParser::FunctionDefinitionContext* func)
 {
     auto* specs = func->declarationSpecifiers();

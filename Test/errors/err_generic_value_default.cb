@@ -44,6 +44,18 @@ expect_error("value argument '4294967296' is outside the range of 'u32'") {
     u32 wideNarrowU32() { WideArgU32<4294967296> s = default; return s.v(); }
 }
 
+namespace GvalnsShadow { const int K = 4; }
+struct GvalnsShadowStruct { int K; };
+struct Box<int V> { int get() { return V; } };
+expect_error("has the wrong kind; expected a compile-time value") {
+    int localNamespaceNameShadow() {
+        GvalnsShadowStruct GvalnsShadow = default;
+        GvalnsShadow.K = 7;
+        Box<GvalnsShadow.K> value = default;
+        return value.get();
+    }
+}
+
 extern int main()
 {
     return 0;

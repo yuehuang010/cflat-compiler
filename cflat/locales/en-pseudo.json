@@ -799,6 +799,7 @@
       "double",
       "double"
     ],
+    "cannotreturnthisvalu...ecabireturnaggregateaeb4fb26a401f892": [],
     "cannotreturnthisvalu...rntypeoffunctionarg0e2e1290e116bcbfc": [
       "proxy_explicit_return"
     ],
@@ -1275,6 +1276,11 @@
       "Node",
       "takeValue"
     ],
+    "parameterarg0cannotp...outofitssourcesscopedbceabe20c342123": [
+      "value",
+      "consuming",
+      "h"
+    ],
     "parameterarg0cannotp...toftheirsourcesscope0c92f2fcfe931fdb": [
       "p",
       "move"
@@ -1333,6 +1339,11 @@
       "T407Holder",
       "T407D",
       "T407Holder"
+    ],
+    "theconstructorofarg0...oldthevaluebypointer7de859deb9924293": [
+      "ClpfxCtorValue",
+      "ClpfxCtorValue",
+      "ClpfxCtorValue"
     ],
     "theconversiontemplat...onvertatemporaryarg3aa419408b90cb002": [
       "double",
@@ -2700,6 +2711,7 @@
     "overrideisonlyvalidi...acppstructwithacbasee727ca8dc9a88350": "'override' is only valid in a [cpp] struct with a C++ base",
     "overridesarg0arg1whichisfinal": "overrides '{0}.{1}' which is final",
     "parameterarg0cannotp...emaynotbetransferreddd908812a4374611": "parameter '{0}': cannot pass a value of type '{1}' to a by-value or 'move' parameter of '{2}' - the type is [immovable], so its value may not be transferred",
+    "parameterarg0cannotp...outofitssourcesscopedbceabe20c342123": "parameter '{0}': cannot pass bonded value to '{1}' parameter - write 'move {2}' to move the closure out of its source's scope",
     "parameterarg0cannotp...toftheirsourcesscope0c92f2fcfe931fdb": "parameter '{0}': cannot pass bonded value to '{1}' parameter - bonded values cannot be transferred out of their source's scope",
     "parameterarg0ofarg1i...anrvaluepassanlvalueec25f7364020bcfb": "parameter '{0}' of '{1}' is a non-const lvalue reference and cannot bind an rvalue; pass an lvalue",
     "parameterarg0ofarg1i...dbitfieldsarelvalues6f5d0be7676fecd8": "parameter '{0}' of '{1}' is an rvalue reference and cannot bind a bitfield: bit-fields are lvalues",
@@ -2723,6 +2735,7 @@
     "switchexpressionmustbeanintegertype": "switch expression must be an integer type",
     "thecclassarg0hasnode...rsocflatcannotcallitd92871eaa171e095": "the C++ class '{0}' has no default constructor, so cflat cannot call it",
     "theconstructorofarg0...oldthevaluebypointer5d5e6d6cb5138938": "the constructor of '{0}' returns the object by value, which would leave its stored closure pointing at the constructor's temporary ('this' captured in {1}'s constructor); declare a 'Lambda' field directly in '{2}' so it is built in place, or hold the value by pointer",
+    "theconstructorofarg0...oldthevaluebypointer7de859deb9924293": "the constructor of '{0}' lets 'this' escape into storage that outlives the object; the object may move later ('this' captured in {1}'s constructor); declare a 'Lambda' field directly in '{2}' or hold the value by pointer",
     "theconversiontemplat...onvertatemporaryarg3aa419408b90cb002": "the conversion template 'operator {0}{1}' of C++ class '{2}' cannot convert a temporary: {3}",
     "unclosedcheckforamissingclosingbrace": "unclosed '{{' - check for a missing closing brace",
     "unexpectedcharacterarg0": "unexpected character: {0}",

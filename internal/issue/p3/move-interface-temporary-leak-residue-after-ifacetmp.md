@@ -17,7 +17,10 @@ int use(IV v) { return v.val(); }
 void rep(const char* name) { printf("%s made=%d live=%d\n", name, gC, gC - gD); gC = 0; gD = 0; }
 ```
 
-1. STOP (LATEIFACE 2026-12-07): the callee behind a function value is unknown at the call and may retain, so no proof of
+1. CLOSED (box 22 IFACEFP, per the 2026-12-16 ruling): an owned interface / pointer temporary passed to a non-move slot of a
+   function value is released at statement end when the result cannot borrow and every target the value can hold is known
+   and none is a sink (CreateIndirectCall). Residue (safe leak, = master): a function value received as a parameter (target set
+   unknown) and a pointer-holding result keep the temporary. Was: STOP (LATEIFACE 2026-12-07): the callee behind a function value is unknown at the call and may retain, so no proof of
    borrow exists; leaking is the safe answer (the pointer twin leaks too). Closing it needs a ruling (e.g. function types
    carrying a borrow contract). Was: Borrow through a function value: `{ function<int(IV)> fp = use; int x = fp(mk()); } rep("funcptr");` -> live 1 (the pointer
    twin also leaks; unknown callee).

@@ -758,8 +758,12 @@ LLVMBackend::NamedVariable MainListener::ParseNewExpression(CFlatParser::NewExpr
                     // Same literal identity the call-argument builder records (integer -> enum refusal).
                     bool suffixedLiteral = false;
                     if (nv.LiteralIdentity.empty())
+                    {
+                        bool wideDecimal = false;
                         nv.LiteralIdentity = LLVMBackend::LiteralIdentityForOverload(
-                            argAssign->getText(), &suffixedLiteral);
+                            argAssign->getText(), &suffixedLiteral, &wideDecimal);
+                        nv.LiteralIdentityWideDecimal = wideDecimal;
+                    }
                     llvm::Value* value = LoadNamedVariable(nv);
                     ctorArgs.push_back(value);
                     ctorArgTypes.push_back(nv.TypeAndValue);
@@ -3193,7 +3197,8 @@ bool MainListener::RejectStoreIntoBorrowedField(
         LLVMBackend* compiler, const LLVMBackend::NamedVariable& destNV,
         antlr4::ParserRuleContext* ctx) {
         if (destNV.OwningStructName.empty() || destNV.FieldName.empty()) return false;
-        if (!destNV.RootIsBorrowedByValueParam && !destNV.RootIsAliasBorrowLocal) return false;
+        const bool aliasCopyRoot = IsUnreboundAliasCopyRoot(compiler, destNV);
+        if (!destNV.RootIsBorrowedByValueParam && !destNV.RootIsAliasBorrowLocal && !aliasCopyRoot) return false;
         // An alias call result is the live slot the callee handed out, so the drop-old frees exactly
         // the value being replaced (as `+=` does) - unless that slot was reached through a borrow copy.
         // `alias T r = a` shares a's slot, so the storage walk alone cannot tell `r[0]` from `a[0]`;
@@ -3232,6 +3237,117 @@ bool MainListener::RejectStoreIntoBorrowedField(
                 destNV.OwningStructName, destNV.FieldName, root));
         }
         return true;
+    }
+
+bool MainListener::IsUnreboundAliasCopyRoot(LLVMBackend* compiler, const LLVMBackend::NamedVariable& destNV) {
+        const LLVMBackend::NamedVariable* root = nullptr;
+        if (destNV.RootIsAliasBorrowLocal)
+            root = compiler->FindInnermostNamedVariable(FieldPathRootName(destNV));
+        if (root == nullptr || root->TypeAndValue.IsAlias || !IsAliasBorrowLocalBinding(*root))
+        {
+            int64_t offset = 0;
+            auto* storageRoot = destNV.Storage != nullptr
+                ? FieldAddressRoot(destNV.Storage, compiler->module->getDataLayout(), offset) : nullptr;
+            if (storageRoot == nullptr && destNV.Storage != nullptr)
+            {
+                const auto& layout = compiler->module->getDataLayout();
+                llvm::Value* base = destNV.Storage;
+                while (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(base))
+                    base = gep->getPointerOperand();
+                storageRoot = llvm::dyn_cast<llvm::AllocaInst>(base);
+                if (auto* load = llvm::dyn_cast<llvm::LoadInst>(base))
+                {
+                    llvm::Value* slotAddress = load->getPointerOperand();
+                    auto* slot = llvm::dyn_cast<llvm::AllocaInst>(slotAddress);
+                    int64_t fieldOffset = 0;
+                    auto* fieldRoot = slot == nullptr
+                        ? FieldAddressRoot(slotAddress, layout, fieldOffset) : nullptr;
+                    std::vector<llvm::Value*> reaching;
+                    auto addressOnly = [&](llvm::Value* value, auto&& self) -> bool {
+                        for (llvm::User* user : value->users())
+                        {
+                            if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(user);
+                                gep != nullptr && gep->getPointerOperand() == value)
+                            {
+                                if (!self(gep, self)) return false;
+                                continue;
+                            }
+                            if (auto* useLoad = llvm::dyn_cast<llvm::LoadInst>(user);
+                                useLoad != nullptr && useLoad->getPointerOperand() == value) continue;
+                            if (auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
+                                store != nullptr && store->getPointerOperand() == value) continue;
+                            return false;
+                        }
+                        return true;
+                    };
+                    bool slotUnescaped = slot != nullptr;
+                    if (slotUnescaped)
+                        for (llvm::User* user : slot->users())
+                        {
+                            if (auto* slotLoad = llvm::dyn_cast<llvm::LoadInst>(user);
+                                slotLoad != nullptr && slotLoad->getPointerOperand() == slot
+                                && slotLoad->getType()->isPointerTy()) continue;
+                            if (auto* slotStore = llvm::dyn_cast<llvm::StoreInst>(user);
+                                slotStore != nullptr && slotStore->getPointerOperand() == slot
+                                && slotStore->getValueOperand()->getType()->isPointerTy()) continue;
+                            if (auto* intrinsic = llvm::dyn_cast<llvm::IntrinsicInst>(user);
+                                intrinsic != nullptr && (intrinsic->isLifetimeStartOrEnd()
+                                    || llvm::isa<llvm::DbgInfoIntrinsic>(intrinsic))) continue;
+                            slotUnescaped = false;
+                            break;
+                        }
+                    bool localPointer = slot != nullptr && slot->getAllocatedType()->isPointerTy()
+                        && slotUnescaped && addressOnly(load, addressOnly)
+                        && ReachingPointerSlotStores(slot, load->getParent(), load, reaching)
+                        && !reaching.empty();
+                    if (fieldRoot != nullptr && addressOnly(load, addressOnly)
+                        && ReachingFieldSlotStores(slotAddress, load->getParent(), load, layout, reaching)
+                        && !reaching.empty())
+                    {
+                        localPointer = true;
+                        storageRoot = nullptr;
+                    }
+                    int64_t targetOffset = 0;
+                    bool haveTarget = false;
+                    for (llvm::Value* value : reaching)
+                    {
+                        if (value == nullptr || !value->getType()->isPointerTy())
+                        {
+                            localPointer = false;
+                            break;
+                        }
+                        llvm::APInt at(layout.getIndexTypeSizeInBits(value->getType()), 0);
+                        llvm::Value* target = value->stripAndAccumulateConstantOffsets(layout, at, true);
+                        auto* candidate = llvm::dyn_cast<llvm::AllocaInst>(target);
+                        if (candidate == nullptr || (storageRoot != nullptr && storageRoot != candidate)
+                            || (haveTarget && targetOffset != at.getSExtValue()))
+                        {
+                            localPointer = false;
+                            break;
+                        }
+                        storageRoot = candidate;
+                        targetOffset = at.getSExtValue();
+                        haveTarget = true;
+                    }
+                    if (!localPointer) storageRoot = nullptr;
+                }
+            }
+            if (storageRoot == nullptr) return false;
+            for (const auto* binding : compiler->VariablesByStorage(storageRoot))
+                if (!binding->TypeAndValue.IsAlias && IsAliasBorrowLocalBinding(*binding))
+                {
+                    root = binding;
+                    break;
+                }
+        }
+        if (root == nullptr || root->TypeAndValue.IsAlias || !IsAliasBorrowLocalBinding(*root)) return false;
+        // `x = mk();` on some path so far made x an owner there: its run-time flag decides, not this.
+        auto* rebound = root->RarePtrs.get().ConditionalDropFlag;
+        return rebound == nullptr || std::ranges::none_of(rebound->users(), [](llvm::User* user) {
+            auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
+            auto* value = store != nullptr ? llvm::dyn_cast<llvm::ConstantInt>(store->getValueOperand()) : nullptr;
+            return store != nullptr && (value == nullptr || !value->isZero());
+        });
     }
 
 bool MainListener::AliasCallSlotMayBeBorrowCopy(LLVMBackend* compiler, llvm::Value* slot,
@@ -3360,8 +3476,14 @@ void MainListener::AdoptWrapperProvenance(LLVMBackend::NamedVariable& dst,
         dst.AllocAlignment   = src.AllocAlignment;
         dst.AllocatedByRawNewArray = src.AllocatedByRawNewArray;
         dst.IsCoreUniqueRelease = src.IsCoreUniqueRelease;
-        if (src.RarePtrs.engaged() || dst.RarePtrs.engaged()) dst.RarePtrs.mut().RawArrayLength = src.RarePtrs.get().RawArrayLength;
+        if (src.RarePtrs.engaged() || dst.RarePtrs.engaged())
+        {
+            dst.RarePtrs.mut().RawArrayLength = src.RarePtrs.get().RawArrayLength;
+            dst.RarePtrs.mut().PointeeRawArrayLength =
+                src.RarePtrs.get().PointeeRawArrayLength;
+        }
         dst.RawArrayLengthStorage = src.RawArrayLengthStorage;
+        dst.PointeeRawArrayLengthStorage = src.PointeeRawArrayLengthStorage;
         dst.IsStaticLocal    = src.IsStaticLocal;
         dst.MovedIntoInterface = src.MovedIntoInterface;
         dst.ExplicitlyMovedNull = src.ExplicitlyMovedNull;
@@ -4689,6 +4811,9 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
             result.RareFields.mut().MoveSourceFieldPath = moveFieldPath;
         result.BaseType       = ptrVal ? ptrVal->getType() : nullptr;
         result.TypeAndValue   = argNV.TypeAndValue;
+        if (result.TypeAndValue.Pointer)
+            result.RarePtrs.mut().PointeeRawArrayLength =
+                compiler->LoadPointeeRawArrayLength(argNV);
         result.IsExplicitMove = true;
         result.AllocAlignment = argNV.AllocAlignment;
         // Provenance: the moved value's allocation alignment is DETERMINATE when the source slot's

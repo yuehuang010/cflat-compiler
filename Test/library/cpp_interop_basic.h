@@ -23,6 +23,19 @@
 
 namespace cppi
 {
+    namespace gvalns
+    {
+        constexpr int K = 4;
+        constexpr unsigned int U32 = 3000000000u;
+        constexpr long long I64 = 5000000000LL;
+        constexpr unsigned long long U64 = 18446744073709551615ULL;
+        constexpr bool Flag = true;
+        constexpr char Letter = 'Q';
+        enum Color { Red, Green = 7 };
+        constexpr Color EnumValue = Green;
+        constexpr int f() noexcept { return 6; }
+        extern const int nonconstexpr;
+    }
     inline std::mutex& q5_return_mutex() noexcept
     {
         static std::mutex value;

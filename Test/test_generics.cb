@@ -10,6 +10,59 @@ import "diagnostic/heap_audit.cb";
 
 namespace N { }
 
+struct GvalnsForwardBox<i64 N> { i64 get() { return N; } };
+int gvalnsForwardValue()
+{
+    GvalnsForwardBox<GvalnsFwd.K> value = default;
+    return (int)value.get();
+}
+namespace GvalnsFwd { const int K = 13; }
+
+namespace Gvalns
+{
+    const int K = 4;
+    const u32 U32 = 3000000000;
+    const i64 I64 = 5000000000;
+    const u64 U64 = 18446744073709551615;
+    const bool Flag = true;
+    const char Letter = 'Q';
+    namespace M { const int K = 5; }
+    enum Col : int { R, G };
+    const Col EnumValue = Col.G;
+    int mutableValue = 9;
+}
+
+struct GvalnsI64<i64 N> { i64 get() { return N; } };
+struct GvalnsU32<u32 N> { u32 get() { return N; } };
+struct GvalnsU64<u64 N> { u64 get() { return N; } };
+struct GvalnsBool<bool N> { int get() { return (int)N; } };
+struct GvalnsChar<char N> { char get() { return N; } };
+struct GvalnsInt<int N> { int get() { return N; } };
+struct GvalnsEnumBox<int V> { int get() { return V; } };
+enum GvalnsEnumKind : int { GvalnsEnumA, GvalnsEnumB, GvalnsEnumC };
+int gvalnsEnumParam(GvalnsEnumKind GvalnsEnumKind)
+{
+    GvalnsEnumBox<GvalnsEnumKind.GvalnsEnumC> value = default;
+    return value.get();
+}
+int gvalnsEnumLocal()
+{
+    GvalnsEnumKind GvalnsEnumKind = GvalnsEnumKind.GvalnsEnumA;
+    GvalnsEnumBox<GvalnsEnumKind.GvalnsEnumC> value = default;
+    return value.get();
+}
+struct GvalnsEnumFieldMethod
+{
+    GvalnsEnumKind GvalnsEnumKind;
+    int get() { GvalnsEnumBox<GvalnsEnumKind.GvalnsEnumC> value = default; return value.get(); }
+};
+struct GvalnsEnumFieldTypeArg
+{
+    GvalnsEnumKind GvalnsEnumKind;
+    GvalnsEnumBox<GvalnsEnumKind.GvalnsEnumB> value;
+    int get() { return value.get(); }
+};
+
 // =============================================================
 // Generic struct tests (compile-time only monomorphization)
 // =============================================================
@@ -4357,6 +4410,31 @@ int genovlrStaticPairControls()
         GenOvlRStatics.pairConcreteFirst(iv, dv) * 1;
 }
 
+// void* as a generic argument: the pointer return must not take the void-return arm.
+struct VoidPtrHolder<T>
+{
+    T value = default;
+    T pickValue(int k)
+    {
+        if const (is_pointer(T))
+        {
+            return value;
+        }
+        else
+        {
+            return value;
+        }
+        while (true) { }
+    }
+    T* slot() { return &value; }
+};
+
+int vpDefaultTarget = 5;
+void* vpDefault(int a, void* d = (void*)&vpDefaultTarget) { return d; }
+
+int vpLambdaTarget = 11;
+bool vpLambdaFlag = true;
+
 bool testGenericArgInference()
 {
     bool result = true;
@@ -4368,6 +4446,21 @@ bool testGenericArgInference()
     pointerList.add(&pointerElement);
     result &= Test("generic_list_pointer_element_deduction",
         lgenListElementSize(pointerList), 8);
+    int voidElement = 7;
+    list<void*> voidPointerList = default;
+    voidPointerList.add((void*)&voidElement);
+    voidPointerList.add((void*)&voidElement);
+    result &= Test("generic_list_void_pointer_count", voidPointerList.count(), 2);
+    result &= Test("generic_list_void_pointer_get", *(int*)voidPointerList.get(0), 7);
+    result &= Test("generic_list_void_pointer_take", *(int*)voidPointerList.take(0), 7);
+    result &= Test("generic_list_void_pointer_after_take", voidPointerList.count(), 1);
+    VoidPtrHolder<void*> voidHolder = default;
+    voidHolder.value = (void*)&voidElement;
+    result &= Test("generic_user_void_pointer_pick", *(int*)voidHolder.pickValue(0), 7);
+    result &= Test("generic_user_void_pointer_slot", *(int*)*voidHolder.slot(), 7);
+    result &= Test("default_param_void_pointer", *(int*)vpDefault(1), 5);
+    function<void*()> vpLambda = () => { if (vpLambdaFlag) { return (void*)&vpLambdaTarget; } while (true) { } };
+    result &= Test("lambda_void_pointer_tail", *(int*)vpLambda(), 11);
     list<LgenGenericElem<int>*> genericPointerList = default;
     result &= Test("generic_list_generic_pointer_element", lgenListElementSize(genericPointerList), 8);
     list<LgenGenericElem<int>**> genericPointer2List = default;
@@ -7620,6 +7713,7 @@ int tgenchar<char C>() { return C; }
 struct WidefoldSig<i64 K> { i64 v() { return K; } static i64 twice() { return K * 2; } };
 struct WidefoldU32<u32 K> { u32 v() { return K; } };
 struct WidefoldU64<u64 K> { u64 v() { return K; } };
+const u64 WidefoldLocalU64Global = (u64)1 << 40;
 struct WidefoldI128<i128 K> { i64 v() { return (i64)K; } };
 struct WidefoldU128<u128 K> { i64 v() { return (i64)K; } };
 struct WidefoldOuter<i64 K> { WidefoldSig<K> inner = default; i64 v() { return inner.v(); } };
@@ -7727,6 +7821,56 @@ int testGenericValueDefaults()
 int testGenericValueWide()
 {
     int result = 1;
+    const u64 localConstU64Shift = (u64)1 << 40;
+    const i64 localConstI64Shift = (i64)1 << 40;
+    const u32 localConstU32Shift = (u32)1 << 31;
+    const int localConstIntShift = (int)1 << 5;
+    const u64 localConstU64Sum = (u64)4294967295 + 1;
+    const u32 localConstU32Wrap = (u32)4294967295 + 1;
+    const u64 localConstNested = localConstU64Shift + 1;
+    const u64 localConstArrayExtent = (u64)1 << 3;
+    u64 runtimeU64Shift = (u64)1 << 40;
+    i64 runtimeI64Shift = (i64)1 << 40;
+    u32 runtimeU32Shift = (u32)1 << 31;
+    int runtimeIntShift = (int)1 << 5;
+    u64 runtimeU64Sum = (u64)4294967295 + 1;
+    u32 runtimeU32Wrap = (u32)4294967295 + 1;
+    WidefoldU64<localConstU64Shift> localU64 = default;
+    WidefoldSig<localConstI64Shift> localI64 = default;
+    WidefoldU32<localConstU32Shift> localU32 = default;
+    WidefoldSig<localConstIntShift> localInt = default;
+    WidefoldU64<localConstU64Sum> localSum = default;
+    WidefoldU32<localConstU32Wrap> localWrap = default;
+    WidefoldU64<localConstNested> localNested = default;
+    int[localConstArrayExtent] localArray;
+    localArray[7] = 19;
+    int localIfConst = 0;
+    if const (localConstU64Shift > 0) localIfConst = 1;
+    const u64 localConstU64HighBit = (u64)1 << 63;
+    const u64 localConstU64AllBits = (u64)-1;
+    const u64 localConstU64Half = localConstU64HighBit / 2;
+    int localIfConstHighBit = 0;
+    int localIfConstAllBits = 0;
+    int localIfConstGreaterThanHalf = 0;
+    int localIfConstDivision = 0;
+    if const (localConstU64HighBit > 0) localIfConstHighBit = 1;
+    if const (localConstU64AllBits > 5) localIfConstAllBits = 1;
+    if const (localConstU64HighBit > localConstU64Half) localIfConstGreaterThanHalf = 1;
+    if const (localConstU64HighBit / 3 == 3074457345618258602) localIfConstDivision = 1;
+    result &= Test("local const u64 cast shift matches runtime", localU64.v(), runtimeU64Shift);
+    result &= Test("local const i64 cast shift matches runtime", localI64.v(), runtimeI64Shift);
+    result &= Test("local const u32 cast shift matches runtime", (u64)localU32.v(), (u64)runtimeU32Shift);
+    result &= Test("local const int cast shift matches runtime", localInt.v(), runtimeIntShift);
+    result &= Test("local const u64 unsigned sum matches runtime", localSum.v(), runtimeU64Sum);
+    result &= Test("local const u32 unsigned wrap matches runtime", localWrap.v(), runtimeU32Wrap);
+    result &= Test("nested local const matches runtime", localNested.v(), runtimeU64Shift + 1);
+    result &= Test("local const matches file-scope const", localU64.v(), WidefoldLocalU64Global);
+    result &= Test("local const array dimension", localArray[7], 19);
+    result &= Test("local const if const selection", localIfConst, 1);
+    result &= Test("local const if const u64 high bit", localIfConstHighBit, 1);
+    result &= Test("local const if const u64 all bits", localIfConstAllBits, 1);
+    result &= Test("local const if const u64 greater than half", localIfConstGreaterThanHalf, 1);
+    result &= Test("local const if const u64 division", localIfConstDivision, 1);
     WidefoldSig<5000000000> a = default;
     WidefoldSig<5000000000 * 1> sameA = a;
     WidefoldSig<2500000000 + 2500000000> sameB = sameA;
@@ -7809,6 +7953,44 @@ int testGenericValueWide()
     result &= Test("widefold i64 const widens product", fromSmallConst.v(), (i64)5000000000);
     result &= Test("widefold u32 const wraps", u32Wrap.v(), (i64)1705032704);
     result &= Test("widefold u32 const underflow wraps", u32Under.v(), (i64)4294967291);
+    return result;
+}
+
+int testGenericValueQualifiedNamespaces()
+{
+    int result = 1;
+    GvalnsI64<Gvalns.K> intValue = default;
+    GvalnsI64<Gvalns.K * 2> expressionValue = default;
+    GvalnsI64<Gvalns.M.K> nestedValue = default;
+    GvalnsI64<Gvalns.M.K * 2> nestedExpressionValue = default;
+    GvalnsU32<Gvalns.U32> u32Value = default;
+    GvalnsI64<Gvalns.I64> i64Value = default;
+    GvalnsU64<Gvalns.U64> u64Value = default;
+    GvalnsBool<Gvalns.Flag> boolValue = default;
+    GvalnsChar<Gvalns.Letter> charValue = default;
+    GvalnsInt<Gvalns.Col.G> enumMember = default;
+    GvalnsInt<Gvalns.EnumValue> enumConst = default;
+    result &= Test("gvalns qualified int", intValue.get(), 4);
+    result &= Test("gvalns qualified expression", expressionValue.get(), 8);
+    result &= Test("gvalns nested qualified int", nestedValue.get(), 5);
+    result &= Test("gvalns nested expression", nestedExpressionValue.get(), 10);
+    result &= Test("gvalns qualified u32", (i64)u32Value.get(), (i64)3000000000);
+    result &= Test("gvalns qualified i64", i64Value.get(), (i64)5000000000);
+    result &= Test("gvalns qualified u64 max", (i64)u64Value.get(), (i64)-1);
+    result &= Test("gvalns qualified bool", boolValue.get() ? 1 : 0, 1);
+    result &= Test("gvalns qualified char", (int)charValue.get(), 81);
+    result &= Test("gvalns qualified enum member", enumMember.get(), 1);
+    result &= Test("gvalns qualified enum const", enumConst.get(), 1);
+    GvalnsEnumFieldMethod enumFieldMethod = default;
+    GvalnsEnumFieldTypeArg enumFieldTypeArg = default;
+    result &= Test("gvalns enum member with same named parameter", gvalnsEnumParam(GvalnsEnumKind.GvalnsEnumA), 2);
+    result &= Test("gvalns enum member with same named local", gvalnsEnumLocal(), 2);
+    result &= Test("gvalns enum member with same named field in method", enumFieldMethod.get(), 2);
+    result &= Test("gvalns enum member with same named field type arg", enumFieldTypeArg.get(), 1);
+    result &= Test("gvalns forward qualified const", gvalnsForwardValue(), 13);
+    expect_error("has the wrong kind") {
+        GvalnsI64<Gvalns.mutableValue> mutableValue = default;
+    }
     return result;
 }
 
@@ -9617,14 +9799,31 @@ bool testGenericConstructorDeduction()
     return result;
 }
 
+int wideid_generic_pick(int x) { return 1; }
+int wideid_generic_pick(long x) { return 2; }
+int wideid_generic_pick(ulong x) { return 3; }
+int wideid_generic_pick(u64 x) { return 4; }
+int wideid_generic_tag<T>(T x) { return wideid_generic_pick(x); }
+int WideIdGenericLegs()
+{
+    int expected = 3;
+    if const (__WINDOWS__) expected = 4;
+    if (wideid_generic_tag(9223372036854775808) != expected) return 301570;
+    if (wideid_generic_tag(18446744073709551615) != expected) return 301571;
+    return 0;
+}
+
 extern int main()
 {
+    int wideidCode = WideIdGenericLegs();
+    if (wideidCode != 0) return wideidCode;
     int passed = 0;
     int total  = 0;
     total++; passed += testGenericAlias()                ? 1 : 0;
     total++; passed += testGenericStructs();
     total++; passed += testGenericValueDefaults();
     total++; passed += testGenericValueWide();
+    total++; passed += testGenericValueQualifiedNamespaces();
     total++; passed += testGenericValueParameterShadowsOuterNames();
     total++; passed += testTypeParameterQualifierResolution();
     total++; passed += testInterface()                   ? 1 : 0;

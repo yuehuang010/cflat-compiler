@@ -31,6 +31,8 @@ import "test_helper.cb";
 
 int delelemR1DtorCount = 0;
 struct DelelemR1Tracked { int v = 0; ~DelelemR1Tracked() { delelemR1DtorCount++; } };
+void delppDestroy(DelelemR1Tracked** pp) { delete *pp; }
+void delppDestroyMove(move DelelemR1Tracked** pp) { delete *pp; pp = nullptr; }
 int delresR1DtorCount = 0;
 struct DelresR1Tracked { int v = 0; ~DelresR1Tracked() { delresR1DtorCount++; } };
 
@@ -8837,6 +8839,100 @@ extern int main()
         delete a;
         bool ok = delelemR1DtorCount == 3 && HeapAudit.reportLeaks() == before;
         total++; passed += Test("delete_raw_array_keeps_count", ok, true);
+    }
+
+    {
+        u64 before = HeapAudit.reportLeaks();
+        delelemR1DtorCount = 0;
+        DelelemR1Tracked** pp = new DelelemR1Tracked*[3];
+        pp[0] = new DelelemR1Tracked();
+        delete *pp;
+        delete[_] pp;
+        bool ok = delelemR1DtorCount == 1 && HeapAudit.reportLeaks() == before;
+        total++; passed += Test("delete_deref_pointer_array_slot_scalar", ok, true);
+    }
+
+    {
+        u64 before = HeapAudit.reportLeaks();
+        delelemR1DtorCount = 0;
+        DelelemR1Tracked* a = new DelelemR1Tracked[3];
+        DelelemR1Tracked** pp = &a;
+        delete *pp;
+        a = nullptr;
+        bool ok = delelemR1DtorCount == 3 && HeapAudit.reportLeaks() == before;
+        total++; passed += Test("delete_deref_addressed_array", ok, true);
+    }
+
+    {
+        u64 before = HeapAudit.reportLeaks();
+        delelemR1DtorCount = 0;
+        DelelemR1Tracked* a = new DelelemR1Tracked[3];
+        DelelemR1Tracked** pp = &a;
+        DelelemR1Tracked** q = move pp;
+        delete *q;
+        q = nullptr;
+        a = nullptr;
+        bool ok = delelemR1DtorCount == 3 && HeapAudit.reportLeaks() == before;
+        total++; passed += Test("delete_deref_addressed_array_move", ok, true);
+    }
+
+    {
+        u64 before = HeapAudit.reportLeaks();
+        delelemR1DtorCount = 0;
+        DelelemR1Tracked* a = new DelelemR1Tracked[3];
+        DelelemR1Tracked** pp = &a;
+        delppDestroyMove(move pp);
+        a = nullptr;
+        bool ok = delelemR1DtorCount == 3 && HeapAudit.reportLeaks() == before;
+        total++; passed += Test("delete_deref_addressed_array_move_param", ok, true);
+    }
+
+    {
+        u64 before = HeapAudit.reportLeaks();
+        delelemR1DtorCount = 0;
+        DelelemR1Tracked* a = new DelelemR1Tracked();
+        DelelemR1Tracked** pp = &a;
+        delete *pp;
+        a = nullptr;
+        bool ok = delelemR1DtorCount == 1 && HeapAudit.reportLeaks() == before;
+        total++; passed += Test("delete_deref_addressed_scalar", ok, true);
+    }
+
+    {
+        u64 before = HeapAudit.reportLeaks();
+        delelemR1DtorCount = 0;
+        DelelemR1Tracked** pp = new DelelemR1Tracked*[3];
+        pp[0] = new DelelemR1Tracked();
+        delppDestroy(pp);
+        delete[_] pp;
+        bool ok = delelemR1DtorCount == 1 && HeapAudit.reportLeaks() == before;
+        total++; passed += Test("delete_deref_pointer_array_slot_function", ok, true);
+    }
+
+    {
+        u64 before = HeapAudit.reportLeaks();
+        delelemR1DtorCount = 0;
+        DelelemR1Tracked** pp = new DelelemR1Tracked*[3];
+        pp[0] = new DelelemR1Tracked();
+        delete *pp;
+        delete[_] pp;
+        DelelemR1Tracked* a = new DelelemR1Tracked[3];
+        pp = &a;
+        delete *pp;
+        a = nullptr;
+        bool ok = delelemR1DtorCount == 4 && HeapAudit.reportLeaks() == before;
+        total++; passed += Test("delete_deref_reassigned_array_count", ok, true);
+    }
+
+    {
+        u64 before = HeapAudit.reportLeaks();
+        delelemR1DtorCount = 0;
+        DelelemR1Tracked* a = new DelelemR1Tracked[3];
+        DelelemR1Tracked** pp = &a;
+        delppDestroy(pp);
+        a = nullptr;
+        bool ok = delelemR1DtorCount == 1 && HeapAudit.reportLeaks() == before;
+        total++; passed += Test("delete_deref_addressed_array_function_unknown_count", ok, true);
     }
 
     {

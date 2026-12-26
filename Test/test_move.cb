@@ -23118,9 +23118,10 @@ extern int main()
     passed += testAliasDfAcceptSet();
     total += 30;
     passed += testNborrowAcceptSet();
-    total += 162;
+    total += 174;
     passed += testAliasReturnOriginAndRebind();
-    total += 29;
+    total += 8;
+    total += 37;
     passed += testViewEscapeCopyAliasAcceptSet();
     total += 30;
     passed += testViewEscape3AcceptSet();
@@ -33896,6 +33897,8 @@ int testNborrowAcceptSet()
  */
 struct ArfT { unique Resource* u = nullptr; int n = 0; };
 struct ArfH { ArfT t = default; ArfT w = default; };
+struct ArfPointerH { ArfT* p = nullptr; };
+void arfTouchPointerH(ArfPointerH h) { }
 ArfT arfPass(ArfT w) { return w; }
 ArfT arfMk(int id) { ArfT t = default; t.u = new Resource(); t.u->id = id; return t; }
 ArfH arfMkH(int id) { ArfH h = default; h.t = arfMk(id); return h; }
@@ -34002,6 +34005,70 @@ int testAliasReturnOriginAndRebind()
     { ArfT a = arfMk(1); ArfT x = arfPass(a); if (arfTaken()) { x = arfMk(3); } x.u = arfNew(9); v = a.u->id * 10 + x.u->id; }
     passed += Test("arf_rebound_copy_call_store_value", v, 19);
     passed += Test("arf_rebound_copy_call_store_freed", dtorCount, 3);
+    // ALIASC02: an element of a fixed-array field - scalar stores stay in the copy; an 'alias' slot and
+    // a copy re-bound on a path may take an owning element store.
+    dtorCount = 0;
+    { ArfA a = arfMkA(); ArfA x = arfAPass(a); x.arr[0].n = 4; x.arr[arfRuntimeOne].n = 9; v = a.arr[0].u->id * 10 + a.arr[0].n + a.arr[1].n; }
+    passed += Test("arf_c02_element_scalar_store_value", v, 53);
+    passed += Test("arf_c02_element_scalar_store_freed", dtorCount, 3);
+    dtorCount = 0;
+    { ArfA a = arfMkA(); ArfA x = arfAPass(a); x.n += 1; x.arr[0].n += 1; v = a.n * 100 + x.n * 10 + x.arr[0].n; }
+    passed += Test("arf_c03_scalar_compound_value", v, 342);
+    passed += Test("arf_c03_scalar_compound_freed", dtorCount, 3);
+    dtorCount = 0;
+    { ArfA a = arfMkA(); alias ArfA x = a; ArfI t = default; t.u = arfNew(9); x.arr[0] = move t; v = a.arr[0].u->id; }
+    passed += Test("arf_c02_element_alias_slot_store_value", v, 9);
+    passed += Test("arf_c02_element_alias_slot_store_freed", dtorCount, 4);
+    dtorCount = 0;
+    { ArfA a = arfMkA(); ArfA x = arfAPass(a); if (arfTaken()) { x = arfMkA(); } ArfI t = default; t.u = arfNew(9); x.arr[0] = move t; v = a.arr[0].u->id * 10 + x.arr[0].u->id; }
+    passed += Test("arf_c02_element_rebound_copy_store_value", v, 59);
+    passed += Test("arf_c02_element_rebound_copy_store_freed", dtorCount, 7);
+    // ALIASC04 keep-accepted: the origin and proven ordinary-local targets remain writable.
+    dtorCount = 0;
+    { ArfT a = arfMk(1); ArfT x = arfPass(a); a.u = arfNew(9); v = a.u->id; }
+    passed += Test("arf_c04_origin_store_value", v, 9);
+    passed += Test("arf_c04_origin_store_freed", dtorCount, 2);
+    dtorCount = 0;
+    { ArfT plain = arfMk(1); ArfT* p = &plain; p->u = arfNew(9); v = plain.u->id; }
+    passed += Test("arf_c04_pointer_normal_value", v, 9);
+    passed += Test("arf_c04_pointer_normal_freed", dtorCount, 2);
+    dtorCount = 0;
+    { ArfT a = arfMk(1); ArfT x = arfPass(a); ArfT plain = arfMk(2); ArfT* p = &x; p = &plain;
+        p->u = arfNew(9); v = a.u->id * 100 + plain.u->id; }
+    passed += Test("arf_c04_pointer_rebound_value", v, 109);
+    passed += Test("arf_c04_pointer_rebound_freed", dtorCount, 3);
+    dtorCount = 0;
+    { ArfT plain = arfMk(1); alias ArfT y = plain; y.u = arfNew(9); v = plain.u->id; }
+    passed += Test("arf_c04_alias_normal_value", v, 9);
+    passed += Test("arf_c04_alias_normal_freed", dtorCount, 2);
+    dtorCount = 0;
+    { ArfT a = arfMk(1); ArfT x = arfPass(a); ArfT* p = &x; p->n = 8; v = x.n * 10 + a.n; }
+    passed += Test("arf_c04_pointer_scalar_value", v, 80);
+    passed += Test("arf_c04_pointer_scalar_freed", dtorCount, 1);
+    dtorCount = 0;
+    { ArfT a = arfMk(1); ArfT x = arfPass(a); alias ArfT y = x; y.n = 9; v = x.n * 10 + a.n; }
+    passed += Test("arf_c04_alias_scalar_value", v, 90);
+    passed += Test("arf_c04_alias_scalar_freed", dtorCount, 1);
+    // ALIASC05 keep-accepted: field slots use the local-pointer proof only while their holder stays local.
+    dtorCount = 0;
+    { ArfT plain = arfMk(1); ArfPointerH h = default; h.p = &plain; h.p->u = arfNew(9); v = plain.u->id; }
+    passed += Test("arf_c05_holder_pointer_normal_value", v, 9);
+    passed += Test("arf_c05_holder_pointer_normal_freed", dtorCount, 2);
+    dtorCount = 0;
+    { ArfT a = arfMk(1); ArfT x = arfPass(a); ArfT b = arfMk(2); ArfPointerH h = default; h.p = &x;
+        if (arfTaken()) { h.p = &b; } h.p->u = arfNew(9); v = a.u->id * 10 + b.u->id; }
+    passed += Test("arf_c05_holder_pointer_rebound_value", v, 19);
+    passed += Test("arf_c05_holder_pointer_rebound_freed", dtorCount, 3);
+    dtorCount = 0;
+    { ArfT plain = arfMk(1); ArfPointerH h = default; h.p = &plain; arfTouchPointerH(h);
+        h.p->u = arfNew(9); v = plain.u->id; }
+    passed += Test("arf_c05_holder_pointer_call_value", v, 9);
+    passed += Test("arf_c05_holder_pointer_call_freed", dtorCount, 2);
+    dtorCount = 0;
+    { ArfT a = arfMk(1); ArfT x = arfPass(a); ArfPointerH h = default; h.p = &x;
+        h.p->n = 8; v = x.n * 10 + a.n; }
+    passed += Test("arf_c05_holder_pointer_scalar_value", v, 80);
+    passed += Test("arf_c05_holder_pointer_scalar_freed", dtorCount, 1);
     dtorCount = 0;
     { ArfT a = arfMk(1); a.n = 2; ArfT x = arfPass(a); a = arfMk(5); v = x.n; }
     passed += Test("arf_scalar_field_after_whole_store", v, 2);

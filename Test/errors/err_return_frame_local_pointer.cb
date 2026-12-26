@@ -270,3 +270,16 @@ expect_error("cannot return the address of local 'm'") {
 struct RvMethod { int[3] a = default; int[] get() { return a; } };
 
 extern int main() { return 0; }
+
+// A dtor-bearing holder is built in place by its ctor; its view field still roots at the local.
+struct RvHolderDtor { int[3] a = default; int[] v = default; ~RvHolderDtor() { } };
+expect_error("cannot return the address of local 'm'") {
+    int[] rvDtorViewField() { int[3] m = default; RvHolderDtor h = default; h.v = m; return h.v; }
+}
+// INRET: a ctor-bearing pair comes back from an interface call through its hidden result slot.
+struct RvPairCtor { int[] v = default; int[] w = default; RvPairCtor() { } };
+interface RvIMakeCtor { RvPairCtor make(RvPairCtor x); };
+class RvMakerCtor : RvIMakeCtor { RvPairCtor make(RvPairCtor x) { return x; } };
+expect_error("cannot return the address of local 'm' through 'h2.v': it points into this function's own frame") {
+    int[] rvInterfaceCtorCallee() { int[3] m = default; RvPairCtor h = default; h.v = m; RvMakerCtor c = default; RvIMakeCtor ip = c; RvPairCtor h2 = ip.make(h); return h2.v; }
+}

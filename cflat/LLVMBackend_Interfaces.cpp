@@ -1574,7 +1574,7 @@ llvm::Function* LLVMBackend::GetOrCreateCAbiFunctionThunk(const FunctionSymbol& 
         std::vector<TypeAndValue> params;
         UnpackFuncPtrSignature(fpTV, ret, params);
         const bool cxxSretReturn = !ret.Pointer && !ret.IsAlias
-            && !ret.IsArrayView && ReturnsViaInPlaceSret(ret.TypeName);
+            && !ret.IsArrayView && ReturnsViaSretAbi(ret.TypeName);
         const AbiRecipe& recipe = symbol.Recipe;
         auto* naturalTy = cxxSretReturn
             ? BuildExternFunctionType(ret, params, false, recipe)
@@ -1607,7 +1607,11 @@ llvm::Function* LLVMBackend::GetOrCreateCAbiFunctionThunk(const FunctionSymbol& 
             }
             else
             {
-                sretSlot = b.CreateAlloca(recipe.retSlot.structTy, nullptr, "sret");
+                auto* slot = b.CreateAlloca(recipe.retSlot.structTy, nullptr, "sret");
+                RaiseAllocaAlignment(slot, (GetEffectiveAlignmentForType(
+                    llvm::cast<llvm::StructType>(recipe.retSlot.structTy)->getName().str(),
+                    recipe.retSlot.structTy)));
+                sretSlot = slot;
                 loweredArgs.push_back(sretSlot);
             }
         }
@@ -1623,6 +1627,8 @@ llvm::Function* LLVMBackend::GetOrCreateCAbiFunctionThunk(const FunctionSymbol& 
             else if (slot.kind == AbiSlot::ByVal)
             {
                 auto* copy = b.CreateAlloca(slot.structTy, nullptr, "abi.byval");
+                RaiseAllocaAlignment(copy, (GetEffectiveAlignmentForType(
+                    llvm::cast<llvm::StructType>(slot.structTy)->getName().str(), slot.structTy)));
                 b.CreateStore(value, copy);
                 loweredArgs.push_back(copy);
             }
@@ -1780,6 +1786,14 @@ llvm::Function* LLVMBackend::GetOrCreateReverseAbiFunctionThunk(
                 if (value->getType()->isPointerTy() && !naturalParamIsPointer
                     && naturalParamTy->isStructTy())
                     value = b.CreateLoad(naturalParamTy, value, "callback.byref");
+                // An in-place param: the body borrows the address of a slot holding the by-value arg
+                // (the C caller's copy; the CFlat caller keeps and destroys its own slot).
+                if (naturalParamIsPointer && !value->getType()->isPointerTy())
+                {
+                    auto* inPlaceSlot = b.CreateAlloca(value->getType(), nullptr, "callback.inplace");
+                    b.CreateStore(value, inPlaceSlot);
+                    value = inPlaceSlot;
+                }
             }
             else if (slot.kind == AbiSlot::ByVal)
             {
@@ -1905,7 +1919,7 @@ llvm::Value* LLVMBackend::WrapCFuncPtrAsFatStruct(llvm::Value* cFnPtrValue, cons
         retTV.IsAlias  = fpTV.FuncPtrReturnAlias;
         llvm::Type* returnType = GetType(retTV);
         if (!retTV.Pointer && !retTV.IsAlias
-            && ReturnsViaInPlaceSret(retTV.TypeName))
+            && ReturnsViaSretAbi(retTV.TypeName))
         {
             auto* structTy = GetType(retTV);
             if (structTy != nullptr && structTy->isStructTy())
@@ -1941,13 +1955,19 @@ bool LLVMBackend::ThinFnPtrUsesCAbi(const TypeAndValue& ret, const std::vector<T
         // An alias closure param is a pointer on both sides, so it does not itself need ABI lowering.
         std::vector<TypeAndValue> pointerParams = params;
         bool hasAliasByPointerParam = false;
+        bool hasInPlaceParam = false;
         for (auto& p : pointerParams)
+        {
+            // An in-place param crosses the C ABI BY VALUE (C recipe); its native body takes the
+            // address, so the thunk materializes a slot. Only the thunk need is recorded here.
+            if (ParameterUsesInPlaceStorage(p)) hasInPlaceParam = true;
             if (ParameterIsAliasByPointer(p))
             {
                 p.Pointer = true;
                 p.IsAlias = false;
                 hasAliasByPointerParam = true;
             }
+        }
         const AbiRecipe cRecipe = ComputeAbiRecipe(ret, pointerParams);
         const NarrowIntExtPolicy extPolicy = GetNarrowIntExtPolicy();
         TypeAndValue returnShape = ret;
@@ -1964,10 +1984,10 @@ bool LLVMBackend::ThinFnPtrUsesCAbi(const TypeAndValue& ret, const std::vector<T
             && returnBits > 0 && returnBits < 32
             && (extPolicy == NarrowIntExtPolicy::All
                 || (extPolicy == NarrowIntExtPolicy::BoolOnly && ret.TypeName == "bool"));
-        if (!cRecipe.hasLowering && !narrowReturnNeedsExt) return false;
+        if (!cRecipe.hasLowering && !narrowReturnNeedsExt && !hasInPlaceParam) return false;
         // A signature touching a C++ class keeps its own convention (cxxIndirectRecipe).
         if (ComputeCxxReturnAbiRecipe(ret, params).hasLowering) return false;
-        outRecipe = ComputeAbiRecipe(ret, params);
+        outRecipe = ComputeAbiRecipe(ret, pointerParams);
         // Raw-array counts are part of this signature: an explicit i64 after each counted
         // parameter, and a trailing pointer for a counted return (caller and thunk both read it).
         for (size_t i = 0; i < params.size() && i < outRecipe.paramSlots.size(); ++i)
@@ -2638,19 +2658,29 @@ llvm::Function* LLVMBackend::GetOrCreateThinToFatForwarder(const TypeAndValue& r
         unsigned argIdx = 0;
         for (size_t i = 0; i < params.size(); ++i)
         {
-            values.push_back(fwd->getArg(argIdx++));
+            llvm::Value* value = fwd->getArg(argIdx++);
+            // The natural signature passes an in-place param by address; the C side takes its value.
+            if (ParameterUsesInPlaceStorage(params[i]) && value->getType()->isPointerTy())
+                value = b.CreateLoad(GetType(params[i]), value, "fwd.inplace");
+            values.push_back(value);
             counts.push_back(ParameterCarriesRawArrayCount(params[i]) ? fwd->getArg(argIdx++) : nullptr);
         }
         llvm::Value* cPtr = fwd->getArg(argIdx++);
         llvm::Value* rcount = retCount ? fwd->getArg(argIdx) : nullptr;
 
+        // An in-place param crosses the C ABI by value: the natural forwarder hands over the slot's
+        // contents, and the reverse thunk on the far side materializes its own slot.
         auto* cFnTy = BuildExternFunctionType(ret, params, false, cAbi);
         auto* fnPtr = b.CreateBitCast(cPtr, cflat_llvm::PointerTo(cFnTy), "fwd_cfn");
         std::vector<llvm::Value*> loweredArgs;
         llvm::Value* sretSlot = nullptr;
         if (cAbi.retSlot.kind == AbiSlot::SRetReturn)
         {
-            sretSlot = b.CreateAlloca(cAbi.retSlot.structTy, nullptr, "fwd.sret");
+            auto* slot = b.CreateAlloca(cAbi.retSlot.structTy, nullptr, "fwd.sret");
+            RaiseAllocaAlignment(slot, (GetEffectiveAlignmentForType(
+                llvm::cast<llvm::StructType>(cAbi.retSlot.structTy)->getName().str(),
+                cAbi.retSlot.structTy)));
+            sretSlot = slot;
             loweredArgs.push_back(sretSlot);
         }
         LowerAbiArgs(cAbi, values, nullptr, &counts, loweredArgs);

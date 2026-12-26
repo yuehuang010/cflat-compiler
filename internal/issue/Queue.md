@@ -77,17 +77,16 @@ Run the Windows gate on the master tip once per box.
 
 ## In flight
 
-Box 22 (opened 2026-12-16 14:55, deadline 12-17 14:55, land-only from 13:55; log scratch/resume_box22.md): INPLACE (round 1), LAMMOVE3 (lambda phase 3, next), BRACEVAL (brace value expression phases 1-2, round 1), ALIASC02 (alias-return element stores, in review), ALIASC03 (alias null / compound stores, round 1). VIEWRET parked (notes in its issue file).
+Box 23 (opened 2026-12-21 22:55, runs until 2026-12-26 22:55; log scratch/resume_box23.md): STATFLD (static struct fields, plan phase 1), GLOBDYN (dynamic global initializers, plan phase 1), LAMRET (lambda return type inference, plan phase 1). Box 22 closed with 47 fixes; its Windows gate is still owed (host not available).
 
 ## Ruled 2026-12-16 (Fable, delegated by the maintainer; veto open on every row, text in each issue file)
 
 | Run | Issue(s) | Work | State |
 |-----|----------|------|-------|
-| (open) | p3/move-interface-temporary-leak-residue-after-ifacetmp item 1 | release temporaries passed through function values; attempt notes in the file (NATBATCH) | ready, needs the direct call's borrow rule |
 | VIEWRET | p3/borrowed-view-fields-passed-through-retaining-calls | per-parameter retention summary | ready |
 | (held) | internal/plan/assignment-evaluation-order.md (all targets; a C++-only attempt was dropped 2026-12-16); cpp-crash-hunt C4 (`a - 5` becomes ambiguous) and C6 (native wins over a same-signature C++ function); p3/json-list-element-residue items 1, 3 | changes the result of, or refuses, a program that works today | waits for the maintainer |
-| INPLACE | p3/self-pointer-struct-return-not-in-place | constructors build in the final slot; wrong values at -O1 / -O2 today (2026-12-16 note), plan first | ready |
-| LAMMOVE | internal/plan/lambda-capture-ownership.md phase 3 (phase 2 landed 4fc514ddf) | captures move when the closure leaves | in flight |
+| (open) | p3/self-pointer-struct-return-not-in-place | declarations, returns, generic instances, ternary declarations, by-value parameters landed; non-call ternary arms, `[unique]` / `unique<T>` params, function<> / Lambda params open | ready |
+| LAMMOVE | internal/plan/lambda-capture-ownership.md phases 2-3 | landed box 22 (4fc514ddf, LAMMOVE3) | done |
 | (held) | internal/plan/lambda-capture-ownership.md phases 4, 5 | string captures stop being copied; `g = f` moves a closure | waits for the maintainer |
 | (open) | p3/cpp-ternary-move-join-leftovers items 2, 3 | each narrows a maintainer ruling; recommendation in the file | waits for the maintainer |
 

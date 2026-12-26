@@ -437,3 +437,16 @@ expect_error("cannot initialize parameter 'f'") {
 expect_error("cannot initialize parameter 'f'") {
     int fnslotDefaultLambdaInt(Lambda<int(int)> f = 5) { return 0; }
 }
+
+// BRACEVAL: the value form `T{...}` refuses literal 0 exactly as the declaration form above does.
+expect_error("integer constant zero is not a null spelling for a function slot") {
+    int fnzeroBraceValue() {
+        fnzero.G{ 0 };
+        return 0;
+    }
+}
+
+// BRACEVAL: `T{...}` on a C++ enum is not a construction; the cast is.
+expect_error("'braceval.E{...}' as a value needs a C++ class; 'braceval.E' is an enum") {
+    int bracevalEnumValue() { return (int)braceval.E{1}; }
+}

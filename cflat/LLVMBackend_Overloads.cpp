@@ -2287,9 +2287,11 @@ static bool SingleCharLiteralText(std::string_view text, size_t open)
         return false;
 }
 
-std::string LLVMBackend::LiteralIdentityForOverload(std::string_view text, bool* suffixedInteger)
+std::string LLVMBackend::LiteralIdentityForOverload(std::string_view text, bool* suffixedInteger,
+                                                     bool* wideDecimal)
 {
         if (suffixedInteger != nullptr) *suffixedInteger = false;
+        if (wideDecimal != nullptr) *wideDecimal = false;
         while (text.size() >= 2 && text.front() == '(' && text.back() == ')')
         {
             int depth = 0;
@@ -2416,7 +2418,16 @@ std::string LLVMBackend::LiteralIdentityForOverload(std::string_view text, bool*
         {
             // The sign of a suffixed literal (`-1L`) is an operator; the magnitude takes the ladder.
             const IntegerLiteralRung rung = IntegerLiteralLadderPick(value, base != 10, unsignedSuffix, longSuffix);
-            if (rung == IntegerLiteralRung::None) return "";
+            if (rung == IntegerLiteralRung::None)
+            {
+                // Unsuffixed wide decimal literals have the 64-bit unsigned identity.
+                if (!suffixed && base == 10 && value > (uint64_t)std::numeric_limits<int64_t>::max())
+                {
+                    if (wideDecimal != nullptr) *wideDecimal = true;
+                    return "u64";
+                }
+                return "";
+            }
             if (suffixed && suffixedInteger != nullptr) *suffixedInteger = true;
             switch (rung)
             {
@@ -2436,9 +2447,15 @@ std::string LLVMBackend::LiteralIdentityForOverload(std::string_view text, bool*
         const uint64_t i64Max = (uint64_t)std::numeric_limits<int64_t>::max();
         // -2^63: the magnitude has no signed row, so clang types the negation unsigned long.
         if (value == i64Max + 1)
+        {
+            if (wideDecimal != nullptr) *wideDecimal = true;
             return longBits_ == 64 ? "ulong" : "u64";
+        }
         if (value > i64Max + 1)
-            return "";
+        {
+            if (wideDecimal != nullptr) *wideDecimal = true;
+            return longBits_ == 64 ? "ulong" : "u64";
+        }
         return longBits_ == 64 ? "long" : "i64";
 }
 
@@ -2505,6 +2522,8 @@ std::string LLVMBackend::IntegerArgumentIdentity(const NamedVariable& arg, bool 
         if (arg.BaseType == nullptr || !arg.BaseType->isIntegerTy() || arg.BaseType->isIntegerTy(1))
             return "";
         const int loweredBits = (int)arg.BaseType->getIntegerBitWidth();
+        if (arg.LiteralIdentityWideDecimal && !literalIdentity.empty() && loweredBits == 64)
+            return cxxCandidate || arg.LiteralSigned ? "u64" : literalIdentity;
 
         auto resolved = [&](const std::string& name) -> std::string {
             auto it = enumBackingTypes.find(name);
@@ -7104,6 +7123,20 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                                 == CanonicalPrimitiveTypeName(paramIdentity);
                         if (sameWidthLiteralConversion)
                             integerCost = kIntegerConversionCost;
+                        // On LP64 an unsuffixed decimal above INT64_MAX is unsigned long in C++.
+                        // Keep its stored identity u64, while preferring a native ulong overload.
+                        if (!candidate.IsCxx && arg.LiteralIdentityWideDecimal && !arg.LiteralSigned
+                            && longBits_ == 64
+                            && !llvm::isa_and_nonnull<llvm::PHINode>(arg.Primary))
+                        {
+                            const bool hasUlongOverload = std::any_of(candidates.begin(), candidates.end(),
+                                [paramIndex](const auto& entry) {
+                                    return paramIndex < entry.second.Parameters.size()
+                                        && entry.second.Parameters[paramIndex].TypeName == "ulong";
+                                });
+                            if (paramIdentity == "ulong") integerCost = 0;
+                            else if (paramIdentity == "u64" && hasUlongOverload) integerCost = 1;
+                        }
                         result = integerCost == 0 ? 0 : 1;
                         // A 64-bit suffixed literal into another 64-bit name is an integral conversion (clang), not identity;
                         // sets where another candidate also binds it are judged below (SuffixedLiteralConversionHasRival).
@@ -14145,7 +14178,8 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                                 }
                                 else if (parsed.Storage == nullptr
                                     && parsed.Primary == lastLoweredRetValue_
-                                    && lastLoweredRetTemp_ != nullptr)
+                                    && lastLoweredRetTemp_ != nullptr
+                                    && !NativeCtorResultIsPlainValue(parsed.TypeAndValue.TypeName))
                                 {
                                     parsed.Storage = lastLoweredRetTemp_;
                                     parsed.IsCxxPrvalueTemp = true;
@@ -14201,7 +14235,8 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                             if (!value.TypeAndValue.Pointer) value.TypeAndValue.IsAlias = false;
                             if (lastCxxRetValue_ == generated && lastCxxRetTemp_ != nullptr)
                                 value.Storage = lastCxxRetTemp_;
-                            else if (lastLoweredRetValue_ == generated && lastLoweredRetTemp_ != nullptr)
+                            else if (lastLoweredRetValue_ == generated && lastLoweredRetTemp_ != nullptr
+                                     && !NativeCtorResultIsPlainValue(value.TypeAndValue.TypeName))
                                 value.Storage = lastLoweredRetTemp_;
                             value.IsCxxPrvalueTemp = true;
                         }
@@ -15816,6 +15851,50 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                         // shared with virtual dispatch via CallInterfaceMethod.
                         value = LowerByValueArg(value, *candParamItr, arg);
                     }
+                    const bool aliasReturnSlotParam = !candidate.IsCxx
+                        && ParamIsAliasReturnSlot(candidate.ReturnType, *candParamItr);
+                    // The synthesized memberwise copy keeps its by-value signature (a borrowed self).
+                    const bool inPlaceParam = !candidate.External && !aliasReturnSlotParam
+                        && !candidate.UniqueName.ends_with(".copy.synth")
+                        && ParameterUsesInPlaceStorage(*candParamItr);
+                    if (inPlaceParam && value != nullptr && value->getType()->isStructTy())
+                    {
+                        llvm::Value* sourceSlot = arg.Storage;
+                        if (sourceSlot == nullptr)
+                            if (auto* load = llvm::dyn_cast<llvm::LoadInst>(arg.Primary))
+                                sourceSlot = load->getPointerOperand();
+                        const bool prvalueArgument = arg.IsCFlatBraceInitTemp
+                            || arg.TernaryTempAlreadyRegistered
+                            || (arg.Primary != nullptr && IsProducedTempValue(arg.Primary));
+                        if (prvalueArgument && sourceSlot != nullptr
+                            && sourceSlot->getType()->isPointerTy())
+                        {
+                            const bool alreadyTracked = std::any_of(pendingOwnedStructTemps.begin(),
+                                pendingOwnedStructTemps.end(), [&](const PendingOwnedStructTemp& temp) {
+                                    return temp.Alloca == sourceSlot;
+                                });
+                            // A callee that takes ownership destroys the slot, so the caller must not.
+                            if (auto* ctorLoad = llvm::dyn_cast_or_null<llvm::LoadInst>(arg.Primary))
+                                MarkNativeCtorResultPassedInPlace(ctorLoad);
+                            const bool calleeOwns = OwningSinkConsumesConcrete(*candParamItr)
+                                && IsOwningValueType(candParamItr->TypeName);
+                            if (calleeOwns) ReleaseOwnedStructTempInPlace(sourceSlot);
+                            else if (!alreadyTracked)
+                                RegisterOwnedStructTemp(sourceSlot, candParamItr->TypeName);
+                            value = sourceSlot;
+                        }
+                        else
+                        {
+                            auto* slot = AllocaAtEntry(value->getType(), nullptr, "inplace.arg");
+                            RaiseAllocaAlignment(slot, GetEffectiveAlignmentForType(
+                                candParamItr->TypeName, value->getType()));
+                            builder->CreateStore(value, slot);
+                            value = slot;
+                            // The copied temporary still ends with the expression, as a borrowed by-value temp.
+                            if (!OwningSinkConsumesConcrete(*candParamItr))
+                                RegisterBorrowedByValueArgTemp(arg, *candParamItr);
+                        }
+                    }
                     // A `const T&` scalar converts to its referent first (ConvertCxxOperatorFloatOperand).
                     if (candidate.IsCxx && value != nullptr)
                         value = ConvertCxxOperatorFloatOperand(value, arg, *candParamItr);
@@ -15908,7 +15987,7 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                                                std::move(aliasAncestors), std::move(aliasAncestorOwners) });
                         value = slot;
                     }
-                    else if (!paramTakesOwnership)
+                    else if (!paramTakesOwnership && !inPlaceParam)
                         RegisterBorrowedByValueArgTemp(arg, *candParamItr);
                 }
                 else if (value->getType()->isIntegerTy(1))
@@ -16225,8 +16304,15 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
             }
             if (candidate.Parameters[i].IsMove && matched[i].IsBonded
                 && !bondedDestinationWithinSources(i))
-                LogErrorMessage("parameter '{}': cannot pass bonded value to '{}' parameter - bonded values cannot be transferred out of their source's scope",
-                    { candidate.Parameters[i].VariableName, "move" });
+            {
+                if (matched[i].TypeAndValue.TypeName == "__closure_fat_ptr"
+                    || GetEncodedClosureType(matched[i].TypeAndValue.TypeName) != nullptr)
+                    LogErrorMessage("parameter '{}': cannot pass bonded value to '{}' parameter - write 'move {}' to move the closure out of its source's scope",
+                        { candidate.Parameters[i].VariableName, "move", matched[i].CallerName });
+                else
+                    LogErrorMessage("parameter '{}': cannot pass bonded value to '{}' parameter - bonded values cannot be transferred out of their source's scope",
+                        { candidate.Parameters[i].VariableName, "move" });
+            }
             if (candidate.Function != nullptr && matched[i].IsBonded
                 && !matched[i].RareFields.get().BondedSources.empty())
             {
@@ -16260,8 +16346,15 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                     && !candidate.Parameters[i].IsReturnInferredSink
                     && !candidate.Parameters[i].IsWriteInferredSink))
                 && matched[i].IsBonded && !bondedDestinationWithinSources(i))
-                LogErrorMessage("parameter '{}': cannot pass bonded value to '{}' parameter - bonded values cannot be transferred out of their source's scope",
-                    { candidate.Parameters[i].VariableName, "consuming" });
+            {
+                if (matched[i].TypeAndValue.TypeName == "__closure_fat_ptr"
+                    || GetEncodedClosureType(matched[i].TypeAndValue.TypeName) != nullptr)
+                    LogErrorMessage("parameter '{}': cannot pass bonded value to '{}' parameter - write 'move {}' to move the closure out of its source's scope",
+                        { candidate.Parameters[i].VariableName, "consuming", matched[i].CallerName });
+                else
+                    LogErrorMessage("parameter '{}': cannot pass bonded value to '{}' parameter - bonded values cannot be transferred out of their source's scope",
+                        { candidate.Parameters[i].VariableName, "consuming" });
+            }
             // A core unique<T> wrapper owns one T, never a raw new T[n] allocation. The source
             // provenance is visible here before move transfer; unknown sources fail open.
             const auto& arg = matched[i];
@@ -16710,10 +16803,13 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
             && candidate.Recipe.retSlot.kind == AbiSlot::SRetReturn
             && !candidate.ReturnType.Pointer
             && ReturnsViaInPlaceSret(candidate.ReturnType.TypeName);
+        // A native in-place return (plan native-inplace-returns) is a native ctor result too.
         const bool nativeValueConstructor = candidate.Recipe.hasLowering
             && candidate.Recipe.retSlot.kind == AbiSlot::SRetReturn
-            && IsNativeValueConstructor(functionName, candidate.ReturnType,
-                                        candidate.Parameters);
+            && (IsNativeValueConstructor(functionName, candidate.ReturnType, candidate.Parameters)
+                || (!candidate.IsCxx && !candidate.ReturnType.Pointer && !candidate.ReturnType.IsAlias
+                    && !candidate.ReturnType.IsArrayView
+                    && ReturnsViaNativeSret(candidate.ReturnType.TypeName)));
         const bool cxxClassParam = std::any_of(candidate.Recipe.paramSlots.begin(),
             candidate.Recipe.paramSlots.end(), [&](const AbiSlot& slot) {
                 return slot.kind == AbiSlot::ByVal && slot.structTy != nullptr;
@@ -17449,6 +17545,10 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
             // the by-value CallInst it replaces (discard and ownership checks key on that).
             if (IsLoweredCFlatOnlyStruct(candidate.ReturnType.TypeName) || nativeValueConstructor)
                 nullConditionalTempResults_.push_back(result);
+            // A native ctor result is a produced temporary for good, as the CallInst it replaces.
+            if (nativeValueConstructor)
+                if (auto* load = llvm::dyn_cast<llvm::LoadInst>(result))
+                    load->setMetadata("cflat.native.ctor.result", llvm::MDNode::get(*context, {}));
             if (ThisClosureCopySite site; nativeValueConstructor
                 && MakeThisClosureCopySite(candidate.ReturnType.TypeName,
                                            ThisClosureCopyKind::FreshStore, site))
@@ -17479,7 +17579,9 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
         RegisterRawArrayCallResult(result, rawReturnCountSlot,
                                    candidate.ReturnType.AllocAlignValue,
                                    candidate.ReturnType.IsArrayView,
-                                   candidate.ReturnsOwned);
+                                   candidate.ReturnsOwned,
+                                   candidate.ReturnType.PointerDepth > 1
+                                       && !candidate.ReturnType.IsArrayView);
 
         // A moved produced-box local: the callee consumed the fat value, so the caller frees it
         // after the call unless the callee may keep it (then it stays owned by the callee's storage).
@@ -17654,7 +17756,9 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                     && IsCoreUniqueType(candidate.ReturnType.TypeName)));
         // Ledger the owning-return result by value for the no-discard check: string / pointer /
         // interface via lastCallReturnsOwned, plus a by-value owning-value STRUCT return (move S).
+        // A native ctor built straight into the caller's slot returns that slot: its holder owns it.
         bool ownedValueStructReturn = uniqueFieldBorrow == nullptr && !resultIsAlias
+            && !(nativeValueConstructor && cxxSretDest != nullptr && cxxRetTemp == nullptr)
             && !candidate.ReturnType.Pointer
             && candidate.ReturnType.TypeName != "string"
             && IsOwningValueType(candidate.ReturnType.TypeName);
@@ -17803,7 +17907,17 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
 
         // A temp's `unique` field handed to a PLAIN `T*` parameter. Runs AFTER the sink reject
         // above, so `unique` / `move` parameters never reach the callee-side question.
-        RecordTempUniqueFieldArgs(result, functionName, matched);
+        llvm::CallBase* nativeCtorCall = nullptr;
+        if (nativeValueConstructor && cxxSretDest != nullptr)
+            for (llvm::User* user : cxxSretDest->users())
+                if (auto* call = llvm::dyn_cast<llvm::CallBase>(user); call != nullptr
+                    && call->arg_size() > 0 && call->getArgOperand(0) == cxxSretDest
+                    && call->paramHasAttr(0, llvm::Attribute::StructRet))
+                {
+                    nativeCtorCall = call;   // users() lists the newest first
+                    break;
+                }
+        RecordTempUniqueFieldArgs(result, functionName, matched, nativeCtorCall);
 
         // Register a closure-returning call RESULT as an owned closure temp (lambda Option A),
         // mirroring how a lambda LITERAL is tracked at creation. A binding site (decl-init /

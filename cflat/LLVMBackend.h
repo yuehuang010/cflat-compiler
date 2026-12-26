@@ -1021,6 +1021,10 @@ using EmptyFastMap = EmptyFastHash<std::unordered_map<K, V, H, E>>;
 template <class K, class H = std::hash<K>, class E = std::equal_to<K>>
 using EmptyFastSet = EmptyFastHash<std::unordered_set<K, H, E>>;
 
+// A generic struct template whose instances build in their final storage: a ctor, a dtor or an
+// address-taking field default (raw AST, if-const branches included, never evaluated).
+bool TemplateStructNeedsInPlace(CFlatParser::StructDefinitionContext* ctx);
+
 class LLVMBackend
 {
 public:
@@ -2400,6 +2404,7 @@ public:
         llvm::Value* RefCountStorage = nullptr; // lazy i32 alloca at function entry; non-null only when pointer escaped to a field
         llvm::Value* ConstReceiverStorage = nullptr;
         llvm::Value* RawArrayLength = nullptr;
+        llvm::Value* PointeeRawArrayLength = nullptr;
         llvm::StoreInst* OwnFlagInit = nullptr;
         llvm::Value* MoveTempStructAlloca = nullptr;  // storage for the parent aggregate
         llvm::Type*  MoveTempStructType = nullptr;    // struct or array type of the parent aggregate
@@ -2611,6 +2616,7 @@ public:
         // Runtime array state for a local pointer/view binding. -1 means scalar/unknown; values
         // >= 0 are raw-array element counts, including the distinct zero-length case.
         llvm::Value* RawArrayLengthStorage = nullptr;
+        llvm::Value* PointeeRawArrayLengthStorage = nullptr;
         // Runtime "this pointer/view local owns its block" (i1), seeded at declaration end; while
         // active, scope exit and EmitOwnedPtrRelease free only when set (never a borrowed block).
         llvm::AllocaInst* OwnFlag = nullptr;
@@ -2661,6 +2667,8 @@ public:
         bool LiteralIdentitySuffixed = false;
         // compile-time: the literal was written with a unary sign (+0, -0). Not cached.
         bool LiteralSigned : 1 = false;
+        // An unsuffixed decimal magnitude above INT64_MAX keeps separate native and C++ identities.
+        bool LiteralIdentityWideDecimal = false;
         // Imported C++ macro provenance survives constant folding of its global value.
         bool IsCxxMacroGlobal : 1 = false;
         bool IsCxxNullIntegerMacro : 1 = false;
@@ -2726,6 +2734,8 @@ public:
         bool IsCxxMoveSelected : 1 = false; // the move constructor has already built this temporary
         bool CxxDirectConstructionUsesBraces : 1 = false;
         bool CxxDirectConstructionCopyListInit : 1 = false;
+        // BRACEVAL: a `T{..}` value element, spelled as written (direct-list-init), never `T({..})`.
+        bool CxxDirectConstructionListInit : 1 = false;
         bool CxxEarlyCopyRequiredByLaterWrite : 1 = false;
         // A nonlocal read followed by a call is only a snapshot heuristic, not proof of a write.
         bool CxxEarlyCopyHeuristicByLaterCall : 1 = false;
@@ -3183,6 +3193,11 @@ public:
         // A constructor stores a closure capturing `this` where a copy of the object would keep
         // it (decided from the emitted IR; a memberwise copy of the type is then refused).
         bool StoresThisClosure : 1 = false;
+        // Native body with a user ctor, a destructor or a field default taking an address: every
+        // construction builds in the final storage (sret), so `this` and `&field` stay valid.
+        bool InPlaceConstruct : 1 = false;
+        // IsInPlaceConstructedStruct's answer is frozen at its first query, so ctor ABI never flips.
+        bool InPlaceDecided : 1 = false;
     };
 
     struct ProgramData
@@ -3571,6 +3586,7 @@ public:
         std::vector<size_t> CountSourceParams;
         // A `?:` of fixed arrays: storage of its arms, never a `new` allocation.
         bool FixedArrayJoin = false;
+        bool CountIsPointee = false;
     };
     std::vector<RawArrayResult> rawArrayResults_;
 
@@ -4725,6 +4741,17 @@ private:
     };
     std::vector<DeferredCallReleaseGate> deferredCallReleaseGates_;
     void ResolveDeferredCallReleaseGates();
+    // An owned temp passed through a function value: the release is decided at module end, when every
+    // store to the function value exists (ResolveFunctionValueReleaseGates).
+    struct FunctionValueReleaseGate
+    {
+        llvm::WeakVH Init;
+        const llvm::Value* Storage = nullptr;
+        unsigned ArgIndex = 0;
+    };
+    std::vector<FunctionValueReleaseGate> functionValueReleaseGates_;
+    void RegisterFunctionValueReleaseGate(llvm::Value* value, const llvm::Value* storage, unsigned argIndex);
+    void ResolveFunctionValueReleaseGates();
     struct UniqueAdoptionForwardEdge
     {
         llvm::Function* Caller = nullptr;
@@ -7171,6 +7198,8 @@ private:
 
     llvm::Value* LoadRawArrayLength(const NamedVariable& namedVar);
     void StoreRawArrayLength(const NamedVariable& namedVar, llvm::Value* rawArrayLength);
+    llvm::Value* LoadPointeeRawArrayLength(const NamedVariable& namedVar);
+    void StorePointeeRawArrayLength(const NamedVariable& namedVar, llvm::Value* rawArrayLength);
 
     // Positive proof that a pointer carries a raw `new T[n]` allocation. Unknown sources and
     // move-parameter sources stay outside this gate so callers fail open.
@@ -7501,7 +7530,8 @@ private:
     // A non-null `lateCallee` (body not yet emitted) gates the free on its post-walk retain proof.
     bool RegisterBorrowedInterfaceArgTemp(const NamedVariable& arg, const TypeAndValue& param,
                                           const llvm::Function* lateCallee = nullptr,
-                                          unsigned argIndex = 0);
+                                          unsigned argIndex = 0,
+                                          const llvm::Value* fnValueStorage = nullptr);
     bool ValueContainsOwningPtrTemp(llvm::Value* value) const;
     void CheckUnprovenOwningPtrTempArgs(const llvm::Function* target,
                                        llvm::ArrayRef<llvm::Value*> args,
@@ -7737,7 +7767,8 @@ private:
      * site and are rejected by RejectOwningTempUniqueFieldIntoSinkParam.
      */
     void RecordTempUniqueFieldArgs(llvm::Value* callResult, const std::string& functionName,
-                                   const std::vector<NamedVariable>& args);
+                                   const std::vector<NamedVariable>& args,
+        llvm::CallBase* producingCall = nullptr);
 
     /*
      * The INTERFACE-DISPATCH twin of RecordTempUniqueFieldArgs. There is no `getCalledFunction()`
@@ -12368,6 +12399,11 @@ public:
     // Emit alloca in the function entry block - loop-body allocas would grow the stack unboundedly.
     // VLAs (non-null arraySize) must stay at the current point (dynamic size).
     llvm::AllocaInst* AllocaAtEntry(llvm::Type* type, llvm::Value* arraySize, const llvm::Twine& name = "", uint64_t align = 0);
+    // alignas over-alignment for a slot CreateAlloca already placed; never lowers the chosen alignment.
+    static void RaiseAllocaAlignment(llvm::AllocaInst* slot, uint64_t align)
+    {
+        if (slot != nullptr && align > slot->getAlign().value()) slot->setAlignment(llvm::Align(align));
+    }
 
     // --sanitize=ownership (M1): allocate the hidden i64 origin slot beside a pointer local's
     // storage and zero-init it at the declaration point (which dominates every later use). Keyed
@@ -12573,10 +12609,34 @@ public:
     //
     // `bitfields` (the side-table from a preceding PackBitfields) is remapped in place: an
     // inserted pad shifts the `__bfN` storage slots it precedes.
+    // `declaredAlign` is the owner's own alignas (0 if none): the tail pad honours it.
     std::vector<DeclTypeAndValue> PadFieldsForAlignment(
         const std::vector<DeclTypeAndValue>& in,
         uint64_t& outMaxAlign,
-        std::vector<BitfieldInfo>* bitfields = nullptr);
+        std::vector<BitfieldInfo>* bitfields = nullptr,
+        uint64_t declaredAlign = 0);
+
+    // Layout of a plain aggregate recorded by the scan (ForwardRefScanner), before its body
+    // exists. Lets an owner laid out earlier pad the offset of an opaque by-value member.
+    struct ScannedAggregate
+    {
+        uint64_t DeclaredAlign = 0;
+        bool Plain = false;                        // every member is a layout-known field
+        std::vector<DeclTypeAndValue> Members;     // one entry per declarator
+    };
+    // Align: effective (alignas included). Natural: the ABI alignment LLVM reports for the body,
+    // which alignas does not change (it is only the explicit pad before the field).
+    struct ScannedLayout { uint64_t Size = 0; uint64_t Align = 1; uint64_t Natural = 1; };
+    std::unordered_map<std::string, ScannedAggregate> scannedAggregates_;
+    void RecordScannedAggregate(const std::string& name, ScannedAggregate aggregate)
+    {
+        scannedAggregates_[name] = std::move(aggregate);
+    }
+    // Size and alignment of one by-value field, opaque or not; nullopt when the scan recorded no layout.
+    std::optional<ScannedLayout> ScannedFieldLayout(const DeclTypeAndValue& field,
+                                                    std::vector<std::string>& inProgress);
+    std::optional<ScannedLayout> ScannedAggregateLayout(const std::string& name,
+                                                        std::vector<std::string>& inProgress);
 
     // True when a chain of `unique` pointer fields starting at `from` reaches `target`.
     // Pointee types not yet registered are skipped: a cycle needs every member present, so
@@ -12748,6 +12808,7 @@ public:
     // A non-pointer `alias T` PARAMETER borrows the caller's object, so it is passed as a
     // pointer to that object. Every call emitter and the prologue must agree on this predicate.
     bool ParameterIsAliasByPointer(const TypeAndValue& param) const;
+    bool ParameterUsesInPlaceStorage(const TypeAndValue& param) const;
 
     // A C++ `const T&` parameter whose referent T is a SCALAR, in the POINTER-ABI shape the
     // free-function binding path uses. Fills `referent` with T on a true answer.
@@ -12974,7 +13035,7 @@ public:
     bool IsNativeValueConstructor(const std::string& functionName,
         const TypeAndValue& returnType, const std::vector<TypeAndValue>& arguments);
     AbiRecipe NativeValueConstructorRecipe(const TypeAndValue& returnType,
-        size_t parameterCount);
+        const std::vector<TypeAndValue>& parameters);
 
     // Parse the LLVM IR type TEXT clang serialized into a RawAbiSlot ("i64", "[2 x i64]",
     // "{ i64, i32 }", "<2 x float>", "float", "ptr"). Returns nullptr on anything outside that
@@ -13816,6 +13877,83 @@ public:
     {
         return ReturnsViaCxxSret(typeName) || IsImmovableCFlatStruct(typeName);
     }
+    // A native struct built in its final storage by an sret ctor: InPlaceConstruct on it or on a
+    // by-value member (field or fixed-array element). Types on the C++ route are not included.
+    bool IsInPlaceConstructedStruct(const std::string& typeName) const;
+    // A function returning such a native struct by value builds it in the caller's slot (sret),
+    // with lowered-CFlat ownership (plan native-inplace-returns). Return-ABI sites only.
+    bool ReturnsViaNativeSret(const std::string& typeName) const
+    {
+        // A struct with a C++ field keeps the lowered C++ route (memberwise move into the slot).
+        const std::string resolved = ResolveTypeAlias(typeName);
+        return !ReturnsViaInPlaceSret(resolved) && IsInPlaceConstructedStruct(resolved);
+    }
+    bool ReturnsViaSretAbi(const std::string& typeName) const
+    {
+        return ReturnsViaInPlaceSret(typeName) || ReturnsViaNativeSret(typeName);
+    }
+    // A by-value result kept as CFlat-owned value although it returned through sret.
+    bool IsCFlatSretValue(const std::string& typeName) const
+    {
+        return IsLoweredCFlatOnlyStruct(typeName) || ReturnsViaNativeSret(typeName);
+    }
+    // T407 closure-field types: a this-closure lives in a field and later copies are tracked.
+    bool StructStoresClosureField(const std::string& typeName) const;
+    // Built in place by the ctor-or-dtor rule only: a ctor letting 'this' escape is still refused.
+    bool InPlaceCtorRefusesThisEscape(const std::string& typeName) const
+    {
+        return IsInPlaceConstructedStruct(typeName) && !StructStoresClosureField(typeName);
+    }
+    // A default argument built by an in-place native ctor stays a by-value produced temporary
+    // (copied into its argument temp, destroyed after the call) - only C++-lowered results
+    // pass their sret slot on as a prvalue.
+    // The sret slot of a function that builds an in-place native struct, else null.
+    const llvm::Argument* InPlaceCtorSretArg(const llvm::Function* fn) const
+    {
+        if (fn == nullptr) return nullptr;
+        for (unsigned i = 0; i < fn->arg_size() && i < 2; ++i)
+            if (fn->hasParamAttribute(i, llvm::Attribute::StructRet))
+            {
+                auto* type = llvm::dyn_cast_or_null<llvm::StructType>(fn->getParamStructRetType(i));
+                return type != nullptr && type->hasName()
+                    && IsInPlaceConstructedStruct(type->getName().str()) ? fn->getArg(i) : nullptr;
+            }
+        return nullptr;
+    }
+    /*
+     * In-place construction writes a local through a direct call whose arg 0 is the sret slot
+     * instead of a `store`. Caller-side proofs read such a call as a whole store of its slot:
+     * the slot written (null when `inst` is no such call) and the constant image it leaves there
+     * (null when the ctor does not fold - an unknown value).
+     */
+    static const llvm::Value* SretWriteDestination(const llvm::Instruction* inst)
+    {
+        const auto* call = llvm::dyn_cast_or_null<llvm::CallBase>(inst);
+        const llvm::Function* callee = call != nullptr ? call->getCalledFunction() : nullptr;
+        if (callee == nullptr || call->arg_size() == 0 || callee->arg_size() == 0
+            || !call->paramHasAttr(0, llvm::Attribute::StructRet)
+            || !callee->getReturnType()->isVoidTy())
+            return nullptr;
+        return call->getArgOperand(0);
+    }
+    static const llvm::Constant* SretCallImage(const llvm::CallBase* call);
+    // The call behind a value: the call itself, or the in-place ctor that filled a result load.
+    static llvm::CallBase* ProducingCallOf(llvm::Value* value)
+    {
+        if (auto* call = llvm::dyn_cast_or_null<llvm::CallBase>(value)) return call;
+        auto* load = llvm::dyn_cast_or_null<llvm::LoadInst>(value);
+        if (load == nullptr || load->getMetadata("cflat.native.ctor.result") == nullptr) return nullptr;
+        for (llvm::User* user : load->getPointerOperand()->users())
+            if (auto* call = llvm::dyn_cast<llvm::CallBase>(user);
+                call != nullptr && call->arg_size() > 0 && call->getArgOperand(0) == load->getPointerOperand()
+                && call->paramHasAttr(0, llvm::Attribute::StructRet))
+                return call;
+        return nullptr;
+    }
+    bool NativeCtorResultIsPlainValue(const std::string& typeName) const
+    {
+        return !IsLoweredCFlatOnlyStruct(typeName) && IsInPlaceConstructedStruct(typeName);
+    }
     // countCtorTemplates=false answers as if constructor templates were invisible, the surface
     // a class-typed implicit argument conversion still keys on.
     bool IsForeignCxxClassWithConstructors(const std::string& typeName,
@@ -14508,6 +14646,14 @@ public:
         size_t column = 0;
     };
     std::vector<OpaqueReturnDiscardSite> opaqueReturnDiscardSites_;
+    // Accesses of a struct whose by-value members were still shells, emitted at alignment 1
+    // (asking the layout then caches it stale); raised to the ABI alignment once it is sized.
+    std::vector<std::pair<llvm::WeakVH, llvm::Type*>> unsizedAlignFixups_;
+    void RecordUnsizedAlignFixup(llvm::Instruction* inst, llvm::Type* type);
+    void ApplyUnsizedAlignFixups();
+    // Struct bodies set while a by-value member was still a shell (unsized).
+    std::vector<llvm::StructType*> unsizedStructBodies_;
+    void NoteStructBodySet(llvm::StructType* type);
     void RecordOpaqueReturnCall(llvm::Value* call, const std::string& typeName,
                                 const std::string& functionName);
     void MarkOpaqueReturnDiscard(llvm::Value* value, const std::string& functionName, bool bare);
@@ -15342,7 +15488,8 @@ public:
                                      const FunctionSymbol& y, size_t offset) const;
     bool IsNullPointerConstantArgument(const NamedVariable& arg, bool cxx = false) const;
     static bool LiteralTextHasSign(std::string_view text);
-    static std::string LiteralIdentityForOverload(std::string_view text, bool* suffixedInteger = nullptr);
+    static std::string LiteralIdentityForOverload(std::string_view text, bool* suffixedInteger = nullptr,
+                                                  bool* wideDecimal = nullptr);
     // Attaches the literal identity a call argument spelled `text` carries (no-op when set).
     static void StampLiteralIdentity(NamedVariable& source, std::string_view text);
     // [lex.icon] ladder: the single table for an integer literal's type, read by value lowering
@@ -16058,7 +16205,7 @@ public:
      * partial one. A store through a NON-constant GEP off Base cannot reach here - the escape walk
      * above has already answered false for that base - so it simply does not match.
      */
-    static bool StoreWritesInterfaceLoc(const llvm::StoreInst* st, const llvm::AllocaInst* base,
+    static bool StoreWritesInterfaceLoc(const llvm::Instruction* st, const llvm::AllocaInst* base,
                                         llvm::ArrayRef<uint64_t> path,
                                         llvm::SmallVectorImpl<uint64_t>& storePath);
 
@@ -16077,6 +16224,8 @@ public:
      * which accepts.
      */
     static const llvm::Constant* NullIfaceStoredConstant(const llvm::Value* v);
+    // A store's NullIfaceStoredConstant, or the image an in-place ctor call leaves in its slot.
+    static const llvm::Constant* NullIfaceWrittenConstant(const llvm::Instruction* write);
 
     /*
      * Does this store touch the (base, path) location, and does it leave a PROVABLE null there?
@@ -16084,14 +16233,14 @@ public:
      * location and is classified from the constant it lands. A write at a LONGER path touches
      * only part of the fat pointer, so it leaves the location unproven - which accepts.
      */
-    static bool NullIfaceStoreAffectsLoc(const llvm::StoreInst* st, const llvm::AllocaInst* base,
+    static bool NullIfaceStoreAffectsLoc(const llvm::Instruction* st, const llvm::AllocaInst* base,
                                          llvm::ArrayRef<uint64_t> path, bool& leavesNull);
 
     // Per-block summary of one storage location: the LAST store in that block that writes it,
     // and whether that store leaves the location provably null.
     struct NullIfaceLocFacts
     {
-        EmptyFastMap<const llvm::BasicBlock*, std::pair<const llvm::StoreInst*, bool>> ByBlock;
+        EmptyFastMap<const llvm::BasicBlock*, std::pair<const llvm::Instruction*, bool>> ByBlock;
         bool AnyNullWrite = false;
     };
 
@@ -16571,7 +16720,7 @@ public:
     llvm::Value* CreateRawArrayReturnCountSlot();
     void RegisterRawArrayCallResult(llvm::Value* result, llvm::Value* countSlot,
                                     uint64_t allocAlign = 0, bool isArrayView = false,
-                                    bool owns = false);
+                                    bool owns = false, bool countIsPointee = false);
     llvm::Argument* CurrentRawArrayReturnCountArgument() const;
 
     // Returns true if value is a load from an owning alloca in any live scope.
@@ -16907,6 +17056,8 @@ public:
     // elsewhere by value (store, aggregate insert, by-value argument) is recorded as a site.
     std::vector<std::pair<llvm::WeakVH, ThisClosureCopySite>> pendingNativeCtorResults_;
     void NoteNativeCtorResultRelocations();
+    // An in-place argument passes the result slot, so the ctor-result load stays a call argument.
+    void MarkNativeCtorResultPassedInPlace(llvm::Value* load);
     void ResolvePendingConstReceiverCalls(bool aborted = false);
     const TypeAndValue* DeclaredConstSlot(const llvm::Value* slot, std::string& name, int depth = 0) const;
     bool PointerValuePointeeConst(const llvm::Value* pointer, std::string& name, int depth = 0) const;
@@ -17359,6 +17510,7 @@ public:
                                          const TypeAndValue& param) const;
     // Renders '<enum>.<member>' as a C++ template argument; see the definition for the two rules.
     std::string CxxEnumeratorArgumentSpelling(const std::string& enumSpelled, int64_t value) const;
+    bool IsImportedCxxEnumType(const std::string& enumSpelled) const;
     /*
      * Register an enum declaration: the type facts (name -> backing type, name as a member
      * scope) and every member's constant global. Called from BOTH passes - ForwardRefScanner so
@@ -17383,6 +17535,8 @@ public:
     bool TryGetEnumMemberInt(const std::string& enumSpelling, const std::string& member,
                              int64_t& out) const;
     bool TryGetScanTimeTypeSize(const std::string& typeName, int64_t& out) const;
+    bool TryGetScanTimeGenericTypeArgument(const std::string& concreteTypeName,
+        const std::string& parameterName, std::string& out) const;
     bool TryGetScanTimeFieldOffset(const std::string& typeName, const std::vector<std::string>& path,
                                    int64_t& out) const;
     bool TryGetScanTimeIntegerCast(const std::string& typeName, int64_t value, int64_t& out) const;

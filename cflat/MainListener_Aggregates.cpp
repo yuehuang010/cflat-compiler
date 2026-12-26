@@ -204,8 +204,13 @@ llvm::Value* MainListener::EmitAggregateFieldInitialization(
         }
     }
     // In-place construction: fields without an initializer read as 0, like the value seed below.
-    if (destination != nullptr)
+    // An unsized type (a by-value member declared later) stores with alignment 1, raised once it
+    // is sized: asking its layout now would cache it with the member still opaque.
+    if (destination != nullptr && structType->isSized())
         compiler->builder->CreateStore(llvm::Constant::getNullValue(structType), destination);
+    else if (destination != nullptr)
+        compiler->RecordUnsizedAlignFixup(compiler->builder->CreateAlignedStore(
+            llvm::Constant::getNullValue(structType), destination, llvm::Align(1)), structType);
     // A field initializer that unwinds destroys the fields already built.
     std::optional<LLVMBackend::UnwindPartialScope> partialFields;
     if (!preservePartialScope)
@@ -2317,6 +2322,46 @@ void MainListener::PrepareDeferredFunctionDefinitions(
         ProcessPendingInstantiations();
 }
 
+static bool AggregateMembersNeedInPlace(const std::vector<CFlatParser::AggregateMemberContext*>& members,
+                                       const std::string& baseName);
+
+static bool IfConstMemberNeedsInPlace(CFlatParser::IfConstMemberContext* ifConst, const std::string& baseName)
+{
+        for (auto* block : ifConst->ifConstMemberBlock())
+            if (AggregateMembersNeedInPlace(block->aggregateMember(), baseName)) return true;
+        auto* elseIf = ifConst->ifConstMember();
+        return elseIf != nullptr && IfConstMemberNeedsInPlace(elseIf, baseName);
+}
+
+static bool AggregateMembersNeedInPlace(const std::vector<CFlatParser::AggregateMemberContext*>& members,
+                                       const std::string& baseName)
+{
+        for (auto* member : members)
+        {
+            if (member->destructorDefinition() != nullptr) return true;
+            if (auto* func = member->functionDefinition(); func != nullptr)
+            {
+                if (!FunctionDeclaresReturnType(func) && getFunctionName(func) == baseName) return true;
+                continue;
+            }
+            if (auto* ifConst = member->ifConstMember(); ifConst != nullptr)
+            {
+                if (IfConstMemberNeedsInPlace(ifConst, baseName)) return true;
+                continue;
+            }
+            if (member->structDefinition() == nullptr && member->classDefinition() == nullptr
+                && SubtreeTakesAddress(member))
+                return true;
+        }
+        return false;
+}
+
+bool TemplateStructNeedsInPlace(CFlatParser::StructDefinitionContext* ctx)
+{
+        if (ctx == nullptr || IsGeneratedCppStruct(ctx)) return false;
+        return AggregateMembersNeedInPlace(ctx->aggregateMember(), ctx->directDeclarator()->getText());
+}
+
 void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* ctx, const std::string& nameOverride, const std::string& namespaceName) {
         ResolvedMembersScope memberScope_(resolvedMembers_, (const void*)ctx);
         auto* compiler = Compiler(ctx);
@@ -2978,7 +3023,7 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
             // also tail-pads sizeof). Runs after PackBitfields so indices stay in sync.
             uint64_t fieldAlign = 0;
             declList = compiler->PadFieldsForAlignment(declList, fieldAlign,
-                anyBitfields ? &packedBitfields : nullptr);
+                anyBitfields ? &packedBitfields : nullptr, userAlign);
             if (fieldAlign > userAlign) userAlign = fieldAlign;
             structType = compiler->CreateStructType(structName, declList, userAlign,
                 anyBitfields ? &packedBitfields : nullptr);
@@ -3968,7 +4013,8 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
                 && compiler->currentFunctionAbiRecipe.retSlot.kind
                     == LLVMBackend::AbiSlot::SRetReturn;
             // T407: a by-value ctor result is copied out of the ctor's frame (decided at module end).
-            if (!isUnion && !sretCtor)
+            // An in-place ctor letting 'this' escape is refused too: the object may move later.
+            if (!isUnion && (!sretCtor || compiler->InPlaceCtorRefusesThisEscape(structName)))
                 compiler->NoteThisClosureCopySite(structName, LLVMBackend::ThisClosureCopyKind::CtorReturn);
             // A field default naming a member (field or method) runs against the object under
             // construction, so that default is built in place below.
@@ -3997,7 +4043,8 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
             {
                 EmitUnionDefaultConstructorBody(ctx, structName, structType, declList);
             }
-            else if (sretCtor)
+            else if (sretCtor && !(usesImplicitMember
+                         && compiler->IsInPlaceConstructedStruct(structName)))
             {
                 // A classified struct is built in the caller's sret slot, each C++ field
                 // constructed in place (plan cflat-struct-nontrivial-cxx-fields phase 2).
@@ -4017,8 +4064,12 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
                     // A default naming a member runs against the object under construction, as an
                     // explicit ctor does: each field is stored in declaration order, so later
                     // defaults and methods see earlier fields and writes through `this` persist.
-                    llvm::Value* fieldDefaultsThis = compiler->AllocaAtEntry(
-                        structType, nullptr, structName + "__field_defaults");
+                    // An in-place type runs them in the caller's sret slot itself.
+                    llvm::Value* fieldDefaultsThis = sretCtor
+                        ? (llvm::Value*)compiler->currentFunction->getArg(
+                            compiler->SRetArgIndex(compiler->currentFunctionAbiRecipe))
+                        : compiler->AllocaAtEntry(structType, nullptr,
+                                                  structName + "__field_defaults");
                     compiler->builder->CreateStore(llvm::Constant::getNullValue(structType),
                                                    fieldDefaultsThis);
                     LLVMBackend::TypeAndValue thisTv;
@@ -4041,8 +4092,8 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
                     partialFields.Release();
 
                     // close constructor.
-                    compiler->CreateReturnCall(
-                        compiler->builder->CreateLoad(structType, fieldDefaultsThis));
+                    compiler->CreateReturnCall(sretCtor ? nullptr
+                        : compiler->builder->CreateLoad(structType, fieldDefaultsThis));
                 }
                 else
                 {
@@ -6140,8 +6191,7 @@ void MainListener::ParseImportedProgramDefinition(const std::string& name) {
             // _stop_source = stop_source()
             if (auto* stopSrcCtorFn = compiler->GetFunction("stop_source"))
             {
-                auto* stopSrcInitVal = compiler->builder->CreateCall(
-                    stopSrcCtorFn->getFunctionType(), stopSrcCtorFn, {}, "stop_src_zero");
+                auto* stopSrcInitVal = CallNoArgCtorValue(compiler, stopSrcCtorFn, "stop_src_zero");
                 structVal = compiler->CreateInsertValue(structVal, stopSrcInitVal, stopSrcFieldIndex);
             }
 
@@ -6429,8 +6479,7 @@ void MainListener::ParseProgramDefinition(CFlatParser::ProgramDefinitionContext*
             // Synthetic field: _stop_source = stop_source() (zero-init; init() called in run())
             if (auto* stopSrcCtorFn = compiler->GetFunction("stop_source"))
             {
-                auto* stopSrcInitVal = compiler->builder->CreateCall(
-                    stopSrcCtorFn->getFunctionType(), stopSrcCtorFn, {}, "stop_src_zero");
+                auto* stopSrcInitVal = CallNoArgCtorValue(compiler, stopSrcCtorFn, "stop_src_zero");
                 setSynthetic(stopSrcFieldIndex, stopSrcInitVal);
             }
 
@@ -7049,7 +7098,7 @@ void MainListener::ParseClassDefinition(CFlatParser::ClassDefinitionContext* ctx
         // `alignas(N)` on a MEMBER: synthetic `__padN` slots align the member's slot, and the
         // strictest member alignment becomes the class's own (raising alignof and sizeof).
         uint64_t fieldAlign = 0;
-        declList = compiler->PadFieldsForAlignment(declList, fieldAlign);
+        declList = compiler->PadFieldsForAlignment(declList, fieldAlign, nullptr, userAlign);
         if (fieldAlign > userAlign) userAlign = fieldAlign;
         auto structType = compiler->CreateStructType(structName, declList, userAlign);
         // A class with zero fields still needs a sized (non-opaque) type
@@ -8087,7 +8136,7 @@ void MainListener::ParseConstructorDefinition(CFlatParser::FunctionDefinitionCon
         const bool sretCtor = compiler->currentFunctionAbiRecipe.hasLowering
             && compiler->currentFunctionAbiRecipe.retSlot.kind
                 == LLVMBackend::AbiSlot::SRetReturn;
-        if (!sretCtor)
+        if (!sretCtor || compiler->InPlaceCtorRefusesThisEscape(structName))
             compiler->NoteThisClosureCopySite(structName, LLVMBackend::ThisClosureCopyKind::CtorReturn);
         if (sretCtor && compiler->currentFunction != nullptr)
             thisAlloca = compiler->currentFunction->getArg(

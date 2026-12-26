@@ -1,0 +1,12 @@
+// A 64-bit unsigned size at or above 2^63 folds to a negative bit pattern; it is a positive,
+// too-large size (C: "array is too large"), so it reports "exceeds the maximum", not "greater than zero".
+extern int main()
+{
+    expect_error("exceeds the maximum") {
+        int[(u64)1 << 63] a;
+    }
+    expect_error("exceeds the maximum") {
+        const u64 L = (u64)1 << 63;
+        int[L] a;
+    }
+}

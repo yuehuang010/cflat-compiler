@@ -1624,8 +1624,21 @@ bool LLVMBackend::TryGetScanTimeTypeSize(const std::string& typeName, int64_t& o
         if (int bits = probe.IsInteger(); bits > 0) { out = bits / 8; return true; }
         if (int bits = probe.IsFloatingPoint(); bits > 0) { out = bits / 8; return true; }
         if (name == "bool") { out = 1; return true; }
-        // Aggregates and anything else are left undecidable: the scan-time layout may not exist
-        // yet, and the main pass decides them for real.
+        if (module != nullptr)
+        {
+            auto structure = dataStructures.find(name);
+            if (structure != dataStructures.end() && structure->second.StructType != nullptr
+                && structure->second.StructType->isSized())
+            {
+                const auto size = module->getDataLayout().getTypeAllocSize(structure->second.StructType);
+                if (!size.isScalable() && size.getFixedValue() <= static_cast<uint64_t>(INT64_MAX))
+                {
+                    out = static_cast<int64_t>(size.getFixedValue());
+                    return true;
+                }
+            }
+        }
+        // Incomplete aggregates and anything else remain undecidable until their layout exists.
         return false;
     }
 
@@ -1677,6 +1690,22 @@ bool LLVMBackend::IsDataStructure(const std::string& name) const
 static size_t UsingDirectiveWorklistCap(size_t directiveCount)
 {
         return 4096 + 8 * directiveCount;
+}
+
+bool LLVMBackend::TryGetScanTimeGenericTypeArgument(const std::string& concreteTypeName,
+    const std::string& parameterName, std::string& out) const
+{
+        auto instance = gts.genericAggregateInstances.find(concreteTypeName);
+        if (instance == gts.genericAggregateInstances.end()) return false;
+        auto parameters = gts.genericStructTypeParams.find(instance->second.templateName);
+        if (parameters == gts.genericStructTypeParams.end()) return false;
+        for (size_t i = 0; i < parameters->second.size() && i < instance->second.typeArgs.size(); ++i)
+            if (parameters->second[i] == parameterName)
+            {
+                out = ResolveQualifiedName(instance->second.typeArgs[i]);
+                return !out.empty();
+            }
+        return false;
 }
 
 bool LLVMBackend::TryGetScanTimeFieldOffset(const std::string& typeName,

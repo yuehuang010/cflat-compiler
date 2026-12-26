@@ -647,6 +647,12 @@ std::string LLVMBackend::CxxEnumeratorArgumentSpelling(const std::string& enumSp
         return literal;
 }
 
+bool LLVMBackend::IsImportedCxxEnumType(const std::string& enumSpelled) const
+{
+        const std::string enumKey = ResolveEnumTypeName(enumSpelled);
+        return !enumKey.empty() && importedEnumTypes_.count(enumKey) != 0;
+}
+
 // The C++ arithmetic identity of an integer argument for native overload ranking, or empty when its
 // signedness disagrees with the native spelling (sizeof / alignof carry an unsigned C++ type over i64).
 std::string LLVMBackend::NativeArithIdentityForArgument(const NamedVariable& arg) const

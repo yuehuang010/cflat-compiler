@@ -82,3 +82,43 @@ struct G {
     G(std::function<int(int)> f) : value(f ? f(1) : 0) {}
 };
 }
+
+// BRACEVAL: `T{...}` as a value expression. The counters pin construction against clang.
+namespace braceval {
+inline int born = 0, copied = 0, moved = 0, died = 0;
+inline void reset() { born = copied = moved = died = 0; }
+inline int counts() { return born * 1000 + copied * 100 + moved * 10 + died; }
+struct K {
+    int v;
+    K() : v(7) { ++born; }
+    K(int a) : v(a) { ++born; }
+    K(int a, int b) : v(a * 10 + b) { ++born; }
+    K(const K& o) : v(o.v) { ++copied; }
+    K(K&& o) noexcept : v(o.v) { ++moved; }
+    ~K() { ++died; }
+    int get() const { return v; }
+};
+inline int take(K k) { return k.v; }
+inline int takeRef(const K& k) { return k.v + died * 100; }
+struct Agg { int a; int b; };
+template <class T> struct Box {
+    T v;
+    Box(T x) : v(x) { ++born; }
+    ~Box() { ++died; }
+    T get() const { return v; }
+};
+struct Pair { K a; K b; };
+struct W { K k; W(K x) : k(static_cast<K&&>(x)) {} };
+struct M {
+    int v;
+    M(int a) : v(a) { ++born; }
+    M(const M&) = delete;
+    M(M&& o) noexcept : v(o.v) { ++moved; }
+    ~M() { ++died; }
+};
+struct MP { M a; };
+struct MH { M m; MH(M x) : m(static_cast<M&&>(x)) {} };
+enum class E { A = 1, B = 2 };
+struct Ref { const K* p; Ref(const K& k) : p(&k) {} int get() const { return p->v + died * 100; } };
+struct RA { const K& r; int get() const { return r.v + died * 100; } };
+}

@@ -2316,6 +2316,60 @@ int TestArrnumAccept()
     return passed;
 }
 
+// BRACEVAL phases 3-4: `T{a = 1}` as a CFlat struct / generic instance value, built like `T tmp{..};`.
+int bvDtors = 0;
+namespace bvns {
+    struct BvPlain { int a = default; int b = default; };
+    struct BvD { int a = default; ~BvD() { bvDtors = bvDtors + 1; } };
+    struct BvO { string s = default; int n = default; ~BvO() { bvDtors = bvDtors + 1; } };
+    int bvTakeD(BvD d) { return d.a; }
+    BvD bvMk() { return bvns.BvD{a = 13}; }
+}
+struct BvBox<T> { T value = default; };
+int TestBraceValueCflat()
+{
+    int passed = 0;
+    int total = 0;
+    bvns.BvPlain bvInit = bvns.BvPlain{a = 1, b = 2};
+    total++; passed += Test("brace value init", bvInit.a * 10 + bvInit.b, 12);
+    auto bvAuto = bvns.BvPlain{a = 3, b = 4};
+    total++; passed += Test("brace value auto", bvAuto.a * 10 + bvAuto.b, 34);
+    int bvBefore = bvDtors;
+    { bvns.BvD bvScoped = bvns.BvD{a = 5}; }
+    total++; passed += Test("brace value init destroys once", bvDtors - bvBefore, 1);
+    bvBefore = bvDtors;
+    bvns.BvD{a = 6};
+    total++; passed += Test("brace value discard destroys once", bvDtors - bvBefore, 1);
+    bvBefore = bvDtors;
+    int bvMember = bvns.BvD{a = 7}.a;
+    total++; passed += Test("brace value member access", bvMember * 10 + (bvDtors - bvBefore), 71);
+    bvBefore = bvDtors;
+    int bvArg = bvns.bvTakeD(bvns.BvD{a = 8});
+    total++; passed += Test("brace value argument temporary", bvArg * 10 + (bvDtors - bvBefore), 81);
+    bvBefore = bvDtors;
+    int bvTernary = (true ? bvns.BvD{a = 9} : bvns.BvD{a = 10}).a;
+    total++; passed += Test("brace value ternary arm", bvTernary * 10 + (bvDtors - bvBefore), 91);
+    bvns.BvO bvOwn = bvns.BvO{s = "hi", n = 2};
+    total++; passed += Test("brace value owning string", bvOwn.s == "hi" && bvOwn.n == 2, true);
+    bvBefore = bvDtors;
+    { bvns.BvO bvOwnScoped = bvns.BvO{s = "yo", n = 1}; }
+    total++; passed += Test("brace value owning struct destroys once", bvDtors - bvBefore, 1);
+    total++; passed += Test("generic brace value", (int)BvBox<long>{value = 3}.value, 3);
+    bvBefore = bvDtors;
+    int bvTernDecl = 0;
+    { bvns.BvD bvTd = false ? bvns.BvD{a = 11} : bvns.BvD{a = 12}; bvTernDecl = bvTd.a; }
+    total++; passed += Test("brace value ternary declaration destroys once", bvTernDecl * 10 + (bvDtors - bvBefore), 121);
+    bvBefore = bvDtors;
+    int bvMixedCall = 0;
+    { bvns.BvD bvMc = true ? bvns.bvMk() : bvns.BvD{a = 14}; bvMixedCall = bvMc.a; }
+    total++; passed += Test("brace value mixed call arm destroys once", bvMixedCall * 10 + (bvDtors - bvBefore), 131);
+    bvBefore = bvDtors;
+    int bvMixedBrace = 0;
+    { bvns.BvD bvMb = false ? bvns.bvMk() : bvns.BvD{a = 14}; bvMixedBrace = bvMb.a; }
+    total++; passed += Test("brace value mixed brace arm destroys once", bvMixedBrace * 10 + (bvDtors - bvBefore), 141);
+    return passed;
+}
+
 extern int main()
 {
     int passed = 0;
@@ -3545,6 +3599,8 @@ extern int main()
     total += 4;
     passed += TestOvbraceOverloadSecondArgument();
     total += 51;
+    passed += TestBraceValueCflat();
+    total += 13;
     if (passed == total)
     {
         printf("ALL %d initializer-list tests passed.\n", total);

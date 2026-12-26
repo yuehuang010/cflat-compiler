@@ -25,11 +25,12 @@ Settled (refusal stands, no fix item):
   `nullptr`, the C `NULL` macro and any user macro expanding to a null pointer constant stay accepted. Legs:
   Test/errors/err_function_slot_literal_zero.cb (last nine blocks), Test/test_function_ptr.cb testFunctionSlotDataNullAccept.
 
-Open (ctor0fn review 1, 2026-11-01): `rv.G{0}` as an expression still does not parse; this grammar form remains out of scope. The
-declaration form `rv.G value{0};` and copy-init form `rv.G value = 0;` are covered by the FNZERO fix. The remaining inline repro is:
-```cflat
-extern int main() { rv.G{0}; return 0; }
-```
+FIXED (BRACEVAL, fix box 22, 2026-12-17; was open from ctor0fn review 1): `rv.G{0}` as an expression parses and takes the
+declaration form's path, so it gets the same literal-0 refusal as `rv.G value{0};`; `fnzero.G{nullptr}` builds and runs.
+Legs: Test/errors/err_function_slot_literal_zero.cb (last block), Test/test_cpp_interop.cb BRACEVAL block (3000-3017).
+Still pending: plain-name `G{0}` (no qualifier, no type arguments) - grammar ambiguity with `T* p{..}` declarations,
+waits for a maintainer ruling (internal/plan/brace-value-expression.md, "Plain-name ambiguity"); CFlat structs and
+generics are phase 3/4 of that plan.
 
 RULED 2026-12-05 (maintainer, accepted the rule-issues pick; PARENT MEANING - C++ gives `T{...}` in expression position the
 meaning "a temporary built like `T tmp{...}`" - plus the 2026-09-17 bridge transparency direction; proposed 2026-11-23): ACCEPT

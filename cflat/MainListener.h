@@ -118,6 +118,8 @@ LLVM_ATTRIBUTE_NOINLINE CFlatParser::AssignmentExpressionContext* UnwrapInitiali
 
 CFlatParser::PostfixExpressionContext* SolePostfixExpressionShape(
     antlr4::tree::ParseTree* node);
+// The `T{..}` brace value that is the whole expression (parentheses peeled), else null. Shape only.
+CFlatParser::BraceConstructionContext* SoleBraceConstruction(antlr4::tree::ParseTree* node);
 // T58: an `auto` initializer whose top operator is arithmetic, bitwise, shift or unary ~ - +
 // takes its C++ arithmetic identity.
 bool AutoIdentityIsExpressionType(antlr4::tree::ParseTree* init, const std::string& identity,
@@ -535,14 +537,17 @@ private:
 std::optional<int64_t> FoldIfConstChecked(LLVMBackend* compiler, antlr4::tree::ParseTree* node);
 // FoldCompileTimeInt with C++ integer typing: 64-bit and unsigned literals, consts and casts fold with
 // the usual arithmetic conversions; a signed overflow or a value beyond int64 is not a constant.
-std::optional<int64_t> FoldCompileTimeIntWide(LLVMBackend* compiler, antlr4::tree::ParseTree* node);
+// unsigned64 (optional) receives whether the folded value is a 64-bit unsigned (a bit pattern at or above 2^63 is < 0).
+std::optional<int64_t> FoldCompileTimeIntWide(LLVMBackend* compiler, antlr4::tree::ParseTree* node,
+    bool* unsigned64 = nullptr);
 // The spelling of a value argument: FoldCompileTimeIntWide in its own C type (a u64 above INT64_MAX unsigned).
 std::optional<std::string> FoldCompileTimeValueArgSpelling(LLVMBackend* compiler, antlr4::tree::ParseTree* node,
     bool fromScanner = false);
 // Drops the sizeof-object sizes the scanner recorded; called per file by ResetForReanalysis.
 void ClearScannerSizeofFolds();
-// Type-argument name folds: a bare name as a value (macro, enum const), and a qualified enum member.
-std::optional<int64_t> FoldQualifiedEnumMemberTypeArg(LLVMBackend* compiler, CFlatParser::QualifiedGenericIdentifierContext* qgid);
+// Fold a qualified type-argument spelling when it names a constant or enum member.
+std::optional<std::string> FoldQualifiedValueArgSpelling(LLVMBackend* compiler,
+    CFlatParser::QualifiedGenericIdentifierContext* qgid, bool fromScanner = false);
 std::optional<int64_t> ParseScannerIntegerLiteralCapped(const std::string& textIn, int64_t cap);
 bool HasUnfoldableCountofCall(LLVMBackend* compiler, antlr4::tree::ParseTree* node);
 void SeedScanTimeLocalVariableTypes(LLVMBackend* compiler,
@@ -555,7 +560,7 @@ void SeedScanTimeLocalVariableTypes(LLVMBackend* compiler,
 std::optional<int64_t> FoldCompileTimeIntLeaf(LLVMBackend* compiler, antlr4::tree::ParseTree* node);
 
 // A const integer local folds only when its value is exactly representable in its own type.
-bool ConstLocalFoldFits(llvm::IntegerType* type, int64_t value);
+bool ConstLocalFoldFits(llvm::IntegerType* type, int64_t value, bool isUnsigned);
 
 /*
  * A pre-pass has no local frames, so a value generic argument naming a const integer local
@@ -2551,6 +2556,8 @@ std::string RecordReceiverScan(LLVMBackend* compiler, CFlatParser::FunctionDefin
                                       const IfConstEvaluator& eval = {});
 
 bool FunctionDeclaresReturnType(CFlatParser::FunctionDefinitionContext* func);
+// A unary `&` anywhere in the subtree (a field default taking an address).
+bool SubtreeTakesAddress(antlr4::tree::ParseTree* node);
 
 // Render a parameter type list for a diagnostic, e.g. "int, string*". Types only:
 // parameter names are not part of a function signature.
@@ -2563,6 +2570,47 @@ std::string DescribeParameterTypes(const LLVMBackend& compiler,
 class ForwardRefScanner
 {
 private:
+    // Over-alignment an aggregate has before its body exists: its declared alignas, or a by-value
+    // member's, transitively. Written to the shell (UserRequestedAlignment) during the scan.
+    struct ScannedAlignNode
+    {
+        uint64_t Declared = 0;
+        std::vector<std::string> Children;   // by-value struct members
+        std::vector<std::string> Parents;    // aggregates holding this one by value
+    };
+    std::unordered_map<std::string, ScannedAlignNode> scannedAlign_;
+
+    void PropagateScannedAlignment(LLVMBackend* compiler, const std::string& name)
+    {
+        auto node = scannedAlign_.find(name);
+        auto shell = compiler->dataStructures.find(name);
+        if (node == scannedAlign_.end() || shell == compiler->dataStructures.end()) return;
+        uint64_t effective = node->second.Declared;
+        for (const auto& child : node->second.Children)
+        {
+            auto member = compiler->dataStructures.find(child);
+            if (member != compiler->dataStructures.end())
+                effective = std::max(effective, member->second.UserRequestedAlignment);
+        }
+        if (effective <= shell->second.UserRequestedAlignment) return;
+        shell->second.UserRequestedAlignment = effective;
+        const std::vector<std::string> parents = node->second.Parents;
+        for (const auto& parent : parents) PropagateScannedAlignment(compiler, parent);
+    }
+
+    void RecordScannedAlignment(LLVMBackend* compiler, const std::string& name, uint64_t declared,
+                                const std::vector<std::string>& byValueMembers)
+    {
+        auto& node = scannedAlign_[name];
+        node.Declared = std::max(node.Declared, declared);
+        for (const auto& member : byValueMembers)
+        {
+            node.Children.push_back(member);
+            scannedAlign_[member].Parents.push_back(name);
+        }
+        PropagateScannedAlignment(compiler, name);
+    }
+
     struct ViewFieldMoveInferenceEntry
     {
         CFlatParser::FunctionDefinitionContext* Definition = nullptr;
@@ -2629,8 +2677,126 @@ private:
 void ScanInterfaceDefinition(CFlatParser::InterfaceDefinitionContext* ctx,
                                  const std::string& namespaceName = {});
 
+    template<typename TCtx>
+    bool AggregateNeedsInPlaceConstruction(TCtx* ctx, const std::string& baseTypeName)
+    {
+        if (!MemberDestructorDefinitions(ctx).empty()) return true;
+        for (auto* func : MemberFunctionDefinitions(ctx))
+            if (!FunctionDeclaresReturnType(func) && getFunctionName(func) == baseTypeName)
+                return true;
+        for (auto* member : ResolveAggregateMembers(ctx))
+            if (member->functionDefinition() == nullptr && member->destructorDefinition() == nullptr
+                && member->structDefinition() == nullptr && member->classDefinition() == nullptr
+                && SubtreeTakesAddress(member))
+                return true;
+        return false;
+    }
+
     // Pre-declare a struct or class type shell, member functions, and destructor.
     // Templated to handle both StructDefinitionContext and ClassDefinitionContext.
+    template<typename TCtx>
+    void RecordScannedAggregateLayout(TCtx* ctx, const std::string& typeName)
+    {
+        auto* compiler = Compiler(ctx);
+        auto foldAlignas = [&](CFlatParser::AlignmentSpecifierContext* alignSpec) -> uint64_t {
+            if (alignSpec == nullptr || alignSpec->typeName() != nullptr) return 0;
+            auto cexprs = alignSpec->constantExpression();
+            if (cexprs.empty()) return 0;
+            auto folded = FoldCompileTimeInt(compiler, cexprs[0]->conditionalExpression());
+            if (!folded || *folded <= 0 || (*folded & (*folded - 1)) != 0) return 0;
+            return static_cast<uint64_t>(*folded);
+        };
+        uint64_t declaredAlign = foldAlignas(ctx->alignmentSpecifier());
+        std::vector<std::string> byValueMembers;
+        LLVMBackend::ScannedAggregate layout;
+        bool isUnionDefinition = false;
+        if constexpr (std::is_same_v<TCtx, CFlatParser::StructDefinitionContext>)
+            isUnionDefinition = ctx->Union() != nullptr;
+        layout.Plain = !IsGeneratedCppStruct(ctx) && !isUnionDefinition;
+        for (auto* decl : MemberDeclarations(ctx))
+        {
+            uint64_t memberAlign = 0;
+            if (auto* specs = decl->declarationSpecifiers())
+                for (auto* declSpec : specs->declarationSpecifier())
+                    if (auto* alignSpec = declSpec->alignmentSpecifier())
+                    {
+                        const uint64_t folded = foldAlignas(alignSpec);
+                        if (folded == 0) layout.Plain = false;
+                        memberAlign = std::max(memberAlign, folded);
+                    }
+            declaredAlign = std::max(declaredAlign, memberAlign);
+            bool genericMember = false;
+            if (auto* specs = decl->declarationSpecifiers())
+                for (auto* ds : specs->declarationSpecifier())
+                    if (auto* ts = ds->typeSpecifier(); ts
+                        && ((ts->genericIdentifier() && ts->genericIdentifier()->genericTypeParameters())
+                            || (ts->qualifiedGenericIdentifier()
+                                && ts->qualifiedGenericIdentifier()->genericTypeParameters())))
+                        genericMember = true;
+            if (genericMember)
+            {
+                layout.Plain = false;
+                continue;
+            }
+            auto member = ParseDeclarationSpecifiers(decl->declarationSpecifiers());
+            if (member.ArraySize != nullptr)
+            {
+                auto size = FoldCompileTimeIntWide(compiler, member.ArraySize);
+                if (!size || *size <= 0)
+                    layout.Plain = false;
+                else
+                {
+                    member.ConstArraySize = static_cast<uint64_t>(*size);
+                    for (auto* dim : member.ExtraArrayDims)
+                    {
+                        auto inner = FoldCompileTimeIntWide(compiler, dim);
+                        if (!inner || *inner <= 0)
+                        {
+                            layout.Plain = false;
+                            break;
+                        }
+                        member.Rare.mut().ConstInnerDimensions.push_back(static_cast<uint64_t>(*inner));
+                    }
+                }
+            }
+            auto* initList = decl->initDeclaratorList();
+            if (initList == nullptr) layout.Plain = false;
+            else
+                for (auto* init : initList->initDeclarator())
+                {
+                    auto* declarator = init->declarator();
+                    if (init->constantExpression() != nullptr || declarator == nullptr
+                        || declarator->children.size() != 1 || declarator->directDeclarator() == nullptr
+                        || declarator->directDeclarator()->children.size() != 1)
+                        layout.Plain = false;
+                }
+            if (member.Rare.engaged() || member.AliasArraySize != 0 || member.IsInterface
+                || member.IsInterfacePointer || member.IsFunctionPointer || member.IsArrayView)
+                layout.Plain = false;
+            if (member.TypeName.empty() && !member.Pointer && !member.ElemPointer)
+                layout.Plain = false;
+            if (initList != nullptr)
+            {
+                LLVMBackend::DeclTypeAndValue field;
+                static_cast<LLVMBackend::TypeAndValue&>(field) = member;
+                field.UserAlignValue = memberAlign;
+                for (auto* init : initList->initDeclarator())
+                {
+                    if (init->declarator() != nullptr)
+                        field.VariableName = getDirectDeclName(init->declarator()->directDeclarator());
+                    layout.Members.push_back(field);
+                }
+            }
+            if (member.Pointer || member.ElemPointer || member.IsInterface || member.IsInterfacePointer
+                || member.IsFunctionPointer || member.IsArrayView || member.TypeName.empty())
+                continue;
+            byValueMembers.push_back(member.TypeName);
+        }
+        layout.DeclaredAlign = declaredAlign;
+        compiler->RecordScannedAggregate(typeName, std::move(layout));
+        RecordScannedAlignment(compiler, typeName, declaredAlign, byValueMembers);
+    }
+
     template<typename TCtx>
     void ScanStructOrClassDefinition(TCtx* ctx, const std::string& namespaceName = {})
     {
@@ -2773,7 +2939,6 @@ void ScanInterfaceDefinition(CFlatParser::InterfaceDefinitionContext* ctx,
 
         // Register opaque struct so the type is known for pointer/field use
         compiler->CreateStructType(typeName, {});
-
         if (auto* s = compiler->GetSymbolSink())
         {
             std::string keyword = ctx->getStart()->getText();
@@ -2791,6 +2956,11 @@ void ScanInterfaceDefinition(CFlatParser::InterfaceDefinitionContext* ctx,
                             (int)ctx->getStart()->getLine(), (int)ctx->getStart()->getCharPositionInLine(),
                             keyword + " " + displayTypeName, {}, doc, displayTypeName);
         }
+
+        // A ctor, a destructor or a field default taking an address: construction builds in the
+        // final storage (sret), decided before the first ctor declaration fixes its ABI.
+        if (!isCppStruct && AggregateNeedsInPlaceConstruction(ctx, baseTypeName))
+            compiler->dataStructures[typeName].InPlaceConstruct = true;
 
         // C++ struct constructors are emitted as external thunks after the class request.
         LLVMBackend::TypeAndValue returnType{ .TypeName = typeName };
@@ -3199,6 +3369,10 @@ private:
         bool pointeeMove = false;
     };
     std::vector<DeferredMovedRead>* deferredMovedReads_ = nullptr;
+    std::unordered_map<std::string, bool> namedLambdaLeaves_;
+    std::unordered_set<std::string> namedLambdaMoveBlocked_;
+    std::unordered_map<std::string, std::string> namedLambdaInvalidUses_;
+    std::unordered_map<std::string, std::unordered_set<llvm::Value*>> lambdaCaptureStorageByLocation_;
     // Owning rvalue receivers of operator-> forwarding (`mk()->v`) registered for cleanup.
     struct ArrowOwnedTemp
     {
@@ -3485,6 +3659,12 @@ private:
     // True when a field default parse tree names one of the members isMember accepts.
     static bool FieldDefaultNamesMember(antlr4::tree::ParseTree* node,
         const std::function<bool(const std::string&)>& isMember);
+    // Run a no-arg native ctor straight into `dest` (an in-place ctor takes it as its sret slot),
+    // or produce its value (an in-place ctor builds in an entry temporary that is loaded).
+    static void CallNoArgCtorInto(LLVMBackend* compiler, llvm::Function* ctorFn, llvm::Value* dest,
+                                  const char* name);
+    static llvm::Value* CallNoArgCtorValue(LLVMBackend* compiler, llvm::Function* ctorFn,
+                                           const char* name);
     void EmitGlobalCxxFieldDefaultConstruction(llvm::Value* slot, llvm::Type* type,
         const LLVMBackend::TypeAndValue& typeValue, antlr4::ParserRuleContext* context);
 
@@ -5279,6 +5459,7 @@ public:
     // built from - a generic instantiation carries its whole key in nameOverride, so namespaceName
     // must stay empty there while the body still belongs to the template's declaring namespace.
     void ParseFunctionDefinition(CFlatParser::FunctionDefinitionContext* func, const std::string& structName = {}, const std::string& namespaceName = {}, const std::string& nameOverride = {}, std::optional<std::string> bodyNamespace = std::nullopt);
+    void ScanNamedLambdaLeaves(CFlatParser::FunctionDefinitionContext* func);
 
     std::vector<LLVMBackend::AnnotationValue> ParseAnnotationList(CFlatParser::AnnotationListContext* annList);
 
@@ -5363,6 +5544,12 @@ public:
     // (`return (f ? x : y);`), or null. Shape probe only.
     static CFlatParser::ConditionalExpressionContext* SoleTernaryExpression(
         antlr4::tree::ParseTree* node);
+    // INPTERD: every leaf of a `?:` (nested ternaries included) is one call whose type is the
+    // declared type, so the declaration slot is armed for all arms; any other arm answers false.
+    bool NativeTernaryArmsBuildInPlace(antlr4::ParserRuleContext* arm, const std::string& declaredType);
+    bool SoleCallArmBuildsType(antlr4::ParserRuleContext* arm, const std::string& declaredType);
+    std::string SoleCallArmInferredType(antlr4::ParserRuleContext* arm);
+    std::string NativeTernaryInferredType(antlr4::ParserRuleContext* arm);
     // True when a move leaf of the join (ctx, climbed to its outermost ternary) is const: a
     // const field, deref or bare name root. clang's composite is then const and never moves.
     // inspectMemberLeaves also reads the resolved type of an unmoved member leaf (`mkH(1).cd`).
@@ -5973,6 +6160,18 @@ public:
                                         std::vector<llvm::Value*>& stored, std::vector<int64_t>* within = nullptr);
     // `within`, when given, gets one entry per stored value: -1 for the field's own value, else the
     // field's offset inside the aggregate stored (a struct returned by a call, a by-value parameter).
+    // The struct a void call builds through its hidden result slot (operand 0, or 1 behind a receiver).
+    static llvm::Type* SretCallResultType(const llvm::CallBase* call, unsigned& index)
+    {
+        if (call == nullptr || !call->getType()->isVoidTy()) return nullptr;
+        for (unsigned i = 0; i < call->arg_size() && i < 2; ++i)
+            if (call->paramHasAttr(i, llvm::Attribute::StructRet))
+            {
+                index = i;
+                return call->getParamStructRetType(i);
+            }
+        return nullptr;
+    }
     static bool ReachingFieldSlotStoresAt(llvm::AllocaInst* root, int64_t fieldOffset, llvm::BasicBlock* atBlock,
                                           llvm::Instruction* before, const llvm::DataLayout& layout,
                                           std::vector<llvm::Value*>& stored, int depth = 0,
@@ -6250,6 +6449,8 @@ public:
     bool ReturnSourceIsIndirectOwningLvalue(const LLVMBackend::NamedVariable& nv, llvm::Value* value);
     bool FieldPathRootIsFrameLocal(llvm::Value* storage);
     void CheckReturnedStructFramePointerFields(LLVMBackend* compiler, llvm::Function* function);
+    void RecordReturnedStructFrameCandidate(LLVMBackend* compiler, antlr4::ParserRuleContext* errCtx,
+                                            const LLVMBackend::NamedVariable& returnNV);
     bool CoreUniqueOwnerPathIsFrameLocal(
         LLVMBackend* compiler, const LLVMBackend::NamedVariable& owner);
 
@@ -6290,6 +6491,8 @@ public:
     bool IsCxxBraceDeferrableConstruction(antlr4::tree::ParseTree* node) const;
     // The resolved class a deferrable brace construction `T(args)` builds; empty otherwise.
     std::string CxxBraceDeferrableConstructionClass(antlr4::tree::ParseTree* node) const;
+    // BRACEVAL: the C++ class a sole `T{..}` value constructs (with constructors), else "".
+    std::string BraceValueCxxClass(antlr4::tree::ParseTree* node) const;
     // A deferrable brace construction `T(args)` with an argument that may be a C++ class prvalue.
     bool HasCxxClassPrvalueArgument(antlr4::tree::ParseTree* node) const;
     // A named `std.initializer_list<E>` keeps scalar and class-element backing for v's scope.
@@ -8498,6 +8701,9 @@ public:
     bool RejectStoreIntoBorrowedField(
         LLVMBackend* compiler, const LLVMBackend::NamedVariable& destNV,
         antlr4::ParserRuleContext* ctx);
+    // The root of a field place is a shallow alias-return copy (not an `alias T x` live slot) that no
+    // rebind has made an owner on any path so far.
+    static bool IsUnreboundAliasCopyRoot(LLVMBackend* compiler, const LLVMBackend::NamedVariable& destNV);
 
     // True when a store through an alias call result's slot may land in a shallow copy: the
     // slot's address derives from a borrowed by-value parameter or an alias-borrow binding.
@@ -8630,6 +8836,26 @@ public:
     // every exit through the void-result gate below.
     LLVMBackend::NamedVariable ParsePostfixExpressionInner(CFlatParser::PostfixExpressionContext* ctx, bool lValue,
                                                        size_t dropTrailingChildren, ResultUse use);
+    // `T{...}` as a value: a temporary built like the declaration `T tmp{...}` (C++ classes and CFlat structs).
+    LLVMBackend::NamedVariable ParseBraceConstruction(CFlatParser::BraceConstructionContext* ctx);
+    // The CFlat-struct / generic-instance branch of ParseBraceConstruction.
+    LLVMBackend::NamedVariable ParseCflatBraceValue(CFlatParser::BraceConstructionContext* ctx,
+        const std::string& typeName);
+    // The brace value's type child seen as a typeSpecifier (a node owned here, the tree is not edited).
+    CFlatParser::TypeSpecifierContext* BraceConstructionTypeSpecifier(CFlatParser::BraceConstructionContext* ctx);
+    struct BraceConstructionTypeNodes
+    {
+        std::unique_ptr<CFlatParser::TypeSpecifierContext> typeSpec;
+        std::unique_ptr<CFlatParser::GenericIdentifierContext> generic;  // `Name<args>` alternative only
+    };
+    std::unordered_map<CFlatParser::BraceConstructionContext*, BraceConstructionTypeNodes> braceConstructionTypeSpecs_;
+    // A declaration slot armed for exactly this brace value (`T v = T{..}` builds in place).
+    CFlatParser::BraceConstructionContext* pendingBraceSretSite_ = nullptr;
+    // `T{T{..}}`: a sole same-class brace value element is built in the outer slot (clang elides it).
+    bool TryDeferBraceConstruction(CFlatParser::BraceConstructionContext* ctx, const std::string& typeName,
+        llvm::Type* objectType, LLVMBackend::NamedVariable& deferred, bool& failed);
+    bool TryEmitSoleBraceElementInPlace(const std::string& typeName,
+        CFlatParser::InitializerListContext* list, llvm::Value* slot);
     LLVMBackend::NamedVariable ParseStringFunctionalConstruction(
         CFlatParser::PrimaryExpressionContext* ctx, ResultUse use);
 
@@ -9010,6 +9236,12 @@ public:
 
     // Recursively walk any AST subtree and queue generic instantiations found anywhere
     // (declaration specifiers, initializer expressions, etc.).
+    // True when this spelling names a CFlat (non-C++) generic template.
+    bool IsCflatGenericTemplate(LLVMBackend* compiler, const std::string& baseName);
+    // Queues one generic-instance type use (the ScanAndQueueGenericTypeUses typeSpecifier arm).
+    void QueueGenericTypeSpecifierUse(CFlatParser::TypeSpecifierContext* typeSpec,
+        const std::unordered_set<std::string>* localEnumNames, bool insideScopedExpectation,
+        bool afterBareExpectation);
     // Skips generic template struct definition bodies (contain unbound type parameters).
     // topLevel pushes a scratch alias frame: body-scope `using` renames this pre-scan meets
     // bind in source order and are discarded before the real walk registers them again.

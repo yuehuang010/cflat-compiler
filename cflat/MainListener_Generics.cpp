@@ -999,7 +999,12 @@ static std::string GenericLiteralExpressionIdentity(antlr4::tree::ParseTree* nod
         if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node))
         {
             if (primary->Constant() != nullptr)
-                return LLVMBackend::LiteralIdentityForOverload(primary->Constant()->getText());
+            {
+                bool wideDecimal = false;
+                const std::string identity = LLVMBackend::LiteralIdentityForOverload(
+                    primary->Constant()->getText(), nullptr, &wideDecimal);
+                return wideDecimal && LLVMBackend::longBits_ == 64 ? "ulong" : identity;
+            }
             if (primary->NullPtrConstant() != nullptr)
                 return LLVMBackend::LiteralIdentityForOverload("nullptr");
             if (node->children.size() == 3)
@@ -1611,6 +1616,8 @@ std::string MainListener::TryInferAndInstantiateFromArgsCandidate(const std::str
                 bool fromLiteral = false;
                 std::string argType;
                 std::string literalIdentity = argument.LiteralIdentity;
+                if (argument.LiteralIdentityWideDecimal && LLVMBackend::longBits_ == 64)
+                    literalIdentity = "ulong";
                 if (literalIdentity.empty() && argumentIndex >= argumentOffset
                     && argumentIndex - argumentOffset < argumentExpressions.size())
                     if (auto* assignment = argumentExpressions[argumentIndex - argumentOffset]->assignmentExpression())

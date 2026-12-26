@@ -3497,8 +3497,10 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                 constructorArguments.push_back(std::move(child));
             }
             if (!error.empty()) return false;
-            const char* open = construction.CxxDirectConstructionUsesBraces ? "({" : "(";
-            const char* close = construction.CxxDirectConstructionUsesBraces ? "})" : ")";
+            const char* open = !construction.CxxDirectConstructionUsesBraces ? "("
+                : construction.CxxDirectConstructionListInit ? "{" : "({";
+            const char* close = !construction.CxxDirectConstructionUsesBraces ? ")"
+                : construction.CxxDirectConstructionListInit ? "}" : "})";
             expression = typeSpelling + open;
             for (size_t i = 0; i < constructorArguments.size(); ++i)
                 expression += (i == 0 ? "" : ", ") + constructorArguments[i];
@@ -7291,8 +7293,10 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
                 constructorArguments.push_back(std::move(child));
             }
             if (!error.empty()) return false;
-            const char* open = construction.CxxDirectConstructionUsesBraces ? "({" : "(";
-            const char* close = construction.CxxDirectConstructionUsesBraces ? "})" : ")";
+            const char* open = !construction.CxxDirectConstructionUsesBraces ? "("
+                : construction.CxxDirectConstructionListInit ? "{" : "({";
+            const char* close = !construction.CxxDirectConstructionUsesBraces ? ")"
+                : construction.CxxDirectConstructionListInit ? "}" : "})";
             expression = typeSpelling + open;
             for (size_t i = 0; i < constructorArguments.size(); ++i)
                 expression += (i == 0 ? "" : ", ") + constructorArguments[i];

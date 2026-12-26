@@ -3081,9 +3081,23 @@ void ForwardRefScanner::SeedConstIntGlobals(CFlatParser::TranslationUnitContext*
 
         LLVMBackend::TypeAndValue value{ .TypeName = aliasBase };
         value.IsUnique = HasSoftDeclarationSpecifier(specs, "unique");
+        for (auto* spec : specs->declarationSpecifier())
+        {
+            if (spec->pointer() != nullptr) value.Pointer = true;
+            if (spec->Question() != nullptr)
+            {
+                value.IsNullable = true;
+                value.Pointer = true;
+            }
+        }
         bool fixedArray = !directDims.empty() || !aliasDims.empty();
         std::vector<uint64_t> extents;
-        if (!directDims.empty())
+        if (dimSpec != nullptr && directDims.empty())
+        {
+            value.IsArrayView = true;
+            value.Pointer = true;
+        }
+        else if (!directDims.empty())
         {
             for (auto* dimension : directDims)
             {
@@ -3114,8 +3128,13 @@ void ForwardRefScanner::SeedConstIntGlobals(CFlatParser::TranslationUnitContext*
         {
             auto* declarator = init->declarator();
             auto* direct = declarator != nullptr ? declarator->directDeclarator() : nullptr;
+            if (direct == nullptr || direct->LeftParen() != nullptr) continue;
             const std::string name = getDirectDeclName(direct);
-            if (name.empty() || (!fixedArray && name != "countof")) continue;
+            if (name.empty()) continue;
+            std::vector<std::string> inProgress;
+            if (!value.Pointer && compilerLLVM->IsDataStructure(baseName)
+                && !compilerLLVM->ScannedAggregateLayout(baseName, inProgress))
+                continue;
             const std::string ns = compilerLLVM->GetCurrentNamespace();
             const std::string key = ns.empty() ? name : ns + "." + name;
             compilerLLVM->SetScanTimeGlobalVariableType(key, value);
@@ -3540,9 +3559,9 @@ std::string ForwardRefScanner::ResolveForwardTypeArg(CFlatParser::TypeParameterE
                     LexicalConstParserScope lexicalScope(&parseType);
                     if (auto folded = FoldCompileTimeValueArgSpelling(Compiler(entry), typeSpec->genericIdentifier(), /*fromScanner*/ true))
                         return *folded;
-                    if (auto member = FoldQualifiedEnumMemberTypeArg(Compiler(entry),
-                            typeSpec->qualifiedGenericIdentifier()))
-                        return std::to_string(*member);
+                    if (auto folded = FoldQualifiedValueArgSpelling(Compiler(entry),
+                            typeSpec->qualifiedGenericIdentifier(), /*fromScanner*/ true))
+                        return *folded;
                 }
             }
             // A function-type alias resolves to the SAME encoded closure name as the direct
@@ -4513,6 +4532,22 @@ void ForwardRefScanner::ScanGenericTypeUses(antlr4::RuleContext* ctx,
                         tryPreDeclare(primaryExpr->genericIdentifier()->Identifier()->getText(), primaryExpr->genericIdentifier()->genericTypeParameters());
                     break;
                 }
+            case CFlatParser::RuleBraceConstruction:
+                {
+                    // `Box<long>{value = 3}` names an instance no other spelling reaches: pre-declare it.
+                    auto* type = static_cast<CFlatParser::BraceConstructionContext*>(ruleCtx)->braceConstructionType();
+                    if (type->Identifier() != nullptr && type->genericTypeParameters() != nullptr)
+                        tryPreDeclare(type->Identifier()->getText(), type->genericTypeParameters());
+                    else if (auto* q = type->qualifiedGenericIdentifier(); q != nullptr && q->genericTypeParameters() != nullptr)
+                    {
+                        const std::string text = q->getText();
+                        const std::string base = text.substr(0, text.find('<'));
+                        auto* c = Compiler(q);
+                        if (c->IsGenericTemplateKey(c->ResolveGenericTemplateBase(base)))
+                            tryPreDeclare(base, q->genericTypeParameters());
+                    }
+                    break;
+                }
             }
 
             ScanGenericTypeUses(ruleCtx, localEnumNames);
@@ -5187,6 +5222,7 @@ void ForwardRefScanner::PreRegisterAggregateTypeShells(
             {
                 forwardDeclaredStructTypeSourceOrder_[name] = str->getStart()->getStartIndex();
                 compilerLLVM->CreateStructType(name, {});
+                RecordScannedAggregateLayout(str, name);
             }
             for (auto* nested : MemberStructDefinitions(str)) visitStruct(nested, name);
             for (auto* nested : MemberClassDefinitions(str)) visitClass(nested, name);
@@ -5198,6 +5234,7 @@ void ForwardRefScanner::PreRegisterAggregateTypeShells(
             {
                 forwardDeclaredStructTypeSourceOrder_[name] = cls->getStart()->getStartIndex();
                 compilerLLVM->CreateStructType(name, {});
+                RecordScannedAggregateLayout(cls, name);
             }
             for (auto* nested : MemberStructDefinitions(cls)) visitStruct(nested, name);
             for (auto* nested : MemberClassDefinitions(cls)) visitClass(nested, name);

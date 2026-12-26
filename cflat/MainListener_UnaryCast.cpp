@@ -2643,6 +2643,15 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
 
             if (opText == "&")
             {
+                if (addressOfPointerObject && !namedVar.IsElementAccess
+                    && namedVar.FieldName.empty())
+                {
+                    namedVar.RarePtrs.mut().PointeeRawArrayLength =
+                        compiler->LoadRawArrayLength(namedVar);
+                    namedVar.RawArrayLengthStorage = nullptr;
+                    namedVar.PointeeRawArrayLengthStorage = nullptr;
+                    namedVar.RarePtrs.mut().RawArrayLength = nullptr;
+                }
                 std::string temporaryType;
                 if (IsCxxTemporaryPrvalue(namedVar))
                     temporaryType = namedVar.TypeAndValue.TypeName;
@@ -2891,6 +2900,8 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
             }
             else if (opText == "*")
             {
+                llvm::Value* pointeeRawArrayLength =
+                    compiler->LoadPointeeRawArrayLength(namedVar);
                 // Clang cannot choose an overload from a dereference of a function designator;
                 // argument-based selection happens only for a direct call, not `(*name)(args)`.
                 if (llvm::isa_and_nonnull<llvm::Function>(namedVar.Primary)
@@ -3285,6 +3296,9 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                 // The deref'd location: loadedPtr is the address; pointeeType is what it holds.
                 // Storing it in Storage (not Primary) makes it usable as both lvalue and rvalue.
                 namedVar.Storage  = loadedPtr;
+                namedVar.RawArrayLengthStorage = nullptr;
+                namedVar.RarePtrs.mut().RawArrayLength = pointeeRawArrayLength;
+                namedVar.RarePtrs.mut().PointeeRawArrayLength = nullptr;
                 if (namedVar.RarePtrs.engaged()) namedVar.RarePtrs.mut().UnionFieldType = nullptr;
                 namedVar.Primary  = nullptr;
                 namedVar.BaseType = pointeeType;

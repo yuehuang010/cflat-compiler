@@ -6093,6 +6093,7 @@ void LLVMBackend::ResetForReanalysis()
     activeCFlatDefaultArgumentEvaluations.clear();
     scanTimeGlobalVariableTypes_.clear();
     scanTimeVariableTypeScopes_.clear();
+    scannedAggregates_.clear();   // ALIGN64 scan-time layout records are per analysis
     arrayViewFieldLengths_.clear();
     escapedGlobalArrayViewRoots_.clear();
     globalArrayViewNonInitializerStores_.clear();
@@ -6144,6 +6145,7 @@ void LLVMBackend::ResetForReanalysis()
     pendingCallReceiver_.reset();
     pendingConstReceiverCalls_.clear();
     deferredFunctionPointerTargetCalls_.clear();
+    functionValueReleaseGates_.clear();
     deferredExpectations_.clear();
     expectErrorStack_.clear();
     suppressFileScopeExpectationMatch_ = false;
@@ -6507,6 +6509,8 @@ void LLVMBackend::ResetForReanalysis()
     ctorThisClosure_ = nullptr;
     opaqueReturnIndirectCalls_.clear();
     opaqueReturnDiscardSites_.clear();
+    unsizedAlignFixups_.clear();
+    unsizedStructBodies_.clear();
     // RegisterEncodedClosureType memoizes on this map but writes the encoded closure's backing
     // entries into dataStructures/functionTable, both just cleared. A survivor makes the next
     // file's registration early-return, leaving `Lambda<int(int)>` resolvable as an encoded name
@@ -9432,6 +9436,10 @@ bool LLVMBackend::SaveCoreBitcode(const std::string& cacheDir, const std::string
                 so["user_align"] = static_cast<int64_t>(sd.UserRequestedAlignment);
             if (sd.StoresThisClosure)
                 so["stores_this_closure"] = true;
+            if (sd.InPlaceConstruct)
+                so["in_place_construct"] = true;
+            if (sd.InPlaceDecided)
+                so["in_place_decided"] = true;
             if (sd.HasDefaultedEquality)
                 so["defaulted_equality"] = true;
             if (sd.HasDefaultedSpaceship)
@@ -10199,6 +10207,8 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
                     if (auto n = element.getAsInteger()) sd.CxxFieldElements.push_back(static_cast<unsigned>(*n));
             if (auto v = so->getInteger("user_align"))  sd.UserRequestedAlignment = static_cast<uint64_t>(*v);
             if (auto v = so->getBoolean("stores_this_closure")) sd.StoresThisClosure = *v;
+            if (auto v = so->getBoolean("in_place_construct")) sd.InPlaceConstruct = *v;
+            if (auto v = so->getBoolean("in_place_decided")) sd.InPlaceDecided = *v;
             if (auto v = so->getBoolean("defaulted_equality")) sd.HasDefaultedEquality = *v;
             if (auto v = so->getBoolean("defaulted_spaceship")) sd.HasDefaultedSpaceship = *v;
             if (auto v = so->getString("defaulted_spaceship_category")) sd.DefaultedSpaceshipCategory = *v;
@@ -10254,6 +10264,9 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
             else
             {
                 auto recipe = ComputeCxxReturnAbiRecipe(sym.ReturnType, sym.Parameters);
+                // An in-place native ctor keeps the sret slot its cached body was emitted with.
+                if (IsNativeValueConstructor(entry.first, sym.ReturnType, sym.Parameters))
+                    recipe = NativeValueConstructorRecipe(sym.ReturnType, sym.Parameters);
                 if (recipe.hasLowering) sym.Recipe = std::move(recipe);
             }
 

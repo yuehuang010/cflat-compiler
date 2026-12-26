@@ -12,7 +12,10 @@ globals, and unsigned-aware folding now work and match clang. What is left:
 2. CLOSED (Box 19 GVALARG e00e61cbb: u64 value args above INT64_MAX accepted; main-session ruling: `NB<-9223372036854775808>` into
    an i64 param stays REFUSED - clang++ refuses it too, the literal is unsigned long long and negation narrows). Was: `NB<-9223372036854775808>` "does not fold" (clang: INT64_MIN); a u64 value argument above INT64_MAX likewise. The
    `-9223372036854775807 - 1` spelling works.
-3. PARTLY CLOSED (Box 19 GVALKIND e00e61cbb, landed 2026-12-06): C macros (u64 above INT64_MAX kept unsigned) and enum
+3. FIXED (Box 22 GVALNS r1): qualified CFlat namespace consts, nested namespace consts, namespace enum members / enum consts,
+   and imported C++ namespace constexpr consts (including u64 above INT64_MAX) now fold as value args. Still refused: mutable
+   namespace globals, out-of-line non-constant C++ `extern const` objects, and C++ constexpr function calls such as `cn.f()`.
+   Prior work: PARTLY CLOSED (Box 19 GVALKIND e00e61cbb, landed 2026-12-06): C macros (u64 above INT64_MAX kept unsigned) and enum
    consts / enum members now fold as value args. Forward-referenced enum-typed consts: CLOSED (Box 19 FWDENUM f71830dec,
    landed 2026-12-07). Still open: C++ namespace constexpr consts; a qualified `N.K` const as a value arg is refused (= master). Was: Still refused as value args (clang accepts): a C macro (`#define SM 7` -> `NB<SM>` "wrong kind", even for an int32 value),
    an enum const (`const Col K = Col.G;` -> `NB<K>` "wrong kind"; clang 2), C++ namespace constexpr consts. A C++ static
@@ -46,7 +49,8 @@ extern int main() { printf("%d\n", Q); return 0; }
 ## Residue of box 19 U128LIT (9e1e9910c, landed 2026-12-06; closed p2 u128-literal-above-i64-max-sign-extends)
 An unsuffixed decimal literal above INT64_MAX now lowers as unsigned long (= clang). Left:
 - Item 2 above covers `<u64 N>` with a literal above INT64_MAX ("does not fold", int64 fold).
-- Overload identity of an unsuffixed decimal above INT64_MAX is still "" (clang: unsigned long), so identity-only overload sites
+- FIXED (box 22 WIDEID): a positive unsuffixed decimal above INT64_MAX ranks as native `ulong` (C rule; clang++ would make it
+  __int128 and stay ambiguous); an imported C++ LL/ULL pair picks unsigned. Was: Overload identity of an unsuffixed decimal above INT64_MAX was "" (clang: unsigned long), so identity-only overload sites
   do not rank it as `ulong`; the same holds for a negated magnitude above 2^63.
 - `f(long)` + `f(ulong)` with `-9223372036854775808` is now AMBIGUOUS (= clang++; master picked long) - accepted by main-session
   ruling. A C++ `long long` / `unsigned long long` pair stays ambiguous where clang++ picks unsigned.

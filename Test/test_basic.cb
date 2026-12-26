@@ -13787,6 +13787,30 @@ alignas(0, 64) move double[] makeAlignedFlat(int n)
 // `alignas(N)` on a MEMBER: the member's slot is padded to its boundary and the containing
 // type's alignment (and padded sizeof) rise to match - C/C++ semantics. The layout carries
 // synthetic `__padN` slots that must stay invisible to field access, brace-init and dtors.
+// Out-of-order by-value chains: each owner is declared BEFORE the over-aligned type it holds.
+struct OooOuter    { char t = 1; OooMid b = default; };
+struct OooMid      { char u = 1; OooLeaf al = default; char w = 2; };
+struct alignas(64) OooLeaf { int x = 5; };
+struct OooFieldOuter { char t = 1; OooFieldMid b = default; };
+struct OooFieldMid   { char u = 1; alignas(64) int x = 5; };
+// Owner-first chains with a second opaque member after an over-aligned one (the layout must not fall back),
+// each shape next to its in-order twin (twins are declared after their members).
+struct OooM1    { char a = 1; OooV16 v = default; short s = 2; OooP p = default; };
+struct OooM2    { short s = 1; OooM1 m = default; char c = 2; OooV64 w = default; char t = 3; };
+struct OooP     { double d = 1.0; char c = 2; };
+struct alignas(16) OooV16 { char x = 1; };
+struct alignas(64) OooV64 { int x = 4; };
+struct OooPT    { double d = 1.0; char c = 2; };
+struct alignas(16) OooV16T { char x = 1; };
+struct OooM1T   { char a = 1; OooV16T v = default; short s = 2; OooPT p = default; };
+struct alignas(64) OooV64T { int x = 4; };
+struct OooM2T   { short s = 1; OooM1T m = default; char c = 2; OooV64T w = default; char t = 3; };
+struct alignas(64) TAlignTmpLeaf { int x = 17; };
+struct TAlignTmpOwner { char c = 1; TAlignTmpLeaf v = default; ~TAlignTmpOwner() { } };
+struct TAlignTmpNested { char c = 2; TAlignTmpOwner owner = default; ~TAlignTmpNested() { } };
+TAlignTmpOwner TAlignTmpMakeOwner() { return TAlignTmpOwner(); }
+TAlignTmpNested TAlignTmpMakeNested() { return TAlignTmpNested(); }
+int TAlignTmpTakeOwner(TAlignTmpOwner v) { return (int)(((i64)&v.v) & 63) * 100 + v.v.x; }
 struct AlignMember  { int a = 0; alignas(64) int b = 0; };            // 4 + pad(60) + 4 + tail(60)
 struct alignas(128) AlignBoth { int a = 0; alignas(64) int b = 0; };  // member 64, type 128
 struct AlignFirst   { alignas(16) int a = 0; int b = 0; };            // no pad needed, align 16
@@ -13992,6 +14016,57 @@ bool testAlignas()
     // Same on a class.
     result &= Test("sizeof(AlignMemberCls)==64",  (int)sizeof(AlignMemberCls),  64);
     result &= Test("alignof(AlignMemberCls)==32", (int)alignof(AlignMemberCls), 32);
+
+    // Out-of-order chains (sizes equal the in-order twin): the over-aligned member lands on its
+    // boundary through the owner, locally and on the heap, and a member alignas works the same.
+    result &= Test("ooo sizeof(OooOuter)==256", (int)sizeof(OooOuter), 256);
+    result &= Test("ooo sizeof(OooMid)==192",   (int)sizeof(OooMid),   192);
+    OooOuter ooo_outer = default;
+    result &= Test("ooo local &b.al%64", (int)(((i64)&ooo_outer.b.al) & 63), 0);
+    result &= Test("ooo local b.al offset", (int)(((i64)&ooo_outer.b.al) - ((i64)&ooo_outer)), 128);
+    OooOuter* ooo_heap = new OooOuter();
+    result &= Test("ooo heap &b.al%64", (int)(((i64)&ooo_heap.b.al) & 63), 0);
+    delete ooo_heap;
+    result &= Test("ooo sizeof(OooFieldOuter)==192", (int)sizeof(OooFieldOuter), 192);
+    OooFieldOuter ooo_fld = default;
+    result &= Test("ooo field alignas local &b.x%64", (int)(((i64)&ooo_fld.b.x) & 63), 0);
+    OooM1 ooo_m1 = default;
+    OooM1T twin_m1 = default;
+    result &= Test("ooo M1 sizeof==twin", (int)sizeof(OooM1), (int)sizeof(OooM1T));
+    result &= Test("ooo M1 alignof==16", (int)alignof(OooM1), 16);
+    result &= Test("ooo M1 v%16", (int)(((i64)&ooo_m1.v) & 15), 0);
+    result &= Test("ooo M1 v offset==twin", (int)(((i64)&ooo_m1.v) - ((i64)&ooo_m1)), (int)(((i64)&twin_m1.v) - ((i64)&twin_m1)));
+    result &= Test("ooo M1 p offset==twin", (int)(((i64)&ooo_m1.p) - ((i64)&ooo_m1)), (int)(((i64)&twin_m1.p) - ((i64)&twin_m1)));
+    OooM2 ooo_m2 = default;
+    OooM2T twin_m2 = default;
+    result &= Test("ooo M2 sizeof==twin", (int)sizeof(OooM2), (int)sizeof(OooM2T));
+    result &= Test("ooo M2 alignof==64", (int)alignof(OooM2), 64);
+    result &= Test("ooo M2 w%64", (int)(((i64)&ooo_m2.w) & 63), 0);
+    result &= Test("ooo M2 w offset==twin", (int)(((i64)&ooo_m2.w) - ((i64)&ooo_m2)), (int)(((i64)&twin_m2.w) - ((i64)&twin_m2)));
+    OooM1* ooo_heap1 = new OooM1();
+    result &= Test("ooo M1 heap v%16", (int)(((i64)&ooo_heap1.v) & 15), 0);
+    delete ooo_heap1;
+
+    // In-place construction and sret temporaries keep transitive alignas from the member type.
+    TAlignTmpOwner alignTmpLocal = default;
+    result &= Test("align tmp local member address", (int)(((i64)&alignTmpLocal.v) & 63), 0);
+    result &= Test("align tmp local value", alignTmpLocal.v.x, 17);
+    TAlignTmpOwner alignTmpReturn = TAlignTmpMakeOwner();
+    result &= Test("align tmp returned member address", (int)(((i64)&alignTmpReturn.v) & 63), 0);
+    result &= Test("align tmp returned value", alignTmpReturn.v.x, 17);
+    TAlignTmpNested alignTmpNested = TAlignTmpMakeNested();
+    result &= Test("align tmp nested return member address",
+        (int)(((i64)&alignTmpNested.owner.v) & 63), 0);
+    result &= Test("align tmp nested return value", alignTmpNested.owner.v.x, 17);
+    TAlignTmpOwner[2] alignTmpArray = default;
+    result &= Test("align tmp array element zero", (int)(((i64)&alignTmpArray[0].v) & 63), 0);
+    result &= Test("align tmp array element one", (int)(((i64)&alignTmpArray[1].v) & 63), 0);
+    TAlignTmpNested alignTmpFieldDefault = default;
+    result &= Test("align tmp field default address",
+        (int)(((i64)&alignTmpFieldDefault.owner.v) & 63), 0);
+    result &= Test("align tmp field default value", alignTmpFieldDefault.owner.v.x, 17);
+    result &= Test("align tmp by-value argument address and value",
+        TAlignTmpTakeOwner(TAlignTmpMakeOwner()), 17);
 
     // Heap: `new` must route through the aligned allocator for a member-over-aligned type.
     AlignMember* hm = new AlignMember();
@@ -16427,6 +16502,76 @@ struct TFieldInitEarlier { int a = 1; int b = a + 1; };
 class TFieldInitClassEarlier { int tFieldInitClassFirst = 1; int tFieldInitClassNext = tFieldInitClassFirst + 1; int get() { return tFieldInitClassNext; } };
 struct TFieldInitExplicitCtor { int a = 1; int b = a + 1; TFieldInitExplicitCtor() { } };
 struct TFieldInitSelfAddress { TFieldInitSelfAddress* self; };
+// Native structs with a ctor, a dtor or an address-taking field default are built in final storage.
+int tInPlaceDtors = 0;
+void* tInPlaceLastThis = nullptr;
+struct TInPlaceFieldAddr { int* p = &v; int v = 3; };
+struct TInPlaceCtorAddr { int v = 3; int* p = nullptr; TInPlaceCtorAddr() { p = &v; } };
+struct TInPlaceDtorAddr
+{
+    int v = 3;
+    int* p = nullptr;
+    TInPlaceDtorAddr() { p = &v; }
+    ~TInPlaceDtorAddr() { tInPlaceDtors = tInPlaceDtors + 1; }
+};
+struct TInPlaceAutoDtorOnly
+{
+    int v = 3;
+    int* p = &v;
+    ~TInPlaceAutoDtorOnly() { tInPlaceDtors = tInPlaceDtors + 1; }
+};
+struct TInPlaceGeneric<T>
+{
+    TInPlaceGeneric<T>* self;
+    int v;
+    TInPlaceGeneric(int x) { self = this; v = x; }
+    ~TInPlaceGeneric() { tInPlaceDtors = tInPlaceDtors + 1; }
+};
+struct TInPlaceNativeWithGeneric { TInPlaceGeneric<int> item = TInPlaceGeneric<int>(31); };
+struct TInPlaceThis { int v = 3; TInPlaceThis() { tInPlaceLastThis = (void*)this; } };
+struct TInPlaceNested { int k = 1; TInPlaceCtorAddr inner = default; };
+struct TInPlaceArg { int v = 3; int* p = nullptr; TInPlaceArg(int x) { v = x; p = &v; } };
+struct TInPlaceOuterLater { int k = 2; TInPlaceInnerLater inn = default; };
+struct TInPlaceInnerLater { int v = 5; int* p = nullptr; TInPlaceInnerLater() { p = &v; } };
+struct TInPlaceChainA { int k = 1; TInPlaceChainB b = default; };
+struct TInPlaceChainArr { int k = 3; TInPlaceChainB[2] bs = default; };
+struct TInPlaceChainB { int j = 2; TInPlaceChainC c = default; };
+struct TInPlaceChainC { int v = 7; int w = 0; TInPlaceChainC() { w = 4; } };
+struct TInPlaceChainGen<T> { int z = 0; T t = default; };
+int TInPlaceChainStatic() { static TInPlaceChainA s = default; s.k++; return s.k * 10 + s.b.c.w; }
+// In-place returns: a function returning such a struct builds it in the caller's slot (sret).
+TInPlaceCtorAddr tInPlaceRetMake() { return TInPlaceCtorAddr(); }
+TInPlaceArg tInPlaceRetArg(int x) { return TInPlaceArg(x); }
+TInPlaceArg tInPlaceRetNested(int x) { return tInPlaceRetArg(x + 1); }
+TInPlaceArg tInPlaceRetLocal(int x) { TInPlaceArg a = TInPlaceArg(x); a.v = a.v + 1; return a; }
+TInPlaceArg tInPlaceRetRec(int n) { if (n == 0) return TInPlaceArg(9); return tInPlaceRetRec(n - 1); }
+TInPlaceArg tInPlaceRetTern(bool c) { return c ? TInPlaceArg(4) : TInPlaceArg(5); }
+TInPlaceArg tInPlaceRetInner(int x) { return TInPlaceArg(tInPlaceRetArg(x).v + 1); }
+TInPlaceDtorAddr tInPlaceRetDtor() { return TInPlaceDtorAddr(); }
+// INPTERD: converted arms (a call returning another type) keep the copy path.
+struct TInPlaceConvA { int w = 0; TInPlaceConvA(int x) { w = x; } };
+struct TInPlaceConvBC { int v = 0; TInPlaceConvBC(TInPlaceConvA a) { v = a.w * 10; } TInPlaceConvBC(int x) { v = x; } ~TInPlaceConvBC() { } };
+TInPlaceConvA tInPlaceConvMk(int x) { return TInPlaceConvA(x); }
+TInPlaceConvA tInPlaceConvMkAlt(int x) { return TInPlaceConvA(x); }
+TInPlaceGeneric<int> tInPlaceGenericRet(int x) { return TInPlaceGeneric<int>(x); }
+TInPlaceGeneric<int> tInPlaceGenericRetTern(bool c)
+{
+    return c ? TInPlaceGeneric<int>(41) : TInPlaceGeneric<int>(42);
+}
+int tInPlaceRetSum(int* p, int n) { if (n == 0) return 0; return *p + tInPlaceRetSum(p, n - 1); }
+struct TInPlaceRetMaker { int k = 20; TInPlaceArg make(int x) { return TInPlaceArg(x + k); } };
+interface ITInPlaceRet { TInPlaceArg make(int x); };
+class TInPlaceRetImpl : ITInPlaceRet { int k = 30; TInPlaceArg make(int x) { return TInPlaceArg(x + k); } };
+// In-place parameters: a prvalue argument is built in the caller's slot and the callee sees its own address.
+int tInPlaceParamSelf(TInPlaceArg a) { return a.p == &a.v ? a.v : -a.v; }
+int tInPlaceParamApplyLambda(Lambda<int(TInPlaceArg)> f, int v) { return f(TInPlaceArg(v)); }
+int tInPlaceParamDtor(TInPlaceDtorAddr a) { return a.p == &a.v ? a.v : -a.v; }
+int tInPlaceParamRec(TInPlaceArg a, int n) { if (n == 0) return a.p == &a.v ? a.v : -a.v; return tInPlaceParamRec(TInPlaceArg(a.v), n - 1); }
+int tInPlaceParamGen<T>(T a) { return a.p == &a.v ? a.v : -a.v; }
+TInPlaceDtorAddr tInPlaceParamMove(TInPlaceDtorAddr a) { return move a; }
+struct TInPlaceParamHolder { int k = 40; int take(TInPlaceArg a) { return a.p == &a.v ? a.v : -a.v; } };
+interface ITInParam { int take(TInPlaceArg a); };
+class TInPlaceParamImpl : ITInParam { int take(TInPlaceArg a) { return a.p == &a.v ? a.v : -a.v; } };
 struct TFieldInitFieldAddress { int* p = &tFieldInitFieldAddressValue; int tFieldInitFieldAddressValue = 3; };
 struct TFieldInitMemberAddressP { int k = 6; };
 struct TFieldInitMemberAddress { int* p = &pp.k; TFieldInitMemberAddressP pp = default; };
@@ -17156,6 +17301,237 @@ bool testT471BareCalls()
     TFieldInitSelfAddress selfAddressObject = { self = &selfAddressObject };
     result &= Test("typed local self address initializer",
         selfAddressObject.self == &selfAddressObject ? 1 : 0, 1);
+    TInPlaceFieldAddr inPlaceField = default;
+    result &= Test("in-place field default address", inPlaceField.p == &inPlaceField.v ? 1 : 0, 1);
+    TInPlaceFieldAddr* inPlaceFieldNew = new TInPlaceFieldAddr();
+    result &= Test("in-place new field default address",
+        inPlaceFieldNew.p == &inPlaceFieldNew.v ? 1 : 0, 1);
+    delete inPlaceFieldNew;
+    TInPlaceCtorAddr inPlaceCtor = TInPlaceCtorAddr();
+    result &= Test("in-place ctor body address", inPlaceCtor.p == &inPlaceCtor.v ? *inPlaceCtor.p : 0, 3);
+    TInPlaceCtorAddr inPlaceCtorDefault = default;
+    result &= Test("in-place default ctor body address",
+        inPlaceCtorDefault.p == &inPlaceCtorDefault.v ? 1 : 0, 1);
+    TInPlaceCtorAddr* inPlaceCtorNew = new TInPlaceCtorAddr();
+    result &= Test("in-place new ctor body address", inPlaceCtorNew.p == &inPlaceCtorNew.v ? 1 : 0, 1);
+    delete inPlaceCtorNew;
+    int inPlaceDtorsBefore = tInPlaceDtors;
+    {
+        TInPlaceDtorAddr inPlaceDtor = TInPlaceDtorAddr();
+        result &= Test("in-place dtor type ctor address", inPlaceDtor.p == &inPlaceDtor.v ? 1 : 0, 1);
+    }
+    result &= Test("in-place dtor runs once", tInPlaceDtors - inPlaceDtorsBefore, 1);
+    TInPlaceThis inPlaceThis = TInPlaceThis();
+    result &= Test("in-place ctor this is the local", tInPlaceLastThis == (void*)&inPlaceThis ? 1 : 0, 1);
+    TInPlaceThis* inPlaceThisNew = new TInPlaceThis();
+    result &= Test("in-place new ctor this is the block", tInPlaceLastThis == (void*)inPlaceThisNew ? 1 : 0, 1);
+    delete inPlaceThisNew;
+    TInPlaceNested inPlaceNested = default;
+    result &= Test("in-place nested member ctor address",
+        inPlaceNested.inner.p == &inPlaceNested.inner.v ? 1 : 0, 1);
+    TInPlaceArg inPlaceArg = TInPlaceArg(5);
+    result &= Test("in-place ctor with argument address", inPlaceArg.p == &inPlaceArg.v ? *inPlaceArg.p : 0, 5);
+    TInPlaceCtorAddr[2] inPlaceArray;
+    result &= Test("in-place array element ctor address", inPlaceArray[1].p == &inPlaceArray[1].v ? 1 : 0, 1);
+    TInPlaceOuterLater inPlaceLater = default;
+    result &= Test("in-place member declared later address",
+        inPlaceLater.inn.p == &inPlaceLater.inn.v ? *inPlaceLater.inn.p : 0, 5);
+    TInPlaceChainA inPlaceChain = default;
+    result &= Test("in-place transitive member declared later", inPlaceChain.k * 10 + inPlaceChain.b.c.w, 14);
+    int inPlaceChainFirst = TInPlaceChainStatic();
+    int inPlaceChainSecond = TInPlaceChainStatic();
+    result &= Test("in-place transitive member declared later static",
+        inPlaceChainFirst * 100 + inPlaceChainSecond, 2434);
+    TInPlaceChainGen<TInPlaceInnerLater> inPlaceChainGen = default;
+    result &= Test("in-place member declared later generic", inPlaceChainGen.t.v * 10 + inPlaceChainGen.z, 50);
+    TInPlaceChainGen<TInPlaceChainA>* inPlaceChainGenNew = new TInPlaceChainGen<TInPlaceChainA>();
+    result &= Test("in-place transitive member declared later generic new",
+        inPlaceChainGenNew.t.k * 10 + inPlaceChainGenNew.t.b.c.w, 14);
+    delete inPlaceChainGenNew;
+    TInPlaceChainArr inPlaceChainArr = default;
+    result &= Test("in-place transitive array member declared later",
+        inPlaceChainArr.k * 100 + inPlaceChainArr.bs[1].c.w * 10 + inPlaceChainArr.bs[0].j, 342);
+    TInPlaceCtorAddr inPlaceRet = tInPlaceRetMake();
+    result &= Test("in-place return ctor address", inPlaceRet.p == &inPlaceRet.v ? *inPlaceRet.p : 0, 3);
+    TInPlaceArg inPlaceRetArg = tInPlaceRetArg(5);
+    result &= Test("in-place return ctor argument address",
+        inPlaceRetArg.p == &inPlaceRetArg.v ? *inPlaceRetArg.p : 0, 5);
+    TInPlaceArg inPlaceRetNested = tInPlaceRetNested(5);
+    result &= Test("in-place nested return address",
+        inPlaceRetNested.p == &inPlaceRetNested.v ? *inPlaceRetNested.p : 0, 6);
+    TInPlaceArg inPlaceRetLocal = tInPlaceRetLocal(4);
+    result &= Test("in-place returned local address",
+        inPlaceRetLocal.p == &inPlaceRetLocal.v ? *inPlaceRetLocal.p : 0, 5);
+    TInPlaceArg inPlaceRetRec = tInPlaceRetRec(3);
+    result &= Test("in-place recursive return address",
+        inPlaceRetRec.p == &inPlaceRetRec.v ? *inPlaceRetRec.p : 0, 9);
+    TInPlaceArg inPlaceRetTern = tInPlaceRetTern(false);
+    result &= Test("in-place ternary return address",
+        inPlaceRetTern.p == &inPlaceRetTern.v ? *inPlaceRetTern.p : 0, 5);
+    TInPlaceArg inPlaceRetInner = tInPlaceRetInner(6);
+    result &= Test("in-place return with inner same-type call",
+        inPlaceRetInner.p == &inPlaceRetInner.v ? *inPlaceRetInner.p : 0, 7);
+    // INPTERD: a declaration ternary builds each ctor or call arm in the declared slot.
+    TInPlaceArg inPlaceDeclTern = inPlaceRetTern.v == 5 ? TInPlaceArg(8) : TInPlaceArg(9);
+    result &= Test("in-place declaration ternary address",
+        inPlaceDeclTern.p == &inPlaceDeclTern.v ? *inPlaceDeclTern.p : 0, 8);
+    TInPlaceArg inPlaceDeclTernCall = inPlaceRetTern.v == 5 ? tInPlaceRetArg(4) : TInPlaceArg(9);
+    result &= Test("in-place declaration ternary call arm address",
+        inPlaceDeclTernCall.p == &inPlaceDeclTernCall.v ? *inPlaceDeclTernCall.p : 0, 4);
+    auto inPlaceAutoDeclTern = inPlaceRetTern.v == 5
+        ? TInPlaceArg(10) : TInPlaceArg(11);
+    result &= Test("auto in-place declaration ternary address",
+        inPlaceAutoDeclTern.p == &inPlaceAutoDeclTern.v ? 1 : 0, 1);
+    result &= Test("auto in-place declaration ternary value", inPlaceAutoDeclTern.v, 10);
+    auto inPlaceAutoDeclCall = inPlaceRetTern.v == 5
+        ? tInPlaceRetArg(12) : tInPlaceRetArg(13);
+    result &= Test("auto in-place declaration ternary call address",
+        inPlaceAutoDeclCall.p == &inPlaceAutoDeclCall.v ? 1 : 0, 1);
+    result &= Test("auto in-place declaration ternary call value", inPlaceAutoDeclCall.v, 12);
+    auto inPlaceAutoDeclMixed = inPlaceRetTern.v == 5
+        ? TInPlaceArg(14) : tInPlaceRetArg(15);
+    result &= Test("auto in-place declaration ternary mixed address",
+        inPlaceAutoDeclMixed.p == &inPlaceAutoDeclMixed.v ? 1 : 0, 1);
+    result &= Test("auto in-place declaration ternary mixed value", inPlaceAutoDeclMixed.v, 14);
+    auto inPlaceAutoDeclNested = inPlaceRetTern.v == 5
+        ? (false ? TInPlaceArg(16) : TInPlaceArg(17)) : TInPlaceArg(18);
+    result &= Test("auto in-place declaration nested ternary address",
+        inPlaceAutoDeclNested.p == &inPlaceAutoDeclNested.v ? 1 : 0, 1);
+    result &= Test("auto in-place declaration nested ternary value", inPlaceAutoDeclNested.v, 17);
+    int inPlaceAutoLoopSelf = 1;
+    int inPlaceAutoLoopValue = 0;
+    for (int i = 0; i < 2; i++)
+    {
+        auto inPlaceAutoLoop = i == 0 ? TInPlaceArg(19) : tInPlaceRetArg(20);
+        inPlaceAutoLoopSelf &= inPlaceAutoLoop.p == &inPlaceAutoLoop.v ? 1 : 0;
+        inPlaceAutoLoopValue += inPlaceAutoLoop.v;
+    }
+    result &= Test("auto in-place declaration ternary loop address", inPlaceAutoLoopSelf, 1);
+    result &= Test("auto in-place declaration ternary loop value", inPlaceAutoLoopValue, 39);
+    auto inPlaceAutoCtorOnly = inPlaceRetTern.v == 5
+        ? TInPlaceCtorAddr() : TInPlaceCtorAddr();
+    result &= Test("auto in-place declaration ctor-only address",
+        inPlaceAutoCtorOnly.p == &inPlaceAutoCtorOnly.v ? 1 : 0, 1);
+    int inPlaceAutoDtorBefore = tInPlaceDtors;
+    int inPlaceAutoDtorSelf = 0;
+    {
+        auto inPlaceAutoDtorOnly = inPlaceRetTern.v == 5
+            ? TInPlaceAutoDtorOnly() : TInPlaceAutoDtorOnly();
+        inPlaceAutoDtorSelf = inPlaceAutoDtorOnly.p == &inPlaceAutoDtorOnly.v ? 1 : 0;
+    }
+    result &= Test("auto in-place declaration dtor-only address", inPlaceAutoDtorSelf, 1);
+    result &= Test("auto in-place declaration dtor count",
+        tInPlaceDtors - inPlaceAutoDtorBefore, 1);
+    TInPlaceDtorAddr inPlaceDeclDtorTern = inPlaceRetTern.v == 5 ? TInPlaceDtorAddr() : TInPlaceDtorAddr();
+    result &= Test("in-place declaration ternary dtor address",
+        inPlaceDeclDtorTern.p == &inPlaceDeclDtorTern.v ? 1 : 0, 1);
+    TInPlaceConvBC inPlaceDeclConvTern = inPlaceRetTern.v == 5 ? tInPlaceConvMk(3) : tInPlaceConvMk(4);
+    result &= Test("in-place declaration ternary converted arms", inPlaceDeclConvTern.v, 30);
+    {
+        // A local function value shadows the global function tInPlaceConvMk: copy path, as before.
+        function<TInPlaceConvA(int)> tInPlaceConvMk = tInPlaceConvMkAlt;
+        TInPlaceConvBC inPlaceDeclShadow = inPlaceRetTern.v == 5 ? tInPlaceConvMk(4) : tInPlaceConvMk(5);
+        result &= Test("in-place declaration ternary shadowed callee", inPlaceDeclShadow.v, 40);
+    }
+    TInPlaceRetMaker inPlaceMaker = default;
+    TInPlaceArg inPlaceRetMethod = inPlaceMaker.make(1);
+    result &= Test("in-place method return address",
+        inPlaceRetMethod.p == &inPlaceRetMethod.v ? *inPlaceRetMethod.p : 0, 21);
+    function<TInPlaceArg(int)> inPlaceRetFp = tInPlaceRetArg;
+    TInPlaceArg inPlaceRetViaFp = inPlaceRetFp(7);
+    result &= Test("in-place function pointer return address",
+        inPlaceRetViaFp.p == &inPlaceRetViaFp.v ? *inPlaceRetViaFp.p : 0, 7);
+    Lambda<TInPlaceArg(int)> inPlaceRetLambda = (int x) => { return TInPlaceArg(x + 1); };
+    TInPlaceArg inPlaceRetViaLambda = inPlaceRetLambda(7);
+    result &= Test("in-place lambda return address",
+        inPlaceRetViaLambda.p == &inPlaceRetViaLambda.v ? *inPlaceRetViaLambda.p : 0, 8);
+    TInPlaceRetImpl inPlaceRetImpl = default;
+    ITInPlaceRet inPlaceRetIface = inPlaceRetImpl;
+    TInPlaceArg inPlaceRetViaIface = inPlaceRetIface.make(2);
+    result &= Test("in-place interface return address",
+        inPlaceRetViaIface.p == &inPlaceRetViaIface.v ? *inPlaceRetViaIface.p : 0, 32);
+    result &= Test("in-place return temporary field address", tInPlaceRetSum(tInPlaceRetArg(7).p, 2), 14);
+    int inPlaceRetDtorsBefore = tInPlaceDtors;
+    {
+        TInPlaceDtorAddr inPlaceRetDtor = tInPlaceRetDtor();
+        result &= Test("in-place dtor type return address",
+            inPlaceRetDtor.p == &inPlaceRetDtor.v ? *inPlaceRetDtor.p : 0, 3);
+    }
+    result &= Test("in-place dtor type return destroyed once", tInPlaceDtors - inPlaceRetDtorsBefore, 1);
+    // In-place parameters: self pointer in the callee, named-local copy, one destruction per object.
+    result &= Test("in-place param direct self", tInPlaceParamSelf(TInPlaceArg(4)), 4);
+    result &= Test("in-place param call-result self", tInPlaceParamSelf(tInPlaceRetArg(2)), 2);
+    TInPlaceArg inPlaceParamNamed = TInPlaceArg(3);
+    result &= Test("in-place param named-local copy value", tInPlaceParamSelf(inPlaceParamNamed), -3);
+    TInPlaceParamHolder inPlaceParamHolder = default;
+    result &= Test("in-place param method self", inPlaceParamHolder.take(TInPlaceArg(5)), 5);
+    result &= Test("in-place param generic self", tInPlaceParamGen<TInPlaceArg>(TInPlaceArg(6)), 6);
+    // A named function converted to Lambda<> takes the by-value C-ABI copy (see the thunk).
+    Lambda<int(TInPlaceArg)> inPlaceParamNamedLambda = tInPlaceParamSelf;
+    result &= Test("in-place param named function as Lambda prvalue", inPlaceParamNamedLambda(TInPlaceArg(11)), -11);
+    result &= Test("in-place param named function as Lambda argument", tInPlaceParamApplyLambda(tInPlaceParamSelf, 12), -12);
+    Lambda<int(TInPlaceArg)> inPlaceParamGenLambda = tInPlaceParamGen<TInPlaceArg>;
+    result &= Test("in-place param generic as Lambda prvalue", inPlaceParamGenLambda(TInPlaceArg(13)), -13);
+    function<int(TInPlaceArg)> inPlaceParamFn = tInPlaceParamSelf;
+    result &= Test("in-place param function pointer by-value copy", inPlaceParamFn(TInPlaceArg(7)), -7);
+    Lambda<int(TInPlaceArg)> inPlaceParamLambda = (TInPlaceArg a) => { return a.p == &a.v ? a.v : -a.v; };
+    result &= Test("in-place param lambda by-value copy", inPlaceParamLambda(TInPlaceArg(8)), -8);
+    TInPlaceParamImpl inPlaceParamImpl = default;
+    ITInParam inPlaceParamIface = inPlaceParamImpl;
+    result &= Test("in-place param interface self", inPlaceParamIface.take(TInPlaceArg(9)), 9);
+    result &= Test("in-place param recursive self", tInPlaceParamRec(TInPlaceArg(10), 2), 10);
+    int inPlaceParamDtorsBefore = tInPlaceDtors;
+    result &= Test("in-place param dtor type self", tInPlaceParamDtor(TInPlaceDtorAddr()), 3);
+    result &= Test("in-place param dtor type destroyed once", tInPlaceDtors - inPlaceParamDtorsBefore, 1);
+    int inPlaceMoveDtorsBefore = tInPlaceDtors;
+    {
+        TInPlaceDtorAddr inPlaceParamMoved = tInPlaceParamMove(TInPlaceDtorAddr());
+        result &= Test("in-place param move value", inPlaceParamMoved.v, 3);
+        result &= Test("in-place param move destroyed after call", tInPlaceDtors - inPlaceMoveDtorsBefore, 1);
+    }
+    result &= Test("in-place param move destroyed once", tInPlaceDtors - inPlaceMoveDtorsBefore, 2);
+    int genericInPlaceDtorsBefore = tInPlaceDtors;
+    int genericInPlaceSelf = 0;
+    {
+        TInPlaceGeneric<int> genericDirect = TInPlaceGeneric<int>(38);
+        genericInPlaceSelf = genericDirect.self == &genericDirect ? 1 : 0;
+    }
+    result &= Test("in-place generic direct self address", genericInPlaceSelf, 1);
+    result &= Test("in-place generic direct destroyed once",
+        tInPlaceDtors - genericInPlaceDtorsBefore, 1);
+    genericInPlaceDtorsBefore = tInPlaceDtors;
+    {
+        TInPlaceGeneric<int>* genericNew = new TInPlaceGeneric<int>(39);
+        genericInPlaceSelf = genericNew.self == genericNew ? 1 : 0;
+        delete genericNew;
+    }
+    result &= Test("in-place generic new self address", genericInPlaceSelf, 1);
+    result &= Test("in-place generic new destroyed once",
+        tInPlaceDtors - genericInPlaceDtorsBefore, 1);
+    genericInPlaceDtorsBefore = tInPlaceDtors;
+    {
+        TInPlaceGeneric<int> genericReturn = tInPlaceGenericRet(40);
+        genericInPlaceSelf = genericReturn.self == &genericReturn ? 1 : 0;
+    }
+    result &= Test("in-place generic return self address", genericInPlaceSelf, 1);
+    result &= Test("in-place generic return destroyed once",
+        tInPlaceDtors - genericInPlaceDtorsBefore, 1);
+    genericInPlaceDtorsBefore = tInPlaceDtors;
+    {
+        TInPlaceGeneric<int> genericTernaryReturn = tInPlaceGenericRetTern(false);
+        genericInPlaceSelf = genericTernaryReturn.self == &genericTernaryReturn ? 1 : 0;
+    }
+    result &= Test("in-place generic ternary return self address", genericInPlaceSelf, 1);
+    result &= Test("in-place generic ternary return destroyed once",
+        tInPlaceDtors - genericInPlaceDtorsBefore, 1);
+    genericInPlaceDtorsBefore = tInPlaceDtors;
+    {
+        TInPlaceNativeWithGeneric genericMember = default;
+        genericInPlaceSelf = genericMember.item.self == &genericMember.item ? 1 : 0;
+    }
+    result &= Test("in-place native generic member self address", genericInPlaceSelf, 1);
+    result &= Test("in-place native generic member destroyed once",
+        tInPlaceDtors - genericInPlaceDtorsBefore, 1);
     TFieldInitFieldAddress fieldAddress = default;
     result &= Test("field initializer takes later field address", *fieldAddress.p, 3);
     TFieldInitMemberAddress memberAddress = default;
@@ -17686,6 +18062,16 @@ struct CountofValueBox<int Size>
     int value() { return Size; }
 };
 
+struct SizeofStructValueArg { int first = default; i64 second = default; int[4] items = default; };
+struct SizeofNestedStructValueArg { SizeofStructValueArg value = default; };
+struct alignas(64) SizeofAlignedStructValueArg { int first = default; i64 second = default; };
+struct SizeofInPlaceValueArg
+{
+    int[10] data = default;
+    SizeofInPlaceValueArg() { data[0] = 1; }
+    ~SizeofInPlaceValueArg() { }
+};
+
 struct CountofLeaf
 {
     int[3][4] data = default;
@@ -17704,6 +18090,46 @@ int[2][3] sizeofArgGlobalMatrix = default;
 CountofBuffer<int, (int)sizeof(sizeofArgGlobalSource) / 4> sizeofArgGlobalBuffer = default;
 CountofBuffer<int, (int)sizeof(sizeofArgLateSource) / 4> sizeofArgLateBuffer = default;
 int[4] sizeofArgLateSource = default;
+SizeofStructValueArg sizeofArgGlobalStruct = default;
+SizeofInPlaceValueArg sizeofArgGlobalInPlaceStruct = default;
+SizeofNestedStructValueArg sizeofArgGlobalNestedStruct = default;
+SizeofStructValueArg* sizeofArgGlobalStructPointer = nullptr;
+SizeofStructValueArg? sizeofArgGlobalNullableStruct = nullptr;
+SizeofStructValueArg?[2] sizeofArgGlobalNullableStructArray = default;
+int[] sizeofArgGlobalIntView = default;
+SizeofStructValueArg[] sizeofArgGlobalStructView = default;
+SizeofStructValueArg sizeofArgShadow = default;
+
+int sizeofArgStructParameter(SizeofStructValueArg sizeofArgParam)
+{
+    CountofBuffer<int, (int)sizeof(sizeofArgParam)> buffer = default;
+    return buffer.count();
+}
+
+int sizeofArgPointerParameter(SizeofStructValueArg* sizeofArgParam)
+{
+    CountofBuffer<int, (int)sizeof(sizeofArgParam)> buffer = default;
+    return buffer.count();
+}
+
+int sizeofArgInPlaceParameter(SizeofInPlaceValueArg sizeofArgParam)
+{
+    CountofBuffer<int, (int)sizeof(sizeofArgParam)> buffer = default;
+    return buffer.count();
+}
+
+int sizeofArgShadowParameter(int* sizeofArgShadow)
+{
+    CountofBuffer<int, (int)sizeof(sizeofArgShadow)> buffer = default;
+    return buffer.count();
+}
+
+int[2] sizeofArgCollision = default;
+struct SizeofValueArgThisField
+{
+    int[4] items = default;
+    int count() { CountofBuffer<int, (int)sizeof(items) / 4> buffer = default; return buffer.count(); }
+};
 
 struct SizeofRowCell { int first = default; int second = default; };
 struct SizeofRowCollision { int one = default; int two = default; };
@@ -17842,6 +18268,89 @@ bool testCountofSemantics()
     result &= Test("sizeof generic value argument global array", sizeofArgGlobalBuffer.count(), 4);
     result &= Test("sizeof generic value argument late global", sizeofArgLateBuffer.count(), 4);
     result &= Test("sizeof generic value argument nested array", sizeofArgMatrixBuffer.count(), 6);
+    int[4] sizeofArgLocal = default;
+    CountofBuffer<int, (int)sizeof(sizeofArgLocal) / 4> sizeofArgLocalBuffer = default;
+    result &= Test("sizeof generic value argument local array", sizeofArgLocalBuffer.count(), 4);
+    SizeofStructValueArg sizeofArgStruct = default;
+    CountofBuffer<int, (int)sizeof(sizeofArgStruct)> sizeofArgStructBuffer = default;
+    result &= Test("sizeof generic value argument local struct", sizeofArgStructBuffer.count(),
+        (int)sizeof(sizeofArgStruct));
+    CountofBuffer<int, (int)sizeof(sizeofArgStruct.second)> sizeofArgStructFieldBuffer = default;
+    result &= Test("sizeof generic value argument local struct field",
+        sizeofArgStructFieldBuffer.count(), (int)sizeof(sizeofArgStruct.second));
+    CountofBuffer<int, (int)sizeof(sizeofArgStruct.items[0])> sizeofArgStructElementBuffer = default;
+    result &= Test("sizeof generic value argument local struct array element",
+        sizeofArgStructElementBuffer.count(), (int)sizeof(sizeofArgStruct.items[0]));
+    SizeofNestedStructValueArg sizeofArgNestedStruct = default;
+    CountofBuffer<int, (int)sizeof(sizeofArgNestedStruct.value.second)> sizeofArgNestedFieldBuffer = default;
+    result &= Test("sizeof generic value argument nested local struct field",
+        sizeofArgNestedFieldBuffer.count(), (int)sizeof(sizeofArgNestedStruct.value.second));
+    SizeofAlignedStructValueArg sizeofArgAlignedStruct = default;
+    CountofBuffer<int, (int)sizeof(sizeofArgAlignedStruct)> sizeofArgAlignedStructBuffer = default;
+    result &= Test("sizeof generic value argument alignas local struct",
+        sizeofArgAlignedStructBuffer.count(), (int)sizeof(sizeofArgAlignedStruct));
+    int* sizeofArgPointer = nullptr;
+    CountofBuffer<int, (int)sizeof(sizeofArgPointer)> sizeofArgPointerBuffer = default;
+    result &= Test("sizeof generic value argument pointer object", sizeofArgPointerBuffer.count(), 8);
+    CountofBuffer<int, (int)sizeof(sizeofArgGlobalSource[0])> sizeofArgElementBuffer = default;
+    result &= Test("sizeof generic value argument array element", sizeofArgElementBuffer.count(), 4);
+    CountofBuffer<int, (int)sizeof(sizeofArgGlobalSource)> sizeofArgGlobalArrayBuffer = default;
+    result &= Test("sizeof generic value argument global array bytes", sizeofArgGlobalArrayBuffer.count(),
+        (int)sizeof(sizeofArgGlobalSource));
+    CountofBuffer<int, (int)sizeof(sizeofArgGlobalStruct)> sizeofArgGlobalStructBuffer = default;
+    result &= Test("sizeof generic value argument global struct", sizeofArgGlobalStructBuffer.count(),
+        (int)sizeof(sizeofArgGlobalStruct));
+    CountofBuffer<int, (int)sizeof(sizeofArgGlobalStructPointer)> sizeofArgGlobalPointerBuffer = default;
+    result &= Test("sizeof generic value argument global struct pointer",
+        sizeofArgGlobalPointerBuffer.count(), (int)sizeof(sizeofArgGlobalStructPointer));
+    CountofBuffer<int, (int)sizeof(sizeofArgGlobalStruct.items)> sizeofArgGlobalFieldBuffer = default;
+    result &= Test("sizeof generic value argument global struct field",
+        sizeofArgGlobalFieldBuffer.count(), (int)sizeof(sizeofArgGlobalStruct.items));
+    CountofBuffer<int, (int)sizeof(sizeofArgGlobalNestedStruct.value.second)> sizeofArgGlobalNestedFieldBuffer = default;
+    result &= Test("sizeof generic value argument nested global field",
+        sizeofArgGlobalNestedFieldBuffer.count(),
+        (int)sizeof(sizeofArgGlobalNestedStruct.value.second));
+    result &= Test("sizeof generic value argument struct parameter",
+        sizeofArgStructParameter(sizeofArgGlobalStruct), (int)sizeof(sizeofArgGlobalStruct));
+    result &= Test("sizeof generic value argument struct pointer parameter",
+        sizeofArgPointerParameter(&sizeofArgGlobalStruct), (int)sizeof(sizeofArgGlobalStructPointer));
+    result &= Test("sizeof generic value argument in-place struct parameter",
+        sizeofArgInPlaceParameter(sizeofArgGlobalInPlaceStruct), (int)sizeof(sizeofArgGlobalInPlaceStruct));
+    result &= Test("sizeof generic value argument parameter shadows global",
+        sizeofArgShadowParameter(sizeofArgPointer), (int)sizeof(sizeofArgGlobalStructPointer));
+    CountofBuffer<int, (int)sizeof(sizeofArgGlobalNullableStruct)> sizeofArgNullableGlobalBuffer = default;
+    result &= Test("sizeof generic value argument nullable global struct pointer",
+        sizeofArgNullableGlobalBuffer.count(), (int)sizeof(sizeofArgGlobalNullableStruct));
+    CountofBuffer<int, (int)sizeof(sizeofArgGlobalNullableStructArray)> sizeofArgNullableArrayGlobalBuffer = default;
+    result &= Test("sizeof generic value argument nullable struct pointer array",
+        sizeofArgNullableArrayGlobalBuffer.count(), (int)sizeof(sizeofArgGlobalNullableStructArray));
+    CountofBuffer<int, (int)sizeof(sizeofArgGlobalIntView)> sizeofArgIntViewGlobalBuffer = default;
+    result &= Test("sizeof generic value argument global int view",
+        sizeofArgIntViewGlobalBuffer.count(), (int)sizeof(sizeofArgGlobalIntView));
+    CountofBuffer<int, (int)sizeof(sizeofArgGlobalStructView)> sizeofArgStructViewGlobalBuffer = default;
+    result &= Test("sizeof generic value argument global struct view",
+        sizeofArgStructViewGlobalBuffer.count(), (int)sizeof(sizeofArgGlobalStructView));
+    int[4] sizeofArgLocalSource = default;
+    CountofBuffer<int, (int)sizeof(sizeofArgLocalSource[0])> sizeofArgLocalElementBuffer = default;
+    result &= Test("sizeof generic value argument local array element", sizeofArgLocalElementBuffer.count(), 4);
+    SizeofValueArgThisField sizeofArgThis = default;
+    result &= Test("sizeof generic value argument implicit-this field", sizeofArgThis.count(), 4);
+    {
+        int[4] sizeofArgNested = default;
+        CountofBuffer<int, (int)sizeof(sizeofArgNested) / 4> sizeofArgNestedBuffer = default;
+        result &= Test("sizeof generic value argument nested local scope", sizeofArgNestedBuffer.count(), 4);
+    }
+    {
+        int[4] sizeofArgCollision = default;
+        CountofBuffer<int, (int)sizeof(sizeofArgCollision) / 4> sizeofArgCollisionBuffer = default;
+        result &= Test("sizeof generic value argument local shadows global", sizeofArgCollisionBuffer.count(), 4);
+    }
+    {
+        int[4] sizeofArgShadow = default;
+        CountofBuffer<int, (int)sizeof(sizeofArgShadow)> sizeofArgShadowBuffer = default;
+        result &= Test("sizeof generic value argument struct local shadows global",
+            sizeofArgShadowBuffer.count(), (int)sizeof(sizeofArgShadow));
+    }
     result &= Test("sizeof remains byte size", (int)sizeof(matrix), 48);
 
     // Packed dimensions make each row-size leg fail on master while checking scalar sizes too.

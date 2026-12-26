@@ -10,6 +10,53 @@
 #include <map>
 #include <set>
 
+// The loads a call hands back as the by-value copy of argument `index` (a same-typed struct). An in-place
+// argument is a caller copy slot: the copy's stored load is the source.
+static std::vector<llvm::LoadInst*> ArgumentSourceLoads(llvm::CallBase* call, unsigned index, llvm::Type* type)
+{
+    std::vector<llvm::LoadInst*> loads;
+    if (index >= call->arg_size()) return loads;
+    llvm::Value* arg = call->getArgOperand(index);
+    if (arg->getType() == type)
+    {
+        if (auto* load = llvm::dyn_cast<llvm::LoadInst>(arg)) loads.push_back(load);
+        return loads;
+    }
+    auto* copySlot = llvm::dyn_cast<llvm::AllocaInst>(arg);
+    if (copySlot == nullptr) return loads;
+    for (auto* user : copySlot->users())
+        if (auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
+            store != nullptr && store->getPointerOperand() == copySlot)
+            if (auto* load = llvm::dyn_cast<llvm::LoadInst>(store->getValueOperand());
+                load != nullptr && load->getType() == type)
+                loads.push_back(load);
+    return loads;
+}
+
+void MainListener::RecordReturnedStructFrameCandidate(LLVMBackend* compiler,
+    antlr4::ParserRuleContext* errCtx, const LLVMBackend::NamedVariable& returnNV)
+{
+    auto* returned = compiler->builder->GetInsertBlock() != nullptr
+        ? compiler->builder->GetInsertBlock()->getTerminatorOrNull() : nullptr;
+    if (!llvm::isa_and_nonnull<llvm::ReturnInst>(returned)) return;
+    ReturnedStructFrameCandidate candidate{
+        errCtx, returnNV, llvm::cast<llvm::ReturnInst>(returned), {} };
+    auto recordNames = [&](const auto& variables) {
+        for (const auto& [key, nv] : variables)
+            for (llvm::Value* value : { nv.Storage, nv.Primary })
+                if (auto* alloca = llvm::dyn_cast_or_null<llvm::AllocaInst>(value))
+                    candidate.RootNames.emplace(
+                        std::to_string(reinterpret_cast<uintptr_t>(alloca)),
+                        nv.TypeAndValue.VariableName.empty() ? key : nv.TypeAndValue.VariableName);
+    };
+    for (const auto& scope : compiler->stackNamedVariable)
+    {
+        recordNames(scope.namedVariable);
+        recordNames(scope.functionArgument);
+    }
+    returnedStructFrameCandidates_[compiler->currentFunction].push_back(std::move(candidate));
+}
+
 void MainListener::CheckReturnedStructFramePointerFields(
     LLVMBackend* compiler, llvm::Function* function)
 {
@@ -19,6 +66,15 @@ void MainListener::CheckReturnedStructFramePointerFields(
 
     using Roots = std::set<std::string>;
     using State = std::unordered_map<std::string, Roots>;
+    // A native NRVO local is the hidden result slot itself.
+    auto IsStructRetArgument = [](const llvm::Value* value) {
+        auto* argument = llvm::dyn_cast_or_null<llvm::Argument>(value);
+        return argument != nullptr && argument->hasStructRetAttr();
+    };
+    std::string resultSlotKey;
+    for (llvm::Argument& argument : function->args())
+        if (argument.hasStructRetAttr())
+            resultSlotKey = std::to_string(reinterpret_cast<uintptr_t>(&argument));
     constexpr int64_t AnyIndex = std::numeric_limits<int64_t>::min();
     constexpr int64_t GepBoundary = std::numeric_limits<int64_t>::max();
     auto slotPath = [&](llvm::Value* storage, std::string& root,
@@ -30,6 +86,12 @@ void MainListener::CheckReturnedStructFramePointerFields(
                 root = std::to_string(reinterpret_cast<uintptr_t>(alloca));
                 return true;
             }
+            // The hidden result slot is this frame's own returned object (a native NRVO local).
+            if (IsStructRetArgument(current))
+            {
+                root = std::to_string(reinterpret_cast<uintptr_t>(current));
+                return true;
+            }
             // `hp.v` with every reaching store of `hp` naming the same `&h` (hp only read / written through) is `h.v`.
             if (auto* load = llvm::dyn_cast<llvm::LoadInst>(current))
             {
@@ -39,7 +101,8 @@ void MainListener::CheckReturnedStructFramePointerFields(
                     [&](llvm::User* user) {
                         auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
                         return store != nullptr && store->getPointerOperand() == slot
-                            && llvm::isa<llvm::AllocaInst>(llvm::getUnderlyingObject(store->getValueOperand()));
+                            && (llvm::isa<llvm::AllocaInst>(llvm::getUnderlyingObject(store->getValueOperand()))
+                                || IsStructRetArgument(llvm::getUnderlyingObject(store->getValueOperand())));
                     });
                 std::vector<llvm::Value*> reaching;
                 if (!holdsLocal || !IsAddressOnlyPointerSlot(slot)
@@ -131,6 +194,12 @@ void MainListener::CheckReturnedStructFramePointerFields(
                     roots.insert(std::to_string(reinterpret_cast<uintptr_t>(alloca)));
                 return;
             }
+            // Tracked so a write through its escaped address clears it; never reported (below).
+            if (IsStructRetArgument(current))
+            {
+                roots.insert(resultSlotKey);
+                return;
+            }
             if (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(current))
             {
                 walk(gep->getPointerOperand());
@@ -155,7 +224,8 @@ void MainListener::CheckReturnedStructFramePointerFields(
                 for (const auto& [index, dereferences] : borrowed)
                     if (dereferences == 0 && index < call->arg_size()) walk(call->getArgOperand(index));
         };
-        if (PointsIntoStackFrame(pointer) || llvm::isa<llvm::CallBase>(pointer->stripPointerCasts()))
+        if (PointsIntoStackFrame(pointer) || llvm::isa<llvm::CallBase>(pointer->stripPointerCasts())
+            || IsStructRetArgument(llvm::getUnderlyingObject(pointer)))
             walk(pointer);
         else if (auto* load = llvm::dyn_cast<llvm::LoadInst>(pointer->stripPointerCasts()))
         {
@@ -221,8 +291,30 @@ void MainListener::CheckReturnedStructFramePointerFields(
         };
         if (auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction))
         {
+            const State before = state;
             for (llvm::Value* arg : call->args())
                 if (arg->getType()->isPointerTy()) escape(arg);
+            // A native struct built by a call in its hidden result slot (`H h2 = idH(h);`) copies a
+            // same-typed by-value argument it may return, as the by-value aggregate store below.
+            unsigned sretIndex = 0;
+            llvm::Type* built = SretCallResultType(call, sretIndex);
+            std::string destRoot;
+            std::vector<int64_t> destIndices;
+            std::vector<unsigned> carried;
+            if (built == nullptr || !slotPath(call->getArgOperand(sretIndex), destRoot, destIndices)) return;
+            StructReturnMayReturnArguments(call, carried);
+            const std::string dest = makeKey(destRoot, destIndices);
+            for (unsigned index : carried)
+                for (llvm::LoadInst* argument : ArgumentSourceLoads(call, index, built))
+                {
+                    std::string sourceRoot;
+                    std::vector<int64_t> sourceIndices;
+                    if (!slotPath(argument->getPointerOperand(), sourceRoot, sourceIndices)) continue;
+                    const std::string source = makeKey(sourceRoot, sourceIndices);
+                    for (const auto& [key, roots] : before)
+                        if (key.starts_with(source))
+                            state[dest + key.substr(source.size())].insert(roots.begin(), roots.end());
+                }
             return;
         }
         auto* store = llvm::dyn_cast<llvm::StoreInst>(&instruction);
@@ -270,8 +362,23 @@ void MainListener::CheckReturnedStructFramePointerFields(
         }
         if (!stored->getType()->isAggregateType()) return;
         State before = state;
+        // A key reached through a zero-index GEP shares its prefix with the field at offset 0: a
+        // pointer field whose recorded store lies outside the bytes written here survives it.
+        llvm::APInt storeAt(layout.getIndexTypeSizeInBits(store->getPointerOperand()->getType()), 0);
+        const llvm::Value* storeBase = store->getPointerOperand()->stripAndAccumulateConstantOffsets(
+            layout, storeAt, true);
+        const int64_t storeSize = (int64_t)layout.getTypeStoreSize(stored->getType()).getFixedValue();
+        auto outsideStore = [&](const std::string& key) {
+            auto address = storeAddresses.find(key);
+            if (address == storeAddresses.end()) return false;
+            llvm::APInt at(layout.getIndexTypeSizeInBits(address->second->getType()), 0);
+            if (address->second->stripAndAccumulateConstantOffsets(layout, at, true) != storeBase) return false;
+            const int64_t field = at.getSExtValue();
+            return field + (int64_t)layout.getPointerSize() <= storeAt.getSExtValue()
+                || field >= storeAt.getSExtValue() + storeSize;
+        };
         for (auto it = state.begin(); it != state.end();)
-            if (it->first.starts_with(dest)) it = state.erase(it);
+            if (it->first.starts_with(dest) && !outsideStore(it->first)) it = state.erase(it);
             else ++it;
         std::vector<llvm::LoadInst*> sources;
         if (auto* load = llvm::dyn_cast<llvm::LoadInst>(stored)) sources.push_back(load);
@@ -281,9 +388,8 @@ void MainListener::CheckReturnedStructFramePointerFields(
         if (call != nullptr) StructReturnMayReturnArguments(call, carried);
         if (call != nullptr)
             for (unsigned index : carried)
-                if (index < call->arg_size() && call->getArgOperand(index)->getType() == stored->getType())
-                    if (auto* argument = llvm::dyn_cast<llvm::LoadInst>(call->getArgOperand(index)))
-                        sources.push_back(argument);
+                for (llvm::LoadInst* argument : ArgumentSourceLoads(call, index, stored->getType()))
+                    sources.push_back(argument);
         State copied;
         for (llvm::LoadInst* load : sources)
         {
@@ -323,7 +429,19 @@ void MainListener::CheckReturnedStructFramePointerFields(
         // the slot between that load and the `ret`, which would hide the root it carried.
         llvm::Instruction* stopAt = candidate.Return;
         llvm::Value* returnedStorage = candidate.Value.Storage;
-        if (auto* loaded = llvm::dyn_cast_or_null<llvm::LoadInst>(candidate.Return->getReturnValue()))
+        llvm::Value* returnedValue = candidate.Return->getReturnValue();
+        // A hidden result slot return stores the loaded aggregate into the slot before `ret void`.
+        if (returnedValue == nullptr)
+            for (auto it = candidate.Return->getReverseIterator(); it != candidate.Return->getParent()->rend(); ++it)
+                if (auto* store = llvm::dyn_cast<llvm::StoreInst>(&*it);
+                    store != nullptr && store->getValueOperand()->getType()->isAggregateType())
+                {
+                    if (auto* slot = llvm::dyn_cast<llvm::Argument>(store->getPointerOperand());
+                        slot != nullptr && slot->hasStructRetAttr())
+                        returnedValue = store->getValueOperand();
+                    break;
+                }
+        if (auto* loaded = llvm::dyn_cast_or_null<llvm::LoadInst>(returnedValue))
         {
             stopAt = loaded;
             // `return move h;` carries no Storage: the loaded slot is the returned struct.
@@ -343,8 +461,11 @@ void MainListener::CheckReturnedStructFramePointerFields(
         std::vector<int64_t> valueIndices;
         if (!slotPath(returnedStorage, valueRoot, valueIndices)) continue;
         const std::string prefix = makeKey(valueRoot, valueIndices);
-        for (const auto& [key, roots] : state)
+        for (const auto& [key, reached] : state)
         {
+            // The caller's result slot outlives this frame: `m.self = &m` of a native NRVO local.
+            Roots roots = reached;
+            roots.erase(resultSlotKey);
             if (!key.starts_with(prefix) || roots.empty()) continue;
             auto data = compiler->dataStructures.find(candidate.Value.TypeAndValue.TypeName);
             std::string fieldName;
@@ -386,8 +507,34 @@ void MainListener::CheckReturnedStructFramePointerFields(
                 // FieldAddressRoot also names a store made through an alias (`hp = &o.h; hp.v = m;`).
                 int64_t storeOffset = 0;
                 int64_t valueOffset = 0;
-                const llvm::AllocaInst* storeBase = FieldAddressRoot(address->second, layout, storeOffset);
-                const llvm::AllocaInst* valueBase = FieldAddressRoot(returnedStorage, layout, valueOffset);
+                auto addressBase = [&](llvm::Value* address, int64_t& offset) -> const llvm::Value* {
+                    if (auto* root = FieldAddressRoot(address, layout, offset)) return root;
+                    // A native NRVO local: its fields are addressed off the result slot.
+                    llvm::APInt at(layout.getIndexTypeSizeInBits(address->getType()), 0);
+                    llvm::Value* base = address->stripAndAccumulateConstantOffsets(layout, at, true);
+                    offset = at.getSExtValue();
+                    if (IsStructRetArgument(base)) return base;
+                    // `hp = &o.h; hp.v = m;`: every reaching value of hp is the same slot address.
+                    auto* load = llvm::dyn_cast<llvm::LoadInst>(base);
+                    auto* slot = load != nullptr ? llvm::dyn_cast<llvm::AllocaInst>(load->getPointerOperand()) : nullptr;
+                    std::vector<llvm::Value*> reaching;
+                    if (slot == nullptr || !IsAddressOnlyPointerSlot(slot)
+                        || !ReachingPointerSlotStores(slot, load->getParent(), load, reaching) || reaching.empty())
+                        return nullptr;
+                    std::optional<int64_t> aliasAt;
+                    for (llvm::Value* value : reaching)
+                    {
+                        llvm::APInt inner(layout.getIndexTypeSizeInBits(value->getType()), 0);
+                        if (!IsStructRetArgument(value->stripAndAccumulateConstantOffsets(layout, inner, true))
+                            || (aliasAt && *aliasAt != inner.getSExtValue()))
+                            return nullptr;
+                        aliasAt = inner.getSExtValue();
+                    }
+                    offset += *aliasAt;
+                    return llvm::getUnderlyingObject(reaching.front());
+                };
+                const llvm::Value* storeBase = addressBase(address->second, storeOffset);
+                const llvm::Value* valueBase = addressBase(returnedStorage, valueOffset);
                 if (storeBase != nullptr && storeBase == valueBase)
                     fieldName = pointerFieldAt(data->second.StructType, storeOffset - valueOffset);
             }
@@ -2449,8 +2596,31 @@ bool MainListener::ReachingFieldSlotStoresAt(llvm::AllocaInst* root, int64_t fie
                         intrinsic != nullptr && (intrinsic->isLifetimeStartOrEnd()
                             || llvm::isa<llvm::DbgInfoIntrinsic>(intrinsic)))
                         continue;
-                    for (llvm::Value* operand : call->args())
-                        if (derivesFromRoot(operand)) return false;
+                    // The hidden result slot: operand 0, or 1 behind a method / interface receiver.
+                    unsigned sretIndex = 0;
+                    SretCallResultType(call, sretIndex);
+                    for (unsigned i = 0; i < call->arg_size(); ++i)
+                        if (i != sretIndex && derivesFromRoot(call->getArgOperand(i))) return false;
+                    // An in-place ctor building (part of) root reads like a store of a by-value
+                    // ctor result: the whole aggregate, resolved by the reader (FrameRootOfView).
+                    // Direct or indirect (function pointer, interface dispatch) alike.
+                    const llvm::Value* slot = call->arg_size() > sretIndex && call->getType()->isVoidTy()
+                            && call->paramHasAttr(sretIndex, llvm::Attribute::StructRet)
+                        ? call->getArgOperand(sretIndex) : nullptr;
+                    if (call->arg_size() == 0 || !derivesFromRoot(call->getArgOperand(sretIndex))) continue;
+                    if (slot == nullptr) return false;
+                    llvm::APInt offset(layout.getIndexTypeSizeInBits(slot->getType()), 0);
+                    if (slot->stripAndAccumulateConstantOffsets(layout, offset, true) != root) return false;
+                    const int64_t at = offset.getSExtValue();
+                    llvm::Type* built = call->getParamStructRetType(sretIndex);
+                    const int64_t size = built != nullptr && built->isSized()
+                        ? (int64_t)layout.getTypeStoreSize(built).getFixedValue() : 0;
+                    if (size == 0) return false;
+                    if (at + size <= field || field + fieldSize <= at) continue;
+                    const bool covers = at <= field && field + fieldSize <= at + size;
+                    record(covers ? call : nullptr, covers ? field - at : -1);
+                    killed = true;
+                    break;
                 }
             }
             if (killed) continue;
@@ -2753,8 +2923,11 @@ bool MainListener::StructReturnFieldSources(llvm::CallBase* call, int64_t result
         auto* compiler = compilerLLVM;
         llvm::Function* callee = call != nullptr ? call->getCalledFunction() : nullptr;
         const auto* symbol = callee != nullptr ? compiler->FindSymbolForFunction(callee) : nullptr;
+        unsigned sretIndex = 0;
+        const bool sretCallee = call != nullptr && !call->getType()->isAggregateType()
+            && SretCallResultType(call, sretIndex) != nullptr;
         if (symbol == nullptr || symbol->IsCxx || callee->isDeclaration() || callee == compiler->currentFunction
-            || !callee->getReturnType()->isAggregateType() || depth > 4)
+            || (!callee->getReturnType()->isAggregateType() && !sretCallee) || depth > 4)
             return false;
         for (const auto& block : *callee)
             if (cflat_llvm::GetTerminatorOrNull(&block) == nullptr) return false;
@@ -2894,6 +3067,18 @@ bool MainListener::StructReturnFieldSources(llvm::CallBase* call, int64_t result
             if (auto* ret = llvm::dyn_cast<llvm::ReturnInst>(block.getTerminator());
                 ret != nullptr && ret->getReturnValue() != nullptr)
                 visit(ret->getReturnValue(), resultOffset, 0);
+            else if (ret != nullptr && sretCallee)
+            {
+                // A hidden result slot return: the aggregate the by-value return stored into it.
+                llvm::Value* returned = nullptr;
+                for (auto it = ret->getReverseIterator(); it != block.rend() && returned == nullptr; ++it)
+                    if (auto* store = llvm::dyn_cast<llvm::StoreInst>(&*it);
+                        store != nullptr && store->getValueOperand()->getType()->isAggregateType()
+                        && store->getPointerOperand() == callee->getArg(sretIndex))
+                        returned = store->getValueOperand();
+                if (returned == nullptr) complete = false;
+                else visit(returned, resultOffset, 0);
+            }
         return complete;
     }
 
@@ -2968,8 +3153,10 @@ bool MainListener::StructReturnMayReturnArguments(llvm::CallBase* call, std::vec
         arguments.clear();
         const llvm::DataLayout& layout = compilerLLVM->module->getDataLayout();
         std::vector<int64_t> leaves;
-        if (call == nullptr || !call->getType()->isAggregateType()
-            || !PointerLeafOffsets(call->getType(), layout, 0, leaves))
+        unsigned sretIndex = 0;
+        llvm::Type* resultType = call == nullptr ? nullptr
+            : call->getType()->isAggregateType() ? call->getType() : SretCallResultType(call, sretIndex);
+        if (resultType == nullptr || !PointerLeafOffsets(resultType, layout, 0, leaves))
             return false;
         std::set<unsigned> found;
         bool complete = true;
@@ -4554,7 +4741,7 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
             && compiler->currentFunctionAbiRecipe.retSlot.kind == LLVMBackend::AbiSlot::SRetReturn
             && !compiler->currentFunctionReturnTV.Pointer
             && !compiler->currentFunctionReturnTV.IsAlias
-            && compiler->ReturnsViaInPlaceSret(compiler->currentFunctionReturnTypeName);
+            && compiler->ReturnsViaSretAbi(compiler->currentFunctionReturnTypeName);
         llvm::Value* cxxSretDest = nullptr;
         if (cxxSretReturn && compiler->currentFunction != nullptr)
         {
@@ -4751,12 +4938,19 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
             && !compiler->IsForeignNontrivialCxxReturnClass(compiler->currentFunctionReturnTypeName);
         const bool explicitLoweredReturnMove = loweredCflatReturn && assignExpr != nullptr
             && !cxxReturnTernary && TopLevelMoveExpression(assignExpr) != nullptr;
-        if (cxxSretReturn && assignExpr != nullptr && !cxxReturnTernary
-            && !explicitLoweredReturnMove)
+        // A native in-place result is armed only for a sole call: an inner call of the same type
+        // would take the slot. Otherwise the outermost call's temp is retargeted below.
+        const bool returnSlotArmed = cxxSretReturn && assignExpr != nullptr && !cxxReturnTernary
+            && !explicitLoweredReturnMove
+            && (!compiler->ReturnsViaNativeSret(compiler->currentFunctionReturnTypeName)
+                || FieldInitializerIsSingleCall(assignExpr));
+        if (returnSlotArmed)
         {
             compiler->pendingCxxSretDest_ = cxxSretDest;
             compiler->pendingCxxSretTypeName_ = compiler->currentFunctionReturnTypeName;
             compiler->pendingCxxSretReturn_ = true;
+            // `return T{..};` builds the result in place, as C++17 does.
+            pendingBraceSretSite_ = SoleBraceConstruction(assignExpr);
         }
         // A C++ class return ternary initializes the result slot branch-by-branch, like a declaration.
         if (cxxReturnTernary && (!loweredCflatReturn
@@ -5020,8 +5214,11 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                 == compiler->ResolveTypeAlias(compiler->currentFunctionReturnTypeName))
         {
             // `return move x;` and a consumed last use move-construct the slot, as an implicit move does.
+            // A native NRVO local lives in the hidden result slot: still a local.
+            const auto* resultSlot = llvm::dyn_cast<llvm::Argument>(returnNV.Storage);
             const bool implicitMove = returnNV.IsExplicitMove || returnNV.UncopyableStructLastUse
-                || (llvm::isa<llvm::AllocaInst>(returnNV.Storage)
+                || ((llvm::isa<llvm::AllocaInst>(returnNV.Storage)
+                        || (resultSlot != nullptr && resultSlot->hasStructRetAttr()))
                     && returnNV.FieldName.empty() && !returnNV.IsElementAccess);
             using Fault = LLVMBackend::CxxCopyCtorFault;
             const Fault fault = compiler->CxxTrivialCopyCtorRefusal(
@@ -5153,8 +5350,12 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                 return;
             }
         }
+        // A native slot counts only when armed; a pointer operand (`return new T()`) consumed
+        // some other armed slot, never this one.
         const bool cxxReturnCallConstructed = cxxSretReturn && !defaultValue && !cxxReturnTernary
-            && !explicitLoweredReturnMove && compiler->pendingCxxSretDest_ == nullptr;
+            && !explicitLoweredReturnMove && compiler->pendingCxxSretDest_ == nullptr
+            && (!compiler->ReturnsViaNativeSret(compiler->currentFunctionReturnTypeName)
+                || (returnSlotArmed && !returnNV.TypeAndValue.Pointer));
         const bool cxxReturnTernaryConstructed = cxxReturnTernary
             && compiler->pendingCxxTernaryDeclConsumed_;
         const bool cxxReturnTernaryFailed = cxxReturnTernary
@@ -5162,6 +5363,7 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
         compiler->pendingCxxSretDest_ = nullptr;
         compiler->pendingCxxSretTypeName_.clear();
         compiler->pendingCxxSretReturn_ = false;
+        pendingBraceSretSite_ = nullptr;
         compiler->pendingCxxTernaryDeclDest_ = nullptr;
         compiler->pendingCxxTernaryDeclTypeName_.clear();
         compiler->pendingCxxTernaryDeclConsumed_ = false;
@@ -5187,6 +5389,15 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                 ProcessPlusPlus();
                 compiler->FlushOwnedTemps();
                 compiler->CreateReturnCall(nullptr);
+                // A native result built in the slot keeps the frame-field return check.
+                if (compiler->ReturnsViaNativeSret(returnTypeName))
+                {
+                    auto slotNV = returnNV;
+                    if (slotNV.TypeAndValue.TypeName.empty())
+                        slotNV.TypeAndValue = compiler->currentFunctionReturnTV;
+                    slotNV.Storage = cxxSretDest;
+                    RecordReturnedStructFrameCandidate(compiler, errCtx, slotNV);
+                }
             };
             if (cxxReturnCallConstructed || cxxReturnTernaryConstructed || cflatReturnBraceConstructed)
             {
@@ -5241,7 +5452,13 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                 }
             }
 
-            if (explicitLoweredReturnMove && returnNV.Primary != nullptr
+            /*
+             * A native in-place type builds only prvalues in the slot (above) and NRVO locals.
+             * Every other operand (a local, parameter, `move x`, field) keeps the by-value
+             * return, stored into the slot, so its moved-from cleanup stays as before.
+             */
+            const bool nativeSretReturn = compiler->ReturnsViaNativeSret(returnTypeName);
+            if (!nativeSretReturn && explicitLoweredReturnMove && returnNV.Primary != nullptr
                 && !returnNV.TypeAndValue.Pointer
                 && returnNV.TypeAndValue.TypeName == returnTypeName)
                 if (auto* sourceSlot = compiler->LoweredSretTempOf(returnNV.Primary,
@@ -5269,7 +5486,7 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
             while (returnedLocalName.size() >= 2 && returnedLocalName.front() == '('
                    && returnedLocalName.back() == ')')
                 returnedLocalName = returnedLocalName.substr(1, returnedLocalName.size() - 2);
-            if (!defaultValue && IsBareIdentifierText(returnedLocalName))
+            if (!defaultValue && !nativeSretReturn && IsBareIdentifierText(returnedLocalName))
             {
                 for (const auto& frame : std::ranges::reverse_view(compiler->stackNamedVariable))
                 {
@@ -5315,7 +5532,9 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                 && returnNV.Storage == nrvo.sretStorage
                 && returnNV.TypeAndValue.TypeName == returnTypeName
                 && !returnNV.TypeAndValue.Pointer;
-            if (nrvoReturn)
+            // A native NRVO local IS the slot: the by-value path below stores it onto itself and
+            // runs every return check (frame fields, alias, borrows) on it.
+            if (nrvoReturn && !nativeSretReturn)
             {
                 llvm::Value* previousSkip = compiler->returnedStructDtorSkipAlloca;
                 compiler->returnedStructDtorSkipAlloca = nrvo.sretStorage;
@@ -5334,7 +5553,7 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                     return;
                 }
             }
-            if (!defaultValue && !namedLocal && structType != nullptr
+            if (!defaultValue && !namedLocal && !nativeSretReturn && structType != nullptr
                 && returnNV.Storage != nullptr && !returnNV.TypeAndValue.Pointer
                 && returnNV.TypeAndValue.TypeName == returnTypeName)
             {
@@ -5354,7 +5573,7 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
             }
             // `return move x;`: the move zeroed x after loading it. Put the bytes back, move the
             // C++ fields into the return slot, and leave x a live moved-from object for its owner.
-            if (!defaultValue && !namedLocal && structType != nullptr
+            if (!defaultValue && !namedLocal && !nativeSretReturn && structType != nullptr
                 && !cxxReturnTernary && returnNV.Storage == nullptr && returnNV.IsExplicitMove
                 && !returnNV.TypeAndValue.Pointer
                 && returnNV.TypeAndValue.TypeName == returnTypeName)
@@ -6865,7 +7084,9 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
         // module with no source location, so diagnose it here instead.
         if (right != nullptr && returnNV.TypeAndValue.Pointer
             && compiler->currentFunction != nullptr
-            && compiler->currentFunction->getReturnType()->isStructTy()
+            && (compiler->currentFunction->getReturnType()->isStructTy()
+                || (!compiler->currentFunctionReturnTV.Pointer
+                    && compiler->ReturnsViaNativeSret(compiler->currentFunctionReturnTypeName)))
             && !returnNV.TypeAndValue.TypeName.empty()
             && returnNV.TypeAndValue.TypeName == compiler->currentFunctionReturnTypeName)
         {
@@ -7723,6 +7944,20 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
         if (auto* rawCountOut = compiler->CurrentRawArrayReturnCountArgument())
         {
             llvm::Value* count = compiler->LoadRawArrayLength(returnNV);
+            if (returnNV.TypeAndValue.PointerDepth > 1
+                && !returnNV.TypeAndValue.IsArrayView)
+            {
+                llvm::Value* pointeeCount = compiler->LoadPointeeRawArrayLength(returnNV);
+                if (count == nullptr)
+                    count = pointeeCount;
+                else if (pointeeCount != nullptr)
+                {
+                    auto* known = compiler->builder->CreateICmpSGE(
+                        count, compiler->builder->getInt64(0), "return_raw_count_known");
+                    count = compiler->builder->CreateSelect(
+                        known, count, pointeeCount, "return_raw_abi_count");
+                }
+            }
             if (count == nullptr) count = compiler->RawArrayCountOf(right);
             if (count == nullptr && returnNV.TypeAndValue.ConstArraySize > 0
                 && !returnNV.TypeAndValue.IsArrayView)
@@ -7804,26 +8039,7 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
         if (!frameLocalPointerReturn && !compiler->currentFunctionReturnTV.Pointer
             && !compiler->currentFunctionReturnTV.IsAlias && right != nullptr
             && right->getType()->isStructTy())
-            if (auto* returned = compiler->builder->GetInsertBlock()->getTerminatorOrNull();
-                llvm::isa_and_nonnull<llvm::ReturnInst>(returned))
-            {
-                ReturnedStructFrameCandidate candidate{
-                    errCtx, returnNV, llvm::cast<llvm::ReturnInst>(returned), {} };
-                auto recordNames = [&](const auto& variables) {
-                    for (const auto& [key, nv] : variables)
-                        for (llvm::Value* value : { nv.Storage, nv.Primary })
-                            if (auto* alloca = llvm::dyn_cast_or_null<llvm::AllocaInst>(value))
-                                candidate.RootNames.emplace(
-                                    std::to_string(reinterpret_cast<uintptr_t>(alloca)),
-                                    nv.TypeAndValue.VariableName.empty() ? key : nv.TypeAndValue.VariableName);
-                };
-                for (const auto& scope : compiler->stackNamedVariable)
-                {
-                    recordNames(scope.namedVariable);
-                    recordNames(scope.functionArgument);
-                }
-                returnedStructFrameCandidates_[compiler->currentFunction].push_back(std::move(candidate));
-            }
+            RecordReturnedStructFrameCandidate(compiler, errCtx, returnNV);
     }
 
 // Scopes one loop's deferred element-borrow deletes (LLVMBackend::BeginDeferredLoop). Closed on normal
@@ -11322,7 +11538,8 @@ LLVMBackend::NamedVariable MainListener::EvaluateCFlatDefaultArgument(
         result.IsCxxPrvalueTemp = true;
     }
     else if (value == compiler->lastLoweredRetValue_
-        && compiler->lastLoweredRetTemp_ != nullptr)
+        && compiler->lastLoweredRetTemp_ != nullptr
+        && !compiler->NativeCtorResultIsPlainValue(parameterType.TypeName))
     {
         result.Storage = compiler->lastLoweredRetTemp_;
         result.IsCxxPrvalueTemp = true;
@@ -12062,7 +12279,8 @@ void MainListener::GenerateDefaultParamOverloads(
                         it->second.IsOwningStruct = false;
                 }
 
-            if (returnType.TypeName == "void")
+            // `void*` is a pointer return: it must take the value arm below, not the void arm.
+            if (returnType.TypeName == "void" && !returnType.Pointer)
             {
                 compiler->CreateOverloadedFunctionCall(name, callArgs);
                 // The wrapper is the caller of the full overload: it destroys the default temps.
@@ -12074,7 +12292,7 @@ void MainListener::GenerateDefaultParamOverloads(
                 // A C++-lowered result (a struct with a C++ field) is built straight into this
                 // wrapper's own sret slot: a bit-copy of a temporary would dangle self-pointers.
                 const auto& recipe = compiler->currentFunctionAbiRecipe;
-                const bool sretWrapper = compiler->ReturnsViaInPlaceSret(returnType.TypeName)
+                const bool sretWrapper = compiler->ReturnsViaSretAbi(returnType.TypeName)
                     && recipe.hasLowering && recipe.retSlot.kind == LLVMBackend::AbiSlot::SRetReturn
                     && compiler->currentFunction != nullptr;
                 if (sretWrapper)
