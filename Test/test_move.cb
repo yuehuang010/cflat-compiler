@@ -20774,7 +20774,7 @@ int mix4FieldSwapCounts()
         b.o = move a.o;
         seen = b.o.v * 10 + a.o.v;
     }
-    // 2 field-default constructions (each replaced by its override) + 2 owned values; cc 4, dc 4.
+    // 2 owned values; the field defaults are never built when braces give the field (ruled 2026-12-24).
     return mix4Dc * 1000 + mix4Cc * 100 + seen;
 }
 
@@ -23461,6 +23461,10 @@ extern int main()
     total += 8;
     passed += testCoalesceValueForms();
     total += 7;
+    total += 11;
+    passed += testMvoAcceptedForms();
+    total += 14;
+    passed += testMvoUnborrowedForms();
     printf("\n%d / %d tests passed.\n", passed, total);
     return passed == total ? 0 : 1;
 }
@@ -24241,7 +24245,7 @@ int testImmovableFactoryReturn()
     passed += Test("t442_tracked_nested_assignment_true_true", t442NestedAssignTracked(true, true), 2212);
     passed += Test("t442_tracked_nested_assignment_true_false", t442NestedAssignTracked(true, false), 3212);
     passed += Test("t442_tracked_nested_assignment_outer_false", t442NestedAssignTracked(false, true), 4212);
-    passed += Test("mix4_moved_out_field_reassign_drops_once", mix4FieldSwapCounts(), 6420);
+    passed += Test("mix4_moved_out_field_reassign_drops_once", mix4FieldSwapCounts(), 4220);
     return passed;
 }
 
@@ -31810,16 +31814,16 @@ int testT364NativeOperatorReturnFacts()
     t490BraceOrder = 0;
     { T490BraceLeaf value = T490BraceLeaf(2); { T490BraceBox box = { inn = value }; t490Value = box.inn.value * 10 + box.other.value; } }
     passed += Test("mvfield_brace_copy_value", t490Value, 20);
-    passed += Test("mvfield_brace_copy_ctor_count", t490BraceCtorCount, 3);
-    passed += Test("mvfield_brace_copy_dtor_count", t490BraceDtorCount, 4);
+    passed += Test("mvfield_brace_copy_ctor_count", t490BraceCtorCount, 2);
+    passed += Test("mvfield_brace_copy_dtor_count", t490BraceDtorCount, 3);
 
     t490BraceCtorCount = 0;
     t490BraceDtorCount = 0;
     t490BraceOrder = 0;
     { T490BraceBox box = { inn = t490MakeBraceLeaf(3) }; t490Value = box.inn.value * 10 + box.other.value; }
     passed += Test("mvfield_brace_temp_value", t490Value, 30);
-    passed += Test("mvfield_brace_temp_ctor_count", t490BraceCtorCount, 3);
-    passed += Test("mvfield_brace_temp_dtor_count", t490BraceDtorCount, 4);
+    passed += Test("mvfield_brace_temp_ctor_count", t490BraceCtorCount, 2);
+    passed += Test("mvfield_brace_temp_dtor_count", t490BraceDtorCount, 3);
 
     expect_error("use of moved variable 'local'") {
         T490Plain local = default;
@@ -37055,4 +37059,392 @@ int testTernargJoinSinks()
     }
     passed += Test("ternarg_tuple_add_balance", tjLive, 0);
     return passed;
+}
+
+// Move order inside one call's argument list, evaluated left to right. The value legs pin accepted
+// forms (copy then move, direct move after a borrow, parenthesised move, [unique] ternary drop); the
+// expect_error legs pin refusals: a later argument reads a variable an earlier one moved, or a nested
+// call moves a variable an earlier argument borrowed (a by-value copy of an owner borrows its heap).
+int mvoLive = 0;
+class MvoU { int v = default; MvoU(int x) { this.v = x; mvoLive++; } ~MvoU() { mvoLive--; } int add(int x) { return this.v + x; } };
+int mvoEatU(move MvoU* p) { return p.v; }
+int mvoBorrowMoveU(MvoU* p, move MvoU* q) { return p.v * 10 + q.v; }
+int mvoMoveBorrowU(move MvoU* p, MvoU* q) { return p.v * 10 + q.v; }
+int mvoBorrowInt(MvoU* p, int x) { return p.v + x; }
+struct MvoO { int a = 1; unique MvoU* p = nullptr; };
+MvoO mvoMake(int a) { MvoO s = default; s.a = a; s.p = new MvoU(a); return s; }
+int mvoEat(move MvoO x) { return x.a; }
+int mvoCopyThenInt(MvoO x, int y) { return x.a * 10 + y; }
+int mvoCopyMove(MvoO x, move MvoO y) { return x.a * 10 + y.a; }
+int mvoMoveCopy(move MvoO x, MvoO y) { return x.a * 10 + y.a; }
+[unique] struct MvoUniqueBox { int a = 1; MvoO o = default; };
+MvoUniqueBox mvoMakeUnique(int a) { MvoUniqueBox h = default; h.a = a; h.o = mvoMake(a); return h; }
+int mvoEatUnique(move MvoUniqueBox x) { return x.a; }
+struct MvoP { int a = 1; int b = 2; };
+int mvoEatPlain(move MvoP x) { return x.a; }
+int mvoPlainThenInt(MvoP x, int y) { return x.a * 10 + y; }
+int mvoSeeO(MvoO* p, int k) { return p.a * 10 + k; }
+MvoO mvoGlobal = default;
+struct MvoHolder
+{
+    MvoO o = default;
+    int look() { return mvoSeeO(&o, mvoEat(move o)); }
+};
+int mvoUniqueTernary(bool c)
+{
+    MvoUniqueBox a = mvoMakeUnique(1);
+    MvoUniqueBox b = mvoMakeUnique(2);
+    return mvoEatUnique(c ? a : b);
+}
+struct MvoRaw { MvoU* r = nullptr; int k = 2; };
+int mvoEatRaw(move MvoRaw h) { return h.k; }
+int mvoEatRawList(move list<MvoU*> q) { return (int)q.count(); }
+int mvoTextThenInt(string s, int n) { return (int)s.length() * 10 + n; }
+int mvoEatText(move string s) { return (int)s.length(); }
+struct MvoNames { int k = 1; string operator[](int i) { return "ab" + "c"; } };
+int mvoEatNames(move MvoNames n) { return n.k; }
+int mvoPtrThenInt(int* p, int n) { return *p * 10 + n; }
+class MvoLink
+{
+    MvoLink* next = nullptr;
+    unique MvoU* v = nullptr;
+    string nm = default;
+    int k = 5;
+    MvoLink() { this.v = new MvoU(1); this.nm = "link " + "name"; }
+};
+int mvoEatLink(move MvoLink* l) { return l.k; }
+class MvoView { int[] v; int k = 2; };
+int mvoEatView(move MvoView* h) { return h.k; }
+int mvoViewThenInt(int[] v, int n) { return v[1] * 10 + n; }
+int mvoEatLinks(move list<MvoLink*> q) { return (int)q.count(); }
+// Of the two `[]`, only the `int` one lends its holder's storage.
+struct MvoText { string s = default; };
+struct MvoKeyed
+{
+    unique MvoU* p = nullptr;
+    MvoText t = default;
+    alias MvoText operator[](int i) { return this.t; }
+    string operator[](i64 key) { return "a fresh " + "value"; }
+};
+int mvoEatKeyed(move MvoKeyed x) { return 2; }
+// A raw pointer read out of the consumed object, a copied arm, a by-value `[]` and an offset.
+int testMvoUnborrowedForms()
+{
+    int passed = 0;
+    unique MvoU* w = new MvoU(1);
+    MvoRaw h = default;
+    h.r = w;
+    passed += Test("mvo_raw_field_then_holder_move", mvoBorrowInt(h.r, mvoEatRaw(move h)), 3);
+    MvoRaw i = default;
+    i.r = w;
+    passed += Test("mvo_raw_receiver_then_holder_move", i.r.add(mvoEatRaw(move i)), 3);
+    list<MvoU*> q = default;
+    q.add(w);
+    passed += Test("mvo_raw_element_then_list_move", mvoBorrowInt(q[0], mvoEatRawList(move q)), 2);
+    string a = "ab" + "cd";
+    string b = "ef" + "g";
+    bool first = true;
+    passed += Test("mvo_string_ternary_then_nested_move", mvoTextThenInt(first ? a : b, mvoEatText(move a)), 44);
+    MvoNames n = default;
+    passed += Test("mvo_value_index_then_nested_move", mvoTextThenInt(n[0], mvoEatNames(move n)), 31);
+    int[3] slots = default;
+    slots[1] = 4;
+    unique MvoU* o = new MvoU(1);
+    passed += Test("mvo_offset_then_nested_move", mvoPtrThenInt(&slots[0] + o.v, mvoEatU(move o)), 41);
+    // What a raw pointer in the middle of a path leads to belongs to another object.
+    unique MvoLink* t = new MvoLink();
+    unique MvoLink* h1 = new MvoLink();
+    h1.next = t;
+    passed += Test("mvo_raw_step_unique_field", mvoBorrowInt(h1.next.v, mvoEatLink(move h1)), 6);
+    unique MvoLink* h2 = new MvoLink();
+    h2.next = t;
+    passed += Test("mvo_raw_step_address", mvoPtrThenInt(&h2.next.k, mvoEatLink(move h2)), 55);
+    unique MvoLink* h3 = new MvoLink();
+    h3.next = t;
+    passed += Test("mvo_raw_step_string", mvoTextThenInt(h3.next.nm, mvoEatLink(move h3)), 95);
+    unique MvoLink* h4 = new MvoLink();
+    h4.next = t;
+    passed += Test("mvo_raw_step_receiver", h4.next.v.add(mvoEatLink(move h4)), 6);
+    list<MvoLink*> links = default;
+    links.add(t);
+    passed += Test("mvo_raw_step_list_element", mvoPtrThenInt(&links[0].k, mvoEatLinks(move links)), 51);
+    // A view field leads to another object too.
+    int[2] backing = default;
+    backing[1] = 5;
+    int[] window = backing;
+    unique MvoView* w1 = new MvoView();
+    w1.v = window;
+    passed += Test("mvo_view_field_then_holder_move", mvoViewThenInt(w1.v, mvoEatView(move w1)), 52);
+    unique MvoView* w2 = new MvoView();
+    w2.v = window;
+    passed += Test("mvo_view_element_address", mvoPtrThenInt(&w2.v[1], mvoEatView(move w2)), 52);
+    MvoKeyed keyed = default;
+    keyed.p = new MvoU(1);
+    i64 key = 1;
+    passed += Test("mvo_value_index_overload", mvoTextThenInt(keyed[key], mvoEatKeyed(move keyed)), 132);
+    return passed;
+}
+int testMvoAcceptedForms()
+{
+    int passed = 0;
+    passed += Test("mvo_unique_ternary_first", mvoUniqueTernary(true), 1);
+    passed += Test("mvo_unique_ternary_second", mvoUniqueTernary(false), 2);
+    unique MvoU* a = new MvoU(1);
+    passed += Test("mvo_direct_move_after_borrow", mvoBorrowMoveU(a, move a), 11);
+    unique MvoU* b = new MvoU(1);
+    passed += Test("mvo_paren_move_after_borrow", mvoBorrowMoveU(b, (move b)), 11);
+    MvoP c = default;
+    passed += Test("mvo_plain_copy_then_nested_move", mvoPlainThenInt(c, mvoEatPlain(move c)), 11);
+    // A global or `this` field may be re-read after a move, so its address is no stale borrow.
+    mvoGlobal = mvoMake(3);
+    passed += Test("mvo_global_address_then_nested_move", mvoSeeO(&mvoGlobal, mvoEat(move mvoGlobal)), 3);
+    MvoHolder holder = default;
+    holder.o = mvoMake(3);
+    passed += Test("mvo_this_field_address_then_nested_move", holder.look(), 3);
+    MvoO d = mvoMake(1);
+    passed += Test("mvo_copy_then_direct_move", mvoCopyMove(d, move d), 11);
+    MvoO e = mvoMake(2);
+    MvoO f = mvoMake(3);
+    passed += Test("mvo_nested_move_of_other_variable", mvoCopyThenInt(e, mvoEat(move f)), 23);
+    unique MvoU* g = new MvoU(1);
+    int reinit = mvoEatU(move g);
+    g = new MvoU(3);
+    passed += Test("mvo_reinit_then_borrow", reinit * 100 + mvoBorrowInt(g, 1), 104);
+    MvoO h = mvoMake(1);
+    passed += Test("mvo_struct_direct_move_then_copy", mvoMoveCopy(move h, h), 11);
+    return passed;
+}
+expect_error("use of moved variable 'a': an earlier argument borrows it") {
+    int mvoBorrowThenNestedMove()
+    {
+        unique MvoU* a = new MvoU(1);
+        return mvoBorrowInt(a, mvoEatU(move a));
+    }
+}
+expect_error("use of moved variable 'a': an earlier argument borrows it") {
+    int mvoBorrowThenParenNestedMove()
+    {
+        unique MvoU* a = new MvoU(1);
+        return mvoBorrowInt(a, mvoEatU((move a)));
+    }
+}
+expect_error("use of moved variable 'a'") {
+    int mvoMoveThenBorrowRead()
+    {
+        unique MvoU* a = new MvoU(1);
+        return mvoMoveBorrowU(move a, a);
+    }
+}
+expect_error("use of moved variable 'a'") {
+    int mvoParenMoveThenBorrowRead()
+    {
+        unique MvoU* a = new MvoU(1);
+        return mvoMoveBorrowU((move a), a);
+    }
+}
+expect_error("use of moved variable 'a': an earlier argument borrows it") {
+    int mvoOwnerCopyThenNestedMove()
+    {
+        MvoO a = mvoMake(1);
+        return mvoCopyThenInt(a, mvoEat(move a));
+    }
+}
+expect_error("use of moved variable 'a': an earlier argument borrows it") {
+    int mvoEatString(move string s) { return (int)s.length(); }
+    int mvoStringThenInt(string s, int n) { return (int)s.length() + n; }
+    int mvoStringCopyThenNestedMove()
+    {
+        string a = "a heap string " + "of some length";
+        return mvoStringThenInt(a, mvoEatString(move a));
+    }
+}
+expect_error("use of moved variable 'a': an earlier argument borrows it") {
+    int mvoEatList(move list<int> l) { return (int)l.count(); }
+    int mvoListThenInt(list<int> l, int n) { return l[0] + n; }
+    int mvoListCopyThenNestedMove()
+    {
+        list<int> a = default;
+        a.add(1);
+        return mvoListThenInt(a, mvoEatList(move a));
+    }
+}
+expect_error("use of moved variable 'a': an earlier argument borrows it") {
+    int mvoReceiverThenNestedMove()
+    {
+        unique MvoU* a = new MvoU(1);
+        return a.add(mvoEatU(move a));
+    }
+}
+expect_error("use of moved variable 'a': an earlier argument borrows it") {
+    int mvoBorrowThenBareConsume()
+    {
+        unique MvoU* a = new MvoU(1);
+        return mvoBorrowInt(a, mvoEatU(a));
+    }
+}
+expect_error("use of moved variable 'a': an earlier argument borrows it") {
+    int mvoParenBorrowThenNestedMove()
+    {
+        unique MvoU* a = new MvoU(1);
+        return mvoBorrowInt((a), mvoEatU(move a));
+    }
+}
+expect_error("use of moved variable 'a': an earlier argument borrows it") {
+    int mvoCastBorrowThenNestedMove()
+    {
+        unique MvoU* a = new MvoU(1);
+        return mvoBorrowInt((MvoU*)a, mvoEatU(move a));
+    }
+}
+expect_error("use of moved variable 'a': an earlier argument borrows it") {
+    class MvoCtor { int v = 0; MvoCtor(MvoU* p, int n) { this.v = p.v + n; } };
+    int mvoNewCtorThenNestedMove()
+    {
+        unique MvoU* a = new MvoU(1);
+        MvoCtor* w = new MvoCtor(a, mvoEatU(move a));
+        return w.v;
+    }
+}
+expect_error("use of moved variable 'a': an earlier argument borrows it") {
+    int mvoFunctionValueThenNestedMove()
+    {
+        unique MvoU* a = new MvoU(1);
+        function<int(MvoU*, int)> f = mvoBorrowInt;
+        return f(a, mvoEatU(move a));
+    }
+}
+expect_error("use of moved variable 'a': an earlier argument borrows it") {
+    int mvoLambdaThenNestedMove()
+    {
+        unique MvoU* a = new MvoU(1);
+        Lambda<int(MvoU*, int)> f = (MvoU* p, int n) => { return p.v + n; };
+        return f(a, mvoEatU(move a));
+    }
+}
+expect_error("use of moved variable 'a': an earlier argument borrows it") {
+    struct MvoAdd { unique MvoU* p = nullptr; int operator+(int n) { return this.p.v + n; } };
+    int mvoEatAdd(move MvoAdd x) { return x.p.v; }
+    int mvoOperatorThenNestedMove()
+    {
+        MvoAdd a = default;
+        a.p = new MvoU(1);
+        return a + mvoEatAdd(move a);
+    }
+}
+expect_error("use of moved variable 'a': an earlier argument borrows it") {
+    interface MvoFace { int f(int n); };
+    class MvoImpl : MvoFace { int k = 3; int f(int n) { return k * 10 + n; } };
+    int mvoEatFace(move MvoFace x) { return x.f(1); }
+    int mvoInterfaceReceiverThenNestedMove()
+    {
+        unique MvoImpl* q = new MvoImpl();
+        MvoFace a = move q;
+        return a.f(mvoEatFace(move a));
+    }
+}
+expect_error("use of moved variable 'a.p': an earlier argument borrows it") {
+    int mvoFieldThenNestedFieldMove()
+    {
+        MvoO a = mvoMake(1);
+        return mvoBorrowInt(a.p, mvoEatU(move a.p));
+    }
+}
+expect_error("use of moved variable 'a': an earlier argument borrows it") {
+    int mvoFieldThenNestedOwnerMove()
+    {
+        MvoO a = mvoMake(1);
+        return mvoBorrowInt(a.p, mvoEat(move a));
+    }
+}
+expect_error("use of moved variable 'a[0]': an earlier argument borrows it") {
+    int mvoElementThenNestedElementMove()
+    {
+        unique MvoU*[2] a = default;
+        a[0] = new MvoU(1);
+        return mvoBorrowInt(a[0], mvoEatU(move a[0]));
+    }
+}
+expect_error("use of moved variable 'p': an earlier argument borrows it") {
+    struct MvoMember
+    {
+        unique MvoU* p = nullptr;
+        int f() { return mvoBorrowInt(p, mvoEatU(move p)); }
+    };
+}
+expect_error("call to 'mvoEat': parameter 'x' takes ownership of a value this function only borrows") {
+    int mvoPickStruct(bool c, MvoO p, MvoO q) { return mvoEat(c ? p : q); }
+    int mvoStructTernaryParamSink()
+    {
+        return 0;
+    }
+}
+expect_error("call to 'mvoEatL': parameter 'l' takes ownership of a value this function only borrows") {
+    int mvoEatL(move list<int> l) { return (int)l.count(); }
+    int mvoPickList(bool c, list<int> p, list<int> q) { return mvoEatL(c ? p : q); }
+    int mvoListTernaryParamSink()
+    {
+        return 0;
+    }
+}
+expect_error("use of moved variable 'a': an earlier argument borrows it") {
+    int mvoEatPlusString(move string s) { return (int)s.length(); }
+    string mvoNumber(int n) { return "digits" + "of n"; }
+    int mvoConcatThenNestedMove()
+    {
+        string a = "a heap string " + "of some length";
+        return (int)(a + mvoNumber(mvoEatPlusString(move a))).length();
+    }
+}
+expect_error("use of moved variable 'a': an earlier argument borrows it") {
+    struct MvoFromPtr { int v = 0; MvoFromPtr(MvoU* p) { this.v = p.v; } };
+    int mvoConvertedThenInt(MvoFromPtr w, int n) { return w.v + n; }
+    int mvoConvertedPointerThenNestedMove()
+    {
+        unique MvoU* a = new MvoU(1);
+        return mvoConvertedThenInt(a, mvoEatU(move a));
+    }
+}
+expect_error("use of moved variable 'a': an earlier argument borrows it") {
+    struct MvoFromText { int v = 0; MvoFromText(string s) { this.v = (int)s.length(); } };
+    int mvoEatConvertedText(move string s) { return (int)s.length(); }
+    int mvoConvertedTextThenInt(MvoFromText w, int n) { return w.v + n; }
+    int mvoConvertedStringThenNestedMove()
+    {
+        string a = "a heap string " + "of some length";
+        return mvoConvertedTextThenInt(a, mvoEatConvertedText(move a));
+    }
+}
+expect_error("use of moved variable 'a': an earlier argument borrows it") {
+    class MvoBuf { int[3] b = default; unique MvoU* p = nullptr; };
+    int mvoEatBuf(move MvoBuf* x) { return x.b[1]; }
+    int mvoAddressOffsetThenNestedMove()
+    {
+        unique MvoBuf* a = new MvoBuf();
+        return mvoPtrThenInt(&a.b[0] + 1, mvoEatBuf(move a));
+    }
+}
+expect_error("use of moved variable 'a': an earlier argument borrows it") {
+    struct MvoOverloaded
+    {
+        unique MvoU* p = nullptr;
+        MvoText t = default;
+        string operator[](i64 key) { return "a fresh " + "value"; }
+        alias MvoText operator[](int i) { return this.t; }
+    };
+    int mvoEatOverloaded(move MvoOverloaded x) { return 1; }
+    int mvoAliasIndexThenNestedMove()
+    {
+        MvoOverloaded a = default;
+        a.t.s = "a heap string " + "of some length";
+        return mvoTextThenInt(a[0].s, mvoEatOverloaded(move a));
+    }
+}
+expect_error("use of moved variable 'a': an earlier argument borrows it") {
+    int mvoEatPiece(move string s) { return (int)s.length(); }
+    int mvoInterpolationThenNestedMove()
+    {
+        string a = "a heap string " + "of some length";
+        string out = "v{a}-{mvoEatPiece(move a)}";
+        return (int)out.length();
+    }
 }

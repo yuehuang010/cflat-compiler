@@ -91,6 +91,35 @@ and return the dead frame box when the loop stores nothing:
 - break before the store: `while (true) { if (unknown()) break; r = heap(); } return r;`, also with the outer loop returning `r`.
 - a ternary return inside the loop: `return n > 0 ? r : r;` (the plain `return r;` is refused).
 
+RULED 2026-12-24 (Fable, delegated by the maintainer; PRECEDENT 2026-08-22 (maintainer) "keep and strengthen guards for ...
+returning a pointer / alias to a frame-local owner", sibling shapes already refused; veto open): REFUSE all three. A frame-rooted
+interface value stored before a loop may not be returned when some path reaches the return with no later non-frame store: the
+loop running zero times, a `break` before the store, and a `?:` return inside the loop (judged arm by arm like the plain return).
+No trip counting, as Rust. The IFACETRIP refusals already landed (E17, E18) stand. Refuses a running program: one that is correct
+only because its loop always runs; the rewrite is to start `r` from the heap / global value or from `nullptr`. Worth it: the
+pointer twin (a8) and the `if` twin (a5) are refused today, only the interface loop path is lenient, and it returns a dead frame.
+Test consequence: a1, a2, a9 become err_ legs in Test/errors/err_iface_return_call_borrow.cb with the existing "cannot return
+local value ... as interface" text; a4 and a7 stay accepted. Flipping Test legs not counted (no build in the ruling run): the fix
+run lists them first. NOT decided: a store hidden behind a helper call or a mutable global guard (stays the accepted cost above).
+```cflat
+import "cruntime.cb";
+interface IShape { int area(); };
+class Square : IShape { int n = 4; int area() { return n; } };
+Square gS = default;
+IShape heap() { return gS as IShape; }
+int unknown() { return 1; }
+// each f starts: Square loc = default; IShape r = loc as IShape;       main: IShape r = f(0); printf("%d\n", r.area());
+// a1  for (int i = 0; i < n; i++) { r = heap(); } return r;                                   rc 0, returns the frame box
+// a2  while (true) { if (unknown() != 0) break; r = heap(); } return r;                       rc 0, returns the frame box
+// a9  for (int i = 0; i < 3; i++) { if (i == n) return n > 0 ? r : r; r = heap(); } return heap();   rc 0, frame box
+// a6  same with a plain `return r;`                                                           rc 1 (refused)
+// a5  if (n > 0) { r = heap(); } return r;                                                    rc 1 (refused)
+// a4  for (int i = 0; i < 3; i++) { r = heap(); if (i == n) return r; } return heap();        rc 0, safe
+// a7  int i = 0; do { r = heap(); i++; } while (i < n); return r;                             rc 0, safe
+// a8  Square* r = &loc; for (int i = 0; i < n; i++) { r = &gS; } return r;                    rc 1 "cannot return the address of a local through 'r'"
+```
+Measured 2026-12-24 on master 3d918ddb8 (Release, -o).
+
 ## Ruling 2026-12-16 (`T* q = o; return q;`)
 
 RULED 2026-12-16 (Fable, delegated by the maintainer; PRECEDENT 2026-08-22 (maintainer) "keep and strengthen guards for ...
@@ -115,7 +144,7 @@ extern int main() { Th* p = f1(); printf("%d\n", p->v); return 0; }
 ## After OWNRET (2026-12-16, review repros in scratch/repro_keep/ownret/rev/r1/p/ and p4/)
 
 - p08b_giveup14 (step cap): the walk gives up and ACCEPTS when a function's path states pass 2048 + 4 per block; p08b itself is refused now (facts on values no later test reads are dropped), but about 11+ independent two-way tests on values a later test re-reads, before the return, still reach the cap.
-- p07_innerscope (owner freed before the return): `{ unique Th* o = new Th(); q = o; } return q;` is accepted; the inner scope's destructor frees o before the return and the walk only asks about owners live at the return.
+- CLOSED by ZEROTRIP (ad79392dc) - p07_innerscope (owner freed before the return): `{ unique Th* o = new Th(); q = o; } return q;` is accepted; the inner scope's destructor frees o before the return and the walk only asks about owners live at the return.
 - `o = nullptr;` / `o = new Th();` on a unique local after `q = o;`: accepted, but the store frees what q points to; the walk counts the store as ending the borrow.
 - c01_rebound_false (c02 hole): `T x = f(a); if (zero == 1) { x = mk(3); } x.u = nr(9);` is accepted (a copy re-bound on some path counts as owning) and frees a.u.
 - c02_nullstore (c02 hole): `T x = f(a); x.u = nullptr;` is accepted and frees a.u (no ruling for the null store yet).
@@ -124,3 +153,18 @@ extern int main() { Th* p = f1(); printf("%d\n", p->v); return 0; }
   walk for a safe return (o1 followed through 14 independent tests, ~16k states) spends it and a cheap unsafe `return q2` a few blocks
   from the entry is accepted. Repro scratch/repro_keep/ownret/rev/r1/p4/n12_starve.cb (control n12c_starvectl.cb, refused). Fix: a
   minimum share per origin, or let each walk finish the returns it reaches within a few steps.
+
+## Box 23 ZEROTRIP (ad79392dc, 2026-12-24)
+CLOSED: the zero-trip / break-before-store / ternary-in-loop interface returns (a1, a2, a9 above) and the return of a borrow of an
+owner whose inner scope ended (`{ unique T* o = new T(); q = o; } return q;`, pointer, struct field, interface, `o as I`, get()).
+Three legs of test_interface.cb start `r` from nullptr by the ruling. Of 950 generated programs that run clean on master, 946 stay accepted; the other 4 are the cost below.
+Accepted cost (safe, refused; assumption, veto open): the owner's own destructor hands the object on and a borrow is returned; the
+function-level twin was refused before. Workaround: hand the object on before the scope ends.
+```cflat
+struct Commit { unique N* c; ~Commit() { gP = move c; } };
+N* f() { N* q = nullptr; { Commit r = default; r.c = new N(); q = r.c; } return q; }
+```
+Still accepted and dangling, as on master before (when unsure the walk accepts):
+- any call that gets the owner's address after the borrow, also a read-only one: `{ H h; h.p = new K(); q = h.p; h.size(); } return q;`
+- `q = o; o = new N();` in the block; `return c ? q : &g;` after the owner ended; an element of an inner list that has ended.
+- `continue` before the store; a zero-trip inner loop inside a constant outer loop, returned after both.

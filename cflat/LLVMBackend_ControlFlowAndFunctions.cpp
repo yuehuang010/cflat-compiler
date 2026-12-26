@@ -412,6 +412,7 @@ LLVMBackend::BuilderState LLVMBackend::SaveBuilderState()
         s.aliasTransferResults = std::move(aliasTransferResults_);
         s.aliasReturnTempSlots = std::move(aliasReturnTempSlots_);
         s.tempFieldValues = std::move(tempFieldValues_);
+        s.tempSubscriptValues = std::move(tempSubscriptValues_);
         s.globalAssignBorrowOrigin = globalAssignBorrowOrigin_;
         s.globalAssignBorrowedAddress = globalAssignBorrowedAddress_;
         s.globalAssignMayBorrowedAddress = globalAssignMayBorrowedAddress_;
@@ -456,6 +457,7 @@ LLVMBackend::BuilderState LLVMBackend::SaveBuilderState()
         aliasTransferResults_.clear();
         aliasReturnTempSlots_.clear();
         tempFieldValues_.clear();
+        tempSubscriptValues_.clear();
         return s;
     }
 
@@ -516,6 +518,7 @@ void LLVMBackend::RestoreBuilderState(const BuilderState& state)
         aliasTransferResults_    = state.aliasTransferResults;
         aliasReturnTempSlots_    = state.aliasReturnTempSlots;
         tempFieldValues_         = state.tempFieldValues;
+        tempSubscriptValues_      = state.tempSubscriptValues;
         globalAssignBorrowOrigin_       = state.globalAssignBorrowOrigin;
         globalAssignBorrowedAddress_    = state.globalAssignBorrowedAddress;
         globalAssignMayBorrowedAddress_ = state.globalAssignMayBorrowedAddress;
@@ -2137,6 +2140,7 @@ llvm::UncondBrInst* LLVMBackend::CreateBlockBreak(llvm::BasicBlock* resumeBlock,
             }
             EmitDestructorsForScope(stackNamedVariable.back());
             RestoreScopedOwnedRebinds(stackNamedVariable.back());
+            RecordEndedOwners(stackNamedVariable.back());
             stackNamedVariable.pop_back();
         }
 
@@ -2181,6 +2185,12 @@ void LLVMBackend::CollectScalarFields(llvm::Type* ty, uint64_t base, const llvm:
 {
         if (auto* st = llvm::dyn_cast<llvm::StructType>(ty))
         {
+            // An imported class laid out as opaque storage: clang's own leaves.
+            if (auto known = cxxFpRecordLeaves_.find(st); known != cxxFpRecordLeaves_.end())
+            {
+                for (const auto& [offset, type] : known->second) out.push_back({ base + offset, type });
+                return;
+            }
             const llvm::StructLayout* sl = dl.getStructLayout(st);
             for (unsigned i = 0; i < st->getNumElements(); ++i)
                 CollectScalarFields(st->getElementType(i), base + sl->getElementOffset(i), dl, out);
@@ -2197,6 +2207,22 @@ void LLVMBackend::CollectScalarFields(llvm::Type* ty, uint64_t base, const llvm:
             out.push_back({ base, ty });
         }
     }
+
+void LLVMBackend::RecordCxxFpRecordLeaves(const std::string& typeName, const std::string& leaves)
+{
+        auto it = dataStructures.find(typeName);
+        if (leaves.empty() || it == dataStructures.end() || it->second.StructType == nullptr) return;
+        std::vector<std::pair<uint64_t, llvm::Type*>> parsed;
+        for (llvm::StringRef leaf : llvm::split(leaves, ','))
+        {
+            uint64_t offset = 0;
+            if (leaf.size() < 2 || leaf.drop_front().getAsInteger(10, offset)) return;
+            parsed.push_back({ offset, leaf.front() == 'f' ? llvm::Type::getFloatTy(*context)
+                                     : leaf.front() == 'd' ? llvm::Type::getDoubleTy(*context)
+                                                           : llvm::Type::getInt8Ty(*context) });
+        }
+        cxxFpRecordLeaves_[it->second.StructType] = std::move(parsed);
+}
 
 std::vector<llvm::Type*> LLVMBackend::ClassifySysVStruct(llvm::StructType* st) const
 {

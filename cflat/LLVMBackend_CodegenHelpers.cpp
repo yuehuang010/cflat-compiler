@@ -62,6 +62,7 @@ void ReverseMemberDestructionOrder(std::vector<T>& work)
 
 void LLVMBackend::createFunctionBlock(llvm::Function* fn, const std::string& friendlyName, std::vector<LLVMBackend::TypeAndValue> arguments, bool returnsOwned, bool returnIsArrayView, const std::string& returnTypeName, const AbiRecipe* abiRecipe, bool preserveCFlatLowerings)
 {
+        assert(!layoutStepActive && "a layout step must not emit a function body");
         // all function starts at "entry" block
         auto entry = CreateBasicBlock("entry", fn);
         builder->SetInsertPoint(entry);
@@ -2311,6 +2312,20 @@ bool LLVMBackend::HasForeignNontrivialCxxField(const std::string& typeName) cons
         };
         return contains(typeName);
     }
+
+bool LLVMBackend::BitCopySharesOwner(const std::string& typeName) const
+{
+        if (!IsCopyableType(typeName)) return true;
+        auto it = dataStructures.find(typeName);
+        if (typeName == "string" || it == dataStructures.end()) return false;
+        for (const auto& f : it->second.StructFields)
+        {
+            if (f.TypeName == "__closure_fat_ptr" || IsFatEncodedClosureType(f.TypeName)) return true;
+            if (f.Pointer || f.ElemPointer || f.IsArrayView || f.IsAlias) continue;
+            if (f.TypeName == "string" || BitCopySharesOwner(f.TypeName)) return true;
+        }
+        return false;
+}
 
 bool LLVMBackend::TypeOwnsUniquePointer(const std::string& typeName, std::string* outPath,
                                std::unordered_set<std::string>* seen) const

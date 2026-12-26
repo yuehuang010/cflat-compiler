@@ -685,6 +685,8 @@ namespace cflat_cinterop
         bool isEmptyRecord = false;
         // Clang passes it by value in FP registers (arm64 HFA, SysV SSE eightbyte).
         bool passedInFpRegisters = false;
+        // The scalar leaves of such a class ("f0,f4,i8": kind + byte offset), "" when not spellable.
+        std::string fpLeaves;
         bool hasDeletedDefaultCtor = false;
         bool hasDeletedCopyCtor = false;
         bool hasDefaultCtor = false;

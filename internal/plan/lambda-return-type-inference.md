@@ -12,7 +12,7 @@ Open: a `function<move int*(int)>` value converted to `Lambda<move int*(int)>` s
 borrowed pointer aborts at run time (both older); two closures with one C++ signature but different return ownership take the first one's
 ownership; a closure-returning template re-parses its header on a warm compile; a C++ template returning a new C++ lambda is refused
 (with a single closure class the text still says "returns a reference to the CFlat closure it was given"). Ruled 2026-12-05 (maintainer accepted the rule-issues pick). Issues:
-`internal/issue/p3/cpp-forwarded-closure-refusals-after-t525.md`, `internal/issue/p3/cpp-capturing-closure-to-std-function.md`.
+`internal/issue/p4/cpp-forwarded-closure-refusals-after-t525.md`, `internal/issue/p3/cpp-capturing-closure-to-std-function.md`.
 
 ## Ruling
 

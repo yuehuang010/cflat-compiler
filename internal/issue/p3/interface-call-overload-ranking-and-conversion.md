@@ -43,7 +43,7 @@ Remaining:
   `300` is refused.
 - Literal typing (DEFERRED 2026-10-13): `{f(u8), f(float)}` with `(1.0)` -> f(float) (clang ambiguous); single `f(float)`
   takes `(1.0)` (as clang) but refuses `double v = 1.0; f(v)` (clang accepts: narrowing at a call is refused natively).
-- Pre-existing: const twins `get()` / `get() const` on a native struct emit one body - const is not in the mangling
+- (measured again 2026-12-24, master 8e7180b33: 1 1, wanted 1 2) Pre-existing: const twins `get()` / `get() const` on a native struct emit one body - const is not in the mangling
   (Test/errors/err_duplicate_function_same_line.cb T431ConstPair).
 
 BY DESIGN (main session, 2026-11-19; not open): native `const NH* hp; hp->p->v = 5` is refused ("reached through a pointer

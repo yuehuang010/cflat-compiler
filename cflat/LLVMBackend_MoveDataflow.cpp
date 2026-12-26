@@ -417,7 +417,7 @@ bool LLVMBackend::SealAbandonedFunction(llvm::Function* F)
         nullEventLog_.erase(F);
         DropIndirectNullSets(F);
         pendingReturnDangleChecks_.erase(F);
-        lexicalLoops_.erase(F);
+        endedOwners_.erase(F);
         pendingNullIfaceDispatch_.erase(F);
         return sealed;
     }
@@ -757,7 +757,9 @@ namespace
  * One forward walk per slot from the function entry over (block, holds-frame) states. It carries the
  * values of local scalars that feed branches, and skips an edge only while its condition is constant
  * on every path walked into it: the first trip of a loop is exact, later trips widen to a fixpoint.
- * Leaving a loop that writes a non-frame box counts as having written it.
+ * A loop exit on a path that has not gone around any loop keeps the frame box: a zero-trip or 'break'
+ * exit before the first store is a frame path. Once a path has gone around a loop the walk cannot count
+ * trips, so the exit counts as the loop's write (as before) - the accepted, unproven case.
  */
 class InterfaceFrameWalk
 {
@@ -851,7 +853,9 @@ public:
                         ? storeEffect(*store) : StoreEffect::NonFrame;
                     continue;
                 }
-                if (llvm::isa<llvm::GetElementPtrInst>(user) || llvm::isa<llvm::BitCastInst>(user))
+                // A '?:' lvalue merges the slot's address in a phi: the merged address is followed like a derived one.
+                if (llvm::isa<llvm::GetElementPtrInst>(user) || llvm::isa<llvm::BitCastInst>(user)
+                    || llvm::isa<llvm::PHINode>(user))
                 {
                     addresses.push_back(user);
                     continue;
@@ -867,32 +871,34 @@ public:
 
     // The loads of the slot that some walked path reaches while it holds a frame box. None when the
     // slot's address is kept somewhere: a write through it cannot be seen here.
-    template <class Loops>
-    std::unordered_set<const llvm::LoadInst*> Run(const Loops& loops) const
+    std::unordered_set<const llvm::LoadInst*> Run(const llvm::LoopInfo& loopInfo) const
     {
         std::unordered_set<const llvm::LoadInst*> reached;
         if (addressEscapes_) return reached;
-        std::unordered_set<const llvm::BasicBlock*> writerExits;
-        for (const auto& loop : loops)
-        {
-            const auto* header = llvm::cast_or_null<llvm::BasicBlock>(static_cast<llvm::Value*>(loop.Header));
-            const auto* resume = llvm::cast_or_null<llvm::BasicBlock>(static_cast<llvm::Value*>(loop.Resume));
-            if (header != nullptr && resume != nullptr && LoopWritesNonFrame(header, resume))
-                writerExits.insert(resume);
-        }
+        // The exits of every loop that writes a non-frame box: leaving one after going around it is a write.
+        std::unordered_set<const llvm::BasicBlock*> writerExits, writerHeaders;
+        for (const llvm::Loop* loop : loopInfo.getLoopsInPreorder())
+            if (LoopWritesNonFrame(*loop))
+            {
+                llvm::SmallVector<llvm::BasicBlock*, 4> exits;
+                loop->getExitBlocks(exits);
+                writerExits.insert(exits.begin(), exits.end());
+                writerHeaders.insert(loop->getHeader());
+            }
 
         // Reverse post-order, so a state is usually complete before its block is walked.
         std::unordered_map<const llvm::BasicBlock*, unsigned> order;
         for (const llvm::BasicBlock* block : llvm::ReversePostOrderTraversal<llvm::Function*>(&function_))
             order.emplace(block, static_cast<unsigned>(order.size()));
-        std::map<Key, Env> states{ { { &function_.getEntryBlock(), false }, Env() } };
-        std::map<std::pair<unsigned, bool>, Key> work{ { { 0u, false }, { &function_.getEntryBlock(), false } } };
+        std::map<Key, Env> states{ { Key{ &function_.getEntryBlock(), false, false }, Env() } };
+        std::map<std::tuple<unsigned, bool, bool>, Key> work{
+            { { 0u, false, false }, Key{ &function_.getEntryBlock(), false, false } } };
         while (!work.empty())
         {
             const Key key = work.begin()->second;
             work.erase(work.begin());
-            const llvm::BasicBlock* block = key.first;
-            bool frame = key.second;
+            const llvm::BasicBlock* block = key.Block;
+            bool frame = key.Frame;
             Env env = states[key];
             Env local;
             std::unordered_map<const llvm::Value*, const llvm::Value*> storedHere;  // slot -> last value
@@ -955,16 +961,25 @@ public:
                 for (const llvm::PHINode& phi : next->phis())
                     if (guards_.IsCarried(&phi))
                         Set(out, &phi, Eval(phi.getIncomingValueForBlock(block), local, env));
-                const Key target{ next, frame && !writerExits.count(next) };
+                // Only a trip around a writer loop counts: a return or exit from some other loop is no write.
+                const bool around = key.Looped
+                    || (order.at(next) <= order.at(block) && writerHeaders.count(next) != 0);  // a back edge
+                const Key target{ next, frame && !(key.Looped && writerExits.count(next)), around };
                 if (Merge(states, target, out))
-                    work.insert({ { order.at(next), target.second }, target });
+                    work.insert({ { order.at(next), target.Frame, target.Looped }, target });
             }
         }
         return reached;
     }
 
 private:
-    using Key = std::pair<const llvm::BasicBlock*, bool>;
+    struct Key
+    {
+        const llvm::BasicBlock* Block;
+        bool Frame;   // the slot holds a frame box on this path
+        bool Looped;  // the path has gone around a loop
+        auto operator<=>(const Key&) const = default;
+    };
     // Known values only: an absent entry is an unknown value.
     using Env = llvm::SmallDenseMap<const llvm::Value*, llvm::Constant*, 8>;
 
@@ -1077,22 +1092,14 @@ private:
         return !dropped.empty();
     }
 
-    // Does the loop's body (from its header, short of its 'break' target) write a non-frame box?
-    bool LoopWritesNonFrame(const llvm::BasicBlock* header, const llvm::BasicBlock* resume) const
+    // Does the loop's body write a non-frame box?
+    bool LoopWritesNonFrame(const llvm::Loop& loop) const
     {
-        std::unordered_set<const llvm::BasicBlock*> seen{ header, resume };
-        std::vector<const llvm::BasicBlock*> work{ header };
-        while (!work.empty())
-        {
-            const llvm::BasicBlock* block = work.back();
-            work.pop_back();
+        for (const llvm::BasicBlock* block : loop.blocks())
             for (const llvm::Instruction& inst : *block)
                 if (auto effect = effects_.find(&inst);
                     effect != effects_.end() && effect->second == StoreEffect::NonFrame)
                     return true;
-            for (const llvm::BasicBlock* next : llvm::successors(block))
-                if (seen.insert(next).second) work.push_back(next);
-        }
         return false;
     }
 
@@ -1112,8 +1119,6 @@ void LLVMBackend::RunInterfaceReturnDangleCheck(llvm::Function* F)
         if (it == pendingReturnDangleChecks_.end()) return;
         std::vector<PendingReturnDangleCheck> pending = std::move(it->second);
         pendingReturnDangleChecks_.erase(it);
-        const std::vector<LexicalLoop> lexicalLoops = std::move(lexicalLoops_[F]);
-        lexicalLoops_.erase(F);
         // Reaching-slot rechecks first: a box they mark FrameStorage feeds the fat-slot checks below.
         std::set<std::pair<int, int>> recheckLogged;
         for (const auto& rec : pending)
@@ -1519,11 +1524,10 @@ void LLVMBackend::RunInterfaceReturnDangleCheck(llvm::Function* F)
                     }
                 }
                 // Pre-loop frame stores with a loop writer, or every in-loop frame writer killed, clear the
-                // verdict. A return lexically inside a loop must also pass the walk (it only adds refusals).
+                // verdict unless the walk finds a path that keeps the frame box to this return (RULED 2026-12-24).
                 const bool onlyPreLoopFrame = frameLoopWriters.empty() && !nonFrameLoopWriters.empty();
-                auto frameReachesLoopReturn = [&]() {
-                    if (!rec.InLoop) return false;
-                    // One walk serves every in-loop return of this slot.
+                auto frameReachesReturn = [&]() {
+                    // One walk serves every return of this slot, in a loop or after one.
                     auto [walk, isNew] = frameWalks.try_emplace(rec.Slot);
                     if (isNew)
                     {
@@ -1543,11 +1547,11 @@ void LLVMBackend::RunInterfaceReturnDangleCheck(llvm::Function* F)
                             return GlobalConstantValue(global);
                         };
                         walk->second = InterfaceFrameWalk(*F, *rec.Slot, *guardValues, storeEffect, readGlobal)
-                            .Run(lexicalLoops);
+                            .Run(loopInfo);
                     }
                     return walk->second.count(rec.ReturnedLoad) != 0;
                 };
-                if ((onlyPreLoopFrame || everyFrameWriterKilled) && !frameReachesLoopReturn())
+                if ((onlyPreLoopFrame || everyFrameWriterKilled) && !frameReachesReturn())
                     frameStorageClassName.clear();
             }
 
@@ -2234,7 +2238,7 @@ void LLVMBackend::RunMoveDataflow()
         // that function (it is cleared/parked per-function), so the ledger lookups the check
         // depends on would be answering for the WRONG function. Drop them unanalyzed (accept).
         pendingReturnDangleChecks_.clear();
-        lexicalLoops_.clear();
+        endedOwners_.clear();
 
         // Leftover null-interface dispatch records belong to a body that never reached the
         // end-of-body hook (a lambda, a synthesized body, or an erased global-init temp
@@ -2683,6 +2687,22 @@ void LLVMBackend::SetCompileTimeMacro(const std::string& name, llvm::Constant* v
 {
         compileTimeMacros[name] = {name, value, type};
     }
+
+void LLVMBackend::SetCxxConstGlobalInt(const std::string& name, const TypeAndValue& type,
+                                       const llvm::Constant* init, int64_t value)
+{
+    // The declared type gives the folders the width and sign (`4000000000u` is not -294967296).
+    const auto* integer = llvm::dyn_cast_or_null<llvm::ConstantInt>(init);
+    if (integer == nullptr || integer->getBitWidth() > 64 || type.Pointer) SetConstGlobalInt(name, value);
+    else
+    {
+        // An enum constant folds at its promoted type, else at its underlying type.
+        const std::string promoted = CxxEnumPromotedTypeName(type.TypeName);
+        const std::string& backing = type.Rare.get().EnumBacking;
+        SetConstGlobalInt(name, value,
+            !promoted.empty() ? promoted : backing.empty() ? type.TypeName : backing);
+    }
+}
 
 void LLVMBackend::SetConstGlobalInt(const std::string& name, int64_t value, const std::string& typeName)
 {

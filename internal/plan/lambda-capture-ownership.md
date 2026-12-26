@@ -1,11 +1,11 @@
 # Lambda captures: borrow while it stays, move when it leaves (design, 2026-12-16)
 
-Status: PHASES 0-3 LANDED (box 22 LAMSELF, LAMMOVE, LAMMOVE3; phase 3 by assumption), 4-5 HELD. Fable design 2026-12-16, main-session reviewed. The section 7 questions were put to the
+Status: PHASES 0-3 LANDED (box 22 LAMSELF, LAMMOVE, LAMMOVE3; phase 3 by assumption), 4-5 RULED 2026-12-24 (holds lifted, see "Rulings 2026-12-24" at the end). Fable design 2026-12-16, main-session reviewed. The section 7 questions were put to the
 maintainer the same day; answer: "I don't have time to answer questions. Carry on what can do." Nothing here is a maintainer ruling
 except the fixed direction below. Working assumptions (main session, veto open), chosen so that no program that compiles today
 changes its result: (1) a plain-data struct MOVES into a leaving closure; (2) closure `.copy()` unchanged until phase 5; then a compile
 error unless every capture is provably copyable; (3) a null `Lambda<>` call at run time prints a message and aborts; (4) the name is in
-scope in its own lambda initializer (C++ meaning). HELD until the maintainer answers: phase 4 (string captures stop being copied: it
+scope in its own lambda initializer (C++ meaning). Held until 2026-12-24, now ruled: phase 4 (string captures stop being copied: it
 changes running programs with no diagnostic) and phase 5 (`g = f` moves: it turns compiling programs into errors).
 Open issues beside the plan: p2/closure-in-returned-tuple-shares-environment, p2/bonded-closure-escapes-through-conditional-return. Related: lambda-return-type-inference.md.
 
@@ -206,3 +206,22 @@ taken (2026-09-03 slot-move rule); raw pointer and `this` captures stay untracke
 
 Not filed anywhere (read-only run), worth an issue each: p31 / q10 use-after-free through an escaping closure; p13b closure outliving
 a borrowed interface value's object; p33 garbage in an uninitialized `Lambda<>` local.
+
+## Rulings 2026-12-24 (phases 4 and 5: holds lifted)
+
+Phase 4. RULED 2026-12-24 (Fable, delegated by the maintainer; PRECEDENT 2026-09-30 (maintainer) "non-trivial types are never implicitly copied into a closure" + the fixed direction above; veto open):
+BUILD IT - a `string` and a captured `Lambda<>` join rule 2: borrowed by a closure that stays, moved into one that leaves, never
+copied; a snapshot is written `string c = s.copy();` before the lambda. Changes a running program with no diagnostic: a staying
+closure sees later writes to the outer string (scratch probe q4: `f=1` becomes `f=2`); a leaving closure makes a later use of the
+string "use of moved variable". Worth it: it is the maintainer's rule, the code is the exception, and struct / list captures
+already behave this way. Test consequence: the phase 4 row of section 6 (test_function_ptr.cb 685-688, 786-825, 828-834, 858,
+1182 area). Lands alone; the fix run lists every Test / example / core site where a captured string is written after the capture
+(upper bound 14 / 4 / 1) and reviews each by hand.
+
+Phase 5. RULED 2026-12-24 (Fable, delegated by the maintainer; PRECEDENT fixed direction (maintainer) "prefer to move and make copy (non trivial) explicit" + assignment transparency; veto open):
+BUILD IT - `g = f` MOVES a closure that owns a non-trivial capture; `g = f.copy()` copies, and only where every owned capture is
+provably copyable (else a compile error). A closure that owns nothing non-trivial (scalar captures, borrows, a plain function)
+still copies, so after phase 4 every STAYING closure still copies. Refuses a running program: a use of `f` after `g = f` when `f`
+owns a moved capture - existing text "use of moved variable 'f'". Probe q4 is unchanged (`g=2,3 h=2`, int capture). Test
+consequence: test_function_ptr.cb:645 stays; <= 99 assignment sites to check. After phase 4. The working assumptions 1-4 in the
+status paragraph (plain struct moves, null `Lambda<>` call aborts with a message, name in scope in its own initializer) stand.

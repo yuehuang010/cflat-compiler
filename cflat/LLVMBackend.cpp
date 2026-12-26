@@ -3575,6 +3575,7 @@ bool LLVMBackend::Compile(const ArgParser& args, const std::string& inputOverrid
                 // Second pass: register non-generic struct shells and function signatures.
                 for (auto* decl : tu->externalDeclaration())
                     scanner.ScanExternalDeclaration(decl);
+                scanner.SeedConstIntGlobals(tu, /*typedefTypedOnly*/ true);
                 for (auto* decl : tu->externalDeclaration())
                     scanner.PreRegisterGlobals(decl);
                 scanner.RefreshProvisionalAggregateAliases();
@@ -4927,6 +4928,7 @@ bool LLVMBackend::CompileImportedFile(const std::string& importingFilePath, cons
                     scanner.ScanGenericTypeUses(decl);
                 for (auto* decl : tu->externalDeclaration())
                     scanner.ScanExternalDeclaration(decl);
+                scanner.SeedConstIntGlobals(tu, /*typedefTypedOnly*/ true);
                 for (auto* decl : tu->externalDeclaration())
                     scanner.PreRegisterGlobals(decl);
                 scanner.RefreshProvisionalAggregateAliases();
@@ -5973,6 +5975,7 @@ bool LLVMBackend::Analyze(const std::string& filePath,
                     scanner.ScanGenericTypeUses(decl);
                 for (auto* decl : tu->externalDeclaration())
                     scanner.ScanExternalDeclaration(decl);
+                scanner.SeedConstIntGlobals(tu, /*typedefTypedOnly*/ true);
                 for (auto* decl : tu->externalDeclaration())
                     scanner.PreRegisterGlobals(decl);
                 scanner.RefreshProvisionalAggregateAliases();
@@ -6164,6 +6167,7 @@ void LLVMBackend::ResetForReanalysis()
     // last walk must not keep its struct out of the declared-shape default.
     walkedStructDefinitions_.clear();
     userNoArgCtorTypes_.clear();
+    userCtorTypes_.clear();
     loopIterationAssigned_.clear();
     ownFlagLoopReownSnapshots_.clear();
     pendingProvenBorrowSinks_.clear();
@@ -6317,6 +6321,7 @@ void LLVMBackend::ResetForReanalysis()
     cxxLazyFunctionPointerRecipes_.clear();
     cxxCallbackRequestedSpellings_.clear();
     cxxUnplannedCallbackThunks_.clear();
+    cxxAcceptedCallbackCallees_.clear();
     cxxCompanionInternalized_ = false;
     // Holds llvm::Function* into the module this reset is about to replace.
     cflatGlobalCxxInitFns_.clear();
@@ -6376,6 +6381,10 @@ void LLVMBackend::ResetForReanalysis()
     // Drop any move-dataflow events keyed by the old module's Functions before the module
     // (and those Functions) are destroyed - stale keys must never survive the reset.
     moveEventLog_.clear();
+    consumeLog_.clear();
+    consumedFieldRoots_.clear();
+    subscriptResults_.clear();
+    consumeArgTag_ = nullptr;
     // Origin slots hold llvm::Value* into the module being discarded - drop them too.
     ownOriginSlots_.clear();
     if (optimizedViewCache_.module && optimizedViewCache_.preOptMetadataRecorded)
@@ -6413,7 +6422,7 @@ void LLVMBackend::ResetForReanalysis()
     mayReachReturnInProgress_.clear();
     joinAddressInProgress_.clear();
     pendingReturnDangleChecks_.clear();
-    lexicalLoops_.clear();
+    endedOwners_.clear();
     pendingNullIfaceDispatch_.clear();
     pendingFunctionDeclarations_.clear();
     lastPendingFlush_ = {};
@@ -6515,6 +6524,7 @@ void LLVMBackend::ResetForReanalysis()
     registeringCxxProjection_ = false;
     registeringCxxProjectionMembers_ = true;
     cxxOpaqueFieldOwners_.clear();
+    cxxFpRecordLeaves_.clear();
     tooDeepOpaqueFields_.clear();
     cxxRecordSpellingIndex_.clear();
     cxxRecordSpellingIndexDirty_ = true;
@@ -6659,6 +6669,7 @@ void LLVMBackend::ResetForReanalysis()
     cxxAliasUseSpellings_.clear();
     functionTypeAliases.clear();
     interfaceTable.clear();
+    interfaceKinds_.clear();
     interfaceLeafNames_.clear();
     interfaceFields.clear();
     interfaceParents.clear();
@@ -6805,6 +6816,7 @@ void LLVMBackend::ResetForReanalysis()
     aliasOriginFunctions_.clear();
     aliasOriginKills_.clear();
     tempFieldValues_.clear();
+    tempSubscriptValues_.clear();
     bondedValues_.clear();
     // Keyed by llvm::Function*, which a rebuilt module invalidates.
     DropModuleEscapeMemo();
@@ -6844,7 +6856,7 @@ void LLVMBackend::ResetForReanalysis()
     // Same hazard as nullEventLog_: a pending check from an aborted compile keys off a slot
     // in the module being discarded and must not survive into the next file's analysis.
     pendingReturnDangleChecks_.clear();
-    lexicalLoops_.clear();
+    endedOwners_.clear();
     // Same hazard: a pending dispatch record keys off a slot and an anchor instruction in the
     // module being discarded, so it must not survive into the next file's analysis.
     pendingNullIfaceDispatch_.clear();
@@ -8762,6 +8774,7 @@ static llvm::json::Object SerializeTav(const TAV& t)
     if (!s.GuardedBy.empty())     o["gb"]  = s.GuardedBy;
     if (s.FuncPtrReturnHasStrippedInnerDimensions) o["fprsid"] = true;
     if (s.FuncPtrNoPrototype)     o["fpnp"] = true;
+    if (s.FuncPtrFromCxx)         o["fpcx"] = true;
     if (s.IsFunctionPointer)
     {
         o["fp"]  = true;
@@ -8882,6 +8895,7 @@ static TAV DeserializeTav(const LLVMBackend::CoreJsonView& o)
     if (auto v = o.getBoolean("fprsid")) s.FuncPtrReturnHasStrippedInnerDimensions = *v;
     if (auto v = o.getBoolean("fp")) s.IsFunctionPointer = *v;
     if (auto v = o.getBoolean("fpnp")) s.FuncPtrNoPrototype = *v;
+    if (auto v = o.getBoolean("fpcx")) s.FuncPtrFromCxx = *v;
     if (s.IsFunctionPointer)
     {
         if (auto v = o.getString("fpr"))   s.FuncPtrReturnTypeName = v->str();
@@ -10026,6 +10040,7 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
     cRecordClashRefusals_.clear();
     DropModuleEscapeMemo();   // every llvm::Function* just died with the old module
     interfaceTable.clear();
+    interfaceKinds_.clear();
     interfaceLeafNames_.clear();
     interfaceFields.clear();
     interfaceParents.clear();

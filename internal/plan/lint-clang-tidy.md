@@ -260,13 +260,13 @@ shell so the NETFX SDK include dir is on INCLUDE; the ssh shell had none). Findi
 
 | Check | Count | Outcome |
 |---|---|---|
-| performance-inefficient-string-concatenation | 232 | p3/clang-tidy-performance-backlog |
+| performance-inefficient-string-concatenation | 232 | p4/clang-tidy-performance-backlog |
 | bugprone-derived-method-shadowing-base-method | 91 | turned OFF: every RecursiveASTVisitor `Visit*` (CRTP by design) |
 | performance-enum-size | 72 | turned OFF: int-backed enums, no defect |
 | bugprone-exception-escape | 68 | p3/clang-tidy-exception-escape |
 | bugprone-branch-clone | 64 | kept, report only; mostly intentional parallel arms |
 | bugprone-unused-return-value | 58 | p3/clang-tidy-ignored-return-values |
-| performance-unnecessary-value-param, inefficient-vector-operation, no-automatic-move, unnecessary-copy-initialization, for-range-copy | 44, 43, 39, 24, 4 | p3/clang-tidy-performance-backlog (one for-range-copy fixed) |
+| performance-unnecessary-value-param, inefficient-vector-operation, no-automatic-move, unnecessary-copy-initialization, for-range-copy | 44, 43, 39, 24, 4 | p4/clang-tidy-performance-backlog (one for-range-copy fixed) |
 | readability-misleading-indentation | 24 | 4 fixed (one real: an unbraced `else` in MainListener_Aggregates.cpp ran the cast on the struct arm too); 20 are long `else if` chains whose head `if` sits at another column - cosmetic, left |
 | bugprone-nondeterministic-pointer-iteration-order | 7 | p3/clang-tidy-nondeterministic-pointer-iteration |
 | bugprone-use-after-move | 2 | both fixed; one real: a same-basename interface collision logged its error twice, the second time empty |

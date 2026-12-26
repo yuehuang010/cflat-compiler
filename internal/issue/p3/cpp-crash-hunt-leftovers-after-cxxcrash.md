@@ -700,3 +700,28 @@ resolve silently to the C++ one (prints 2). RULED 2026-12-16 (Fable, delegated b
 (maintainer) "CFlat owns its name" + 2026-09-30 "a user program may define a C library name and it must win"; veto open): the
 NATIVE definition wins in CFlat code; C++ code keeps calling its own. Rejected: a redefinition error (header-only libraries define
 common names). Test consequence: the `hq((long)5)` probe prints 1. Changes a runtime result.
+
+## Rulings 2026-12-24 (C4 and C6: holds lifted)
+
+C4. RULED 2026-12-24 (Fable, delegated by the maintainer; PRECEDENT B11 2026-12-05 (maintainer), clang's verdict; veto open): CONFIRMED as ruled
+2026-12-16 - both orders are ambiguous for the RI shape. Refuses a running program: only a class that has BOTH a converting
+constructor and `operator int`, used with a CFlat free operator on it and a scalar operand (`a - 5` 100 and `5 - a` -2 on master
+3d918ddb8: one expression, two meanings by operand order). Worth it: the silent split is the worse result, and the fix is one cast
+at the call. Test consequence as written under C4: two err_ legs, `5 - j` for RJ becomes 200, `a - a` stays 100. Ready to build.
+
+C6, same signature in CFlat and in an imported C++ header. RULED 2026-12-24 (Fable, delegated by the maintainer; PRECEDENT B1 2026-12-05 (maintainer) "CFlat owns its name" + 2026-09-30 libc-name override; veto open):
+CONFIRMED as ruled 2026-12-16 - the native definition wins in CFlat code, C++ code keeps calling its own; no redefinition error.
+Changes a running program: `hq((long)5)` prints 1, was 2 (the user's own function was silently ignored). Worth it: a definition
+the user wrote in the calling file must not lose to a header. Test consequence: one value leg in test_cpp_interop.cb. Ready to build.
+
+## Box 23 RULCXX (ec14b6688, 2026-12-24)
+C6 CLOSED: the CFlat definition wins in CFlat code (calls, operators, function pointers, namespaces, extern "C" names, defined before or
+after the call); C++ code keeps its own; a prototype without a body does not shadow.
+C4 still OPEN: a first version was taken out again because it refused programs that master and clang run. The next try must keep:
+```cflat
+// Num { int v; Num(int); operator int() const; bool operator==(int) const; } from a C++ header
+bool operator==(Num a, Num b) { return a.v == b.v; }
+extern int main() { Num n = Num(3); if (n == 3) { printf("eq\n"); } return 0; }   // eq: the C++ member is the better match
+```
+Also: a CFlat overload exact for an enum operand (`a - E.X`), and `5 == a` when the class converts only from `const char*`, `void*` or
+another enum: ask whether the constructor takes this scalar type, and rank the C++ members and friends before calling it ambiguous.

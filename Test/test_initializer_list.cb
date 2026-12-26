@@ -193,6 +193,19 @@ RawHeapBox rawHeapMk(int v) { RawHeapBox b = default; b.p = new RawHeapNode(); b
 int braceOverrideDtors = 0;
 struct BraceOverrideNode { ~BraceOverrideNode() { braceOverrideDtors = braceOverrideDtors + 1; } };
 struct BraceOverrideOwner { unique BraceOverrideNode* p = new BraceOverrideNode(); int v = default; };
+// A brace-given field never builds its default: C++ aggregate initialization, clang counts.
+int bdfCtor = 0;
+int bdfDtor = 0;
+struct BdfK { int v = 0; BdfK() { bdfCtor++; v = 1; } BdfK(int a) { bdfCtor++; v = a; } ~BdfK() { bdfDtor++; } };
+struct BdfS { BdfK a = BdfK(5); int b = 0; };
+struct BdfP { BdfK* p = new BdfK(); int b = 0; ~BdfP() { delete p; } };
+// Only a constructor with arguments: defaults of fields not given still read the given fields.
+struct BdfArgs { int w = 1; int h = 2; int area = w * h; BdfArgs(int q) { w = q; } };
+int bdfRuns = 0;
+int bdfDefault() { bdfRuns++; return 11; }
+struct BdfInner { int a = bdfDefault(); BdfInner(int q) { a = q; } };
+struct BdfOuter { BdfInner i; int b = 0; };
+struct BdfImported { ImportedCounted k; int b = 0; };
 struct SviU      { unique SviT* p = sviMkT(); int v = default; };
 struct SviPod    { int a = 1; int b = 2; };                  // POD anchor: constant override
 // The override EXPRESSION's own side effects: re-evaluated per slot on BOTH arms (Q13 ruling).
@@ -3383,13 +3396,39 @@ extern int main()
     }
     total++; passed += Test("raw-heap owning element read destructs once", rawHeapDtors, 1);
 
-    // A named override replaces an already default-constructed unique field. Both the seed and
-    // the replacement must be destroyed exactly once.
+    // A named override replaces an unique field: its default is never built, so the given object
+    // is the only one and must be destroyed exactly once.
     braceOverrideDtors = 0;
     {
         BraceOverrideOwner owner = { p = new BraceOverrideNode() };
     }
-    total++; passed += Test("brace override releases constructed owner", braceOverrideDtors, 2);
+    total++; passed += Test("brace override releases constructed owner", braceOverrideDtors, 1);
+    bdfCtor = 0;
+    bdfDtor = 0;
+    {
+        BdfS given = { a = BdfK(7) };
+        total++; passed += Test("brace given field value, default not built", given.a.v * 10 + bdfCtor, 71);
+    }
+    total++; passed += Test("brace given field counts after scope", bdfCtor * 10 + bdfDtor, 11);
+    bdfCtor = 0;
+    bdfDtor = 0;
+    {
+        BdfP given = { p = new BdfK(9) };
+        total++; passed += Test("brace given pointer, new default not built", given.p->v * 10 + bdfCtor, 91);
+    }
+    total++; passed += Test("brace given pointer counts after scope", bdfCtor * 10 + bdfDtor, 11);
+    BdfArgs bdfArgs = { w = 5, h = 6 };
+    total++; passed += Test("brace args-only ctor, default reads given fields", bdfArgs.area, 30);
+    bdfRuns = 0;
+    BdfOuter bdfOuter = { i = BdfInner(9) };
+    total++; passed += Test("brace given member with args-only ctor, default runs once", bdfOuter.i.a * 10 + bdfRuns, 91);
+    importedCtorCount = 0;
+    importedDtorCount = 0;
+    {
+        BdfImported given = { k = ImportedCounted(9) };
+        total++; passed += Test("brace given member of imported type, default not built", given.k.v * 10 + importedCtorCount, 91);
+    }
+    total++; passed += Test("brace imported member counts after scope", importedCtorCount * 10 + importedDtorCount, 11);
 
     // ----- Accept cells, frozen: correct before the fix and must not move -----
     // Value freeze only: a regression here emits no store at all, and the undef read still came

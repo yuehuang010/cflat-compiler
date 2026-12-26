@@ -1,4 +1,5 @@
 #include "MainListener.h"
+#include <llvm/ADT/ScopeExit.h>
 #include <llvm/Support/SaveAndRestore.h>
 
 namespace {
@@ -179,6 +180,8 @@ void MainListener::InstantiateGenericInterface(const std::string& baseName, cons
         compilerLLVM->RecordCertainInstantiatedInterface(mangledName);
         if (instantiatedInterfaces.count(mangledName)) return;
         instantiatedInterfaces.insert(mangledName);
+        compilerLLVM->interfaceKinds_.insert(mangledName);
+        auto kindRecorded = llvm::make_scope_exit([&] { compilerLLVM->interfaceKinds_.erase(mangledName); });
 
         auto templateIt = genericInterfaceTemplates.find(baseName);
         if (templateIt == genericInterfaceTemplates.end()) return;
@@ -214,7 +217,7 @@ void MainListener::InstantiateGenericInterface(const std::string& baseName, cons
             const auto& ifaceTypes = genericInterfaceValueParams[baseName];
             for (size_t i = 0; i < ifaceNames.size() && i < ifaceTypes.size() && declared.empty(); ++i)
                 if (ifaceNames[i] == k) declared = ifaceTypes[i];
-            valueMacros.Bind(k, ParseValueArg(v), declared);
+            valueMacros.Bind(k, v, declared);
         }
 
         // Resolve and materialize generic parents after the child substitutions are active.
@@ -269,6 +272,9 @@ void MainListener::InstantiateGenericInterface(const std::string& baseName, cons
                                             parentValueSubst);
             }
         }
+
+        // The method table does not exist yet: until it does, an instance the signatures name is only laid out.
+        llvm::SaveAndRestore building(signaturesOnly_, true);
 
         // Entered after the substitutions are installed: this instantiation must re-evaluate the
         // if-const conditions under its own T, not reuse another instantiation's branch selection.
@@ -328,6 +334,9 @@ void MainListener::InstantiateGenericInterface(const std::string& baseName, cons
 
         auto fields = ParseInterfaceFields(ctx);
         Compiler()->CreateInterfaceDefinition(mangledName, parentNames, methods, fields);
+        signaturesOnly_ = building.get();
+        // Built once, so its wrappers may be emitted from a layout step.
+        llvm::SaveAndRestore emits(compilerLLVM->layoutStepActive, false);
         for (auto* method : defaultMethods)
             GenerateInterfaceDefaultParamOverloads(mangledName, method);
 
@@ -417,7 +426,7 @@ void MainListener::BindGenericOwnerSubstitutions(
                 if (i < ownerValueParams.size() && !ownerValueParams[i].empty())
                 {
                     activeValueSubstitutions[param] = binding->second[i];
-                    valueMacros.Bind(param, ParseValueArg(binding->second[i]), ownerValueParams[i]);
+                    valueMacros.Bind(param, binding->second[i], ownerValueParams[i]);
                 }
                 else activeTypeSubstitutions.Bind(param, binding->second[i]);
             }
@@ -631,7 +640,7 @@ std::string MainListener::InstantiateGenericFunction(const std::string& baseName
                 if (i < valueParams.size() && !valueParams[i].empty())
                 {
                     activeValueSubstitutions[typeParams[i]] = typeArgs[i];
-                    valueMacros.Bind(typeParams[i], ParseValueArg(typeArgs[i]), valueParams[i]);
+                    valueMacros.Bind(typeParams[i], typeArgs[i], valueParams[i]);
                 }
                 else activeTypeSubstitutions.Bind(typeParams[i], typeArgs[i]);
             }
@@ -2923,6 +2932,7 @@ std::string MainListener::DeduceNativeConstructorTemplate(const std::string& bas
             }
             mangled = MangleGenericInstance(*compiler, base, typeArgs);
             QueueGenericInstantiation(base, typeArgs, mangled, site);
+            NeedPendingInstance(mangled);
             LLVMBackend::BuilderStateGuard savedState(compiler);
             ProcessPendingInstantiations();
         }
@@ -3114,6 +3124,7 @@ std::string MainListener::DeduceDesignatedAggregateTemplate(const std::string& b
         }
         std::string mangled = MangleGenericInstance(*compiler, base, typeArgs);
         QueueGenericInstantiation(base, typeArgs, mangled, site);
+        NeedPendingInstance(mangled);
         LLVMBackend::BuilderStateGuard savedState(compiler);
         ProcessPendingInstantiations();
         return mangled;
@@ -3551,6 +3562,7 @@ void MainListener::QueueInstantiateGenericType(CFlatParser::DeclarationSpecifier
             {
                 QueuePendingInstantiation(baseName, typeArgs, mangledName, genParams, pointerOnly);
                 instantiatedGenerics.insert(mangledName);
+                if (layoutPending_) BuildPendingInterfaces();
             }
             else if (!pointerOnly)
                 PromotePointerOnlyInstantiation(mangledName);
@@ -3604,6 +3616,7 @@ bool MainListener::QueueAndProcessLocalEnumInstantiation(
             && !GenericArgumentsUseRegisteredLocalEnum(params, Compiler(site), &activeTypeSubstitutions))
             return false;
         QueueGenericInstantiation(baseName, typeArgs, mangledName, site);
+        NeedPendingInstance(mangledName);
         LLVMBackend::BuilderStateGuard savedState(Compiler(site));
         ProcessPendingInstantiations();
         return true;
@@ -3694,11 +3707,24 @@ void MainListener::PromotePointerOnlyInstantiation(const std::string& mangledNam
 {
         for (auto& pending : pendingInstantiations)
             if (pending.mangledName == mangledName)
+            {
                 pending.pointerOnly = false;
+                // A signature needs its layout only.
+                if (signaturesOnly_) continue;
+                // A body built for a pending layout names it.
+                if (pending.heldLevel != 0 && !layoutPending_) pending.neededNow = anyNeededNow_ = true;
+                // A field of an instance being built whole: its members follow that instance's layout.
+                else if (!layoutOnly_) pending.heldLevel = 0;
+            }
 }
 
 void MainListener::DrainWaitingPointerInstance(const std::string& mangledName)
 {
+        if (layoutPending_ || signaturesOnly_)
+        {
+            LayOutPendingInstance(mangledName);
+            return;
+        }
         bool waiting = false;
         // A member access through the record needs its layout now, even when it only waits for the outer drain.
         for (auto& pending : pendingInstantiations)
@@ -3708,7 +3734,11 @@ void MainListener::DrainWaitingPointerInstance(const std::string& mangledName)
                 pending.pointerOnly = false;
                 waiting = true;
             }
-        if (!waiting) return;
+        if (!waiting)
+        {
+            if (layoutsOnDemand_) LayOutPendingInstance(mangledName);
+            return;
+        }
         // Mid-expression: keep the caller's builder position (same guard as the tuple and array sites).
         LLVMBackend::BuilderStateGuard savedState(Compiler());
         ProcessPendingInstantiations();
@@ -3750,6 +3780,8 @@ void MainListener::QueuePendingInstantiation(const std::string& templateName,
             record.site = site;
         }
         PrepareDeferredCoreUniqueLayout(record);
+        interfacesQueued_ = interfacesQueued_ || IsKindOnlyRecord(record);
+        if (genericInterfaceTemplates.count(templateName) != 0) compilerLLVM->interfaceKinds_.insert(mangledName);
         pendingInstantiations.push_back(std::move(record));
     }
 
@@ -3783,10 +3815,175 @@ void MainListener::DropPendingInstantiationsSince(const std::unordered_map<std::
         // Clear the mark only when no record of that name stays queued.
         for (const auto& name : dropped)
             if (keptCount.count(name) == 0)
+            {
                 instantiatedGenerics.erase(name);
+                compilerLLVM->interfaceKinds_.erase(name);
+            }
+}
+
+// An interface instance (native or WinRT): it has no layout of its own, but a field that names it is
+// stored by its kind.
+bool MainListener::IsKindOnlyRecord(const PendingInstantiation& record)
+{
+        return genericStructTemplates.count(record.templateName) == 0
+            && genericClassTemplates.count(record.templateName) == 0;
+}
+
+void MainListener::BuildPendingInterfaces()
+{
+        // Their kinds are known; the interface being built comes first.
+        while (interfacesQueued_ && !signaturesOnly_)
+        {
+            auto record = std::find_if(pendingInstantiations.begin(), pendingInstantiations.end(),
+                [&](const auto& pending) { return !pending.staticsOnly && IsKindOnlyRecord(pending); });
+            if (record == pendingInstantiations.end())
+            {
+                interfacesQueued_ = false;
+                return;
+            }
+            auto pending = std::move(*record);
+            pendingInstantiations.erase(record);
+            auto savedSubstitutions = activeTypeSubstitutions;
+            LLVMBackend::BuilderStateGuard savedState(Compiler());
+            InstantiatePendingRecord(std::move(pending), false);
+            activeTypeSubstitutions = savedSubstitutions;
+        }
+}
+
+void MainListener::NeedPendingInstance(const std::string& mangledName)
+{
+        if (signaturesOnly_)
+        {
+            LayOutPendingInstance(mangledName);
+            return;
+        }
+        if (!layoutPending_) return;
+        for (auto& pending : pendingInstantiations)
+            if (pending.mangledName == mangledName && !pending.staticsOnly)
+            {
+                pending.neededNow = anyNeededNow_ = true;
+                pending.pointerOnly = false;
+            }
+}
+
+void MainListener::BuildOwnerForPendingLayout(const std::string& mangledName)
+{
+        if (!layoutPending_ || pendingInstantiations.empty()) return;
+        NeedPendingInstance(mangledName);
+        LLVMBackend::BuilderStateGuard savedState(Compiler());
+        ProcessPendingInstantiations();
+}
+
+bool MainListener::LayOutPendingInstance(const std::string& mangledName)
+{
+        auto* compiler = Compiler();
+        if (auto data = compiler->dataStructures.find(mangledName); data != compiler->dataStructures.end()
+            && data->second.StructType != nullptr && !data->second.StructType->isOpaque()) return true;
+        auto found = std::find_if(pendingInstantiations.begin(), pendingInstantiations.end(),
+            [&](const auto& pending) { return pending.mangledName == mangledName && !pending.staticsOnly; });
+        if (found == pendingInstantiations.end()) return false;
+        const PendingInstantiation record = *found;
+        // An interface has no layout of its own; its parent may be the one being built.
+        if (genericInterfaceTemplates.count(record.templateName) != 0)
+        {
+            BuildPendingInterfaces();
+            return true;
+        }
+        // Being laid out already: a by-value cycle.
+        if (compiler->gts.structsBeingDefined.count(mangledName) != 0) return false;
+        const bool isStruct = genericStructTemplates.count(record.templateName) != 0;
+        auto savedSubstitutions = activeTypeSubstitutions;
+        LLVMBackend::BuilderStateGuard savedState(compiler);
+        auto* structCtx = isStruct ? compiler->MaterializeGenericStruct(record.templateName) : nullptr;
+        // A [cpp] struct is built whole: its layout comes from the C++ class generated for it.
+        const bool generated = structCtx != nullptr && IsGeneratedCppStruct(structCtx);
+        if (generated || compiler->IsGenericInterfaceTemplateName(record.templateName))
+        {
+            llvm::SaveAndRestore onlyThis(layoutPending_, true);
+            llvm::SaveAndRestore whole(signaturesOnly_, false);
+            NeedPendingInstance(mangledName);
+            ProcessPendingInstantiations();
+        }
+        else
+        {
+            llvm::SaveAndRestore noOwner(aheadRequestOwner_, {});
+            InstantiatePendingRecord(record, true);
+        }
+        activeTypeSubstitutions = savedSubstitutions;
+        return true;
+}
+
+// False when an instance laid out alone holds a member whose own definition is still open: it stays opaque,
+// since its padding would be computed without that member's size.
+bool MainListener::LayOutByValueMembers(const std::vector<LLVMBackend::DeclTypeAndValue>& fields)
+{
+        if (pendingInstantiations.empty()) return true;
+        const auto& beingDefined = compilerLLVM->gts.structsBeingDefined;
+        for (const auto& field : fields)
+        {
+            const std::string& name = field.TypeName;
+            if (field.Pointer || field.ElemPointer || field.IsArrayView || field.IsFunctionPointer) continue;
+            LayOutPendingInstance(name);
+            if (!layoutOnly_ || compilerLLVM->HasInterface(name)) continue;
+            auto data = compilerLLVM->dataStructures.find(name);
+            if (data != compilerLLVM->dataStructures.end() && data->second.StructType != nullptr
+                && !data->second.StructType->isOpaque()) continue;
+            const size_t dot = name.rfind('.');
+            if (beingDefined.count(name) != 0
+                || (dot != std::string::npos && beingDefined.count(name.substr(0, dot)) != 0)
+                || std::any_of(pendingInstantiations.begin(), pendingInstantiations.end(),
+                    [&](const auto& pending) { return pending.mangledName == name; })) return false;
+        }
+        return true;
+}
+
+// Marks the queued instances a static's initializer uses, other than for their size; true if any.
+bool MainListener::StaticsNeedPendingInstances(const SharedStaticMembers& statics)
+{
+        if (statics.Members.empty() || pendingInstantiations.empty()) return false;
+        std::vector<std::string> requested;
+        llvm::SaveAndRestore record(requestedInstances_, &requested);
+        std::function<void(antlr4::tree::ParseTree*)> aliases = [&](antlr4::tree::ParseTree* node)
+        {
+            if (auto* terminal = TreeAs<antlr4::tree::TerminalNode>(node))
+            {
+                if (terminal->getSymbol()->getType() != CFlatParser::Identifier) return;
+                const std::string name = terminal->getText();
+                if (std::string target = Compiler()->ResolveTypeAlias(name); target != name && !IsSizeOperand(node))
+                    requested.push_back(std::move(target));
+                return;
+            }
+            for (auto* child : node->children) aliases(child);
+        };
+        for (auto* decl : statics.Declarations)
+            if (auto* list = decl->initDeclaratorList())
+                for (auto* init : list->initDeclarator())
+                    if (init->initializer() != nullptr)
+                    {
+                        ScanAndQueueGenericTypeUses(init->initializer(), true, nullptr, false, false, true);
+                        aliases(init->initializer());
+                    }
+        bool any = false;
+        for (auto& pending : pendingInstantiations)
+            if (!pending.staticsOnly
+                && std::find(requested.begin(), requested.end(), pending.mangledName) != requested.end())
+            {
+                pending.neededNow = anyNeededNow_ = any = true;
+                pending.pointerOnly = false;
+            }
+        return any;
 }
 
 void MainListener::ProcessPendingInstantiations() {
+        // Signatures need names and layouts only: NeedPendingInstance made them.
+        if (signaturesOnly_) return;
+        // An instance whose layout is pending: only what that layout needs is built.
+        if (layoutPending_)
+        {
+            anyNeededNow_ = anyNeededNow_ && std::any_of(pendingInstantiations.begin(),
+                pendingInstantiations.end(), [](const auto& pending) { return pending.neededNow; });
+            if (!anyNeededNow_) return;
+        }
         NoteAheadDrain();
         // Inside an instance body a pointer needs no layout: its record waits for the outer drain loop,
         // so a chain of pointer fields (R<K-1>* inside R<K>) does not nest one drain per level.
@@ -3798,8 +3995,10 @@ void MainListener::ProcessPendingInstantiations() {
             // A pointer-only record over a struct still being defined stays queued: it drains from
             // that struct's own flush once the body exists (ParseStructDefinition, after the body).
             auto waits = [&](size_t i) {
-                return PendingWaitsOnStructBody(pendingInstantiations[i])
-                    || (inInstanceBody && pendingInstantiations[i].pointerOnly);
+                const auto& record = pendingInstantiations[i];
+                return (!record.neededNow && (layoutPending_ || record.heldLevel != 0))
+                    || (inInstanceBody && record.pointerOnly)
+                    || PendingWaitsOnStructBody(record);
             };
             size_t pick = pendingInstantiations.size();
             for (size_t i = pendingInstantiations.size(); i-- > 0; )
@@ -3816,281 +4015,359 @@ void MainListener::ProcessPendingInstantiations() {
                     pick = i;
                     break;
                 }
-            auto pending = pendingInstantiations[pick];
+            auto pending = std::move(pendingInstantiations[pick]);
             pendingInstantiations.erase(pendingInstantiations.begin() + pick);
             if (pending.staticsOnly)
             {
                 CreateAheadStatics(pending.mangledName);
                 continue;
             }
-            // Nested drains run under the enclosing body's alias frames; this record gets none of them.
-            LLVMBackend::AliasStackParkGuard parkedAliases(compilerLLVM);
-            struct LexicalAliasScopePopGuard
+            InstantiatePendingRecord(std::move(pending), false);
+        }
+        CompileDepthDeferredBodies();
+    }
+
+MainListener::HeldInstances::HeldInstances(MainListener& owner, bool holds)
+    : listener(owner), holds(holds)
+{
+        if (!holds) return;
+        ++listener.heldLevel_;
+        for (auto& queued : listener.pendingInstantiations)
+            if (queued.heldLevel == 0) queued.heldLevel = listener.heldLevel_;
+}
+
+MainListener::HeldInstances::~HeldInstances()
+{
+        if (!holds) return;
+        for (auto& queued : listener.pendingInstantiations)
+            if (queued.heldLevel == listener.heldLevel_) queued.heldLevel = 0;
+        --listener.heldLevel_;
+}
+
+// Builds one record. `layoutOnly` stops after its layout: the record stays queued for its members.
+void MainListener::InstantiatePendingRecord(PendingInstantiation pending, bool layoutOnly)
+{
+        if (!IsKindOnlyRecord(pending)) BuildPendingInterfaces();
+        // Built whole for a pending layout: what waits for that layout keeps waiting.
+        HeldInstances held(*this, layoutPending_ && !layoutOnly);
+        llvm::SaveAndRestore pendingLayout(layoutPending_, false);
+        llvm::SaveAndRestore onDemand(layoutsOnDemand_, false);
+        llvm::SaveAndRestore stopAtLayout(layoutOnly_, layoutOnly);
+        llvm::SaveAndRestore emitsNothing(compilerLLVM->layoutStepActive, layoutOnly);
+        // Nested drains run under the enclosing body's alias frames; this record gets none of them.
+        LLVMBackend::AliasStackParkGuard parkedAliases(compilerLLVM);
+        struct LexicalAliasScopePopGuard
+        {
+            LLVMBackend* compiler;
+            size_t count;
+            ~LexicalAliasScopePopGuard()
             {
-                LLVMBackend* compiler;
-                size_t count;
-                ~LexicalAliasScopePopGuard()
+                while (count > 0)
                 {
-                    while (count > 0)
+                    compiler->PopAliasScope();
+                    --count;
+                }
+            }
+        } lexicalAliasPop{ compilerLLVM, 0 };
+        if (auto aliases = genericLexicalAliasScopes_.find(pending.templateName);
+            aliases != genericLexicalAliasScopes_.end())
+            for (const auto& frame : aliases->second)
+            {
+                compilerLLVM->PushAliasScope();
+                compilerLLVM->aliasScopeStack_.back() = frame;
+                ++lexicalAliasPop.count;
+            }
+
+        // Publish this record's origin for the duration of its instantiation: a body type
+        // lookup that fails on a substituted array view is reported at the user's argument.
+        GenericTemplateState::ActiveInstantiationOrigin origin;
+        origin.valid = !pending.originFile.empty();
+        origin.templateName = pending.templateName;
+        origin.file = pending.originFile;
+        origin.line = pending.originLine;
+        origin.column = pending.originColumn;
+        for (const auto& arg : pending.typeArgs)
+            if (arg.size() > 2 && arg.ends_with("[]")) origin.viewArgs.push_back(arg);
+        {
+            const antlr4::ParserRuleContext* tmplCtx = nullptr;
+            if (auto s = genericStructTemplates.find(pending.templateName); s != genericStructTemplates.end())
+                tmplCtx = s->second;
+            else if (auto c = genericClassTemplates.find(pending.templateName); c != genericClassTemplates.end())
+                tmplCtx = c->second;
+            SetTemplateBodyOrigin(compilerLLVM, tmplCtx, pending.templateName, pending.typeArgs, origin);
+        }
+        const std::string bodyFile = origin.bodyFile;
+        ActiveOriginScope originScope(&compilerLLVM->gts.activeInstantiationOrigin, std::move(origin));
+        LLVMBackend::TemplateBodyFileScope bodyFileScope(compilerLLVM, bodyFile);
+        ActiveEnumSpecializationScope enumSpecializationScope(
+            &compilerLLVM->activeGenericEnumSpecialization_,
+            compilerLLVM->gts.instantiatedGenerics.count(pending.mangledName) != 0
+                ? pending.mangledName : std::string{});
+        LocalEnumScopeParkGuard localEnumScopeGuard(&compilerLLVM->activeLocalEnumScopes_);
+
+        // Now safe to instantiate
+        auto structIt = genericStructTemplates.find(pending.templateName);
+        auto classIt = genericClassTemplates.find(pending.templateName);
+        auto ifaceIt = genericInterfaceTemplates.find(pending.templateName);
+        if (structIt == genericStructTemplates.end() && classIt == genericClassTemplates.end())
+        {
+            if (ifaceIt != genericInterfaceTemplates.end())
+            {
+                // It's a generic interface - instantiate it (pack-aware)
+                std::unordered_map<std::string, std::string> ifaceSubst;
+                std::unordered_map<std::string, std::vector<std::string>> ifacePackSubst;
+                const auto& ifaceTypeParams = genericInterfaceTypeParams[pending.templateName];
+                const auto& ifaceValueParams = genericInterfaceValueParams[pending.templateName];
+                auto packIdxIt = genericInterfacePackIndex.find(pending.templateName);
+                size_t packIdx = (packIdxIt != genericInterfacePackIndex.end()) ? packIdxIt->second : std::string::npos;
+                std::unordered_map<std::string, std::string> ifaceValueSubst;
+                if (packIdx == std::string::npos)
+                {
+                    for (size_t i = 0; i < ifaceTypeParams.size() && i < pending.typeArgs.size(); i++)
                     {
-                        compiler->PopAliasScope();
-                        --count;
+                        if (i < ifaceValueParams.size() && !ifaceValueParams[i].empty())
+                            ifaceValueSubst[ifaceTypeParams[i]] = pending.typeArgs[i];
+                        else ifaceSubst[ifaceTypeParams[i]] = pending.typeArgs[i];
                     }
+                    if (!ValidateGenericArgumentKinds(pending.templateName,
+                                                       ifaceTypeParams, ifaceValueParams, pending.typeArgs))
+                        return;
                 }
-            } lexicalAliasPop{ compilerLLVM, 0 };
-            if (auto aliases = genericLexicalAliasScopes_.find(pending.templateName);
-                aliases != genericLexicalAliasScopes_.end())
-                for (const auto& frame : aliases->second)
+                else
                 {
-                    compilerLLVM->PushAliasScope();
-                    compilerLLVM->aliasScopeStack_.back() = frame;
-                    ++lexicalAliasPop.count;
+                    for (size_t i = 0; i < packIdx && i < pending.typeArgs.size(); i++)
+                        ifaceSubst[ifaceTypeParams[i]] = pending.typeArgs[i];
+                    ifacePackSubst[ifaceTypeParams[packIdx]] =
+                        std::vector<std::string>(pending.typeArgs.begin() + packIdx, pending.typeArgs.end());
                 }
-
-            // Publish this record's origin for the duration of its instantiation: a body type
-            // lookup that fails on a substituted array view is reported at the user's argument.
-            GenericTemplateState::ActiveInstantiationOrigin origin;
-            origin.valid = !pending.originFile.empty();
-            origin.templateName = pending.templateName;
-            origin.file = pending.originFile;
-            origin.line = pending.originLine;
-            origin.column = pending.originColumn;
-            for (const auto& arg : pending.typeArgs)
-                if (arg.size() > 2 && arg.ends_with("[]")) origin.viewArgs.push_back(arg);
-            {
-                const antlr4::ParserRuleContext* tmplCtx = nullptr;
-                if (auto s = genericStructTemplates.find(pending.templateName); s != genericStructTemplates.end())
-                    tmplCtx = s->second;
-                else if (auto c = genericClassTemplates.find(pending.templateName); c != genericClassTemplates.end())
-                    tmplCtx = c->second;
-                SetTemplateBodyOrigin(compilerLLVM, tmplCtx, pending.templateName, pending.typeArgs, origin);
+                InstantiateGenericInterface(pending.templateName, pending.mangledName,
+                    ifaceSubst, ifacePackSubst, ifaceValueSubst);
             }
-            const std::string bodyFile = origin.bodyFile;
-            ActiveOriginScope originScope(&compilerLLVM->gts.activeInstantiationOrigin, std::move(origin));
-            LLVMBackend::TemplateBodyFileScope bodyFileScope(compilerLLVM, bodyFile);
-            ActiveEnumSpecializationScope enumSpecializationScope(
-                &compilerLLVM->activeGenericEnumSpecialization_,
-                compilerLLVM->gts.instantiatedGenerics.count(pending.mangledName) != 0
-                    ? pending.mangledName : std::string{});
-            LocalEnumScopeParkGuard localEnumScopeGuard(&compilerLLVM->activeLocalEnumScopes_);
-
-            // Now safe to instantiate
-            auto structIt = genericStructTemplates.find(pending.templateName);
-            auto classIt = genericClassTemplates.find(pending.templateName);
-            auto ifaceIt = genericInterfaceTemplates.find(pending.templateName);
-            if (structIt == genericStructTemplates.end() && classIt == genericClassTemplates.end())
+            else if (compilerLLVM->InstantiateWinrtGenericInterface(
+                         pending.templateName, pending.typeArgs, pending.mangledName))
             {
-                if (ifaceIt != genericInterfaceTemplates.end())
+                // Resolved as an imported parameterized WinRT interface (IVector<int>, ...):
+                // a concrete COM vtable + thin pointer + derived PIID were synthesized.
+            }
+            else if (Compiler()->IsVerbose())
+            {
+                std::cout << "[verbose]   skip instantiation '" << pending.mangledName
+                          << "': template '" << pending.templateName << "' not found\n";
+            }
+            return;
+        }
+
+        if (Compiler()->IsVerbose())
+            std::cout << "[verbose]   instantiate generic: " << pending.mangledName << "\n";
+
+        const auto& typeParams = genericStructTypeParams[pending.templateName];
+        const auto& valueParams = genericStructValueParams[pending.templateName];
+        const size_t providedTypeArgCount = pending.typeArgs.size();
+        // Omitted TRAILING value arguments come from the declared defaults. The mangled name
+        // was canonicalized the same way (a spelled default is stripped), so the filled list
+        // and the name always describe the same instantiation.
+        if (!FillGenericValueDefaults(*Compiler(), pending.templateName,
+                                      typeParams.size(), pending.typeArgs)
+            && (TemplateHasGenericDefaults(*Compiler(), pending.templateName)
+                || pending.typeArgs.size() < typeParams.size()))
+        {
+            std::vector<std::string> parameterNames;
+            if (providedTypeArgCount == 0 && pending.site != nullptr
+                && NativeTemplateNeedsTypeArgs(pending.templateName, parameterNames))
+                RejectMissingNativeTemplateTypeArgs(pending.site, pending.templateName, parameterNames);
+            const std::string message = std::format(
+                "generic '{}' expects {} type argument(s), but {} were provided and the "
+                "remaining parameter(s) have no default",
+                pending.templateName, typeParams.size(), pending.typeArgs.size());
+            if (pending.site != nullptr) LogErrorContext(pending.site, message);
+            else Compiler()->LogError(message);
+            return;
+        }
+
+        // Materialize the template context (lazy-parses cached source on first use),
+        // then verify where-clause constraints before instantiating.
+        bool isStruct = structIt != genericStructTemplates.end();
+        auto* structCtx = isStruct ? compilerLLVM->MaterializeGenericStruct(pending.templateName) : nullptr;
+        auto* classCtx  = isStruct ? nullptr : compilerLLVM->MaterializeGenericClass(pending.templateName);
+        auto* ctxForError = isStruct
+            ? (antlr4::ParserRuleContext*)structCtx
+            : (antlr4::ParserRuleContext*)classCtx;
+        if (!ctxForError) return;
+        // A `where` clause asks the size and interfaces of its arguments: lay the queued ones out.
+        auto* whereClause = isStruct ? structCtx->whereClause() : classCtx->whereClause();
+        if (whereClause != nullptr)
+            for (const auto& arg : pending.typeArgs) LayOutPendingInstance(arg);
+        const auto& constraintMap = isStruct
+            ? genericStructConstraints : genericClassConstraints;
+        if (!CheckConstraints(pending.templateName, typeParams, pending.typeArgs, constraintMap, ctxForError))
+            return;
+        if (!ValidateGenericArgumentKinds(pending.templateName, typeParams,
+                                           valueParams, pending.typeArgs))
+            return;
+
+        // A chain that names itself through pointers or value arguments (R<R<T>>* inside R<T>)
+        // never ends: refuse it at the limit, naming the generic, instead of expanding forever.
+        // Localized diagnostics take no source context; the deferred site is the generic's own.
+        if (!Compiler()->CheckGenericNestingLimit(pending.chain, GenericTemplateState::kMaxGrownTypes))
+            return;
+        // The body's own queues (nested in ParseStructDefinition below) extend this chain.
+        llvm::SaveAndRestore typeChainScope(activeTypeChain_, pending.chain);
+        llvm::SaveAndRestore deadArmDrain(inUntakenArm_, false);  // a body drained here is not an untaken arm
+
+        // Set up type substitutions for this instantiation
+        auto savedSubst = activeTypeSubstitutions;
+        auto savedValueSubst = activeValueSubstitutions;
+        auto savedPackSubst = activePackSubstitutions;
+        GenericValueMacroScope valueMacros(compilerLLVM);
+        valueMacros.Park(savedValueSubst);
+        activeTypeSubstitutions = TypeSubstitutionMap{};
+        activeValueSubstitutions.clear();
+        activePackSubstitutions.clear();
+        const size_t ownerDot = pending.mangledName.rfind('.');
+        if (ownerDot != std::string::npos)
+            BindGenericOwnerSubstitutions(pending.mangledName.substr(0, ownerDot), valueMacros);
+
+        auto packMapIt = genericStructPackIndex.find(pending.templateName);
+        size_t packIdx = (packMapIt != genericStructPackIndex.end()) ? packMapIt->second : std::string::npos;
+
+        // Keep the owner chain, then install this record's parameters over it.
+        for (const auto& tp : typeParams) valueMacros.Park(tp);
+        for (const auto& tp : typeParams)
+        {
+            activeTypeSubstitutions.erase(tp);
+            activeValueSubstitutions.erase(tp);
+            activePackSubstitutions.erase(tp);
+        }
+        if (packIdx == std::string::npos)
+        {
+            // Non-variadic: 1:1 mapping
+            for (size_t i = 0; i < typeParams.size() && i < pending.typeArgs.size(); i++)
+            {
+                if (i < valueParams.size() && !valueParams[i].empty())
                 {
-                    // It's a generic interface - instantiate it (pack-aware)
-                    std::unordered_map<std::string, std::string> ifaceSubst;
-                    std::unordered_map<std::string, std::vector<std::string>> ifacePackSubst;
-                    const auto& ifaceTypeParams = genericInterfaceTypeParams[pending.templateName];
-                    const auto& ifaceValueParams = genericInterfaceValueParams[pending.templateName];
-                    auto packIdxIt = genericInterfacePackIndex.find(pending.templateName);
-                    size_t packIdx = (packIdxIt != genericInterfacePackIndex.end()) ? packIdxIt->second : std::string::npos;
-                    std::unordered_map<std::string, std::string> ifaceValueSubst;
-                    if (packIdx == std::string::npos)
-                    {
-                        for (size_t i = 0; i < ifaceTypeParams.size() && i < pending.typeArgs.size(); i++)
-                        {
-                            if (i < ifaceValueParams.size() && !ifaceValueParams[i].empty())
-                                ifaceValueSubst[ifaceTypeParams[i]] = pending.typeArgs[i];
-                            else ifaceSubst[ifaceTypeParams[i]] = pending.typeArgs[i];
-                        }
-                        if (!ValidateGenericArgumentKinds(pending.templateName,
-                                                           ifaceTypeParams, ifaceValueParams, pending.typeArgs))
-                            continue;
-                    }
-                    else
-                    {
-                        for (size_t i = 0; i < packIdx && i < pending.typeArgs.size(); i++)
-                            ifaceSubst[ifaceTypeParams[i]] = pending.typeArgs[i];
-                        ifacePackSubst[ifaceTypeParams[packIdx]] =
-                            std::vector<std::string>(pending.typeArgs.begin() + packIdx, pending.typeArgs.end());
-                    }
-                    InstantiateGenericInterface(pending.templateName, pending.mangledName,
-                        ifaceSubst, ifacePackSubst, ifaceValueSubst);
+                    activeValueSubstitutions[typeParams[i]] = pending.typeArgs[i];
+                    valueMacros.Bind(typeParams[i], pending.typeArgs[i], valueParams[i]);
                 }
-                else if (compilerLLVM->InstantiateWinrtGenericInterface(
-                             pending.templateName, pending.typeArgs, pending.mangledName))
-                {
-                    // Resolved as an imported parameterized WinRT interface (IVector<int>, ...):
-                    // a concrete COM vtable + thin pointer + derived PIID were synthesized.
-                }
-                else if (Compiler()->IsVerbose())
-                {
-                    std::cout << "[verbose]   skip instantiation '" << pending.mangledName
-                              << "': template '" << pending.templateName << "' not found\n";
-                }
-                continue;
+                else activeTypeSubstitutions.Bind(typeParams[i], pending.typeArgs[i]);
             }
+        }
+        else
+        {
+            // Fixed params before the pack
+            for (size_t i = 0; i < packIdx && i < pending.typeArgs.size(); i++)
+                activeTypeSubstitutions.Bind(typeParams[i], pending.typeArgs[i]);
+            // Pack param absorbs remaining type args
+            activePackSubstitutions[typeParams[packIdx]] =
+                std::vector<std::string>(pending.typeArgs.begin() + packIdx, pending.typeArgs.end());
+        }
 
-            if (Compiler()->IsVerbose())
-                std::cout << "[verbose]   instantiate generic: " << pending.mangledName << "\n";
-
-            const auto& typeParams = genericStructTypeParams[pending.templateName];
-            const auto& valueParams = genericStructValueParams[pending.templateName];
-            const size_t providedTypeArgCount = pending.typeArgs.size();
-            // Omitted TRAILING value arguments come from the declared defaults. The mangled name
-            // was canonicalized the same way (a spelled default is stripped), so the filled list
-            // and the name always describe the same instantiation.
-            if (!FillGenericValueDefaults(*Compiler(), pending.templateName,
-                                          typeParams.size(), pending.typeArgs)
-                && (TemplateHasGenericDefaults(*Compiler(), pending.templateName)
-                    || pending.typeArgs.size() < typeParams.size()))
-            {
-                std::vector<std::string> parameterNames;
-                if (providedTypeArgCount == 0 && pending.site != nullptr
-                    && NativeTemplateNeedsTypeArgs(pending.templateName, parameterNames))
-                    RejectMissingNativeTemplateTypeArgs(pending.site, pending.templateName, parameterNames);
-                const std::string message = std::format(
-                    "generic '{}' expects {} type argument(s), but {} were provided and the "
-                    "remaining parameter(s) have no default",
-                    pending.templateName, typeParams.size(), pending.typeArgs.size());
-                if (pending.site != nullptr) LogErrorContext(pending.site, message);
-                else Compiler()->LogError(message);
-                continue;
-            }
-
-            // Materialize the template context (lazy-parses cached source on first use),
-            // then verify where-clause constraints before instantiating.
-            bool isStruct = structIt != genericStructTemplates.end();
-            auto* structCtx = isStruct ? compilerLLVM->MaterializeGenericStruct(pending.templateName) : nullptr;
-            auto* classCtx  = isStruct ? nullptr : compilerLLVM->MaterializeGenericClass(pending.templateName);
-            auto* ctxForError = isStruct
-                ? (antlr4::ParserRuleContext*)structCtx
-                : (antlr4::ParserRuleContext*)classCtx;
-            if (!ctxForError) continue;
-            const auto& constraintMap = isStruct
-                ? genericStructConstraints : genericClassConstraints;
-            if (!CheckConstraints(pending.templateName, typeParams, pending.typeArgs, constraintMap, ctxForError))
-                continue;
-            if (!ValidateGenericArgumentKinds(pending.templateName, typeParams,
-                                               valueParams, pending.typeArgs))
-                continue;
-
-            // A chain that names itself through pointers or value arguments (R<R<T>>* inside R<T>)
-            // never ends: refuse it at the limit, naming the generic, instead of expanding forever.
-            // Localized diagnostics take no source context; the deferred site is the generic's own.
-            if (!Compiler()->CheckGenericNestingLimit(pending.chain, GenericTemplateState::kMaxGrownTypes))
-                continue;
-            // The body's own queues (nested in ParseStructDefinition below) extend this chain.
-            llvm::SaveAndRestore typeChainScope(activeTypeChain_, pending.chain);
-            llvm::SaveAndRestore deadArmDrain(inUntakenArm_, false);  // a body drained here is not an untaken arm
-
-            // Set up type substitutions for this instantiation
-            auto savedSubst = activeTypeSubstitutions;
-            auto savedValueSubst = activeValueSubstitutions;
-            auto savedPackSubst = activePackSubstitutions;
-            GenericValueMacroScope valueMacros(compilerLLVM);
-            valueMacros.Park(savedValueSubst);
-            activeTypeSubstitutions = TypeSubstitutionMap{};
-            activeValueSubstitutions.clear();
-            activePackSubstitutions.clear();
-            const size_t ownerDot = pending.mangledName.rfind('.');
-            if (ownerDot != std::string::npos)
-                BindGenericOwnerSubstitutions(pending.mangledName.substr(0, ownerDot), valueMacros);
-
-            auto packMapIt = genericStructPackIndex.find(pending.templateName);
-            size_t packIdx = (packMapIt != genericStructPackIndex.end()) ? packMapIt->second : std::string::npos;
-
-            // Keep the owner chain, then install this record's parameters over it.
-            for (const auto& tp : typeParams) valueMacros.Park(tp);
-            for (const auto& tp : typeParams)
-            {
-                activeTypeSubstitutions.erase(tp);
-                activeValueSubstitutions.erase(tp);
-                activePackSubstitutions.erase(tp);
-            }
-            if (packIdx == std::string::npos)
-            {
-                // Non-variadic: 1:1 mapping
-                for (size_t i = 0; i < typeParams.size() && i < pending.typeArgs.size(); i++)
-                {
-                    if (i < valueParams.size() && !valueParams[i].empty())
-                    {
-                        activeValueSubstitutions[typeParams[i]] = pending.typeArgs[i];
-                        valueMacros.Bind(typeParams[i], ParseValueArg(pending.typeArgs[i]), valueParams[i]);
-                    }
-                    else activeTypeSubstitutions.Bind(typeParams[i], pending.typeArgs[i]);
-                }
-            }
-            else
-            {
-                // Fixed params before the pack
-                for (size_t i = 0; i < packIdx && i < pending.typeArgs.size(); i++)
-                    activeTypeSubstitutions.Bind(typeParams[i], pending.typeArgs[i]);
-                // Pack param absorbs remaining type args
-                activePackSubstitutions[typeParams[packIdx]] =
-                    std::vector<std::string>(pending.typeArgs.begin() + packIdx, pending.typeArgs.end());
-            }
-
-            auto* whereClause = isStruct ? structCtx->whereClause() : classCtx->whereClause();
+        {
+            // A failed clause logs an error, which throws: the outer substitutions come back either way.
+            auto unwind = llvm::make_scope_exit([&] {
+                activeTypeSubstitutions = savedSubst;
+                activeValueSubstitutions = savedValueSubst;
+                activePackSubstitutions = savedPackSubst;
+                valueMacros.Restore();
+            });
             if (!CheckValueConstraints(pending.templateName, whereClause, typeParams, valueParams,
                                        pending.typeArgs))
-            {
-                activeTypeSubstitutions = savedSubst;
-                activeValueSubstitutions = savedValueSubst;
-                activePackSubstitutions = savedPackSubst;
-                valueMacros.Restore();
-                continue;
-            }
+                return;
+            unwind.release();
+        }
 
-            compilerLLVM->gts.genericAggregateInstances[pending.mangledName] = {
-                pending.templateName, pending.typeArgs };
+        compilerLLVM->gts.genericAggregateInstances[pending.mangledName] = {
+            pending.templateName, pending.typeArgs };
 
-            try
+        try
+        {
+            TemplateNamespaceScope nsScope(compilerLLVM, pending.templateName);
+            if (auto parent = aggregateParentScopes_.find(pending.templateName);
+                parent != aggregateParentScopes_.end())
+                aggregateParentScopes_[pending.mangledName] = parent->second;
+            const antlr4::ParserRuleContext* templateDefinition = isStruct
+                ? static_cast<const antlr4::ParserRuleContext*>(structCtx)
+                : static_cast<const antlr4::ParserRuleContext*>(classCtx);
+            llvm::SaveAndRestore runningDrain(runningInstanceDrains_, runningInstanceDrains_ + 1);
+            LLVMBackend::ActiveAggregateInstanceScope instanceScope(*compilerLLVM, templateDefinition,
+                pending.mangledName);
+            auto failedBodies = failedAggregateMethodBodies_.find(pending.mangledName);
+            if (failedBodies != failedAggregateMethodBodies_.end())
             {
-                TemplateNamespaceScope nsScope(compilerLLVM, pending.templateName);
-                if (auto parent = aggregateParentScopes_.find(pending.templateName);
-                    parent != aggregateParentScopes_.end())
-                    aggregateParentScopes_[pending.mangledName] = parent->second;
-                const antlr4::ParserRuleContext* templateDefinition = isStruct
-                    ? static_cast<const antlr4::ParserRuleContext*>(structCtx)
-                    : static_cast<const antlr4::ParserRuleContext*>(classCtx);
-                llvm::SaveAndRestore runningDrain(runningInstanceDrains_, runningInstanceDrains_ + 1);
-                LLVMBackend::ActiveAggregateInstanceScope instanceScope(*compilerLLVM, templateDefinition,
-                    pending.mangledName);
-                auto failedBodies = failedAggregateMethodBodies_.find(pending.mangledName);
-                if (failedBodies != failedAggregateMethodBodies_.end())
+                while (!failedBodies->second.empty())
                 {
-                    while (!failedBodies->second.empty())
-                    {
-                        auto* method = failedBodies->second.front();
-                        ParseFunctionDefinition(method, pending.mangledName);
-                        failedBodies->second.erase(failedBodies->second.begin());
-                    }
-                    failedAggregateMethodBodies_.erase(failedBodies);
+                    auto* method = failedBodies->second.front();
+                    ParseFunctionDefinition(method, pending.mangledName);
+                    failedBodies->second.erase(failedBodies->second.begin());
                 }
-                else if (isStruct)
-                    ParseStructDefinition(structCtx, pending.mangledName);
-                else
-                    ParseClassDefinition(classCtx, pending.mangledName);
+                failedAggregateMethodBodies_.erase(failedBodies);
             }
-            catch (const ExpectedErrorReceived&)
+            else if (isStruct)
+                ParseStructDefinition(structCtx, pending.mangledName);
+            else
+                ParseClassDefinition(classCtx, pending.mangledName);
+        }
+        catch (const ExpectedErrorReceived&)
+        {
+            if (!layoutOnly) instantiatedGenerics.erase(pending.mangledName);
+            auto partial = compilerLLVM->dataStructures.find(pending.mangledName);
+            if (partial == compilerLLVM->dataStructures.end()
+                || partial->second.StructType == nullptr || partial->second.StructType->isOpaque())
             {
-                instantiatedGenerics.erase(pending.mangledName);
-                auto partial = compilerLLVM->dataStructures.find(pending.mangledName);
-                if (partial == compilerLLVM->dataStructures.end()
-                    || partial->second.StructType == nullptr || partial->second.StructType->isOpaque())
-                {
-                    compilerLLVM->gts.genericAggregateInstances.erase(pending.mangledName);
-                    failedAggregateMethodBodies_.erase(pending.mangledName);
-                }
-                activeTypeSubstitutions = savedSubst;
-                activeValueSubstitutions = savedValueSubst;
-                activePackSubstitutions = savedPackSubst;
-                valueMacros.Restore();
-                throw;
+                compilerLLVM->gts.genericAggregateInstances.erase(pending.mangledName);
+                failedAggregateMethodBodies_.erase(pending.mangledName);
             }
-
             activeTypeSubstitutions = savedSubst;
             activeValueSubstitutions = savedValueSubst;
             activePackSubstitutions = savedPackSubst;
             valueMacros.Restore();
+            throw;
         }
-        CompileDepthDeferredBodies();
+
+        activeTypeSubstitutions = savedSubst;
+        activeValueSubstitutions = savedValueSubst;
+        activePackSubstitutions = savedPackSubst;
+        valueMacros.Restore();
+}
+
+// Runs as soon as the layout is set: a member's full-destructor wrapper reads the user destructor when
+// first built, and is cached with whatever it finds. So 'delete' inside a static method can call it, and
+// a member that constructs an instance of its own type (e.g. dictionary.copy() building a local
+// dictionary) forces .dtorfull with the user destructor already resolved. The scanner only
+// forward-declares the TEMPLATE's `~name`; a concrete instantiation's `~name__T` is declared here -
+// otherwise .dtorfull bakes a null user-dtor and leaks everything the destructor would have freed.
+void MainListener::PreRegisterDestructor(const std::string& structName)
+{
+        auto* compiler = Compiler();
+        llvm::Function* dtorFn = compiler->GetFunction("~" + structName);
+        if (dtorFn == nullptr)
+        {
+            LLVMBackend::DeclTypeAndValue thisParam;
+            thisParam.TypeName = structName;
+            thisParam.VariableName = structName + "__";
+            thisParam.Pointer = true;
+            LLVMBackend::TypeAndValue voidReturn{ .TypeName = "void" };
+            compiler->CreateFunctionDeclaration("~" + structName, voidReturn, { thisParam });
+            dtorFn = compiler->GetFunction("~" + structName);
+        }
+        if (dtorFn != nullptr) compiler->RegisterDestructor(structName, dtorFn);
+}
+
+// A defaulted comparison has no body: each use is synthesized from these flags. Known with the
+// layout; ParseFunctionDefinition validates the declaration.
+void MainListener::NoteDefaultedComparisons(
+        const std::vector<CFlatParser::FunctionDefinitionContext*>& functions, const std::string& structName) {
+        auto* compiler = Compiler();
+        for (auto* func : functions)
+        {
+            if (func->Default() == nullptr) continue;
+            const std::string name = getFunctionName(func, compiler);
+            auto& structure = compiler->dataStructures[structName];
+            if (name == "operator==") structure.HasDefaultedEquality = true;
+            if (name != "operator<=>") continue;
+            structure.HasDefaultedSpaceship = true;
+            structure.DefaultedSpaceshipCategory = StdOrderingCategoryOf(
+                compiler->ResolveTypeAlias(getFunctionReturnType(func).TypeName));
+        }
     }
 
 void MainListener::PreDeclareInstantiationMembers(
@@ -4101,10 +4378,32 @@ void MainListener::PreDeclareInstantiationMembers(
         const LLVMBackend::TypeAndValue& returnType,
         bool staticOnly,
         bool skipStatic) {
+        // Default-argument wrappers are declared when other code may come before the constructor's own
+        // body: what the next drain builds, or a definition that completes a type argument.
+        const bool mayBeCalledFirst = !pendingInstantiations.empty()
+            || std::any_of(activeTypeSubstitutions.begin(), activeTypeSubstitutions.end(),
+                [&](const auto& substitution)
+                {
+                    auto data = compiler->dataStructures.find(substitution.second);
+                    return compiler->gts.structsBeingDefined.count(substitution.second) != 0
+                        || (data != compiler->dataStructures.end() && data->second.StructType != nullptr
+                            && data->second.StructType->isOpaque());
+                });
+        // Half the members are declared: an instance a signature names is only laid out.
+        llvm::SaveAndRestore resolving(signaturesOnly_, true);
         for (auto func : functionList)
         {
-            if (IsReturnBlockFunction(func)) continue;
             if (func->genericTypeParameters() != nullptr) continue;
+            if (IsReturnBlockFunction(func))
+            {
+                // Inlined by name at each call: known with the layout, as a static method is.
+                if (staticOnly && isFunctionStatic(func))
+                    compiler->RegisterReturnBlock(structName + "." + getFunctionName(func, compiler),
+                        ReturnBlockBody(func), ParseParameterTypeList(func->parameterTypeList()),
+                        getFunctionReturnType(func));
+                continue;
+            }
+            if (func->Default() != nullptr) continue;  // no body: NoteDefaultedComparisons
 
             std::string funcName = getFunctionName(func, compiler);
             const bool isStaticFunc = isFunctionStatic(func);
@@ -4127,12 +4426,17 @@ void MainListener::PreDeclareInstantiationMembers(
                 // move inside a live if-const branch mark the param a sink for this instantiation.
                 ApplyOwningSinkInference(compiler, func, ctorAllParams, SinkIfConstEvaluator());
                 compiler->CreateFunctionDeclaration(structName, returnType, ctorAllParams, false, declVarargs);
+                size_t cutoff = 0;
+                while (cutoff < declParams.size() && declParams[cutoff].DefaultValue == nullptr) ++cutoff;
+                for (; mayBeCalledFirst && cutoff < declParams.size(); ++cutoff)
+                    compiler->CreateFunctionDeclaration(structName, returnType,
+                        { ctorAllParams.begin(), ctorAllParams.begin() + cutoff });
                 continue;
             }
 
+            // `operator string` takes `this`, as its definition does.
             bool isOperatorFunc = (funcName == "operator new"
                                 || funcName == "operator delete"
-                                || funcName == "operator string"
                                 || funcName == "operator bool");
             bool isStaticLike = isOperatorFunc || isStaticFunc;
             std::string declName = isStaticLike ? (structName + "." + funcName) : funcName;

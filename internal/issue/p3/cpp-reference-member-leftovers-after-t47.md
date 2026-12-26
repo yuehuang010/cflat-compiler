@@ -340,3 +340,19 @@ NOT decided: a top-level `SD s = c;` stays refused (C and C++ refuse it too; S3)
 fields already follow clang (AGGARR).
 Probe 2026-12-05 on master 9e1e9910c (`struct SI { int i = 0; int j = 0; }; struct SD { double d = 0.0; int k = 7; };` fields `SI si`,
 `SD sd`, `SD[3] arr`, `HI hi = {si = 6}; HD hd = {sd = c}; HA ha = {arr = c};`): CFlat `6 0 9 | 2.96439e-323 7 | 2.96439e-323 0 7`.
+
+## Ruling 2026-12-24: CFlat struct temporaries of one statement (item 4 residue, hunt repro A10)
+
+RULED 2026-12-24 (Fable, delegated by the maintainer; PRECEDENT 2026-10-24 reverse member destruction (maintainer confirmed 2026-10-25) + 2026-09-17 bridge transparency; veto open):
+temporaries of one full expression are destroyed in REVERSE construction order for CFlat struct temporaries too, as DTORORD
+(483f3b83d) already does for imported C++ classes; a use site must not show whether a type is CFlat or C++, and locals, globals
+and members already die in reverse. Rejected: keeping the ledger (construction) order, which 483f3b83d kept only to leave CFlat-only
+IR unchanged. Changes a running program: only the order of destructor side effects inside one statement; no count changes. Test
+consequence: the repro prints `kdtor 7` then `kdtor 6` (today 6 then 7, clang 7 then 6); the fix run lists every Test leg that pins
+the old order before changing it. NOT decided: by-value parameter slots of CFlat callees (keep master).
+```cflat
+import "cruntime.cb";
+struct K { int v = 0; ~K() { printf("kdtor %d\n", v); } int get() { return v; } };
+K make(int n) { K k = {v = n}; return k; }
+int main() { int t = make(6).get() + make(7).get(); printf("t=%d\n", t); return 0; }
+```

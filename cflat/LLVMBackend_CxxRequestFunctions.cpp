@@ -2656,6 +2656,40 @@ static LLVMBackend::TypeAndValue CxxClosureResultTypeOf(const LLVMBackend::Named
 
 // A failed request with an unnamed-enum macro argument is retried with the macro as int (master's
 // path), so the enum-identity overload never turns a working master call into a refusal.
+// The type names a function value's signature spells: a wrapper that writes the pointer type needs
+// the headers that declare them (std.swap of two function<int(std.complex<float>)> variables).
+std::vector<std::string> LLVMBackend::FunctionValueSignatureTypes(const NamedVariable& arg) const
+{
+    const TypeAndValue* type = arg.TypeAndValue.IsFunctionPointer ? &arg.TypeAndValue
+        : arg.HasOriginalArgumentType && arg.OriginalArgumentType.get().IsFunctionPointer
+            ? &arg.OriginalArgumentType.get() : nullptr;
+    if (type == nullptr) return {};
+    TypeAndValue ret;
+    std::vector<TypeAndValue> params;
+    UnpackFuncPtrSignature(*type, ret, params);
+    std::vector<std::string> names;
+    if (!ret.TypeName.empty()) names.push_back(ret.TypeName);
+    for (const TypeAndValue& param : params) names.push_back(param.TypeName);
+    return names;
+}
+
+// A container element of function<> type carries only the encoded name; spell it like a variable.
+void LLVMBackend::DecodeThinElementArguments(std::vector<NamedVariable>& arguments)
+{
+    for (NamedVariable& argument : arguments)
+    {
+        // A loaded element leaves TypeName empty and keeps the encoded name as its source type.
+        if (argument.TypeAndValue.Pointer || !argument.TypeAndValue.TypeName.empty()) continue;
+        const std::string name = ResolveTypeAlias(argument.InferSourceTypeName);
+        if (!IsThinEncodedClosureType(name)) continue;
+        if (const TypeAndValue* thin = GetEncodedClosureType(name))
+        {
+            argument.TypeAndValue = *thin;
+            argument.InferSourceTypeName = thin->TypeName;
+        }
+    }
+}
+
 bool LLVMBackend::RequestCxxFunctionTemplate(const std::string& functionName,
                                              const std::string& ownerType,
                                              const std::vector<std::string>& explicitArgs,
@@ -2666,6 +2700,7 @@ bool LLVMBackend::RequestCxxFunctionTemplate(const std::string& functionName,
                                              const std::string& infixOperator,
                                              bool uniqueRegistration)
 {
+        DecodeThinElementArguments(arguments);
         MacroIdentityRestore restore(cxxMacroIdentitySuppressed_);
         // The first attempt clears argument storage, so the retry decision and the retry's
         // arguments are taken from a snapshot made before it.
@@ -2673,17 +2708,23 @@ bool LLVMBackend::RequestCxxFunctionTemplate(const std::string& functionName,
             && HasUnnamedEnumMacroArgument(arguments);
         std::vector<NamedVariable> pristine;
         if (macroRetryable) pristine = arguments;
+        // A wrapper takes function values as void*: judge them against the callee clang selected.
+        const auto judged = [&] {
+            JudgeCxxTemplateCallbacks(registeredName, ownerType, arguments);
+            return true;
+        };
         if (RequestCxxFunctionTemplateOnce(functionName, ownerType, explicitArgs, arguments,
                                            braceArguments, registeredName, error, infixOperator,
                                            uniqueRegistration))
-            return true;
+            return judged();
         if (!macroRetryable) return false;
         arguments = std::move(pristine);
         cxxMacroIdentitySuppressed_ = true;
         DropUnnamedEnumMacroIdentity(arguments);
         return RequestCxxFunctionTemplateOnce(functionName, ownerType, explicitArgs, arguments,
                                               braceArguments, registeredName, error, infixOperator,
-                                              uniqueRegistration);
+                                              uniqueRegistration)
+            && judged();
 }
 
 namespace
@@ -4260,6 +4301,8 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
         for (const auto& argument : arguments)
         {
             collectTypeDependencies(collectTypeDependencies, cflatTypeOf(argument));
+            for (const std::string& type : FunctionValueSignatureTypes(argument))
+                collectTypeDependencies(collectTypeDependencies, type);
             auto collectConstructionDependencies = [&](auto&& self,
                                                         const NamedVariable& construction) -> void {
                 if (!construction.IsCxxDirectConstruction) return;
@@ -5536,6 +5579,7 @@ bool LLVMBackend::RequestCxxFreeFunction(const std::string& functionName,
         const bool typeDefaultTrailing = !arguments.empty()
             && arguments.back().IsUnboundCxxTypeDefault;
         if (typeDefaultTrailing) arguments.pop_back();
+        DecodeThinElementArguments(arguments);
         bool selectedCalleeIsTemplate = false;
         bool hasNontrivialCxxByValueArgument = false;
         // The retry keeps the flag set through the post-processing below, like the wrapper it bound.
@@ -5567,6 +5611,7 @@ bool LLVMBackend::RequestCxxFreeFunction(const std::string& functionName,
                 return false;
             }
         }
+        JudgeCxxTemplateCallbacks(registeredName, memberOwnerType, arguments);
         if (!infixOperator.empty() || !braceGroups.empty() || !memberOwnerType.empty())
             return true;
         return SwitchCxxDirectByValueCall(functionName, arguments, registeredName, error,
@@ -7920,6 +7965,7 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
         for (const auto& argument : arguments)
         {
             collectTypeDependencies(cflatTypeOf(argument));
+            for (const std::string& type : FunctionValueSignatureTypes(argument)) collectTypeDependencies(type);
             collectConstructionDependencies(collectConstructionDependencies, argument);
         }
         for (const std::string& explicitArg : explicitArgs)

@@ -1697,24 +1697,65 @@ bool LLVMBackend::TryGetScanTimeTypeSize(const std::string& typeName, int64_t& o
         return false;
     }
 
+bool LLVMBackend::TryGetConstIntegerType(const std::string& typeName, int& bits, bool& isUnsigned) const
+{
+        if (typeName.empty() || typeName.back() == '*') return false;
+        std::string name = ResolveTypeAlias(typeName);
+        // A scalar `using` alias is only a mangling alias while the forward scan runs.
+        if (name == typeName) name = ResolveTypeAlias(ResolveManglingAlias(typeName));
+        if (std::string enumKey = ResolveEnumTypeName(name); !enumKey.empty())
+            name = GetEnumBackingType(enumKey);
+        name = CanonicalPrimitiveTypeName(name);
+        if (name == "bool") { bits = 1; isUnsigned = true; return true; }
+        TypeAndValue probe;
+        probe.TypeName = name;
+        bits = probe.IsInteger();
+        if (bits <= 0) return false;
+        isUnsigned = probe.IsUnsignedInteger() != -1;
+        return true;
+    }
+
 bool LLVMBackend::TryGetScanTimeIntegerCast(const std::string& typeName, int64_t value,
                                             int64_t& out) const
 {
         if (typeName.empty() || typeName.back() == '*') return false;
-        std::string name = ResolveTypeAlias(typeName);
-        if (std::string enumKey = ResolveEnumTypeName(name); !enumKey.empty())
-            name = GetEnumBackingType(enumKey);
-        if (name == "bool") { out = value != 0 ? 1 : 0; return true; }
-        TypeAndValue probe;
-        probe.TypeName = name;
-        const int bits = probe.IsInteger();
-        if (bits <= 0) return false;
+        if (ResolveTypeAlias(typeName) == "bool" || typeName == "bool") { out = value != 0 ? 1 : 0; return true; }
+        int bits = 0;
+        bool isUnsigned = false;
+        if (!TryGetConstIntegerType(typeName, bits, isUnsigned)) return false;
         if (bits >= 64) { out = value; return true; }
         const uint64_t mask = (uint64_t(1) << bits) - 1;
         const uint64_t truncated = (uint64_t)value & mask;
-        out = probe.IsUnsignedInteger() != -1
-            ? (int64_t)truncated
-            : llvm::APInt(bits, truncated).getSExtValue();
+        out = isUnsigned ? (int64_t)truncated : llvm::APInt(bits, truncated).getSExtValue();
+        return true;
+    }
+
+bool LLVMBackend::TryGetScanTimeTypeAlign(const std::string& typeName, int64_t& out) const
+{
+        if (typeName.empty() || module == nullptr) return false;
+        const llvm::DataLayout& layout = module->getDataLayout();
+        if (typeName.back() == '*') { out = (int64_t)layout.getPointerABIAlignment(0).value(); return true; }
+        std::string name = ResolveTypeAlias(typeName);
+        if (std::string enumKey = ResolveEnumTypeName(name); !enumKey.empty())
+            name = GetEnumBackingType(enumKey);
+        if (auto structure = dataStructures.find(name); structure != dataStructures.end())
+        {
+            if (structure->second.StructType == nullptr || !structure->second.StructType->isSized()) return false;
+            // Declared alignas (and a by-value member's) over the LLVM ABI alignment, as `alignof` emits it.
+            out = (int64_t)std::max<uint64_t>(layout.getABITypeAlign(structure->second.StructType).value(),
+                                              structure->second.UserRequestedAlignment);
+            return true;
+        }
+        int bits = 0;
+        bool isUnsigned = false;
+        if (TryGetConstIntegerType(name, bits, isUnsigned))
+        {
+            out = (int64_t)layout.getABITypeAlign(llvm::Type::getIntNTy(*context, bits)).value();
+            return true;
+        }
+        if (name != "float" && name != "double") return false;
+        out = (int64_t)layout.getABITypeAlign(name == "float" ? llvm::Type::getFloatTy(*context)
+                                                              : llvm::Type::getDoubleTy(*context)).value();
         return true;
     }
 
@@ -2688,6 +2729,7 @@ nlohmann::json LLVMBackend::TvToJson(const TypeAndValue& tv)
         if (!s.GuardedBy.empty()) j["gb"] = s.GuardedBy;
         if (s.FuncPtrReturnHasStrippedInnerDimensions) j["fprsid"] = true;
         if (s.FuncPtrNoPrototype) j["fpnp"] = true;
+        if (s.FuncPtrFromCxx) j["fpcx"] = true;
         if (s.IsFunctionPointer)
         {
             j["fp"]  = true;
@@ -2782,6 +2824,7 @@ LLVMBackend::TypeAndValue LLVMBackend::TvFromJson(const SjVal& j)
         s.FuncPtrReturnHasStrippedInnerDimensions = j.value("fprsid", false);
         s.IsFunctionPointer = j.value("fp", false);
         s.FuncPtrNoPrototype = j.value("fpnp", false);
+        s.FuncPtrFromCxx = j.value("fpcx", false);
         if (s.IsFunctionPointer)
         {
             s.FuncPtrReturnTypeName = j.value("fpr", std::string{});
@@ -3504,6 +3547,7 @@ nlohmann::json LLVMBackend::RecordToJson(const CRecordEntry& r, CCachePathTable*
         if (r.canPassInRegisters) j["cpr"] = true;
         if (r.isEmptyRecord) j["emp"] = true;
         if (r.passedInFpRegisters) j["fpr"] = true;
+        if (!r.fpLeaves.empty()) j["fpl"] = r.fpLeaves;
         if (r.hasDeletedDefaultCtor) j["ddc"] = true;
         if (r.hasDeletedCopyCtor)    j["dcc"] = true;
         if (r.hasDefaultCtor)        j["hdc"] = true;
@@ -3703,6 +3747,7 @@ LLVMBackend::CRecordEntry LLVMBackend::RecordFromJson(const SjVal& j, const CCac
         r.canPassInRegisters = j.value("cpr", false);
         r.isEmptyRecord = j.value("emp", false);
         r.passedInFpRegisters = j.value("fpr", false);
+        r.fpLeaves = j.value("fpl", std::string{});
         r.hasDeletedDefaultCtor = j.value("ddc", false);
         r.hasDeletedCopyCtor    = j.value("dcc", false);
         r.hasDefaultCtor        = j.value("hdc", false);

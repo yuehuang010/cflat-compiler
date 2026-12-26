@@ -11400,6 +11400,8 @@ extern int main()
     if (coalesceCode != 0) return coalesceCode;
     int refmemReadCode = RefMemReadLegs();
     if (refmemReadCode != 0) return refmemReadCode;
+    int nativeShadowCode = NativeShadowLegs();
+    if (nativeShadowCode != 0) return nativeShadowCode;
     int globcxxCode = GlobCxxLegs();
     if (globcxxCode != 0) return globcxxCode;
     int wideidCode = CxxWideIdLegs();
@@ -50602,5 +50604,20 @@ int RefMemReadLegs()
     std.string text = "abcd";
     expect_error("cannot bind C++ field 'f' of 'refmemread.Rsig'") { int n = sig.f(text); }
     expect_error("cannot bind C++ field 'v' of 'refmemread.Rsig'") { int n = sig.v[0](text); }
+    return 0;
+}
+// A CFlat function with the same name and parameters as an imported C++ one: CFlat code calls the
+// CFlat definition, and the C++ body keeps calling its own (C6).
+import cpp "library/cpp_native_shadow.hpp";
+int cxxShadowArea(int a, int b) { return a + b; }
+// A prototype without a body only repeats the header's function: the C++ one stays the callee.
+extern int cxxShadowProto(int a, int b);
+int NativeShadowLegs()
+{
+    if (cxxShadowArea(3, 4) != 7) return 931101;
+    if (cxxShadowCall() != 12) return 931102;
+    if (cxxShadowProto(3, 4) != 12) return 931103;
+    function<int(int, int)> shadowed = cxxShadowArea;
+    if (shadowed(3, 4) != 7) return 931104;
     return 0;
 }

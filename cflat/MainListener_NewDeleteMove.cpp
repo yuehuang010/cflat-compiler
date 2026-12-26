@@ -1653,7 +1653,11 @@ LLVMBackend::NamedVariable MainListener::ParseNewExpression(CFlatParser::NewExpr
                         argVar.RareFields.mut().TupleLiteralElements = argNV.RareFields.get().TupleLiteralElements;
                     argVar.TypeAndValue.VariableName = namedArg->Identifier() != nullptr
                         ? namedArg->Identifier()->getText() : std::string();
+                    LLVMBackend::CopyConsumeFacts(argVar, argNV);
                     argVar.CastOccurrenceId = thisCastOcc;
+                    // A literal argument keeps its identity: `new H(0, 1)` ranks X(int) as `H(X(0), 1)` does.
+                    if (namedArg->assignmentExpression() != nullptr)
+                        LLVMBackend::StampLiteralIdentity(argVar, namedArg->assignmentExpression()->getText());
                     argVar.OwnedStructTempEnd = compiler->pendingOwnedStructTemps.size();
                     argVar.HasOwnedStructTempRange = true;
                     argVar.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::SelfClosureValue,
@@ -3787,6 +3791,10 @@ bool ViewMoveIsPlainCopy(LLVMBackend* compiler, antlr4::ParserRuleContext* ctx,
 
 LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
         CFlatParser::MoveExpressionContext* ctx, const std::string& cxxBaseTarget) {
+        // A move as a call argument, directly or inside parentheses: `f((move a))` is `f(move a)`.
+        auto IsMoveCallArg = [this](antlr4::ParserRuleContext* c) {
+            return IsDirectCallArgument(c) || IsCallArgumentThroughParens(c);
+        };
         auto* compiler = Compiler(ctx);
         const auto operandLayers = DirectOperandPostfixes(ctx->unaryExpression());
         FlexibleArrayKeepScope keep(flexibleArrayKeep_, operandLayers);
@@ -3795,6 +3803,18 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
         moveOperand_ = ctx->unaryExpression();
         movedFieldOwnsRead_ = {};
         auto argNV = ParseUnaryExpression(ctx->unaryExpression());
+        // A direct argument's own move is the call's hand-off, not a consume by a nested call.
+        const antlr4::ParserRuleContext* directArg = nullptr;
+        if (IsMoveCallArg(ctx))
+            for (antlr4::tree::ParseTree* node = ctx; node != nullptr; node = node->parent)
+                if (node->parent != nullptr
+                    && RuleAs<CFlatParser::ArgumentNamedExpressionContext>(node->parent) != nullptr)
+                {
+                    directArg = TreeAs<antlr4::ParserRuleContext>(node);
+                    break;
+                }
+        llvm::SaveAndRestore<const antlr4::ParserRuleContext*> directMoveNote(
+            compiler->consumeArgTag_, directArg != nullptr ? directArg : compiler->consumeArgTag_);
         moveOperand_ = savedMoveOperand;
         const LLVMBackend::NonLocalViewOwnsRead fieldOwnsRead = movedFieldOwnsRead_;
         movedFieldOwnsRead_ = {};
@@ -3998,7 +4018,7 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
         // source like any other C++ object: the sink runs that pick, nothing zeroes the slot first.
         if (!wholeArrayMove && !argNV.TypeAndValue.Pointer && argNV.Storage != nullptr
             && !argNV.IsTempSpillStorage && ctx != trivialCxxMoveSite_ && ctx != discardMoveSite_
-            && !(IsDirectCallArgument(ctx) && !argNV.IsElementAccess)
+            && !(IsMoveCallArg(ctx) && !argNV.IsElementAccess)
             && compiler->IsCxxRecord(argNV.TypeAndValue.TypeName)
             && !compiler->IsCppStructName(argNV.TypeAndValue.TypeName)
             && compiler->IsCxxTriviallyCopyableRecord(argNV.TypeAndValue.TypeName)
@@ -4227,7 +4247,7 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
         // as `dest = value` (no `move`) would. A direct call argument keeps the deferred path (its
         // laundering is caught in ApplyMoveParamTransfer); a field/element source is handled above.
         if (argNV.FieldName.empty() && !argNV.IsElementAccess
-            && !argNV.CallerName.empty() && !IsDirectCallArgument(ctx)
+            && !argNV.CallerName.empty() && !IsMoveCallArg(ctx)
             && compiler->IsVariableBorrowedOwningValue(argNV.CallerName))
             return argNV;
 
@@ -4303,7 +4323,7 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
             argNV.Primary = ptrVal;
             argNV.IsExplicitMove = true;
             argNV.IsRvalue = true;
-            if (IsDirectCallArgument(ctx)) return argNV;
+            if (IsMoveCallArg(ctx)) return argNV;
         }
 
         // DBMOVE: a non-owning raw pointer moved as a C++ brace or call argument is a plain copy,
@@ -4322,7 +4342,7 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
                 || (encodedClosure != nullptr && encodedClosure->IsThinFnPtr()));
         if (movingThinFunction)
         {
-            if (IsDirectCallArgument(ctx))
+            if (IsMoveCallArg(ctx))
             {
                 argNV.IsExplicitMove = true;
                 return argNV;
@@ -4568,7 +4588,7 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
         if (!argNV.TypeAndValue.Pointer && argNV.Storage
             && argNV.TypeAndValue.IsFatInterfaceValue()
             && !compiler->IsCoreUniqueType(argNV.TypeAndValue.TypeName)
-            && !IsDirectCallArgument(ctx)
+            && !IsMoveCallArg(ctx)
             && !argNV.CallerName.empty() && compiler->IsVariableOwning(argNV.CallerName))
         {
             compiler->builder->CreateStore(
@@ -4602,7 +4622,7 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
                 // CallerName, and the move-tracking it drives marks the WHOLE field moved even
                 // though only one element left. Keep the eager behavior there.
                 // A CFlat struct operand is an operator call's argument: the same deferred hand-off.
-                if ((IsDirectCallArgument(ctx)
+                if ((IsMoveCallArg(ctx)
                      || (IsOperatorOperand(ctx) && compiler->IsNativeOperandStruct(argNV.TypeAndValue.TypeName)))
                     && !argNV.IsElementAccess)
                 {
@@ -4777,7 +4797,7 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
             }
             // A scalar has no ownership state to detach, but an explicit move still carries the
             // C++ value category needed by a foreign rvalue-reference parameter.
-            if (IsDirectCallArgument(ctx) && !argNV.IsElementAccess)
+            if (IsMoveCallArg(ctx) && !argNV.IsElementAccess)
                 argNV.IsExplicitMove = true;
             // `move ZERO` is a new value, not the macro's literal.
             argNV.IsCxxMacroGlobal = false;
@@ -4826,7 +4846,7 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
         // value path above. Returning a DETACHED variable here strips CallerName/IsOwning and
         // inverts the move/borrow tie-breaker, so 'take(move p)' picked the BORROW overload.
         // Element accesses stay eager (the deferred path would mark the whole field moved).
-        if (IsDirectCallArgument(ctx) && !argNV.IsElementAccess)
+        if (IsMoveCallArg(ctx) && !argNV.IsElementAccess)
         {
             argNV.IsExplicitMove = true;
             return argNV;

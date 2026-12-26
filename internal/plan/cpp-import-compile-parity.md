@@ -368,7 +368,7 @@ and open cases. The open ones differ in CodeGeneration (410-718 vs 86 ms) and de
 1. Demand set up front (torch): slow cases take 2-3 demand-companion rounds, each re-hands all lazy
    decls (~53 ms) and re-emits the module (~34 ms). Compute the closure before round 1 (D1's
    between-round delta failed; an up-front closure is untried). Est. -3..-5% on torch_02..07.
-2. Retry D4 lazy C++ declarations after p3/cpp-signature-registration-projects-records (N37): separate
+2. Retry D4 lazy C++ declarations after p4/cpp-signature-registration-projects-records (N37): separate
    member-operator overload ordering from record projection first. Upper bound -3.6% torch instructions.
 3. Lazy ABI recipes: RegisterCSignatures ~308 ms per torch case (BuildAbiRecipeFromClangPlan -> GetType
    -> EnsureCxxRecordProjected -> CompleteCxxRecordSpecialMembers for every harvested function). Likely

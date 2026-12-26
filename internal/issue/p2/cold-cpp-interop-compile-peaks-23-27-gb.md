@@ -328,3 +328,15 @@ footprint is attributed. 67% is BumpPtrAllocator blocks, spread over hundreds of
 ParmVarDecl 3.4%); 10% is growing arrays, two thirds of it SourceManager macro-expansion entries; file buffers 2%.
 CFlat's own data is under 8%. So neither the allocator nor a CFlat structure hides the "about 4.2 GB not in clang's
 counters": the cost is the repeated closures, and only `internal/plan/cpp-import-module-reuse.md` lowers it.
+
+## Rulings 2026-12-24 (candidate-group skip; one TU per .cb file)
+
+Skip. Already RULED 2026-11-18 (maintainer): no candidate-group skip. Nothing added; the lines above that still say "needs a
+maintainer ruling on when a candidate group may be skipped" predate it and are closed by it.
+
+One TU per file. RULED 2026-12-24 (Fable, delegated by the maintainer; PRECEDENT 2026-11-08 (maintainer) "each import is already a module ... no shared libc++ preamble / PCH across groups"; veto open):
+NO - one .cb file's C++ imports are NOT merged into one translation unit, in any of the three forms asked. One import line is one
+unit; headers that must see each other are written as a grouped import `import {"a.h", "b.h"};` (documented in doc/LANGUAGE.md),
+and the memory is lowered by internal/plan/cpp-import-module-reuse.md only. Rejected: merging always / by default / on no clash -
+each changes picks against master (4 test headers clash, cpp_late_lookup.hpp parses differently) and removes the documented
+per-import isolation. No program changes, no leg moves. Not a build item.

@@ -1,5 +1,6 @@
 import cpp "cpp_interop_basic.h";
 import cpp "cpp_interop_t520_callable.h";
+import cpp "cpp_interop_cxvar_callable.h";
 
 expect_error("callback parameter of nontrivial C++ class type by value is not supported") {
     int bad_callback(cppi.Tracked value) { return value.value(); }
@@ -22,4 +23,72 @@ expect_error("by value is not supported here: the header declares no function po
 int thinabiFloatUnionCb(thinabi.FloatU u, int k) { return k; }
 expect_error("by value is not supported here: the header declares no function pointer type with this signature") {
     int thinabiFloatUnionUse() { return thinabi.float_union_tpl(thinabiFloatUnionCb); }
+}
+
+// CXVAR r1: a function<> VARIABLE of that shape is refused on every route into C++ (the same message).
+int cxvCb(std.complex<float> p, int k, int j) { return k + j; }
+struct CxvH { function<int(std.complex<float>, int, int)> f; };
+expect_error("by value is not supported here: the header declares no function pointer type with this signature") {
+    int cxvTemplateArg() { function<int(std.complex<float>, int, int)> v = cxvCb; return cxv_tpl(v); }
+}
+expect_error("by value is not supported here: the header declares no function pointer type with this signature") {
+    int cxvStdFunctionArg() { function<int(std.complex<float>, int, int)> v = cxvCb; return cxv_fn(v); }
+}
+expect_error("by value is not supported here: the header declares no function pointer type with this signature") {
+    int cxvMethodArg() {
+        CxvBag bag = default;
+        function<int(std.complex<float>, int, int)> v = cxvCb;
+        bag.add(v);
+        return 0;
+    }
+}
+expect_error("by value is not supported here: the header declares no function pointer type with this signature") {
+    int cxvTernaryArg() {
+        function<int(std.complex<float>, int, int)> v = cxvCb;
+        function<int(std.complex<float>, int, int)> w = cxvCb;
+        return cxv_tpl(true ? v : w);
+    }
+}
+expect_error("by value is not supported here: the header declares no function pointer type with this signature") {
+    int cxvElementArg() {
+        function<int(std.complex<float>, int, int)>[2] arr = {cxvCb, cxvCb};
+        return cxv_tpl(arr[1]);
+    }
+}
+expect_error("by value is not supported here: the header declares no function pointer type with this signature") {
+    int cxvFieldArg() {
+        CxvH h = default;
+        h.f = cxvCb;
+        return cxv_tpl(h.f);
+    }
+}
+// CXVAR r3: constructors and assignments that take the value through a template are hand-overs too.
+expect_error("by value is not supported here: the header declares no function pointer type with this signature") {
+    int cxvTemplateCtor() {
+        function<int(std.complex<float>, int, int)> v = cxvCb;
+        CxvHold h = CxvHold(v);
+        return h.r;
+    }
+}
+expect_error("by value is not supported here: the header declares no function pointer type with this signature") {
+    int cxvStdFunctionInit() {
+        function<int(std.complex<float>, int, int)> v = cxvCb;
+        std.function<int(std.complex<float>, int, int)> f = v;
+        return 0;
+    }
+}
+expect_error("by value is not supported here: the header declares no function pointer type with this signature") {
+    int cxvStdFunctionAssign() {
+        function<int(std.complex<float>, int, int)> v = cxvCb;
+        std.function<int(std.complex<float>, int, int)> f = default;
+        f = v;
+        return 0;
+    }
+}
+// CXVAR r4: a class template instance is shown as the source spells it, not by its mangled name.
+expect_error("callback passing C++ class type 'std.complex<float>' by value is not supported here") {
+    int cxvShownName() {
+        function<int(std.complex<float>, int, int)> v = cxvCb;
+        return cxv_tpl(v);
+    }
 }

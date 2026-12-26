@@ -1015,6 +1015,9 @@ struct stringbuilder
         appendCStr(s);
     }
 
+    // Append a character as itself, as toString(char) does; an i8 appends as a number.
+    void append(char c) { appendChar((i8)c); }
+
     // Append a signed 32-bit integer formatted as decimal.
     void append(i32 n)
     {

@@ -588,12 +588,13 @@ class XmlNode : IJSON, IJSONArray, IJSONKinds
         return n._text;
     }
 
-    // Child at `index` as a nested object, or default if out of range/leaf.
+    // Child at `index` as a nested object: one with child elements, or an empty one (`<i/>`).
+    // Default (null) if out of range or text only.
     IJSON getObject(int index)
     {
         XmlNode* n = _getIndex(index);
         IJSON result = default;
-        if (n != nullptr && n._childCount > 0)
+        if (n != nullptr && (n._childCount > 0 || n._text.length() == 0))
             result = n;
         return result;
     }

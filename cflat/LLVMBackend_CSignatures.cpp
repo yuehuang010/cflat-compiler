@@ -3328,6 +3328,7 @@ void LLVMBackend::MapRawRecords(const cflat_cinterop::ExtractResult& raw, std::v
             rec.canPassInRegisters = r.canPassInRegisters;
             rec.isEmptyRecord = r.isEmptyRecord;
             rec.passedInFpRegisters = r.passedInFpRegisters;
+            rec.fpLeaves = r.fpLeaves;
             rec.hasDeletedDefaultCtor = r.hasDeletedDefaultCtor;
             rec.hasDeletedCopyCtor = r.hasDeletedCopyCtor;
             rec.hasDefaultCtor = r.hasDefaultCtor; rec.hasCopyCtor = r.hasCopyCtor;

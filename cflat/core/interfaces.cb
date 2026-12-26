@@ -252,7 +252,8 @@ interface IJSONArray {
     double getDouble(int index);
     // Element at the given index as a string.
     string getString(int index);
-    // Element at the given index as a nested object.
+    // Element at the given index as a nested object. Null when the element is not an object:
+    // reflect_set skips a list<struct> element whose getObject(index) is null.
     IJSON  getObject(int index);
 };
 

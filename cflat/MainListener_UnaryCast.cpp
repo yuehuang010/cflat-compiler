@@ -1940,7 +1940,7 @@ MainListener::UnevaluatedOperandType MainListener::EvaluateOperandTypeOnly(
                 compiler->nullEventLog_.erase(tmpFn);
                 compiler->DropIndirectNullSets(tmpFn);
                 compiler->pendingReturnDangleChecks_.erase(tmpFn);
-                compiler->lexicalLoops_.erase(tmpFn);
+                compiler->endedOwners_.erase(tmpFn);
                 compiler->pendingNullIfaceDispatch_.erase(tmpFn);
                 compiler->uniqueFieldBorrowReturns_.erase(tmpFn);
                 std::erase_if(compiler->paramRetainsMemo_, [&](const auto& e) { return e.first.first == tmpFn; });

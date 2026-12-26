@@ -644,6 +644,10 @@ bool LLVMBackend::EmitCxxStructorCall(const std::string& typeName,
                         return false;
                     }
                 }
+            // Template and converting constructors take function values through other slot types.
+            for (size_t i = 0; i < loweredArgVars.size(); ++i)
+                if (i + 1 >= st.params.size() || st.isTemplateSpecialization || !st.params[i + 1].IsThinFnPtr())
+                    RefuseUnplannedCallbackConversion(loweredArgVars[i], typeName);
             for (size_t i = 0; i < loweredArgVars.size() && i + 1 < st.params.size(); ++i)
             {
                 if (!st.params[i + 1].IsFunctionPointer
@@ -670,6 +674,18 @@ bool LLVMBackend::EmitCxxStructorCall(const std::string& typeName,
                         RejectThrowingCxxFunction(*sym, named.CallerName);
                         named.Primary = sym->Function;
                         loweredExtraArgs[i] = sym->Function;
+                    }
+                // Constructor slots take the same thin entry, or refusal, as a method's.
+                const TypeAndValue& param = st.params[i + 1];
+                if (!param.IsThinFnPtr() || (param.Pointer && !param.IsAlias && !param.IsRvalueRef))
+                    continue;
+                RefuseUnplannedCallbackStore(param, loweredExtraArgs[i], nullptr);
+                if (auto* fn = llvm::dyn_cast_or_null<llvm::Function>(loweredExtraArgs[i]))
+                    if (const auto* own = FindSymbolForFunction(fn); own != nullptr && !own->External)
+                    {
+                        TypeAndValue thin = param;
+                        thin.Pointer = thin.IsAlias = thin.IsRvalueRef = false;
+                        loweredExtraArgs[i] = MakeThinFnPtrValue(fn, thin);
                     }
             }
             callArgVars = &loweredArgVars;
@@ -1132,7 +1148,7 @@ bool LLVMBackend::EmitCxxStructorCall(const std::string& typeName,
         // A constructor or assignment without noexcept can throw into this frame's cleanup.
         const bool mayUnwind = CalleeMayUnwind(sym);
         HandOverCxxRegisterArguments(sym, indirectArgAddrs, args);
-        RefuseUnplannedCallbackArguments(args);
+        if (extraArgVars == nullptr) RefuseUnplannedCallbackArguments(args);
         if (recipe.hasLowering)
             EmitAbiLoweredCall(sym, args, assignmentResultTemp,
                                indirectArgAddrs.empty() ? nullptr : &indirectArgAddrs,
@@ -3954,6 +3970,7 @@ void LLVMBackend::ConstructThroughCxxCtorWrapper(NamedVariable& arg, const Named
                                                  const std::string& wrapperName,
                                                  llvm::Value* intoSlot)
 {
+        RefuseUnplannedCallbackConversion(source, targetType);
         llvm::Type* objectType = GetType(TypeAndValue{ .TypeName = targetType });
         auto* wrapperSlot = intoSlot != nullptr ? intoSlot : CreateAlloca(objectType);
         NamedVariable self;
@@ -4041,6 +4058,21 @@ bool LLVMBackend::MaterializeImplicitCxxClassArgument(NamedVariable& arg,
                                                        llvm::Value* intoSlot,
                                                        bool allowTemplateClassConversion,
                                                        bool allowScalarNarrowing)
+{
+    // A function value converted to a C++ class is handed over.
+    const NamedVariable source = arg;
+    if (!MaterializeImplicitCxxClassArgumentImpl(arg, param, intoSlot, allowTemplateClassConversion,
+                                                 allowScalarNarrowing))
+        return false;
+    RefuseUnplannedCallbackConversion(source, param.TypeName);
+    return true;
+}
+
+bool LLVMBackend::MaterializeImplicitCxxClassArgumentImpl(NamedVariable& arg,
+                                                           const TypeAndValue& param,
+                                                           llvm::Value* intoSlot,
+                                                           bool allowTemplateClassConversion,
+                                                           bool allowScalarNarrowing)
 {
         // Same decay as ClassifyCxxImplicitArgument: the unnamed `new T[n]` result converts as its T*.
         if (arg.TypeAndValue.IsArrayView && arg.TypeAndValue.Pointer && arg.Storage == nullptr
@@ -6377,10 +6409,6 @@ LLVMBackend::CxxConvertingCtorResult LLVMBackend::ConvertThroughNativeConverting
         }
         else if (valueType->isIntegerTy() || valueType->isFloatingPointTy())
         {
-            // A constant zero keeps its zero-initialization meaning (`T t = 0;`).
-            if (auto* constant = llvm::dyn_cast_or_null<llvm::Constant>(source.Primary);
-                constant != nullptr && constant->isNullValue())
-                return Result::NotApplicable;
             // The call-argument shape of a primitive: untyped, its source type kept for
             // inference and ranking only (a scoped enum keeps its identity), as `T(u)` builds it.
             // A call argument may already have that shape (keep its recorded source type).
@@ -6429,11 +6457,15 @@ LLVMBackend::CxxConvertingCtorResult LLVMBackend::ConvertThroughNativeConverting
         converted.Primary = built;
         converted.BaseType = built->getType();
         converted.IsRvalue = true;
+        CopyConsumeFacts(converted, source);
+        converted.ConsumeBorrowed = source.TypeAndValue.Pointer
+            || IsCoreUniqueType(source.TypeAndValue.TypeName) || IsOwningValueType(source.TypeAndValue.TypeName);
         source = std::move(converted);
         return Result::Converted;
 }
 
-bool LLVMBackend::NativeConvertingCtorArgument(const NamedVariable& arg, const TypeAndValue& param)
+bool LLVMBackend::NativeConvertingCtorArgument(const NamedVariable& arg, const TypeAndValue& param,
+                                               std::string_view sourceText)
 {
         if (param.Pointer || param.ElemPointer || param.IsAlias || param.IsRvalueRef
             || param.IsArrayView || param.IsFunctionPointer || param.IsInterface || param.IsSimd
@@ -6443,7 +6475,7 @@ bool LLVMBackend::NativeConvertingCtorArgument(const NamedVariable& arg, const T
         struct Restore { bool& flag; bool saved; ~Restore() { flag = saved; } }
             restore{ nativeConvertingCtorArgs_, std::exchange(nativeConvertingCtorArgs_, false) };
         NamedVariable probe = arg;
-        return ConvertThroughNativeConvertingCtor(probe, param, /*cxxValueClass*/ false, {},
+        return ConvertThroughNativeConvertingCtor(probe, param, /*cxxValueClass*/ false, sourceText,
                                                   /*probeOnly*/ true)
             == CxxConvertingCtorResult::Converted;
 }

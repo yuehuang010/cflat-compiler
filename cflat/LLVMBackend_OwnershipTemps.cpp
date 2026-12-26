@@ -199,6 +199,22 @@ std::optional<bool> LLVMBackend::CoreUniqueNullTest(const llvm::CallBase* call) 
         return std::nullopt;
     }
 
+bool LLVMBackend::IsCoreUniqueGet(const llvm::CallBase* call) const
+{
+        const auto* sym = CoreUniqueMethod(call);
+        return sym != nullptr && sym->SourceName == "get";
+    }
+
+bool LLVMBackend::IsDestructorCall(const llvm::CallBase* call) const
+{
+        const llvm::Function* callee = call != nullptr ? call->getCalledFunction() : nullptr;
+        if (callee == nullptr) return false;
+        for (const auto& [name, destructor] : fullDestructorCache_)
+            if (destructor == callee) return true;
+        return std::ranges::any_of(dataStructures,
+            [&](const auto& entry) { return entry.second.Destructor == callee; });
+    }
+
 bool LLVMBackend::IsCxxReferenceAliasArm(const llvm::Value* value) const
 {
         auto* call = llvm::dyn_cast_or_null<llvm::CallBase>(value);
@@ -232,6 +248,19 @@ void LLVMBackend::PropagateAliasValue(llvm::Value* trueValue, llvm::Value* false
         if (joined != nullptr && (IsAliasValue(trueValue) || IsAliasValue(falseValue)))
             RegisterAliasValue(joined);
     }
+
+void LLVMBackend::RegisterTempSubscriptValue(llvm::Value* value)
+{
+    if (value != nullptr && !IsTempSubscriptValue(value)) tempSubscriptValues_.emplace_back(value);
+}
+
+bool LLVMBackend::IsTempSubscriptValue(const llvm::Value* value) const
+{
+    if (value == nullptr) return false;
+    for (const llvm::WeakVH& known : tempSubscriptValues_)
+        if (static_cast<llvm::Value*>(known) == value) return true;
+    return false;
+}
 
 void LLVMBackend::RegisterTempFieldValue(llvm::Value* value)
 {
@@ -1453,12 +1482,6 @@ void LLVMBackend::RecordPendingReturnDangleCheck(llvm::AllocaInst* slot,
         pendingReturnDangleChecks_[bb->getParent()].push_back(std::move(check));
 }
 
-void LLVMBackend::MarkLoopHeader(llvm::BasicBlock* header)
-{
-        if (header == nullptr || header->getParent() == nullptr || stackNamedVariable.empty()) return;
-        lexicalLoops_[header->getParent()].push_back({ header, stackNamedVariable.back().resumeBlock });
-}
-
 void LLVMBackend::RecordPendingReachingSlotCheck(PendingReturnDangleCheck check)
 {
         if ((check.Slot == nullptr && !check.OwnerStillHolds) || check.Block == nullptr || check.Block->getParent() == nullptr) return;
@@ -1472,7 +1495,45 @@ void LLVMBackend::DiscardPendingReturnDangleChecks(llvm::Function* F)
 {
         if (!F) return;
         pendingReturnDangleChecks_.erase(F);
-        lexicalLoops_.erase(F);
+        endedOwners_.erase(F);
+    }
+
+bool LLVMBackend::IsOwnerVariable(const NamedVariable& nv)
+{
+        return !nv.IsMoved && !nv.IsAliasBorrow && !nv.TypeAndValue.IsAlias
+            && (nv.IsOwning || (!nv.IsBorrowedOwningValue && !nv.IsBorrowed
+                && IsOwningValueType(nv.TypeAndValue.TypeName)));
+    }
+
+void LLVMBackend::RecordEndedOwners(const StackState& frame)
+{
+        llvm::Function* fn = currentFunction;
+        if (fn == nullptr) return;
+        for (const auto& [name, nv] : frame.namedVariable)
+        {
+            auto* slot = llvm::dyn_cast_or_null<llvm::AllocaInst>(nv.Storage);
+            if (slot == nullptr || slot->getFunction() != fn || !slot->getAllocatedType()->isStructTy())
+                continue;
+            endedOwners_[fn].push_back({ slot, nv.BindOrder != 0 ? nv.BindOrder : ~uint64_t{ 0 },
+                IsOwnerVariable(nv) });
+        }
+    }
+
+std::vector<llvm::AllocaInst*> LLVMBackend::EndedOwnerSlots(llvm::Function* F) const
+{
+        std::vector<llvm::AllocaInst*> owners;
+        auto found = endedOwners_.find(F);
+        if (found == endedOwners_.end()) return owners;
+        // Oldest binding first: an alias local shares its owner's slot.
+        std::map<llvm::AllocaInst*, const EndedOwner*> oldest;
+        for (const EndedOwner& rec : found->second)
+        {
+            auto [pos, fresh] = oldest.try_emplace(rec.Slot, &rec);
+            if (!fresh && rec.BindOrder < pos->second->BindOrder) pos->second = &rec;
+        }
+        for (const auto& [slot, rec] : oldest)
+            if (rec->Owner) owners.push_back(slot);
+        return owners;
     }
 
 llvm::Value* LLVMBackend::NullIfaceHandleValue(const llvm::WeakVH& h)
@@ -12657,7 +12718,8 @@ bool LLVMBackend::IsNativeOperandStruct(const std::string& typeName)
 void LLVMBackend::NoteOperandSource(llvm::Value* value, const NamedVariable& source)
 {
     if (value == nullptr || !value->getType()->isStructTy() || llvm::isa<llvm::Constant>(value)
-        || source.TypeAndValue.Pointer || !IsNativeOperandStruct(source.TypeAndValue.TypeName))
+        || source.TypeAndValue.Pointer
+        || (source.TypeAndValue.TypeName != "string" && !IsNativeOperandStruct(source.TypeAndValue.TypeName)))
         return;
     // The innermost expression that produced the value is its source: a wrapper (parentheses) does
     // not replace it, as a call argument's parentheses are transparent. A written `move` does.
@@ -12665,7 +12727,8 @@ void LLVMBackend::NoteOperandSource(llvm::Value* value, const NamedVariable& sou
     auto found = sources.find(value);
     if (found != sources.end() && (found->second.IsExplicitMove || !source.IsExplicitMove))
         return;
-    sources[value] = source;
+    NamedVariable& noted = sources[value] = source;
+    StampCallArgument(noted);
 }
 
 void LLVMBackend::NoteOperandTempRegistered(llvm::Value* value, const std::string& typeName)
@@ -12676,10 +12739,21 @@ void LLVMBackend::NoteOperandTempRegistered(llvm::Value* value, const std::strin
     source.TernaryTempAlreadyRegistered = true;
 }
 
+void LLVMBackend::CopyConsumeFacts(NamedVariable& argument, const NamedVariable& source)
+{
+    argument.ConsumeMark = source.ConsumeMark;
+    argument.MoveEventMark = source.MoveEventMark;
+    argument.ConsumeContext = source.ConsumeContext;
+    argument.ConsumeName = source.ConsumeName;
+    argument.ConsumePath = source.ConsumePath;
+    argument.ConsumeBorrowed = source.ConsumeBorrowed;
+}
+
 // The ownership facts of one expression result, as both a function-call argument and an operator
 // operand carry them into CreateOverloadedFunctionCall.
 void LLVMBackend::CopyArgumentOwnershipFacts(NamedVariable& argument, const NamedVariable& source)
 {
+    CopyConsumeFacts(argument, source);
     argument.FromOwningTempField = source.FromOwningTempField;
     argument.OwningTempParent = source.OwningTempParent;
     argument.MovableTempField = source.MovableTempField;
@@ -12727,8 +12801,15 @@ void LLVMBackend::CopyArgumentOwnershipFacts(NamedVariable& argument, const Name
 void LLVMBackend::ApplyOperandSource(NamedVariable& argument)
 {
     llvm::Value* value = argument.Primary;
-    if (value == nullptr || !value->getType()->isStructTy()
-        || !IsNativeOperandStruct(argument.TypeAndValue.TypeName))
+    if (value == nullptr || !value->getType()->isStructTy()) return;
+    // A `string` operand takes only its consume marks: `+` borrows it until the call.
+    if (argument.TypeAndValue.TypeName == "string" && operandSources_)
+    {
+        if (auto found = operandSources_->find(value); found != operandSources_->end())
+            CopyConsumeFacts(argument, found->second);
+        return;
+    }
+    if (!IsNativeOperandStruct(argument.TypeAndValue.TypeName))
         return;
     // A lowering that already spilled and registered this temporary owns it.
     if (argument.TernaryTempAlreadyRegistered && argument.Storage != nullptr) return;
@@ -12753,6 +12834,65 @@ void LLVMBackend::ApplyOperandSource(NamedVariable& argument)
     if (found == sources.end() || found->second.Storage == nullptr)
         argument.Storage = produced && !IsOwnedStructTempSince(OwnedTempMark{}, loweredStorage)
             ? nullptr : loweredStorage;
+}
+
+bool LLVMBackend::IsOwnedTempAddress(const llvm::Value* address) const
+{
+    while (auto* gep = llvm::dyn_cast_or_null<llvm::GEPOperator>(address))
+        address = gep->getPointerOperand();
+    if (address == nullptr) return false;
+    for (const auto& temp : pendingOwnedStructTemps)
+        if (temp.Alloca == address) return true;
+    for (const auto& entry : armOwnedSlots_)
+        if (entry.second == address) return true;
+    return false;
+}
+
+bool LLVMBackend::IsTemporaryHome(const llvm::Value* slot) const
+{
+    if (auto* join = llvm::dyn_cast_or_null<llvm::PHINode>(slot))
+        return llvm::all_of(join->incoming_values(),
+            [this](const llvm::Value* incoming) { return IsTemporaryHome(incoming); });
+    return slot != nullptr && IsOwnedTempAddress(slot);
+}
+
+llvm::Value* LLVMBackend::FindOperandHome(llvm::Value* value)
+{
+    if (value == nullptr || llvm::isa<llvm::Constant>(value)
+        || !(value->getType()->isStructTy() || value->getType()->isArrayTy()))
+        return nullptr;
+    if (llvm::Value* slot = FindArmOwnedSlot(value)) return slot;
+    // A whole imported C++ prvalue keeps C++'s own copy / elision rules; only its subobjects bind.
+    auto* st = llvm::dyn_cast<llvm::StructType>(value->getType());
+    const bool cxxRecord = st != nullptr && st->hasName() && IsCxxRecord(st->getName().str());
+    if (auto* load = llvm::dyn_cast<llvm::LoadInst>(value))
+        if (IsOwnedTempAddress(load->getPointerOperand())
+            && (!cxxRecord || llvm::isa<llvm::GEPOperator>(load->getPointerOperand())))
+            return load->getPointerOperand();
+    if (auto* extract = llvm::dyn_cast<llvm::ExtractValueInst>(value))
+        if (llvm::Value* base = FindOperandHome(extract->getAggregateOperand()))
+        {
+            std::vector<llvm::Value*> indices{ builder->getInt32(0) };
+            for (unsigned index : extract->getIndices()) indices.push_back(builder->getInt32(index));
+            return builder->CreateInBoundsGEP(extract->getAggregateOperand()->getType(), base, indices, "homeaddr");
+        }
+    if (cxxRecord) return nullptr;
+    for (auto* user : value->users())
+        if (auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
+            store != nullptr && store->getValueOperand() == value)
+            for (const auto& temp : pendingOwnedStructTemps)
+                if (temp.Alloca == store->getPointerOperand()) return store->getPointerOperand();
+    return nullptr;
+}
+
+llvm::Value* LLVMBackend::FindOperandHomeInBlock(llvm::Value* value, llvm::Instruction* before)
+{
+    if (before == nullptr) return nullptr;
+    const auto savedIP = builder->saveIP();
+    builder->SetInsertPoint(before);
+    llvm::Value* home = FindOperandHome(value);
+    builder->restoreIP(savedIP);
+    return home;
 }
 
 llvm::Value* LLVMBackend::RegisterBorrowedOwningStructTemp(const NamedVariable& arg, bool fromTernaryArm)
@@ -13366,6 +13506,7 @@ void LLVMBackend::DiscardOwnedTempsSince(const OwnedTempMark& mark)
         aliasValues_.clear();
         aliasTransferResults_.clear();
         tempFieldValues_.clear();
+        tempSubscriptValues_.clear();
     }
 
 LLVMBackend::DetectionLedgerSnapshot LLVMBackend::SnapshotDetectionLedgers() const
@@ -13391,6 +13532,7 @@ LLVMBackend::DetectionLedgerSnapshot LLVMBackend::SnapshotDetectionLedgers() con
         snapshot.aliasTransferResults_ = aliasTransferResults_;
         snapshot.aliasReturnTempSlots_ = aliasReturnTempSlots_;
         snapshot.tempFieldValues_ = tempFieldValues_;
+        snapshot.tempSubscriptValues_ = tempSubscriptValues_;
         return snapshot;
 }
 
@@ -13416,6 +13558,7 @@ void LLVMBackend::RestoreDetectionLedgers(DetectionLedgerSnapshot snapshot)
         aliasTransferResults_ = std::move(snapshot.aliasTransferResults_);
         aliasReturnTempSlots_ = std::move(snapshot.aliasReturnTempSlots_);
         tempFieldValues_ = std::move(snapshot.tempFieldValues_);
+        tempSubscriptValues_ = std::move(snapshot.tempSubscriptValues_);
 }
 
 void LLVMBackend::FlushOwnedTemps()
@@ -13465,6 +13608,7 @@ void LLVMBackend::FlushOwnedTemps()
         aliasValues_.clear();
         aliasTransferResults_.clear();
         tempFieldValues_.clear();
+        tempSubscriptValues_.clear();
     }
 
 bool LLVMBackend::NeedsConditionalDropFlag(const NamedVariable& namedVar) const
@@ -14908,12 +15052,14 @@ bool LLVMBackend::MakeThisClosureCopySite(const std::string& typeName, ThisClosu
         return true;
 }
 
-void LLVMBackend::NoteThisClosureCopySite(const std::string& typeName, ThisClosureCopyKind kind)
+void LLVMBackend::NoteThisClosureCopySite(const std::string& typeName, ThisClosureCopyKind kind,
+                                          bool inPlaceCtor)
 {
         ThisClosureCopySite site;
         if (!MakeThisClosureCopySite(typeName, kind, site)) return;
+        site.InPlaceCtor = inPlaceCtor;
         if (kind == ThisClosureCopyKind::CtorReturn && site.Function != nullptr)
-            byValueCtorStructs_[site.Function] = typeName;
+            byValueCtorStructs_[site.Function] = site;
         PushThisClosureCopySite(std::move(site));
 }
 
@@ -14955,11 +15101,14 @@ std::string LLVMBackend::ThisClosureStoringType(const std::string& typeName) con
 
 bool LLVMBackend::ThisClosureSiteRefused(const ThisClosureCopySite& site) const
 {
-        if (site.Kind != ThisClosureCopyKind::CtorReturn && site.FromGenericAggregateBody) return false;
         if (site.Kind != ThisClosureCopyKind::CtorReturn)
+        {
+            if (site.FromGenericAggregateBody) return false;
             if (auto it = byValueCtorStructs_.find(site.Function); it != byValueCtorStructs_.end()
-                && !ThisClosureStoringType(it->second).empty())
+                && ThisClosureSiteRefused(it->second))
                 return false;
+        }
+        else if (site.InPlaceCtor && StructStoresClosureField(site.TypeName)) return false;
         return !ThisClosureStoringType(site.TypeName).empty();
 }
 

@@ -3776,7 +3776,7 @@ int byValueAliasOperatorLegs()
     passed += Test("spelled alias unary named matches direct call", baTOperatorSignature(1, false), baTOperatorSignature(1, true));
     passed += Test("spelled alias unary named signature", baTOperatorSignature(1, false), 5050101);
     passed += Test("alias unary field matches direct call", baTOperatorSignature(2, false), baTOperatorSignature(2, true));
-    passed += Test("alias unary field signature", baTOperatorSignature(2, false), 5050202);
+    passed += Test("alias unary field signature", baTOperatorSignature(2, false), 5050101);
     passed += Test("alias unary dereference matches direct call", baTOperatorSignature(3, false), baTOperatorSignature(3, true));
     passed += Test("alias unary dereference signature", baTOperatorSignature(3, false), 6060101);
     passed += Test("alias minus named matches direct call", baTOperatorSignature(4, false), baTOperatorSignature(4, true));
@@ -3909,7 +3909,7 @@ int byValueAliasTempLegs()
     }
     { BaT x = baTPass(baTPass(baTMk(13))); BaT y = baTMk(83); passed += Test("alias temp counted nested", x.val() * 100 + y.val(), 1383); }
     { baTPass(baTMk(17)); }
-    passed += Test("alias temp counted ctor/dtor", baCtor * 100 + baDtor, 3939);
+    passed += Test("alias temp counted ctor/dtor", baCtor * 100 + baDtor, 3838);
     baCtor = 0; baDtor = 0;
     { BaT x = baTProtoPass(baTMk(5)); BaT y = baTMk(77);
         passed += Test("alias prototype inferred call", x.val() * 100 + y.val(), 577); }
@@ -5355,6 +5355,8 @@ int OpownLegs()
     if (r != 0) return r + 700;
     r = OpownTempCall();
     if (r != 0) return r + 800;
+    r = TmpcallLegs();
+    if (r != 0) return r + 900;
     return 0;
 }
 
@@ -5575,5 +5577,262 @@ int OpownBorrows(int c)
     OpownQ* pq = &q;
     int n = ~pq?.o;
     if (n != 5 || opownLive != 2) return 5;
+    return 0;
+}
+
+// Operators and method calls on temporaries: a method named on a call result is a method (not
+// operator()), a default argument may build a temporary, and the receiver is one object.
+int tmpcallLive = 0;
+int tmpcallSel = 1;   // a runtime selector: the `?:` below is a real join
+class TmpcallN { int id = 0; TmpcallN(int i) { this.id = i; tmpcallLive++; } ~TmpcallN() { tmpcallLive--; } };
+struct TmpcallO
+{
+    int a = 1;
+    unique TmpcallN* p = nullptr;
+    int operator~() { this.p = new TmpcallN(1); return 1; }
+    int operator()(int k) { this.a += k; this.p = new TmpcallN(k); return this.a; }
+    int operator[](int k) { this.p = new TmpcallN(k); return k; }
+    int go(int k) { this.p = new TmpcallN(k); return k * 1000; }
+    int operator-(TmpcallO z = tmpcallMk(2)) { this.p = new TmpcallN(7); return this.a * 10 + z.a; }
+};
+TmpcallO tmpcallMk(int a) { TmpcallO s = default; s.a = a; s.p = new TmpcallN(a); return s; }
+struct TmpcallQ { TmpcallO o = default; };
+TmpcallQ tmpcallMq(int a) { TmpcallQ q = default; q.o = tmpcallMk(a); return q; }
+struct TmpcallV { int a = 3; int go(TmpcallV z = tmpcallMv(2)) { return this.a * 10 + z.a; } };
+TmpcallV tmpcallMv(int k) { TmpcallV v = default; v.a = k; return v; }
+
+int TmpcallLegs()
+{
+    // Each temporary dies at the end of its statement, so the counter is read after it.
+    int r = tmpcallMk(3).go(1);
+    if (r != 1000 || tmpcallLive != 0) return 1;
+    r = tmpcallMq(3).o.go(1);
+    if (r != 1000 || tmpcallLive != 0) return 2;
+    r = tmpcallMv(3).go();
+    if (r != 32 || tmpcallLive != 0) return 3;
+    r = -tmpcallMk(3);
+    if (r != 32 || tmpcallLive != 0) return 4;
+    r = ~tmpcallMk(3);
+    if (r != 1 || tmpcallLive != 0) return 5;
+    r = tmpcallMq(3).o[4];
+    if (r != 4 || tmpcallLive != 0) return 6;
+    r = tmpcallMq(3).o - tmpcallMk(2);
+    if (r != 32 || tmpcallLive != 0) return 7;
+    r = (tmpcallSel > 0 ? tmpcallMk(1) : tmpcallMk(2)).go(1);
+    if (r != 1000 || tmpcallLive != 0) return 10;
+    r = ~(tmpcallSel > 0 ? tmpcallMk(1) : tmpcallMk(2));
+    if (r != 1 || tmpcallLive != 0) return 11;
+    int c = TmpcallCompound();
+    if (c != 0 || tmpcallLive != 0) return 8;
+    c = TmpcallSinkTwin();
+    if (c != 0 || tmpcallLive != 0) return 9;
+    c = TmpcallHomeLegs();
+    if (c != 0 || tmpcallLive != 0) return 20 + c;
+    c = TmpcallNamedHomeLegs();
+    if (c != 0 || tmpcallLive != 0) return 40 + c;
+    c = TmpcallMixedLegs();
+    if (c != 0 || tmpcallLive != 0) return 60 + c;
+    c = TmpcallSubscriptValue();
+    if (c != 0) return 80 + c;
+    return 0;
+}
+
+// A field of an owning temporary moved into a `move` operand: the temporary's slot is cleared.
+void operator+=(move TmpcallO x, TmpcallO y) { tmpcallLive += 0; }
+void tmpcallSink(move TmpcallO x, TmpcallO y) { tmpcallLive += 0; }
+int TmpcallCompound()
+{
+    TmpcallO b = tmpcallMk(6);
+    (tmpcallMq(3).o) += b;
+    if (tmpcallLive != 1) return 1;
+    return 0;
+}
+int TmpcallSinkTwin()
+{
+    TmpcallO b = tmpcallMk(6);
+    tmpcallSink(tmpcallMq(3).o, b);
+    if (tmpcallLive != 1) return 1;
+    return 0;
+}
+
+// A temporary's part (parenthesised field, `?:` arms, array element) is one object with one owner.
+int operator!(alias TmpcallO x) { x.p = new TmpcallN(5); return x.a * 40; }
+int operator/(alias TmpcallO x, int k) { x.p = new TmpcallN(k); return x.a * 50 + k; }
+int operator^(alias TmpcallO x, alias TmpcallO y) { y.p = new TmpcallN(7); return x.a * 100 + y.a; }
+struct TmpcallQQ { TmpcallQ q = default; };
+TmpcallQQ tmpcallMqq(int a) { TmpcallQQ q = default; q.q = tmpcallMq(a); return q; }
+struct TmpcallA { TmpcallO[2] ar = default; };
+TmpcallA tmpcallMa(int a) { TmpcallA r = default; r.ar[1] = tmpcallMk(a); return r; }
+
+int TmpcallHomeLegs()
+{
+    int r = (tmpcallMq(3).o).go(3);
+    if (r != 3000 || tmpcallLive != 0) return 1;
+    r = ~(tmpcallMqq(3).q).o;
+    if (r != 1 || tmpcallLive != 0) return 2;
+    r = (tmpcallSel > 0 ? tmpcallMq(1).o : tmpcallMq(2).o).go(3);
+    if (r != 3000 || tmpcallLive != 0) return 3;
+    r = (tmpcallSel > 0 ? tmpcallMq(1).o : tmpcallMq(2).o)[3];
+    if (r != 3 || tmpcallLive != 0) return 4;
+    {
+        TmpcallO x = tmpcallMk(1);
+        r = (tmpcallSel > 0 ? move x : tmpcallMk(2)) - tmpcallMk(2);
+        if (r != 12) return 5;
+    }
+    if (tmpcallLive != 0) return 5;
+    r = tmpcallMa(3).ar[1].go(3);
+    if (r != 3000 || tmpcallLive != 0) return 6;
+    r = ~tmpcallMa(3).ar[1];
+    if (r != 1 || tmpcallLive != 0) return 7;
+    r = (tmpcallSel > 0 ? tmpcallMk(4) : tmpcallMk(6)) / 2;
+    if (r != 202 || tmpcallLive != 0) return 8;
+    r = !tmpcallMq(3).o;
+    if (r != 120 || tmpcallLive != 0) return 9;
+    r = (tmpcallMq(3).o) / 2;
+    if (r != 152 || tmpcallLive != 0) return 10;
+    r = tmpcallMk(5) ^ tmpcallMq(3).o;
+    if (r != 503 || tmpcallLive != 0) return 11;
+    TmpcallI ic = new TmpcallC();
+    r = ic.cb(2)(1) + ic.gg(3).f(1);
+    delete ic;
+    if (r != 25) return 12;
+    return 0;
+}
+
+struct TmpcallF { int k = 0; int operator()(int i) { return i * 10 + this.k; } };
+struct TmpcallG { TmpcallF f = default; };
+interface TmpcallI { TmpcallF cb(int k); TmpcallG gg(int k); };
+class TmpcallC : TmpcallI
+{
+    int q = 0;
+    TmpcallF cb(int k) { TmpcallF f = default; f.k = k; return f; }
+    TmpcallG gg(int k) { TmpcallG g = default; g.f.k = k; return g; }
+};
+
+// A named operand of a `move` or `alias` parameter keeps its facts in operator spelling too.
+int tmpcallBump(alias TmpcallO x, int k) { x.p = new TmpcallN(k); return x.a * 50 + k; }
+int TmpcallNamedHomeLegs()
+{
+    TmpcallO b = tmpcallMk(6);
+    { TmpcallQ x = tmpcallMq(3); x.o += b; }
+    if (tmpcallLive != 1) return 1;
+    { TmpcallO* p = new TmpcallO(); p.p = new TmpcallN(3); (*p) += b; delete p; }
+    if (tmpcallLive != 1) return 2;
+    { TmpcallO[2] x = default; x[1] = tmpcallMk(3); x[1] += b; }
+    if (tmpcallLive != 1) return 3;
+    { list<TmpcallO> l = default; l.add(tmpcallMk(3)); l[0] += b; }
+    if (tmpcallLive != 1) return 4;
+    { TmpcallO x = tmpcallMk(1); TmpcallO y = tmpcallMk(2); (tmpcallSel > 0 ? x : y) += b; }
+    if (tmpcallLive != 1) return 5;
+    {
+        TmpcallO x = tmpcallMk(1);
+        TmpcallO y = tmpcallMk(2);
+        int r = tmpcallBump((tmpcallSel > 0 ? x : y), 3);   // the plain call binds the selected local too
+        if (r != 53 || x.p.id != 3 || y.p.id != 2) return 6;
+    }
+    if (tmpcallLive != 1) return 7;
+    return 0;
+}
+
+// A temporary's part against a named object in `?:`: a copyable type joins by value, as in C++.
+struct TmpcallP
+{
+    int v = 0;
+    int inc() { this.v++; return this.v; }
+    int operator-(int k) { this.v -= k; return this.v; }
+    int operator~() { this.v = 50; return 1; }
+};
+struct TmpcallH { TmpcallP x = default; string s = default; };
+TmpcallP tmpcallMp(int k) { TmpcallP p = default; p.v = k; return p; }
+TmpcallH tmpcallMh(int k) { TmpcallH h = default; h.x.v = k; h.s = "o" + "k"; return h; }
+int operator/(alias TmpcallP x, int k) { x.v += k; return x.v; }
+void operator+=(move TmpcallP x, TmpcallP y) { tmpcallLive += 0; }
+void tmpcallAli(alias TmpcallP x) { x.v = 9; }
+struct TmpcallE { string s = default; list<int> li = default; unique TmpcallN* p = nullptr; };
+struct TmpcallLQ { list<TmpcallE> l = default; };
+TmpcallLQ tmpcallMlq()
+{
+    TmpcallLQ r = default;
+    TmpcallE e = default;
+    e.s = "a" + "b";
+    e.li.add(4);
+    e.p = new TmpcallN(5);
+    r.l.add(move e);
+    return r;
+}
+
+// operator[] returning a new object by value: the result is not a part of the temporary it was called on.
+int tmpcallSubLive = 0;
+struct TmpcallSubN { int id = 0; TmpcallSubN() { tmpcallSubLive++; } ~TmpcallSubN() { tmpcallSubLive--; } };
+struct TmpcallSubA
+{
+    unique TmpcallSubN* p = nullptr;
+    TmpcallSubA operator[](int i) { TmpcallSubA r = default; r.p = new TmpcallSubN(); r.p.id = this.p.id + i; return r; }
+};
+struct TmpcallSubB { TmpcallSubA x = default; };
+TmpcallSubB tmpcallSubMake(int k) { TmpcallSubB b = default; b.x.p = new TmpcallSubN(); b.x.p.id = k; return b; }
+struct TmpcallSubL
+{
+    int k = 1;
+    list<TmpcallSubA> operator[](int i) { list<TmpcallSubA> r = default; TmpcallSubB b = tmpcallSubMake(this.k + i); r.add(move b.x); return r; }
+};
+struct TmpcallSubU
+{
+    int k = 1;
+    unique TmpcallSubN* operator[](int i) { unique TmpcallSubN* r = new TmpcallSubN(); r.id = this.k + i; return move r; }
+};
+struct TmpcallSubC { TmpcallSubL l = default; TmpcallSubU u = default; string s = "ab"; };
+TmpcallSubC tmpcallSubMakeC() { TmpcallSubC c = default; c.s = "a" + "b"; return c; }
+T tmpcallSubIdx<T>(T v) { return v; }
+TmpcallSubA tmpcallSubRet() { return tmpcallSubMake(3).x[2]; }
+int tmpcallSubEat(move TmpcallSubA a) { return a.p.id; }
+int TmpcallSubscriptValue()
+{
+    {
+        TmpcallSubA t = tmpcallSubMake(3).x[1];
+        if (t.p.id != 4) return 1;
+        t = tmpcallSubMake(5).x[1];
+        if (t.p.id != 6) return 2;
+        TmpcallSubA u = tmpcallSubRet();
+        if (u.p.id != 5) return 3;
+        TmpcallSubA v = tmpcallSubMake(1).x[2][3];
+        if (v.p.id != 6) return 4;
+        if (tmpcallSubEat(tmpcallSubMake(7).x[1]) != 8) return 5;
+        // An element of a returned container and a returned `unique` pointer die with the statement.
+        if (tmpcallSubMakeC().l[4][0].p.id != 5 || tmpcallSubMakeC().u[2].id != 3) return 7;
+        expect_error("taken from a temporary") { TmpcallSubA w = tmpcallSubMakeC().l[4][0]; }
+        expect_error("taken from a temporary") { TmpcallSubN* w = tmpcallSubMakeC().u[2]; }
+        expect_error("taken from a temporary") { TmpcallSubA w = (tmpcallSubMakeC().l[4])[0]; }
+        expect_error("taken from a temporary") { TmpcallSubA w = tmpcallSubMakeC().l[4][tmpcallSubIdx<int>(0)]; }
+    }
+    return tmpcallSubLive == 0 ? 0 : 6;
+}
+
+int TmpcallMixedLegs()
+{
+    bool c = tmpcallSel > 0;
+    TmpcallH h = tmpcallMh(1);
+    (c ? h.x : tmpcallMh(5).x).inc();
+    int r = (c ? h.x : tmpcallMh(5).x) - 3;
+    if (r != -2 || h.x.v != 1) return 1;
+    ~(c ? h.x : tmpcallMh(5).x);
+    r = (c ? h.x : tmpcallMh(5).x) / 3;
+    tmpcallAli(c ? h.x : tmpcallMh(5).x);
+    if (r != 4 || h.x.v != 1) return 2;
+    TmpcallP x = tmpcallMp(1);
+    (c ? x : tmpcallMh(5).x).inc();
+    (!c ? tmpcallMh(5).x : x).inc();
+    if (x.v != 1) return 3;
+    TmpcallP y = tmpcallMp(2);
+    (c ? x : y).inc();   // two named objects: the selected one
+    if (x.v != 2 || y.v != 2) return 4;
+    (c ? x : y) += tmpcallMp(1);   // the plain call keeps a plain struct named by `?:`
+    ((c ? x : y)) += tmpcallMp(1);
+    if (x.v != 2 || y.v != 2) return 5;
+    // A field of a list element of a temporary is not the temporary's own movable field.
+    if ((int)tmpcallMlq().l[0].s.length() != 2) return 6;
+    if (!(tmpcallMlq().l[0].s == "ab")) return 7;
+    if (tmpcallMlq().l[0].li.count() != 1) return 8;
+    if (tmpcallMlq().l[0].p.id != 5) return 9;
     return 0;
 }

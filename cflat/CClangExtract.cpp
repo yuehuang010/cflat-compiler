@@ -3286,6 +3286,8 @@ namespace cflat_cinterop
             std::vector<const FunctionDecl*> inlineVariadicWork;
             std::vector<QualType> functionPointerAbiWork;
             std::unordered_set<std::string> functionPointerAbiSeen;
+            // Keys queued by a parameter, return or typedef: their plans are kept as today.
+            std::unordered_set<std::string> functionPointerAbiDirect;
             std::unordered_set<const FunctionTemplateDecl*> emittedFunctionTemplates;
             std::unordered_set<std::string> emittedClassTemplateNames;
             std::unordered_set<std::string> emittedVariableTemplateNames;
@@ -3431,7 +3433,8 @@ namespace cflat_cinterop
                 st.incompleteCxxTypes.push_back({ qt, std::move(spelling) });
         }
 
-        void QueueFunctionPointerAbi(ExtractState& st, ASTContext& ctx, QualType qt)
+        void QueueFunctionPointerAbi(ExtractState& st, ASTContext& ctx, QualType qt,
+                                     bool stored = false)
         {
             if (!st.req.cxxMode) return;
             QualType t = qt.getCanonicalType();
@@ -3445,8 +3448,55 @@ namespace cflat_cinterop
                 return;
             }
             std::string key = CanonicalSpelling(ctx, t);
+            if (!stored) st.functionPointerAbiDirect.insert(key);
             if (st.functionPointerAbiSeen.insert(key).second)
                 st.functionPointerAbiWork.push_back(t);
+        }
+
+        static bool FunctionPointerPassesClassInRegisters(const FunctionProtoType* fpt,
+                                                          const RawAbi& abi)
+        {
+            if (!abi.valid) return false;
+            auto inRegisters = [](const RawAbiSlot& slot) {
+                return slot.kind != RawAbiSlot::Indirect && slot.kind != RawAbiSlot::IndirectAliased;
+            };
+            if (fpt->getReturnType()->isRecordType() && inRegisters(abi.ret)) return true;
+            for (unsigned i = 0; i < fpt->getNumParams() && i < abi.params.size(); ++i)
+                if (fpt->getParamType(i)->isRecordType() && inRegisters(abi.params[i])) return true;
+            return false;
+        }
+
+        // Fields, globals and static members hold function pointers too, and a by-value class in
+        // the signature needs the plan a parameter gets. Only those shapes are queued, so an ordinary
+        // header (int, double, pointer signatures) queues nothing new. A function type given as a
+        // class template argument (std::function<R(A...)>) is the same shape.
+        void QueueStoredFunctionPointerAbi(ExtractState& st, ASTContext& ctx, QualType qt)
+        {
+            if (!st.req.cxxMode) return;
+            QualType t = qt.getCanonicalType();
+            for (int depth = 0; depth < 8; ++depth)
+            {
+                if (t->isPointerType()) t = t->getPointeeType().getCanonicalType();
+                else if (const ArrayType* array = ctx.getAsArrayType(t))
+                    t = array->getElementType().getCanonicalType();
+                else break;
+            }
+            std::vector<QualType> shapes;
+            if (t->getAs<FunctionProtoType>() != nullptr) shapes.push_back(t);
+            // A class template argument (Wrap<int(*)(A)>, std::function<R(A)>) is a stored shape too.
+            if (const auto* spec = llvm::dyn_cast_or_null<ClassTemplateSpecializationDecl>(
+                    t->getAsCXXRecordDecl()))
+                for (const TemplateArgument& arg : spec->getTemplateArgs().asArray())
+                    if (arg.getKind() == TemplateArgument::Type)
+                        QueueStoredFunctionPointerAbi(st, ctx, arg.getAsType());
+            for (QualType shape : shapes)
+            {
+                const auto* fpt = shape->getAs<FunctionProtoType>();
+                bool byValueClass = fpt->getReturnType().getCanonicalType()->isRecordType();
+                for (QualType p : fpt->getParamTypes())
+                    byValueClass = byValueClass || p.getCanonicalType()->isRecordType();
+                if (byValueClass) QueueFunctionPointerAbi(st, ctx, shape, /*stored*/ true);
+            }
         }
 
         // Prepass PPCallbacks: collect object-like macro names (-> probe list) and reconstruct
@@ -5398,6 +5448,8 @@ namespace cflat_cinterop
                 {
                     e.enumType = ed->getTypedefNameForAnonDecl()->getNameAsString();
                     e.underlyingType = CanonicalSpelling(ctx, ed->getIntegerType());
+                    if (!ed->getPromotionType().isNull())
+                        e.promotedType = CanonicalSpelling(ctx, ed->getPromotionType());
                 }
                 else if (ed != nullptr && !ed->getIdentifier())
                 {
@@ -5806,8 +5858,67 @@ namespace cflat_cinterop
                     if (const CXXRecordDecl* bd = base.getType()->getAsCXXRecordDecl(); bd != nullptr && !base.isVirtual())
                         CollectRecordLeaves(ctx, bd->getDefinition(),
                                             offset + ctx.toBits(layout.getBaseClassOffset(bd)), out);
+                // An unnamed bit-field is padding: clang's classifiers skip it.
                 for (const FieldDecl* field : rd->fields())
-                    CollectAbiLeaves(ctx, field->getType(), offset + layout.getFieldOffset(field->getFieldIndex()), out);
+                    if (!field->isUnnamedBitField())
+                        CollectAbiLeaves(ctx, field->getType(),
+                                         offset + layout.getFieldOffset(field->getFieldIndex()), out);
+            }
+
+            // clang's ABIInfo::isHomogeneousAggregate for AAPCS64 (not a public clang API): one FP base type,
+            // no zero-length array, and no padding in any nested record, so flattened leaves cannot answer it.
+            static bool IsHomogeneousFpAggregate(const ASTContext& ctx, QualType type, QualType& base,
+                                                 uint64_t& members)
+            {
+                type = type.getCanonicalType().getUnqualifiedType();
+                if (const auto* array = ctx.getAsConstantArrayType(type))
+                {
+                    const uint64_t count = array->getSize().getZExtValue();
+                    if (count == 0 || !IsHomogeneousFpAggregate(ctx, array->getElementType(), base, members))
+                        return false;
+                    members *= count;
+                }
+                else if (const CXXRecordDecl* rd = type->getAsCXXRecordDecl())
+                {
+                    rd = rd->getDefinition();
+                    if (rd == nullptr || rd->isInvalidDecl() || rd->hasFlexibleArrayMember()) return false;
+                    auto emptyClass = [&](QualType t) {
+                        const CXXRecordDecl* record = ctx.getBaseElementType(t)->getAsCXXRecordDecl();
+                        return record != nullptr && record->getDefinition() != nullptr && record->isEmpty();
+                    };
+                    members = 0;
+                    uint64_t count = 0;
+                    for (const CXXBaseSpecifier& b : rd->bases())
+                    {
+                        if (emptyClass(b.getType())) continue;
+                        if (!IsHomogeneousFpAggregate(ctx, b.getType(), base, count)) return false;
+                        members += count;
+                    }
+                    for (const FieldDecl* field : rd->fields())
+                    {
+                        for (const auto* a = ctx.getAsConstantArrayType(field->getType()); a != nullptr;
+                             a = ctx.getAsConstantArrayType(a->getElementType()))
+                            if (a->getSize().isZero()) return false;
+                        if (emptyClass(field->getType()) || field->isZeroLengthBitField()) continue;
+                        if (!IsHomogeneousFpAggregate(ctx, field->getType(), base, count)) return false;
+                        members = rd->isUnion() ? std::max(members, count) : members + count;
+                    }
+                    if (base.isNull() || ctx.getTypeSize(base) * members != ctx.getTypeSize(type)) return false;
+                }
+                else
+                {
+                    members = 1;
+                    if (const auto* complex = type->getAs<ComplexType>())
+                    {
+                        members = 2;
+                        type = complex->getElementType().getCanonicalType();
+                    }
+                    const uint64_t bits = ctx.getTypeSize(type);
+                    if (type->isVectorType() ? bits != 64 && bits != 128 : !type->isRealFloatingType()) return false;
+                    if (base.isNull()) base = type;
+                    if (base->isVectorType() != type->isVectorType() || ctx.getTypeSize(base) != bits) return false;
+                }
+                return members > 0 && members <= 4;
             }
 
             // True when clang passes this class by value in floating-point registers: an arm64 HFA, or a
@@ -5819,18 +5930,17 @@ namespace cflat_cinterop
                 if (triple.isOSWindows() && !triple.isAArch64()) return false;
                 const CXXRecordDecl* rd = cxx->getDefinition();
                 if (rd == nullptr || rd->isInvalidDecl() || rd->isDependentContext()) return false;
+                if (triple.isAArch64())
+                {
+                    QualType base;
+                    uint64_t members = 0;
+                    return IsHomogeneousFpAggregate(ctx, ctx.getCanonicalTagType(rd), base, members);
+                }
                 AbiLeaves leaves;
                 CollectRecordLeaves(ctx, rd, 0, leaves);
                 if (leaves.empty()) return false;
                 const uint64_t size = ctx.toBits(ctx.getASTRecordLayout(rd).getSize());
                 auto floating = [](QualType t) { return t->isFloatingType() || t->isVectorType(); };
-                if (triple.isAArch64())
-                {
-                    const QualType first = leaves.front().first;
-                    return floating(first) && size <= 4 * ctx.getTypeSize(first)
-                        && std::all_of(leaves.begin(), leaves.end(),
-                                       [&](const auto& leaf) { return leaf.first == first; });
-                }
                 if (size > 128) return false;
                 for (uint64_t word = 0; word < 2; ++word)
                 {
@@ -5840,6 +5950,38 @@ namespace cflat_cinterop
                     if (any && all) return true;
                 }
                 return false;
+            }
+
+            // The scalar leaves of a PassedInFpRegisters class as "f0,f4,i8" (f/d/i + byte offset), so the
+            // backend's C rules can read its register class through opaque storage. "" when a leaf has no
+            // such spelling (a vector, a 16-bit or extended float, a misaligned one).
+            static std::string FpRecordLeaves(const CXXRecordDecl* cxx)
+            {
+                const ASTContext& ctx = cxx->getASTContext();
+                AbiLeaves leaves;
+                CollectRecordLeaves(ctx, cxx->getDefinition(), 0, leaves);
+                std::string text;
+                std::unordered_set<std::string> seen;   // union members can share a leaf
+                for (const auto& [type, offset] : leaves)
+                {
+                    char kind = 'i';
+                    if (type->isVectorType()) return {};
+                    if (type->isFloatingType())
+                    {
+                        const llvm::fltSemantics& format = ctx.getFloatTypeSemantics(type);
+                        if (&format == &llvm::APFloat::IEEEsingle()) kind = 'f';
+                        else if (&format == &llvm::APFloat::IEEEdouble()) kind = 'd';
+                        else return {};
+                        if (offset % ctx.getTypeSize(type) != 0) return {};
+                    }
+                    // An integer can cover two eightbytes (__int128): its first and last byte name both.
+                    const uint64_t last = kind == 'i' ? (offset + std::max<uint64_t>(ctx.getTypeSize(type), 8)) / 8 - 1
+                                                      : offset / 8;
+                    for (const uint64_t at : { offset / 8, last })
+                        if (const std::string leaf = kind + std::to_string(at); seen.insert(leaf).second)
+                            text += (text.empty() ? "" : ",") + leaf;
+                }
+                return text;
             }
 
             void CollectCxxMembers(const CXXRecordDecl* cxx, RawRecord& rec,
@@ -5898,6 +6040,7 @@ namespace cflat_cinterop
                 rec.canPassInRegisters = cxx->canPassInRegisters();
                 rec.isEmptyRecord = cxx->isEmpty();
                 rec.passedInFpRegisters = PassedInFpRegisters(cxx);
+                if (rec.passedInFpRegisters) rec.fpLeaves = FpRecordLeaves(cxx);
                 rec.copyCtorRefusedMask = ResolveSameClassCopyCtorMask(cxx);
                 rec.hasDefaultCtor = cxx->hasDefaultConstructor();
                 rec.hasCopyCtor = cxx->hasCopyConstructorWithConstParam()
@@ -7037,6 +7180,20 @@ namespace cflat_cinterop
 
             bool VisitRecordDecl(RecordDecl* rd)
             {
+                if (st.req.cxxMode && rd->isThisDeclarationADefinition())
+                {
+                    // An instance is judged by its template: std::function's own storage must not
+                    // queue a shape a header only uses as an argument.
+                    const Decl* origin = rd;
+                    if (const auto* cxx = llvm::dyn_cast<CXXRecordDecl>(rd))
+                        if (const CXXRecordDecl* pattern = cxx->getTemplateInstantiationPattern())
+                            origin = pattern;
+                    std::string file; int line = 1, col = 0;
+                    if (LocOfRaw(origin, file, line, col) && st.InScope(file)
+                        && !sm.isInSystemHeader(origin->getLocation()))
+                        for (const FieldDecl* field : rd->fields())
+                            QueueStoredFunctionPointerAbi(st, ctx, field->getType());
+                }
                 if (!rd->getIdentifier()) return true;
                 if (st.req.cxxMode)
                     if (const auto* cxx = llvm::dyn_cast<CXXRecordDecl>(rd);
@@ -8137,6 +8294,9 @@ namespace cflat_cinterop
                                               et->getDecl()->getDeclContext()))
                         PublishEnumType(et->getDecl()->getDefinition());
                 QueueFunctionPointerAbi(st, ctx, u);
+                // A typedef of a class template instance (using W = Wrap<int(*)(A)>) names stored shapes.
+                if (st.InScope(t.file) && !sm.isInSystemHeader(td->getLocation()))
+                    QueueStoredFunctionPointerAbi(st, ctx, u);
                 return true;
             }
 
@@ -8593,6 +8753,18 @@ namespace cflat_cinterop
             // constant-folded initializer give the macro's natural type and value.
             bool VisitVarDecl(VarDecl* vd)
             {
+                // Globals and static members only: a parameter is a VarDecl too.
+                if (st.req.cxxMode && vd->hasGlobalStorage())
+                {
+                    const Decl* origin = vd;
+                    if (const auto* owner = llvm::dyn_cast<CXXRecordDecl>(vd->getDeclContext()))
+                        if (const CXXRecordDecl* pattern = owner->getTemplateInstantiationPattern())
+                            origin = pattern;
+                    std::string file; int line = 1, col = 0;
+                    if (LocOfRaw(origin, file, line, col) && st.InScope(file)
+                        && !sm.isInSystemHeader(origin->getLocation()))
+                        QueueStoredFunctionPointerAbi(st, ctx, vd->getType());
+                }
                 if (vd->isStaticDataMember()
                     && vd->getTemplateSpecializationKind()
                         == clang::TSK_ExplicitInstantiationDefinition)
@@ -9666,6 +9838,11 @@ namespace cflat_cinterop
                 for (QualType p : fptPtr->getParamTypes())
                     plan.paramTypes.push_back(CanonicalSpelling(ctx, p));
                 plan.abi = DescribeAbi(fi);
+                // A stored-field shape needs a plan only when a by-value class rides in registers
+                // (the backend requests exactly those slots); other shapes stay out of the cache.
+                if (!st.functionPointerAbiDirect.count(CanonicalSpelling(ctx, t))
+                    && !FunctionPointerPassesClassInRegisters(fptPtr, plan.abi))
+                    continue;
                 st.out.functionPointerAbis.push_back(std::move(plan));
             }
 

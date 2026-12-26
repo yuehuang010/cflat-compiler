@@ -21,7 +21,7 @@ fixed arrays (positional) run once before `main`, in declaration order. Still re
 list with a run-time value, and a `unique<T>[N]` brace list with call elements (the local refuses it too).
 Ruled 2026-12-05 (maintainer accepted the rule-issues pick). Issues:
 `internal/issue/p3/cpp-capturing-closure-to-std-function.md` (file-scope `std.function`),
-`internal/issue/p3/cpp-class-converting-ctor-global-init-and-interface-copy.md` item 1. Related plan:
+`internal/issue/p4/cpp-class-converting-ctor-global-init-and-interface-copy.md` item 1. Related plan:
 `cflat-static-fields.md` phase 3 (its "when does a non-constant initializer run" question is answered here: before `main`).
 
 ## Ruling

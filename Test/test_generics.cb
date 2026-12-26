@@ -8173,6 +8173,29 @@ int testGenericValueDefaults()
     return result;
 }
 
+// constfold r1: a value parameter folds at its declared type (enum backing, sizeof, where, const locals).
+i64 cfoldGenEnumU8<u8 K>() { enum E : u8 { A = K }; return (i64)E.A; }
+i64 cfoldGenEnumU16<u16 K>() { enum E : u16 { A = K, B }; return (i64)E.B; }
+struct CFoldSizeV<int N> { int get() { return N; } };
+struct CFoldSizeK<i64 K> { int get() { CFoldSizeV<sizeof(K)> v = default; return v.get(); } };
+struct CFoldPick<i64 K> { int get() { const int J = (int)K - 1; CFoldSizeV<J> v = default; return v.get(); } };
+struct CFoldBox<T, int N> where sizeof(T) * N <= 16 { T[N] a = default; };
+struct CFoldSizeU<u128 K> { int get() { CFoldSizeV<sizeof(K)> v = default; return v.get(); } };
+struct CFoldWideU<u128 K> { i64 get() { return (i64)(K + 1); } };
+
+// constfold r2: alignas, 128-bit value parameters, where clauses over generic arguments.
+struct alignas(32) CFoldAlV { char c = default; };
+struct CFoldAlWhere<T> where alignof(T) == 32 { int get() { return 32; } };
+const u128 CFoldSquare = 4294967296;
+struct CFoldHalf<u128 K> { i64 get() { return (i64)(K >> 1); } };
+const u128 CFoldU128Max = 18446744073709551615;
+const u64 CFoldU64Max = 18446744073709551615;
+struct CFoldTakeU<u64 N> { u64 get() { return N; } };
+struct CFoldTakeI<i64 N> { i64 get() { return N; } };
+struct CFoldTwo<T> { T x = default; T y = default; };
+struct CFoldSmall<T> where sizeof(T) <= 16 { int get() { return (int)sizeof(T); } };
+int cfoldSmallSize<T>() where sizeof(T) <= 16 { return (int)sizeof(T); }
+
 int testGenericValueWide()
 {
     int result = 1;
@@ -8308,7 +8331,57 @@ int testGenericValueWide()
     result &= Test("widefold i64 const widens product", fromSmallConst.v(), (i64)5000000000);
     result &= Test("widefold u32 const wraps", u32Wrap.v(), (i64)1705032704);
     result &= Test("widefold u32 const underflow wraps", u32Under.v(), (i64)4294967291);
+    result &= Test("constfold u8 value parameter enum backing", cfoldGenEnumU8<200>(), (i64)200);
+    result &= Test("constfold u16 value parameter enum next member", cfoldGenEnumU16<60000>(), (i64)60001);
+    CFoldSizeK<5000000000> sized = default;
+    result &= Test("constfold sizeof of i64 value parameter", sized.get(), 8);
+    CFoldPick<5> picked = default;
+    result &= Test("constfold const local as value argument", picked.get(), 4);
+    result &= Test("constfold sizeof of where-constrained type", (int)sizeof(CFoldBox<int, 4>), 16);
+    CFoldSizeU<5000000000> sizedWide = default;
+    result &= Test("constfold sizeof of u128 value parameter", sizedWide.get(), 16);
+    CFoldWideU<5000000000> wideLit = default;
+    result &= Test("constfold u128 value parameter arithmetic", wideLit.get(), (i64)5000000001);
+    CFoldSizeV<alignof(CFoldAlV)> alignedArg = default;
+    result &= Test("constfold alignof alignas value argument", alignedArg.get(), 32);
+    CFoldAlWhere<CFoldAlV> alignedWhere = default;
+    result &= Test("constfold alignof alignas where clause", alignedWhere.get(), 32);
+    // Through values above INT64_MAX the argument takes codegen's own 128-bit constant.
+    CFoldSizeV<((CFoldSquare * CFoldSquare) >> 64)> carried = default;
+    result &= Test("constfold u128 product high word", carried.get(), 1);
+    CFoldTakeU<((u64)CFoldU128Max)> truncated = default;
+    result &= Test("constfold u128 argument cast to u64", truncated.get() == (u64)18446744073709551615, true);
+    CFoldTakeI<((i64)(CFoldU128Max >> 1))> shiftedArg = default;
+    result &= Test("constfold u128 argument shifted", shiftedArg.get(), (i64)9223372036854775807);
+    CFoldTakeI<((i64)(CFoldU128Max / 2 > 5 ? 1 : 0))> divided = default;
+    result &= Test("constfold u128 argument divided", divided.get(), (i64)1);
+    CFoldTakeI<((i64)((u128)CFoldU64Max + 1 > CFoldU64Max))> overflowed = default;
+    result &= Test("constfold u128 argument past u64 max", overflowed.get(), (i64)1);
+    CFoldHalf<18446744073709551615> halfWide = default;
+    result &= Test("constfold u128 argument above i64 max", halfWide.get(), (i64)9223372036854775807);
+    CFoldSmall<CFoldTwo<i64>> smallPair = default;
+    result &= Test("constfold where sizeof of generic instance", smallPair.get(), 16);
+    CFoldSmall<CFoldTwo<CFoldTwo<int>>> smallNest = default;
+    result &= Test("constfold where sizeof of nested instance", smallNest.get(), 16);
+    CFoldSmall<list<int>> smallList = default;
+    result &= Test("constfold where sizeof of list", smallList.get(), (int)sizeof(list<int>));
+    result &= Test("constfold function where sizeof of generic instance", cfoldSmallSize<CFoldTwo<i64>>(), 16);
+    result &= Test("constfold where error leaves no struct scope", CFoldLeakNs.collide(), 50);
     return result;
+}
+
+// constfold r3: a where error under expect_error leaves no struct scope behind for later bodies.
+struct CFoldLeakBox<T> { T value = default; CFoldLeakBox(T v) { value = v; } };
+struct CFoldLeakPair<A, B> { A a = default; B b = default; };
+struct CFoldLeakNarrow<T> where sizeof(int) <= 2 { T x = default; };
+void cfoldLeakTrigger()
+{
+    expect_error("not satisfied") { CFoldLeakPair<CFoldLeakNarrow<i64>*, CFoldTwo<int>> leaked = default; }
+}
+namespace CFoldLeakNs
+{
+    struct CFoldLeakBox<T> { T value = default; CFoldLeakBox(T v) { value = v * 10; } };
+    int collide() { auto b = CFoldLeakBox(5); return b.value; }
 }
 
 int testGenericValueQualifiedNamespaces()
@@ -11280,11 +11353,11 @@ bool testTupleLiteralElementConversions()
             holder.p.item_0 == 3 && holder.p.item_1.v == 9 && holder.p.item_1.s == "789", true);
         result &= Test("tuple field named owning element source copied",
             source.v == 9 && source.s == "789", true);
-        result &= Test("tuple field named owning element mid constructors", tuple2OwnerCtorCount, 2);
-        result &= Test("tuple field named owning element mid destructors", tuple2OwnerDtorCount, 1);
+        result &= Test("tuple field named owning element mid constructors", tuple2OwnerCtorCount, 1);
+        result &= Test("tuple field named owning element mid destructors", tuple2OwnerDtorCount, 0);
     }
-    result &= Test("tuple field named owning element constructors", tuple2OwnerCtorCount, 2);
-    result &= Test("tuple field named owning element destructors", tuple2OwnerDtorCount, 3);
+    result &= Test("tuple field named owning element constructors", tuple2OwnerCtorCount, 1);
+    result &= Test("tuple field named owning element destructors", tuple2OwnerDtorCount, 2);
     result &= Test("tuple field named owning element heap stable",
         HeapAudit.reportLeaks(), tupleStringHeapBaseline);
 

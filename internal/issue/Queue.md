@@ -5,6 +5,8 @@ error). Earlier builds (2026-09-27 C++ interop queue, 2026-09-28 regroup) surviv
 Refreshed 2026-11-02 after box 9: rows of closed issues dropped, every open issue file listed (native issues in their
 own sections). Workflow is `internal/skill/fix-issue/SKILL.md` (full mode by default, batch mode only where marked).
 Refreshed 2026-11-23 after box 16 (closed 02:26, buildci green): state table, batched runs, rule-issues sweep.
+Sorted 2026-12-24 (maintainer: p4 = tracked, WON'T FIX; p2 / p3 keep only what is important for a developer): 26 files moved
+from p3 to p4, each with its reason on top; rows that name a p4/ file are records, never work to launch.
 The main session owns this file: agents never edit it (see the worktree-agents rule). A landed row is removed (git log
 carries its hash), and its issue file is deleted in the fix commit.
 
@@ -77,18 +79,22 @@ Run the Windows gate on the master tip once per box.
 
 ## In flight
 
-Box 23 (2026-12-21 22:55 to 2026-12-24, CLOSED; log scratch/resume_box23.md): Landed: OVRGIVE 6a02fd0e8, DELPPABI ce82efd5a, GLOBDYN c12d29f7b (plan phase 1), IFACETRIP 886a69584, LAMRET d673825f4 (plan phase 1), CLOABI d0f3b84ea, DISCMOVE 1dac841c8, CMRET 161c7bcc1, STATFLD ac2818e5f (static struct fields, plan phase 1), AUTOPTR 0534b163d (`auto` generics returning a pointer), LAMGEN f294cd9b3 (lambdas to generics, plan phases 2-3), GLOBCXX fac74be99 (C++ class globals, plan phase 2), STATGEN 36214d1f5 (static fields of generic structs, plan phase 2), VIRTBRACE 85497eaa3 (virtual C++ calls and derived pointer arguments in a brace list), SELFNEST eae2af028 (nested struct fields with a constructor are built in their slot, any declaration order), TRITEMP 090a0354b (a register-passed C++ class value has one owner), FLDINCR 72238a5c4 (each struct field initialized once, in order; defaults copy owning siblings; `{.a = f()}` string leak), CACHEPOIS 0541b7e27 (a cached C++ class global re-resolves its type, so compile order no longer matters), REFMEM 8b417300c (a C++ class read through a reference member crashed the compiler), TUPSTR dd9ea262e (tuple literals own their temporary strings, moved ones and closure slots), CPPCTORARG b575b6fd4 (a `[cpp] struct` constructor reads its by-value C++ class argument, not a dead copy), CTORARR c33b209a7 (a brace value over an array field the constructor filled destroys the old elements once), STRARM 5884813c6 (a string returned by a closure call is freed once; a string `?:` into a `const char*` field no longer dangles), NCDBL fea18910b, CACHEOWN 4aadea645 (cached headers, `.c` objects and the up-to-date check name the macOS SDK), DESIGBRACE 987963827 (designated nested braces into an imported aggregate build in one object and unwind once), SINKOWN 9d00417da (a `unique<T>` result into a `move T*` parameter, borrowed pointers out of `move` returns, closure array elements freed once), STATDYN 45f225c1f (static struct fields that own memory or start at run time are shared by every instance), GLOBALIAS de222d55b (global and static `alias T*` reads; `&&`, `||`, `??`, `?.` in struct field defaults of globals and local arrays), MOVSTR 3c8891728 (`new T(x)` consumes a `move` argument like the declaration form; a string viewed in a temporary is copied where it is stored), CXXLIST3 485b5bd49 (`return {f()};` into a C++ class builds the constructor argument in place), IFACERECV bbcc0ba60 (a temporary interface receiver lives to the end of the statement), GLOBOWN 605a0a1c1 (owning globals with a run-time initializer, built in place), FLDBYTES 0cc94c194 (a C++ class field default is built in the field's own slot), POSARG 9d8d89c0c (an extra input file that is not a C source is an error, not ignored), STATNEST 2fd0c015d (statics of nested structs are shared, static-fields plan phase 4), STATRET 0b1cb4bea (returning a static, a global or one of their fields gives a copy), LSPSMALL 7af9a5e60 (editor diagnostics in a small file that uses `unique<T>`), BYVALSTR 9eab99fd4 (a CFlat struct with a C++ class field as a by-value parameter), CRASH3 f0ace4bbd (endless generics refused, closure over a static array, variadic returning `move T*`), BORSINK 2d2a978cf (a proven borrow into a `move T*` parameter is refused; `take(p?.w)` transfers), COALSTR 60eb833ea (`p ?? value` on a nullable class reads the object), GLOBLIST f746595a5 (struct brace lists at global scope), IFACEOWN b12b510b1 (owned interface values destroyed like pointers), TERNARG c1aa9d476 (`?:` arms passed to a sink freed once), IFACENULL 048e82694 (null interfaces: `is` answers false, borrowed elements refuse delete), IFCONSTREC f539a6386 (class recursion on a smaller instance behind `if const`), GENARG 9b944240d (generic bodies fold `G<K - 1>`, `G<J>`, `G<sizeof(T)>`), PARAMSHADOW 9cb4560e6 (a value named like a generic value parameter is refused, not ignored), OPSELF ba4ab0dc4 (binary member operators such as `l << 3`, `*p - 1` run on the object itself, not a copy), PUSHNEW 5985e4067 (`v.push_back(new T(..))` on a `std::vector<T*>` stores the pointer; `?:` and `??` arms too), STRPTR 7f37ed849 (a non-char pointer, array or view is never read as text; own operators for it win), FORPTR b1ddbf81b (the loop variable of every for-in is checked against the element type), UVALPARAM 36069ef66 (generic value parameters fold and read as their declared type), TERNRECV 9a417c5d4 (operators on `(c ? a : b)` run on the chosen object), STRUCTORD f054a2d84 (declaration order of structs in a file no longer matters), MOVEFWD ad679bf2b (owned pointers moved through C++ forwarding parameters), PTRSWITCH 653169412 (a type switch needs an interface; `string + nullptr` refused), FOREACHPAIR c056d3ff0 (C++ calls a lambda taking a class by value with the C++ ABI), CSTACK 5a19ca303 (arm64 C structs under 8 bytes on the stack), TUPFWD b04b3ec5b (tuples and generics from functions defined below their use), FORMOVE 654ad469a (a for-in variable owns an element its `get()` hands over), UPTRCTOR 583306495 (`move p` into a C++ constructor hands the object over once), IFACEPARM ef12f17d0 (a moved `A*` is owned by a `move IV` parameter), GENTMPL 444f8a5e3 (compiler crash on a generic struct with a `list<T>` field), LAMCOAL d7d7d53bc (compiler crash on a discarded `z ?? (c ? p : q)`), DTORGEN 4be5e9256 (generic instances named only in destructors, field initializers or globals; untaken `if const` arms skipped in ordinary bodies), OPOWN d9a0d1f7c (operator operands carry the ownership of call arguments: double free into `move` parameters, temporaries freed), COALOWN 5b3dd8f2d (`s ?? t` copies class arms, pointer `?? 7` and discarded owners refused), CVNULL 4ec3a8656 (null into a C++ `T*&&`, non-pointers refused), THINABI a78d0077c (C++ classes by value to callbacks as clang passes them). In flight: none. Closed with 71 fixes; candidates for later: GENHOLD, IFACEOP, STATGEN2 (repros scratch/box23/next/, report scratch/box23/closeout.md). The Windows gate is still owed for box 22 (47 fixes) and box 23 (host not available).
+Box 23 (opened 2026-12-21 22:55, reopened 2026-12-24 09:07, runs until 2026-12-26 22:55; log scratch/resume_box23.md): Landed: OVRGIVE 6a02fd0e8, DELPPABI ce82efd5a, GLOBDYN c12d29f7b (plan phase 1), IFACETRIP 886a69584, LAMRET d673825f4 (plan phase 1), CLOABI d0f3b84ea, DISCMOVE 1dac841c8, CMRET 161c7bcc1, STATFLD ac2818e5f (static struct fields, plan phase 1), AUTOPTR 0534b163d (`auto` generics returning a pointer), LAMGEN f294cd9b3 (lambdas to generics, plan phases 2-3), GLOBCXX fac74be99 (C++ class globals, plan phase 2), STATGEN 36214d1f5 (static fields of generic structs, plan phase 2), VIRTBRACE 85497eaa3 (virtual C++ calls and derived pointer arguments in a brace list), SELFNEST eae2af028 (nested struct fields with a constructor are built in their slot, any declaration order), TRITEMP 090a0354b (a register-passed C++ class value has one owner), FLDINCR 72238a5c4 (each struct field initialized once, in order; defaults copy owning siblings; `{.a = f()}` string leak), CACHEPOIS 0541b7e27 (a cached C++ class global re-resolves its type, so compile order no longer matters), REFMEM 8b417300c (a C++ class read through a reference member crashed the compiler), TUPSTR dd9ea262e (tuple literals own their temporary strings, moved ones and closure slots), CPPCTORARG b575b6fd4 (a `[cpp] struct` constructor reads its by-value C++ class argument, not a dead copy), CTORARR c33b209a7 (a brace value over an array field the constructor filled destroys the old elements once), STRARM 5884813c6 (a string returned by a closure call is freed once; a string `?:` into a `const char*` field no longer dangles), NCDBL fea18910b, CACHEOWN 4aadea645 (cached headers, `.c` objects and the up-to-date check name the macOS SDK), DESIGBRACE 987963827 (designated nested braces into an imported aggregate build in one object and unwind once), SINKOWN 9d00417da (a `unique<T>` result into a `move T*` parameter, borrowed pointers out of `move` returns, closure array elements freed once), STATDYN 45f225c1f (static struct fields that own memory or start at run time are shared by every instance), GLOBALIAS de222d55b (global and static `alias T*` reads; `&&`, `||`, `??`, `?.` in struct field defaults of globals and local arrays), MOVSTR 3c8891728 (`new T(x)` consumes a `move` argument like the declaration form; a string viewed in a temporary is copied where it is stored), CXXLIST3 485b5bd49 (`return {f()};` into a C++ class builds the constructor argument in place), IFACERECV bbcc0ba60 (a temporary interface receiver lives to the end of the statement), GLOBOWN 605a0a1c1 (owning globals with a run-time initializer, built in place), FLDBYTES 0cc94c194 (a C++ class field default is built in the field's own slot), POSARG 9d8d89c0c (an extra input file that is not a C source is an error, not ignored), STATNEST 2fd0c015d (statics of nested structs are shared, static-fields plan phase 4), STATRET 0b1cb4bea (returning a static, a global or one of their fields gives a copy), LSPSMALL 7af9a5e60 (editor diagnostics in a small file that uses `unique<T>`), BYVALSTR 9eab99fd4 (a CFlat struct with a C++ class field as a by-value parameter), CRASH3 f0ace4bbd (endless generics refused, closure over a static array, variadic returning `move T*`), BORSINK 2d2a978cf (a proven borrow into a `move T*` parameter is refused; `take(p?.w)` transfers), COALSTR 60eb833ea (`p ?? value` on a nullable class reads the object), GLOBLIST f746595a5 (struct brace lists at global scope), IFACEOWN b12b510b1 (owned interface values destroyed like pointers), TERNARG c1aa9d476 (`?:` arms passed to a sink freed once), IFACENULL 048e82694 (null interfaces: `is` answers false, borrowed elements refuse delete), IFCONSTREC f539a6386 (class recursion on a smaller instance behind `if const`), GENARG 9b944240d (generic bodies fold `G<K - 1>`, `G<J>`, `G<sizeof(T)>`), PARAMSHADOW 9cb4560e6 (a value named like a generic value parameter is refused, not ignored), OPSELF ba4ab0dc4 (binary member operators such as `l << 3`, `*p - 1` run on the object itself, not a copy), PUSHNEW 5985e4067 (`v.push_back(new T(..))` on a `std::vector<T*>` stores the pointer; `?:` and `??` arms too), STRPTR 7f37ed849 (a non-char pointer, array or view is never read as text; own operators for it win), FORPTR b1ddbf81b (the loop variable of every for-in is checked against the element type), UVALPARAM 36069ef66 (generic value parameters fold and read as their declared type), TERNRECV 9a417c5d4 (operators on `(c ? a : b)` run on the chosen object), STRUCTORD f054a2d84 (declaration order of structs in a file no longer matters), MOVEFWD ad679bf2b (owned pointers moved through C++ forwarding parameters), PTRSWITCH 653169412 (a type switch needs an interface; `string + nullptr` refused), FOREACHPAIR c056d3ff0 (C++ calls a lambda taking a class by value with the C++ ABI), CSTACK 5a19ca303 (arm64 C structs under 8 bytes on the stack), TUPFWD b04b3ec5b (tuples and generics from functions defined below their use), FORMOVE 654ad469a (a for-in variable owns an element its `get()` hands over), UPTRCTOR 583306495 (`move p` into a C++ constructor hands the object over once), IFACEPARM ef12f17d0 (a moved `A*` is owned by a `move IV` parameter), GENTMPL 444f8a5e3 (compiler crash on a generic struct with a `list<T>` field), LAMCOAL d7d7d53bc (compiler crash on a discarded `z ?? (c ? p : q)`), DTORGEN 4be5e9256 (generic instances named only in destructors, field initializers or globals; untaken `if const` arms skipped in ordinary bodies), OPOWN d9a0d1f7c (operator operands carry the ownership of call arguments: double free into `move` parameters, temporaries freed), COALOWN 5b3dd8f2d (`s ?? t` copies class arms, pointer `?? 7` and discarded owners refused), CVNULL 4ec3a8656 (null into a C++ `T*&&`, non-pointers refused), THINABI a78d0077c (C++ classes by value to callbacks as clang passes them). B2ADJ 6cc066bba (derived pointers to C++ `T* const&` / `T*&&`, `??` between related classes), MOVCALL e97e8719d (a call that uses an object in one argument and moves it in another is refused; `(move x)` is `move x`), TMPCALL bac50f7c4 (methods, operators and compound assignment on struct temporaries: double frees), RULLIB c50072c4b (`append(char)` adds the letter; JSON / XML list elements and floats that do not fit are skipped), ZEROCTOR 2035c33b6 (`T a = 0` runs `T(0)`; a literal keeps its int identity at `new`, `+=`, defaults), CONSTFOLD a60bcb86c (constants keep their declared width and sign when folded; `where sizeof` folds), CXVAR 66b8f8ec3 (CFlat callbacks taking C++ classes by value get the right registers), GENHOLD 91be4aa75 (a generic type may hold containers of itself; `where T : I` accepts generic classes), ZEROTRIP ad79392dc (returning a borrow of a dead owner is refused), RULCXX ec14b6688 (own function wins over the imported C++ one; C4 and the [cpp] move-discard stay open), BRACEDEF 75ac23840 (a field given in braces never evaluates its default). In flight: HOLDESC (returned holder after a chained `new`), ANONUNION (unions with a struct member from C / C++ headers; union of floats by value is a silent wrong value with C headers), CONSTTWIN (`get()` / `get() const` run one body), TEMPORDER, LAMMOVE4 (phase 4). Next: `return {};` in a value function falls through silently and waits for a ruling. Candidates: IFACEOP, STATGEN2, TEMPELEM (elements and pointers taken out of a container temporary in `?:`, calls, field chains) (repros scratch/box23/next/, list scratch/box23/closeout.md). The Windows gate is still owed for box 22 (47 fixes) and box 23 (host not available).
 
-## Ruled 2026-12-16 (Fable, delegated by the maintainer; veto open on every row, text in each issue file)
+## Ruled 2026-12-16 and 2026-12-24 (Fable, delegated by the maintainer; veto open on every row, text in each issue file)
 
 | Run | Issue(s) | Work | State |
 |-----|----------|------|-------|
 | VIEWRET | p3/borrowed-view-fields-passed-through-retaining-calls | per-parameter retention summary | ready |
-| (held) | internal/plan/assignment-evaluation-order.md (all targets; a C++-only attempt was dropped 2026-12-16); cpp-crash-hunt C4 (`a - 5` becomes ambiguous) and C6 (native wins over a same-signature C++ function); p3/json-list-element-residue items 1, 3 | changes the result of, or refuses, a program that works today | waits for the maintainer |
+| ASGORD | internal/plan/assignment-evaluation-order.md | right operand first, all targets | RULED 2026-12-24, plan first |
+| RULCXX | p3/cpp-crash-hunt-leftovers-after-cxxcrash C4 (C6 landed); p3/cpp-ternary-move-join-leftovers item 2 | both-order ambiguity; native definition wins; `_ = move` on a [cpp] struct | RULED 2026-12-24, buildable |
+| TEMPORDER | p3/cpp-reference-member-leftovers-after-t47 | CFlat temporaries die in reverse order | RULED 2026-12-24, buildable |
+| CTORINIT | p3/lowered-cxx-field-structs-leftovers-after-t528 | C++ member initializer list on every constructor | RULED 2026-12-24, plan first |
+| ALLOCFAM | internal/plan/cpp-one-allocator-family.md phases 1-3 | free by address range; retire an allocator with live C++ blocks | RULED 2026-12-24, plan phases in order |
 | (open) | p3/self-pointer-struct-return-not-in-place | declarations, returns, generic instances, ternary declarations, by-value parameters landed; non-call ternary arms, `[unique]` / `unique<T>` params, function<> / Lambda params open | ready |
 | LAMMOVE | internal/plan/lambda-capture-ownership.md phases 2-3 | landed box 22 (4fc514ddf, LAMMOVE3) | done |
-| (held) | internal/plan/lambda-capture-ownership.md phases 4, 5 | string captures stop being copied; `g = f` moves a closure | waits for the maintainer |
-| (open) | p3/cpp-ternary-move-join-leftovers items 2, 3 | each narrows a maintainer ruling; recommendation in the file | waits for the maintainer |
+| LAMMOVE4 | internal/plan/lambda-capture-ownership.md phase 4, then 5 | string captures borrowed or moved; `g = f` moves an owning closure | RULED 2026-12-24, buildable, each lands alone |
+| - | p3/cpp-ternary-move-join-leftovers item 3 | stays refused | closed by ruling 2026-12-24 |
 
 ## State of the 110 open files (2026-11-23)
 
@@ -138,16 +144,17 @@ the IFERES leg flip.
 | p3/relational-call-args-parsed-as-generic-args | RELGEN scope-lookup half ratified | lands with stack131 (fix/relgen 20cc76726), no change |
 | p2/expect-error-substring-source-check-loose | end placeholder absorbs one atom | run LINTRATCH (2026-12-16) |
 | p3/function-slot-null-zero-spellings (`T{...}` value expression) | brace value expression accepted | plan first: internal/plan/brace-value-expression.md |
-| p3/cpp-forwarded-closure-refusals-after-t525 + p3/cpp-capturing-closure-to-std-function | refusals stay; lambda returns inferred; globals initialize dynamically | plan first: lambda-return-type-inference.md, global-dynamic-initializers.md |
+| p4/cpp-forwarded-closure-refusals-after-t525 + p3/cpp-capturing-closure-to-std-function | refusals stay; lambda returns inferred; globals initialize dynamically | plan first: lambda-return-type-inference.md, global-dynamic-initializers.md |
 | p4/localize-relayed-clang-diagnostics | no translation, prefix only | closed as a question; the unprefixed-sink audit stays |
 
-Already ruled by the maintainer before this run (rows were stale): p4/three-way-comparison-operator (2026-10-02, landed 2026-11-07),
-p4/runtime-sized-arrays-vla (2026-11-18), p4/owning-nullable-string (2026-11-18).
+Already ruled by the maintainer before this run (rows were stale): p3/three-way-comparison-operator (2026-10-02, landed 2026-11-07),
+p3/runtime-sized-arrays-vla (2026-11-18), p4/owning-nullable-string (2026-11-18).
 
 ## Waits on the maintainer
 
-The held and open rows of the table "Ruled 2026-12-16". The questions listed here before were answered by that run; not reached:
-p3/self-pointer-struct-return-not-in-place (native return ABI), p3/cpp-wrapper-request-group-omits-type-dependencies and
+Nothing (2026-12-24): Fable, delegated by the maintainer, ruled all 18 open questions; veto open on each, text in the issue and plan files,
+rows in the table "Ruled 2026-12-16 and 2026-12-24". Earlier list, for the record; not reached on 2026-12-16:
+p3/self-pointer-struct-return-not-in-place (native return ABI), p4/cpp-wrapper-request-group-omits-type-dependencies and
 p2/cold-cpp-interop-compile-peaks-23-27-gb (cache and budget meaning), p3/chained-assign-raw-inner-into-unique-refused (design).
 
 Log-only box 16 questions with no issue file (not filed, by the p3 filing rule; raise if they matter): CPPCOPY4 item 3
@@ -176,8 +183,8 @@ ruling); STRJOIN bare all-move join statement keeps both arms.
 |-----|----------|------|-------|
 | A3 | p3/cpp-incremental-retry-dropped-declarations | ModuleBuilder / IncrementalAction GenModule | latent (t14-t16, t31 cold retries); known trigger closed |
 | A4 | p3/cpp-incremental-retry-dropped-declarations | [cpp] struct TU emission | intermittent test_cpp_interop rc, not reproduced; evidence in the file |
-| A5 | p3/debug-assert-sweep-leftovers | Debug (assertions-on) builds | residue of the 2026-11-01 Debug sweep |
-| A6 | p3/windows-grouped-err-check-clang-layout-stack-overflow + p3/msvc-postfix-expression-frame-965kb | Windows stack depth | MSVC 965 KB ParsePostfixExpressionInner frame; grouped --check overflow in clang layout |
+| A5 | p4/debug-assert-sweep-leftovers | Debug (assertions-on) builds | residue of the 2026-11-01 Debug sweep |
+| A6 | p3/windows-grouped-err-check-clang-layout-stack-overflow + p4/msvc-postfix-expression-frame-965kb | Windows stack depth | MSVC 965 KB ParsePostfixExpressionInner frame; grouped --check overflow in clang layout |
 | A7 | p3/run-cxx-runtime-link-and-exit-gaps | --run C++ runtime | Windows link failures, macOS exit() teardown after WINRUN; RULED 2026-11-04: two new/delete families now, one-family plan P7 |
 
 ### B - wrong value / wrong overload pick
@@ -185,13 +192,13 @@ ruling); STRJOIN bare all-move join statement keeps both arms.
 | Run | Issue(s) | Site | Notes |
 |-----|----------|------|-------|
 | - | p3/cpp-virtual-base-layout-gaps | virtual base re-exposed by `using` | with P4 virtual-base layout |
-| - | p3/cpp-macro-constant-leftovers-after-t98 | macro identity + brace fold | residue: `auto&&`, anonymous-enum lvalue deduction / joins, comma lvalue category |
-| - | p3/cxx-byvalue-prvalue-arg-moved-not-elided | prvalue C++ class into a by-value param | conditional / recursive / mk2(mk(1)) callees closed by RETELIDE c6d973843; residue: a later converting argument beside a deleted / private-move prvalue (refused, clang accepts); PRVARG2 2c561d55b closed defaults / literal / operator / converted last args / repeat calls; residue: cvv (blocked by nt_cvv crash), member-template conversions (pinned legs), DELMOVE (pinned err test), non-last derived-to-base order |
+| - | p4/cpp-macro-constant-leftovers-after-t98 | macro identity + brace fold | residue: `auto&&`, anonymous-enum lvalue deduction / joins, comma lvalue category |
+| - | p4/cxx-byvalue-prvalue-arg-moved-not-elided | prvalue C++ class into a by-value param | conditional / recursive / mk2(mk(1)) callees closed by RETELIDE c6d973843; residue: a later converting argument beside a deleted / private-move prvalue (refused, clang accepts); PRVARG2 2c561d55b closed defaults / literal / operator / converted last args / repeat calls; residue: cvv (blocked by nt_cvv crash), member-template conversions (pinned legs), DELMOVE (pinned err test), non-last derived-to-base order |
 | - | p3/cpp-reference-member-leftovers-after-t47 | ref members | REFMEM3 2c561d55b landed brace-form order / mutable-ref by-value param / ref-member aggregate prvalue; residue: see the file head, non-inert-arg wrapper path, elided-range prvalue/array, REFCTX raw-pointer/self-field refusal, return-gate untracked spots (frame pointer via local, CFlat callee, lambda capture); opaque-fn alias refusal and `&f` element RULED 2026-10-29 (stay as is) |
 | - | p3/auto-local-of-arithmetic-takes-cflat-width-type-at-cpp-calls | auto local at C++ template call | float and native-call residue |
 | - | p3/cpp-call-overload-and-copy-count-parity-leftovers | C++ copy ctor / copy-assign pick | template-ctor return pick + CFlat-callee elision landed c6d973843 (RETELIDE); lambda-capturing callee copy gate dropped for non-escaping lambdas (Box 19 CAPGATE 9e1e9910c; copy-ctor parity file closed), CALLPAR landed c5c01f6e0 (competing `?:` default, bare default ambiguity, ADL, template-only deferral); leftovers file = remaining pre-existing parity shapes |
 | - | p3/cpp-class-assignment-false-refusals | C++ same-class assignment | NEW 2026-11-19 from CPPOPEQ c6d973843 (deleted / inaccessible / ambiguous operator= now refused like clang): C++ call-result source and target landed c5c01f6e0 (ASGACC: register-returned sources, `mk() = b`); residue: [cpp] struct assignment, MoveOnly `?:` text; items 4-6 closed (4 by ruling, 5 Box 19 REFASGN, 6 Box 19 PRVASGN); left: item 7 evaluation order |
-| B5b | p3/cpp-constrained-twin-default-argument-ranking | MSVC: same-mangled constrained twins share one emitted body | clang-cl residue only |
+| B5b | p4/cpp-constrained-twin-default-argument-ranking | MSVC: same-mangled constrained twins share one emitted body | clang-cl residue only |
 | G6 | p3/header-cache-residual-growth | in-version prune age rule (sigbase, dead request configs, cxxdemand) | NEW 2026-09-29 (split from G5) |
 | G7 | p2/test-suite-over-time-budget | test.sh phases / test_cpp_interop critical path | NEW 2026-11-17: idle warm 357 s, cold 675 s vs ~200/~300 budget; phase timing first, fixture split needs OK |
 
@@ -199,15 +206,14 @@ ruling); STRJOIN bare all-move join statement keeps both arms.
 
 | Run | Issue(s) | Site | Notes |
 |-----|----------|------|-------|
-| - | p3/cpp-brace-overload-ambiguity-leftovers-after-t314 | C++ call / brace-arg ranking | open: fn-name vs fn-pointer param differing by noexcept / nested return, template candidate with a braced list, a tie across two conversion operators by value, cosmetic candidate-list spelling |
+| - | p4/cpp-brace-overload-ambiguity-leftovers-after-t314 | C++ call / brace-arg ranking | open: fn-name vs fn-pointer param differing by noexcept / nested return, template candidate with a braced list, a tie across two conversion operators by value, cosmetic candidate-list spelling |
 
 ### D - wrongly refused (acceptance gaps)
 
 | Run | Issue(s) | Site | Mode |
 |-----|----------|------|------|
-| - | p3/cpp-static-local-derived-to-base-and-lvalue-ternary-copies | C++ class ternary + static init leftovers | residue: global move init; explicit `return move d` |
 | - | p3/function-slot-null-zero-spellings | grammar | OPEN residue: `rv.G{0}` expression form does not parse (data-pointer null casts landed e1c9f2121) |
-| - | p3/cpp-class-converting-ctor-global-init-and-interface-copy | converting-ctor path | CFlat global dynamic init landed fac74be99; interface holder prvalue landed 2c561d55b (GLOBINIT); CONVPTR 8de9bcd37 / CONVREST 8de9bcd37 landed the rest |
+| - | p4/cpp-class-converting-ctor-global-init-and-interface-copy | converting-ctor path | CFlat global dynamic init landed fac74be99; interface holder prvalue landed 2c561d55b (GLOBINIT); CONVPTR 8de9bcd37 / CONVREST 8de9bcd37 landed the rest |
 | - | p3/cpp-virtual-base-layout-gaps | virtual inheritance in imported classes | with P4 virtual-base layout |
 
 ### E - temporary lifetime, leak, dangle (one issue per run, opus-tier area)
@@ -215,9 +221,9 @@ ruling); STRJOIN bare all-move join statement keeps both arms.
 | Run | Issue | Notes |
 |-----|-------|-------|
 | E3 | p3/cpp-unwind-cleanup-gaps-ctor-new-temporaries | item 2 landed e1c9f2121; item 3 Windows funclet cleanup not exercised |
-| E4 | p3/cpp-new-remaining-allocator-gaps | by-design / out-of-scope residue only (bare `Sx(...)` in a reopened namespace beside a global function), Windows MS-ABI array new / delete names; volatile copy closed by ruling 2026-11-18 |
+| E4 | p4/cpp-new-remaining-allocator-gaps | by-design / out-of-scope residue only (bare `Sx(...)` in a reopened namespace beside a global function), Windows MS-ABI array new / delete names; volatile copy closed by ruling 2026-11-18 |
 | E7 | p3/cpp-ternary-move-join-leftovers | TERNLEFT c6d973843 + TERNREST c6d973843 closed discarded / nested / place-arm joins and [cpp] mixed decls; residue: argument order, const leaf in nested join, [cpp] mixed return, no-move discard of place + prvalue, const by-value params |
-| E8 | p3/nrvo-leftovers-after-t130 + p3/cpp-paren-aggregate-prvalue-member-move | return / NRVO / paren-aggregate elision vs clang; brace-element in-place build landed c5c01f6e0 (BRACEELIDE: unreachable local reads, call/temp args, char* const* params, field/array call slots); residue: see "Still open" in the nrvo file |
+| E8 | p4/nrvo-leftovers-after-t130 + p4/cpp-paren-aggregate-prvalue-member-move | return / NRVO / paren-aggregate elision vs clang; brace-element in-place build landed c5c01f6e0 (BRACEELIDE: unreachable local reads, call/temp args, char* const* params, field/array call slots); residue: see "Still open" in the nrvo file |
 | E9 | p3/cpp-unbound-wrapper-later-write-overloaded-byvalue | residue: same-arity overload sets, later C++ default param, mixed template arity (bound-wrapper divergences recorded) |
 | E11 | p3/lowered-cxx-field-structs-leftovers-after-t528 | with P2 (cflat-struct-nontrivial-cxx-fields) |
 | E12 | p3/cpp-override-callee-destroyed-byvalue-param-double-move | override and caller side fixed (OVRDBL, TRITEMP 090a0354b); left: `[cpp] struct` constructor with a by-value class parameter, capturing closure into std::function |
@@ -226,7 +232,7 @@ ruling); STRJOIN bare all-move join statement keeps both arms.
 
 | Run | Issue(s) | Mode |
 |-----|----------|------|
-| F1 | p4/localize-relayed-clang-diagnostics + p3/cpp-sink-refusal-cause-lost-under-harvest-suppression | `linker: ` prefix landed c6d973843 (LINKPFX; clang driver line keeps `clang: `); open: audit of unprefixed clang sinks (batch), translation question, harvest-suppression half (full-mode review) |
+| F1 | p4/localize-relayed-clang-diagnostics + p4/cpp-sink-refusal-cause-lost-under-harvest-suppression | `linker: ` prefix landed c6d973843 (LINKPFX; clang driver line keeps `clang: `); open: audit of unprefixed clang sinks (batch), translation question, harvest-suppression half (full-mode review) |
 
 ### G - request cache and incremental infrastructure
 
@@ -239,14 +245,14 @@ ruling); STRJOIN bare all-move join statement keeps both arms.
 | Run | Issue(s) | Notes |
 |-----|----------|-------|
 | N-MOVESINK | p3/unique-field-assign-source-not-marked-moved | indirect-root consumes landed c6d973843 (MOVESINK; move-sink-leftovers file closed); residue (items 1 + 5 LANDED 2c0221a2b NUFIELD; open: 2 static q11 diag, 3 may-reinit family, 4 operator re-init): sink-path false refusals through pointer roots, global/static implicit consume error, conservative misses, operator-call re-init, do-while condition |
-| N-RAWOWN | p3/raw-local-owner-bit-leftovers + p3/owning-pointer-release-withheld-when-alias-may-reach + p3/runtime-null-coalesce-new-into-local-leaks | raw owner bit: counter-dependent first-iteration sink, alias-withheld release (leak only), `g ?? new T` leak |
+| N-RAWOWN | p4/raw-local-owner-bit-leftovers + p3/owning-pointer-release-withheld-when-alias-may-reach + p3/runtime-null-coalesce-new-into-local-leaks | raw owner bit: counter-dependent first-iteration sink, alias-withheld release (leak only), `g ?? new T` leak |
 | N-JOIN | p3/moved-raw-heap-array-ternary-destroys-one-element | OBJOIN c5c01f6e0 + CONSTJOIN 8de9bcd37 landed the join; residue waits on the raw-array-count desugar ruling |
 | N-VIEW | p3/borrowed-view-fields-passed-through-retaining-calls + p3/move-borrowed-view-field-refused | run VIEWMOVE (Ready): non-move parameter and local assignment RULED 2026-11-23 (copy) |
-| N-BORROW | p3/consolidate-named-variable-borrow-provenance + p3/iface-return-call-borrow-precision + p3/deref-of-moved-pointer-guard-inside-callee | borrow provenance of named variables; interface return precision; false positive behind a terminating callee |
+| N-BORROW | p3/consolidate-named-variable-borrow-provenance + p3/iface-return-call-borrow-precision + p4/deref-of-moved-pointer-guard-inside-callee | borrow provenance of named variables; interface return precision; false positive behind a terminating callee |
 | N-RULED | p3/chained-assign-raw-inner-into-unique-refused | parameter half landed 2026-11-18 (a pointer parameter adopts like a local); raw fields never own (RULED 2026-12-05); chain split form landed Box 19 CHAINRAW 9e1e9910c; left: by-value lambda capture of an adopted parameter leaks |
-| N-TEMP | p3/statement-temp-gep-leaks | two conservative retention cases, no free |
+| N-TEMP | p4/statement-temp-gep-leaks | two conservative retention cases, no free |
 | N-CONST | p3/native-auto-copy-drops-transitive-const + p3/const-gaps-c-depth-auto-copy-and-named-alias-signatures + p3/trailing-const-leftovers-after-c08 | no branch (deleted 2026-11-18, redo from the issue files); C global exact levels; const plan phase 8 residue |
-| - | p3/uninitialized-new-array-reads | ruled 2026-09-03; no detection today |
+| - | p4/uninitialized-new-array-reads | ruled 2026-09-03; no detection today |
 
 ### L - native language surface
 
@@ -264,7 +270,7 @@ ruling); STRJOIN bare all-move join statement keeps both arms.
 | P5 | p4/owning-nullable-string | RULED 2026-10-21: finish `T?` as a planned feature, plan `internal/plan/nullable-types.md`; RULED 2026-11-18: `T?` stays a built-in nullable pointer, `string?` a borrow, optional values deferred |
 | P6 | p3/no-incremental-build-and-no-up-to-date-check | RULED 2026-08-22; whole-program builds |
 | P7 | plan cpp-one-allocator-family (`internal/plan/cpp-one-allocator-family.md`) | RULED 2026-11-04: one new/delete family so C++ allocates from a `program` thread's allocator; two families until it lands |
-| P8 | p4/runtime-sized-arrays-vla | RULED 2026-11-18: `T[n] a` with a runtime bound = C VLA, optional feature; zero bound and owning elements not ruled; refused until built (run ARRBOUND) |
+| P8 | p3/runtime-sized-arrays-vla | RULED 2026-11-18: `T[n] a` with a runtime bound = C VLA, optional feature; zero bound and owning elements not ruled; refused until built (run ARRBOUND) |
 | P9 | plan cflat-static-fields (`internal/plan/cflat-static-fields.md`) | RULED 2026-11-18: `static` struct field = shared storage (C++ / C# meaning); 4 phases, not started; issue p3/member-type-path-remaining-gaps section 1 |
 | P10 | plan cpp-import-module-reuse (`internal/plan/cpp-import-module-reuse.md`) | RULED 2026-11-08 + 2026-11-18: dependency reached through its own module, no candidate skip; phase 1 design spike; issue p2/cold-cpp-interop-compile-peaks-23-27-gb |
 
@@ -273,26 +279,26 @@ ruling); STRJOIN bare all-move join statement keeps both arms.
 | Issue | Notes |
 |-------|-------|
 | p3/cross-target-compile-gaps | cross-target (-p win64) leftovers |
-| p3/os-abstraction-process-cb-not-converted | cheap singleton |
+| p4/os-abstraction-process-cb-not-converted | cheap singleton |
 | p3/no-tls-in-core-network | TLS unsupported on Linux |
 | p3/thread-cannot-go-raii | two independent blockers |
 | p3/generated-code-is-roughly-twice-the-size-msvc-emits | codegen size vs MSVC |
 | p3/lsp-slow-after-aborted-interop-compile | LSP ~491 s after an aborted interop compile |
 | p3/edge-fill-winui + p3/listview-dark-column-rules | Windows UI; Windows box only |
-| p3/clang-tidy-performance-backlog | ~232 string building left; profile-gated or turn the check off |
+| p4/clang-tidy-performance-backlog | ~232 string building left; profile-gated or turn the check off |
 
 ### New or rewritten 2026-09-29 (leftovers from landed rows)
 
 | Run | Issue | Summary | Status |
 |---|---|---|---|
 | N3 | p3/cpp-virtual-base-layout-gaps | loop back-edge const-pointer dataflow, virtual-base twin | open |
-| N15 | p3/cpp-demand-replay-chunk-order-and-prefix | C++ header default-wrapper batch chunk stores a stripped prefix (latent replay failure) | scheduled as CHUNK |
-| N28 | p3/cpp-deferred-special-members-mid-size-harvest-cost | R1 deferral costs +1-2% cold on 64..~500-record harvests (interop fixtures); cutoff adjustable later (maintainer) | perf |
+| N15 | p4/cpp-demand-replay-chunk-order-and-prefix | C++ header default-wrapper batch chunk stores a stripped prefix (latent replay failure) | scheduled as CHUNK |
+| N28 | p4/cpp-deferred-special-members-mid-size-harvest-cost | R1 deferral costs +1-2% cold on 64..~500-record harvests (interop fixtures); cutoff adjustable later (maintainer) | perf |
 | N31 | p3/cpp-interpreter-drops-cc1-only-flags | -Xclang cc1-only flags silently dropped by the Interpreter driver (pre-existing, H1 review) | perf |
 | N34 | p3/cpp-deployment-target-env-core-cache-miss | Non-default MACOSX_DEPLOYMENT_TARGET misses the core bitcode cache every compile (R4 review) | perf |
-| N35 | p3/cpp-demand-bodies-torch-cold-cost | R4 costs +4.4% cold instructions on torch (json -28%); verdict writes batched in 93b361f6 (-0.55%), rest is clang instantiation | PART 2026-09-29d |
-| N37 | p3/cpp-signature-registration-projects-records | Registration projects every record a signature names; -3.6% torch only by skipping projection, which breaks overload order (D4) | perf |
-| N42 | p3/cpp-header-unreferenced-global-initializers-skipped | residue: root-const `if const` order (qualified-const landed 2c561d55b GLOBINIT), non-inline extern destructible shared global, same guard macro in two files | p3 |
+| N35 | p4/cpp-demand-bodies-torch-cold-cost | R4 costs +4.4% cold instructions on torch (json -28%); verdict writes batched in 93b361f6 (-0.55%), rest is clang instantiation | PART 2026-09-29d |
+| N37 | p4/cpp-signature-registration-projects-records | Registration projects every record a signature names; -3.6% torch only by skipping projection, which breaks overload order (D4) | perf |
+| N42 | p4/cpp-header-unreferenced-global-initializers-skipped | residue: root-const `if const` order (qualified-const landed 2c561d55b GLOBINIT), non-inline extern destructible shared global, same guard macro in two files | p3 |
 
 ### std_full tier-2 gaps (test_libs/std_full DISABLED cases; plan internal/plan/std-library-tier2-suite.md)
 
@@ -311,23 +317,23 @@ this table.
 
 | # | Run | C/R | Issues | Shared site / root cause | Not concurrent with | Cheap |
 |---|-----|-----|--------|--------------------------|---------------------|-------|
-| 1 | DIAG-TEXT | M/L | p3/cpp-sink-refusal-cause-lost-under-harvest-suppression | shared KIND only (relayed clang / refusal text) (u) | F1 | yes |
+| 1 | DIAG-TEXT | M/L | p4/cpp-sink-refusal-cause-lost-under-harvest-suppression | shared KIND only (relayed clang / refusal text) (u) | F1 | yes |
 | 16 | REFPARAM | M/H | p3/cpp-reference-member-leftovers-after-t47 | conversion-gaps file closed by REFCONV c5c01f6e0 (`operator X&&()`, inherited ref operators, nonzero-offset base); residue: reference members | CTOR-VIABILITY | no |
-| 20 | FNWRAP-RES | L/H | p3/cpp-forwarded-closure-refusals-after-t525, p3/cpp-capturing-closure-to-std-function | residue after FNWRAP (see issue files) | ELIDE (P2 plan) | no |
-| 22 | CHUNK | M/H | p3/cpp-demand-replay-chunk-order-and-prefix | chunk store, CxxIncrementalGroup ParseRequest | CACHE-KEY, A3 | no |
-| 25 | CONSTTWIN | L/H | p3/cpp-constrained-twin-default-argument-ranking | residue: MSVC shared-symbol body choice (Windows host) | CONSTPOINTEE | no |
+| 20 | FNWRAP-RES | L/H | p4/cpp-forwarded-closure-refusals-after-t525, p3/cpp-capturing-closure-to-std-function | residue after FNWRAP (see issue files) | ELIDE (P2 plan) | no |
+| 22 | CHUNK | M/H | p4/cpp-demand-replay-chunk-order-and-prefix | chunk store, CxxIncrementalGroup ParseRequest | CACHE-KEY, A3 | no |
+| 25 | CONSTTWIN | L/H | p4/cpp-constrained-twin-default-argument-ranking | residue: MSVC shared-symbol body choice (Windows host) | CONSTPOINTEE | no |
 | 26 | SRCTYPE | L/H | p3/auto-local-of-arithmetic-takes-cflat-width-type-at-cpp-calls | residue: floating auto local (float/double) at C++ calls | - | no |
-| 27 | CACHE-KEY | L/H | p3/cpp-wrapper-request-group-omits-type-dependencies (template-argument-headers LANDED 15d58fbbc) | residue after e1c9f2121 (key + cold/warm tiers fixed): wrapper-body refusal guard; CFLAT_CPP_INCREMENTAL=0 calloc overload | CHUNK, G3 | no |
+| 27 | CACHE-KEY | L/H | p4/cpp-wrapper-request-group-omits-type-dependencies (template-argument-headers LANDED 15d58fbbc) | residue after e1c9f2121 (key + cold/warm tiers fixed): wrapper-body refusal guard; CFLAT_CPP_INCREMENTAL=0 calloc overload | CHUNK, G3 | no |
 | 28 | BORROW-PROV | L/H | p3/consolidate-named-variable-borrow-provenance | borrow provenance of named variables through helpers; design first (N-BORROW) | N runs | no |
 
-Cheap singletons (S, risk L): p3/os-abstraction-process-cb-not-converted.
+Cheap singletons (S, risk L): p4/os-abstraction-process-cb-not-converted.
 Overload/ctor selection family (never two at once): PTRRANK, CTOR-VIABILITY, CONSTTWIN.
 
 ### Consolidation 2026-11-23 (user request; every p2/p3 file reread, named sites grepped; map scratch/consolidate/map.md)
 
 Merged (members verbatim under `## From <old>`, 0 lines lost): p3/cpp-virtual-base-layout-gaps <- 4 files (P4 plan work,
 FlattenCxxLayout / RejectUnsupportedCxxLayout); p3/cpp-incremental-retry-dropped-declarations <- 2 (ParseRequest retry +
-DropBlamedDeclarations, repro first); p3/cpp-demand-replay-chunk-order-and-prefix <- 2 (one replay block in ParseRequest;
+DropBlamedDeclarations, repro first); p4/cpp-demand-replay-chunk-order-and-prefix <- 2 (one replay block in ParseRequest;
 the stripped-prefix half may already be fixed). p3 101 -> 96.
 Corrections to the Batches table below: NCONST is three unrelated sites (LSP RegisterResolvedCall, MapRawGlobal, auto
 inference); TERNARY's discard-ternary item 7 (native converting ctor from a call result, `A a = mkB()`) CLOSED 2c0221a2b (was still

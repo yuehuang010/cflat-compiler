@@ -236,7 +236,7 @@ Greeting g;
 string result = "hello " + g;     // "hello world"
 ```
 
-For incremental building, use `stringbuilder` - a mutable, growable buffer with `append`, `appendCStr`, `appendChar`, `clear`, and `toString`.
+For incremental building, use `stringbuilder` - a mutable, growable buffer with `append`, `appendCStr`, `appendChar`, `clear`, and `toString`. `append` takes strings, characters (`sb.append('!')`), numbers and `bool`; an `i8` is a number.
 
 The standard library provides a broad set of string operations. A few examples to show the flavor:
 
@@ -2338,8 +2338,7 @@ so a braced list, a converting value (`"abc"` for `const std::string&`) and a po
 refused only when it binds a temporary (`const int& r = 5`). Two shapes a local
 accepts are also refused at file scope:
 a brace list on an `std.initializer_list` (or on a C++ aggregate holding one), whose backing array would
-die with the startup frame; and a brace list on a `thread_local` or `extern` C++ class global. A constant zero
-into a struct stays refused. A global of an owning type holds the value until `move g` empties it (it may then be
+die with the startup frame; and a brace list on a `thread_local` or `extern` C++ class global. A global of an owning type holds the value until `move g` empties it (it may then be
 reassigned); reading without `move` borrows, and an implicit consume of a borrowed owner is refused. A fixed array of
 owning elements takes a positional list of run-time values, as the local would. An interface, a closure or a
 function-typed global, and a view keep the constant-only rule, and so does a fixed array of non-owning scalars with a

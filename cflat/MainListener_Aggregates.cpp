@@ -895,31 +895,40 @@ bool MainListener::HasNonConstantFieldDefault(const LLVMBackend::DeclTypeAndValu
 /*
  * C++ aggregate initialization runs field by field in declaration order and never runs the default
  * of a given field. True when that is observable: a default is not a constant, or (for the order of
- * a ctor's walk) a by-value member has a written ctor. A brace list keeps CFlat's construct-then-
- * replace for a member whose only effect is a written ctor or a `new T()` default.
+ * a ctor's walk) a by-value member has a written ctor. A brace list over a struct that has its own
+ * written constructor keeps construct-then-replace when the only effect is a member's ctor or a
+ * `new T()` default; the constructors of its member types do not matter here.
  */
 bool MainListener::NeedsDeclarationOrderConstruction(const std::string& typeName, bool forBraces,
         int depth)
 {
-    if (depth > 32) return false;
-    auto* compiler = Compiler();
-    const auto data = compiler->GetDataStructure(typeName);
-    if (data.StructType == nullptr || data.IsUnion || IsOpaqueCxxRecord(typeName)) return false;
-    for (const auto& field : data.StructFields)
-    {
-        const bool bareNew = forBraces && field.Initializer != nullptr
-            && IsBareNewDefault(field.Initializer->assignmentExpression());
-        if (!bareNew && HasNonConstantFieldDefault(field)) return true;
-        if (forBraces && explicitNoArgConstructors_.count(field.TypeName) != 0) continue;
-        if (field.Pointer || field.ElemPointer || field.IsAlias || field.IsArrayView
-            || field.IsFunctionPointer || field.TypeName == typeName
-            || compiler->IsCoreUniqueType(field.TypeName))
-            continue;
-        if ((!forBraces && explicitNoArgConstructors_.count(field.TypeName) != 0)
-            || NeedsDeclarationOrderConstruction(field.TypeName, forBraces, depth + 1))
-            return true;
-    }
-    return false;
+    // Each type is walked once per query: a shared field type would otherwise be re-walked per path.
+    std::unordered_set<std::string> visited;
+    const bool keepsReplace = forBraces && Compiler()->HasUserConstructor(typeName);
+    auto walk = [&](auto&& self, const std::string& name, int level) -> bool {
+        if (level > 32 || !visited.insert(name).second) return false;
+        auto* compiler = Compiler();
+        const auto data = compiler->GetDataStructure(name);
+        if (data.StructType == nullptr || data.IsUnion || IsOpaqueCxxRecord(name)) return false;
+        for (const auto& field : data.StructFields)
+        {
+            const bool bareNew = forBraces && field.Initializer != nullptr
+                && IsBareNewDefault(field.Initializer->assignmentExpression());
+            if (bareNew ? !keepsReplace : HasNonConstantFieldDefault(field)) return true;
+            if (field.Pointer || field.ElemPointer || field.IsAlias || field.IsArrayView
+                || field.IsFunctionPointer || field.TypeName == name
+                || compiler->IsCoreUniqueType(field.TypeName))
+                continue;
+            if (compiler->HasUserNoArgConstructor(field.TypeName))
+            {
+                if (keepsReplace) continue;
+                return true;
+            }
+            if (self(self, field.TypeName, level + 1)) return true;
+        }
+        return false;
+    };
+    return walk(walk, typeName, depth);
 }
 
 // A C++ record only its own constructor can build.
@@ -1158,6 +1167,21 @@ bool MainListener::EmitFreshBraceInitializeAggregate(
     return true;
 }
 
+// True until the members of a type are declared: it has no layout yet, or it is an instance laid out alone
+// before whose full pass is still at its nested definitions and fields.
+bool MainListener::LacksMembers(const std::string& typeName)
+{
+        auto found = compilerLLVM->dataStructures.find(typeName);
+        if (found == compilerLLVM->dataStructures.end() || found->second.StructType == nullptr) return false;
+        if (found->second.StructType->isOpaque()) return true;
+        if (membersUndeclared_.empty()) return false;
+        for (std::string owner = typeName;; owner.resize(owner.rfind('.')))
+        {
+            if (membersUndeclared_.contains(owner)) return true;
+            if (owner.rfind('.') == std::string::npos) return false;
+        }
+}
+
 bool MainListener::GenericMemberNeedsDeferredBody(antlr4::ParserRuleContext* member)
 {
         if (member == nullptr) return false;
@@ -1213,8 +1237,7 @@ bool MainListener::GenericMemberNeedsDeferredBody(antlr4::ParserRuleContext* mem
                     found = compiler->dataStructures.find(nestedName);
                 }
             }
-            return found != compiler->dataStructures.end() && found->second.StructType != nullptr
-                && found->second.StructType->isOpaque();
+            return found != compiler->dataStructures.end() && LacksMembers(found->first);
         };
         auto isOpaqueMemberAlias = [&](CFlatParser::MemberTypeSpecifierContext* memberType)
         {
@@ -1302,10 +1325,7 @@ bool MainListener::GenericMemberNeedsDeferredBody(antlr4::ParserRuleContext* mem
             // An unresolved spelling (a non-generic name given template arguments) is refused elsewhere.
             if (templateBase.empty()) return false;
             compiler->CompleteCxxTemplateTypeArgs(templateBase, args);
-            const std::string typeName = MangleGenericInstance(*compiler, templateBase, args);
-            auto found = compiler->dataStructures.find(typeName);
-            return found != compiler->dataStructures.end() && found->second.StructType != nullptr
-                && found->second.StructType->isOpaque();
+            return LacksMembers(MangleGenericInstance(*compiler, templateBase, args));
         };
         isOpaqueTypeSpecifier = [&](CFlatParser::TypeSpecifierContext* typeSpecifier)
         {
@@ -1532,7 +1552,7 @@ void MainListener::RunInMemberContext(const DeferredGenericMemberBody& context,
         for (const auto& [name, value] : activeValueSubstitutions)
         {
             const auto declared = context.valueTypes.find(name);
-            valueMacros.Bind(name, ParseValueArg(value),
+            valueMacros.Bind(name, value,
                 declared != context.valueTypes.end() ? declared->second : std::string{});
         }
         LLVMBackend::NamespaceScope namespaceScope(compilerLLVM, context.declaringNamespace);
@@ -1953,25 +1973,72 @@ void MainListener::ParseInlineAggregateBody(
 
         const uint64_t userAlign = alignment != nullptr
             ? ParseAlignmentSpecifier(alignment) : 0;
+        if (!LayOutByValueMembers(fields)) return;
         if (isUnion)
             ValidateUnionMemberDefaultInitializers(fields);
         llvm::StructType* structType = isUnion
             ? compiler->CreateUnionType(typeName, std::move(fields), userAlign)
             : compiler->CreateStructType(typeName, std::move(fields), userAlign);
 
+        InlineAggregateBody body{ typeName, isUnion, std::move(resolvedMembers), structType };
+        if (inlineBodies_ != nullptr) inlineBodies_->push_back(std::move(body));
+        else EmitInlineAggregateBody(body);
+}
+
+static std::vector<CFlatParser::FunctionDefinitionContext*> InlineAggregateFunctions(
+    const std::vector<CFlatParser::AggregateMemberContext*>& members)
+{
+        std::vector<CFlatParser::FunctionDefinitionContext*> functions;
+        for (auto* member : members)
+            if (auto* function = member->functionDefinition()) functions.push_back(function);
+        return functions;
+}
+
+// The layout of the enclosing instance is set: what the next drain builds may call these.
+void MainListener::DeclareInlineAggregateMembers(const std::vector<InlineAggregateBody>& bodies)
+{
+        auto* compiler = Compiler();
+        for (const auto& body : bodies)
+        {
+            AggregateTypeScopeGuard typeScope(structScopeStack, body.typeName);
+            LLVMBackend::TypeAndValue returnType{ .TypeName = body.typeName };
+            compiler->CreateFunctionDeclaration(body.typeName, returnType, {});
+            PreDeclareInstantiationMembers(compiler, InlineAggregateFunctions(body.members),
+                body.typeName.substr(body.typeName.rfind('.') + 1), body.typeName, returnType, false, false);
+        }
+}
+
+void MainListener::PreRegisterInlineDestructors(const std::vector<InlineAggregateBody>& bodies)
+{
+        for (const auto& body : bodies)
+            if (std::any_of(body.members.begin(), body.members.end(),
+                    [](auto* member) { return member->destructorDefinition() != nullptr; }))
+                PreRegisterDestructor(body.typeName);
+}
+
+// The constructors, methods and destructor of an inline aggregate field. In a generic instance this
+// runs after the layout: a layout may be parsed twice, so it must emit nothing.
+void MainListener::EmitInlineAggregateBody(const InlineAggregateBody& body)
+{
+        auto* compiler = Compiler();
+        const std::string& typeName = body.typeName;
+        const bool isUnion = body.isUnion;
+        const auto& resolvedMembers = body.members;
+        llvm::StructType* structType = body.structType;
+        AggregateTypeScopeGuard typeScope(structScopeStack, typeName);
         LLVMBackend::TypeAndValue returnType{ .TypeName = typeName };
         const std::string baseName = typeName.substr(typeName.rfind('.') == std::string::npos
             ? 0 : typeName.rfind('.') + 1);
-        std::vector<CFlatParser::FunctionDefinitionContext*> functionDefinitions;
-        for (auto* member : resolvedMembers)
-            if (auto* function = member->functionDefinition())
-                functionDefinitions.push_back(function);
+        const auto functionDefinitions = InlineAggregateFunctions(resolvedMembers);
         const bool hasExplicitNoArgCtor = std::any_of(functionDefinitions.begin(),
             functionDefinitions.end(), [&](auto* func) {
                 return !FunctionDeclaresReturnType(func) && getFunctionName(func) == baseName
                     && (!func->parameterTypeList()
                         || AllParametersDefaulted(func->parameterTypeList()));
             });
+        if (std::any_of(functionDefinitions.begin(), functionDefinitions.end(), [&](auto* func) {
+                return !FunctionDeclaresReturnType(func) && getFunctionName(func) == baseName; }))
+            compiler->NoteUserConstructor(typeName, hasExplicitNoArgCtor);
         if (hasExplicitNoArgCtor)
             explicitNoArgConstructors_.insert(typeName);
         else
@@ -4241,6 +4308,8 @@ void MainListener::PreparseAggregateDefinitions(
                         ? generic->Identifier()->getText()
                         : namespaceName + "." + generic->Identifier()->getText();
                     fileInterfaces_[typeName] = { iface, namespaceName };
+                    // A template only registers: a use further up must know that the name is an interface.
+                    if (generic->genericTypeParameters() != nullptr) PreparseFileInterface(typeName);
                     AddFileName(iface, generic->Identifier()->getText(), namespaceName);
                 }
             }
@@ -4754,7 +4823,8 @@ struct StaticGlobalProof
         if (facts.Name.empty())
             return facts.Floating ? StaticShape::Floating : facts.Bool ? StaticShape::Bool
                 : facts.Integer ? StaticShape::Integer : StaticShape::Unproven;
-        const std::string resolved = compiler->ResolveTypeAlias(facts.Name);
+        // `uint` is u32 (CanonicalPrimitiveTypeName); IsPrimitiveTypeName does not list it.
+        const std::string resolved = CanonicalPrimitiveTypeName(compiler->ResolveTypeAlias(facts.Name));
         if (auto found = FindInScopes(index.Aggregates, scope, resolved); found != index.Aggregates.end())
             return IsFoldableAggregate(found->second, found->first) ? StaticShape::Aggregate : StaticShape::Unproven;
         if (resolved.ends_with("*")) return StaticShape::Pointer;
@@ -5375,7 +5445,8 @@ struct StaticGlobalProof
     }
 
     // The declared type of a variable a path names, or empty. A const object counts only when it
-    // folds to a non-zero integer: a zero is a null pointer constant, which no struct takes.
+    // folds to a non-zero integer: a zero stays untyped like the literal 0, which a constructor
+    // may take at a copy-init position (a null pointer constant for a pointer-taking one).
     std::string VariableType(const std::vector<std::string>& path, bool nonZeroConstant = false) const
     {
         std::string spelled = path[0];
@@ -6591,7 +6662,7 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
         llvm::SaveAndRestore<bool> ahead(completingAhead_,
             nameOverride.empty() ? completingAhead_ : layingOutAhead_ && NestHasStaticMembers(ctx));
         llvm::SaveAndRestore<std::string> requestOwner(aheadRequestOwner_,
-            layingOutAhead_ && (!nameOverride.empty() || aheadRequestOwner_.empty())
+            layingOutAhead_ && !layoutOnly_ && (!nameOverride.empty() || aheadRequestOwner_.empty())
                 ? structName : aheadRequestOwner_);
         llvm::SaveAndRestore<bool> pastStatics(aheadPastStatics_, nameOverride.empty() && aheadPastStatics_);
         // An instance queues its field types and drains them later; a plain aggregate drains first.
@@ -6624,11 +6695,16 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
         };
         const bool predeclareConcreteMembers = !nameOverride.empty()
             || hasInstantiatedGenericAncestor(namespaceName);
-        const auto enclosingData = compiler->dataStructures.find(namespaceName);
+        // Until the layout of an instance is set, drains build only what it needs.
+        llvm::SaveAndRestore pendingLayout(layoutPending_,
+            !nameOverride.empty() || (layoutPending_ && predeclareConcreteMembers));
+        llvm::SaveAndRestore onDemand(layoutsOnDemand_, layoutPending_);
+        llvm::SaveAndRestore stopAtLayout(layoutOnly_, layoutOnly_ && predeclareConcreteMembers);
+        // Bodies of inline aggregate fields, emitted once this instance has its layout.
+        std::vector<InlineAggregateBody> inlineBodies;
+        llvm::SaveAndRestore inlineTarget(inlineBodies_, predeclareConcreteMembers ? &inlineBodies : nullptr);
         const bool deferNestedBodiesForIncompleteParent = HasEnclosingAggregateContext(ctx)
-            && enclosingData != compiler->dataStructures.end()
-            && enclosingData->second.StructType != nullptr
-            && enclosingData->second.StructType->isOpaque();
+            && LacksMembers(namespaceName);
         // Mid-definition marker: nested flushes below must not drain a pointer-only record that
         // names this struct, since its destructor and methods are not registered yet.
         struct BeingDefinedScope
@@ -6639,6 +6715,11 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
             ~BeingDefinedScope() { if (owned) names.erase(name); }
         } beingDefined{ compiler->gts.structsBeingDefined, structName,
             compiler->gts.structsBeingDefined.insert(structName).second };
+        // The full pass of an instance laid out before: its members are declared after its fields.
+        const bool laidOutBefore = !layoutOnly_ && !nameOverride.empty() && !LacksMembers(structName)
+            && compiler->GetDataStructureType(structName) != nullptr;
+        if (laidOutBefore) membersUndeclared_.insert(structName);
+        auto membersDeclared = llvm::make_scope_exit([&] { if (laidOutBefore) membersUndeclared_.erase(structName); });
         if (compiler->TrackAggregateDefinitionSite(structName, DefinitionSiteText(compiler, ctx),
                 ctx->genericTypeParameters() != nullptr))
             LogErrorContext(ctx, std::format("redefinition of '{}'", baseName));
@@ -6926,11 +7007,15 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
                 || it == genericClassTemplates.end() || it->second != nestedClass)
                 nestedDefinitions.push_back(nestedClass);
         }
-        for (auto* nested : OrderNestedDefinitions(nestedDefinitions, structName, namespaceName))
-            if (auto* nestedStruct = RuleAs<CFlatParser::StructDefinitionContext>(nested))
-                ParseStructDefinition(nestedStruct, {}, structName);
-            else
-                ParseClassDefinition(RuleAs<CFlatParser::ClassDefinitionContext>(nested), {}, structName);
+        {
+            // This instance has no members yet: a nested definition builds only the instances it names.
+            HeldInstances held(*this, predeclareConcreteMembers && !layoutOnly_ && !nestedDefinitions.empty());
+            for (auto* nested : OrderNestedDefinitions(nestedDefinitions, structName, namespaceName))
+                if (auto* nestedStruct = RuleAs<CFlatParser::StructDefinitionContext>(nested))
+                    ParseStructDefinition(nestedStruct, {}, structName);
+                else
+                    ParseClassDefinition(RuleAs<CFlatParser::ClassDefinitionContext>(nested), {}, structName);
+        }
 
         // Push scope so unqualified nested type names resolve (e.g. Inner -> Outer.Inner)
         structScopeStack.push_back(structName);
@@ -7176,27 +7261,11 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
             userAlign = ParseAlignmentSpecifier(alignSpec);
         llvm::StructType* structType;
         llvm::StructType* literalType = nullptr;
-        // Materialize a core unique field before this struct's body is fixed. LLVM can keep
-        // stale offsets when an opaque unique specialization is completed afterward.
-        if (!isUnion)
+        // A by-value member still queued gets its layout first: this one is padded and sized from it.
+        if (!LayOutByValueMembers(declList))
         {
-            bool needsFieldInstantiation = false;
-            for (const auto& field : declList)
-            {
-                if (!compiler->IsCoreUniqueType(field.TypeName)) continue;
-                auto fieldData = compiler->GetDataStructure(field.TypeName);
-                if (fieldData.StructType == nullptr || fieldData.StructType->isOpaque())
-                {
-                    needsFieldInstantiation = true;
-                    break;
-                }
-            }
-            if (needsFieldInstantiation)
-            {
-                auto savedSubst = activeTypeSubstitutions;
-                ProcessPendingInstantiations();
-                activeTypeSubstitutions = savedSubst;
-            }
+            structScopeStack.pop_back();
+            return;
         }
         if (isUnion)
         {
@@ -7262,6 +7331,69 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
             compiler->FlushPendingFunctionDeclarations(false);
         }
 
+        // Also in a layout alone: a holder built before this instance's members may cache the full destructor.
+        if (!isCppStruct && !MemberDestructorDefinitions(ctx).empty()) PreRegisterDestructor(structName);
+        PreRegisterInlineDestructors(inlineBodies);
+        // If the user wrote an explicit no-arg constructor, skip the auto-generated one.
+        // ParseConstructorDefinition will handle it later in the member function loop.
+        bool hasBareNoArgCtor = [&]() {
+            for (auto* f : MemberFunctionDefinitions(ctx))
+                if (!FunctionDeclaresReturnType(f) && getFunctionName(f) == baseName && !f->parameterTypeList())
+                    return true;
+            return false;
+        }();
+        // An all-defaulted ctor is ALSO a no-arg ctor: its cutoff-0 wrapper claims the same
+        // symbol, so emitting the synthetic one too collides (see AllParametersDefaulted).
+        bool hasAllDefaultedCtor = !hasBareNoArgCtor && [&]() {
+            for (auto* f : MemberFunctionDefinitions(ctx))
+                if (!FunctionDeclaresReturnType(f) && getFunctionName(f) == baseName && AllParametersDefaulted(f->parameterTypeList()))
+                    return true;
+            return false;
+        }();
+        bool hasExplicitNoArgCtor = !isUnion && (hasBareNoArgCtor || hasAllDefaultedCtor);
+        if (hasExplicitNoArgCtor && !isCppStruct)
+            explicitNoArgConstructors_.insert(structName);
+        // Known with the layout, as the no-arg fact: brace lists over it keep construct-then-replace.
+        for (auto* f : MemberFunctionDefinitions(ctx))
+            if (!FunctionDeclaresReturnType(f) && getFunctionName(f) == baseName)
+                compiler->NoteUserConstructor(structName, hasExplicitNoArgCtor);
+        // [Capability(I, ...)] interfaces, known with the layout; diagnosed once the members exist.
+        std::vector<std::string> capIfaces;
+        for (const auto& ann : structAnnotations)
+            if (ann.Name == "Capability")
+                for (const auto& ifaceName : ann.Values)
+                    if (compiler->HasInterface(ifaceName))
+                        capIfaces.push_back(compiler->ResolveInterfaceName(ifaceName));
+        if (!capIfaces.empty()) compiler->RegisterStructStaticInterfaces(structName, capIfaces);
+        NoteDefaultedComparisons(MemberFunctionDefinitions(ctx), structName);
+        if (layoutOnly_)
+        {
+            structScopeStack.pop_back();
+            return;
+        }
+        layoutPending_ = false;
+        if (laidOutBefore) membersUndeclared_.erase(structName);
+        DeclareInlineAggregateMembers(inlineBodies);
+
+        LLVMBackend::TypeAndValue returnType{ .TypeName = structName };
+        auto functionList = MemberFunctionDefinitions(ctx);
+        auto declaredFunctions = functionList;
+        for (auto* group : MemberLockFieldGroups(ctx))
+            for (auto* func : group->functionDefinition())
+                declaredFunctions.push_back(func);
+        // A static initializer that uses a queued instance (`Ot<T>.f()`) needs it whole, members included.
+        const bool drainBeforeStatics = !nameOverride.empty() && !completingAhead_
+            && StaticsNeedPendingInstances(sharedStatics);
+        if (drainBeforeStatics)
+        {
+            PreDeclareInstantiationMembers(compiler, declaredFunctions, baseName, structName, returnType,
+                false, true);
+            // Only those: another one may use these statics.
+            llvm::SaveAndRestore onlyNeeded(layoutPending_, true);
+            auto savedSubst = activeTypeSubstitutions;
+            ProcessPendingInstantiations();
+            activeTypeSubstitutions = savedSubst;
+        }
         if (nameOverride.empty())
             compiler->dataStructures[structName].StaticTraits = ComputeStaticTraits(compiler, ctx, structName);
         if (completingAhead_)
@@ -7269,6 +7401,7 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
                                !nameOverride.empty());
         else
             EmitSharedStatics(ctx, structName, sharedStatics, declList, packedBitfields);
+        layoutsOnDemand_ = false;
         if (aheadRequestOwner_ == structName) aheadPastStatics_ = true;
         RecheckPendingNontrivialCxxUnionMembers(structName);
         if (deferBodiesForIncompleteTypeArgument)
@@ -7283,23 +7416,17 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
                 }
         if (compiler->IsVerbose())
             std::cout << "[verbose]     create default ctor: " << structName << "\n";
-        LLVMBackend::TypeAndValue returnType{
-            .TypeName = structName,
-        };
         // Member functions of this struct. Pre-declare their signatures (for
         // instantiations) BEFORE the dependency flush below, so a sibling
         // instantiation pulled in by the flush can resolve calls back into this
         // type's methods to a forward declaration. See PreDeclareInstantiationMembers.
-        auto functionList = MemberFunctionDefinitions(ctx);
         bool deferUniqueDeleteBodies = false;
         if (compiler->IsCoreUniqueType(structName))
         {
             TypeSpelling spelling;
             if (DemangleType(*compiler, structName, spelling) && !spelling.args.empty())
             {
-                auto pointee = compiler->dataStructures.find(MangleType(*compiler, spelling.args[0]));
-                deferUniqueDeleteBodies = pointee != compiler->dataStructures.end()
-                    && pointee->second.StructType != nullptr && pointee->second.StructType->isOpaque();
+                deferUniqueDeleteBodies = LacksMembers(MangleType(*compiler, spelling.args[0]));
             }
         }
         auto hasDeleteExpression = [](antlr4::ParserRuleContext* member)
@@ -7330,8 +7457,8 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
             deferringForDepth_ = !otherwise && deferNestedInstanceBodies;
             return otherwise || deferNestedInstanceBodies;
         };
-        if (predeclareConcreteMembers)
-            PreDeclareInstantiationMembers(compiler, functionList, baseName, structName, returnType,
+        if (predeclareConcreteMembers && !drainBeforeStatics)
+            PreDeclareInstantiationMembers(compiler, declaredFunctions, baseName, structName, returnType,
                 false, true);
         if (nestFrameScope.open && !completingAhead_) CompileWaitingNestMembers(nestFrameScope.deferredAtEntry);
         // Flush any nested generic instantiations queued while parsing field declarations,
@@ -7341,26 +7468,8 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
             ProcessPendingInstantiations();
             activeTypeSubstitutions = savedSubst;
         }
-        // If the user wrote an explicit no-arg constructor, skip the auto-generated one.
-        // ParseConstructorDefinition will handle it later in the member function loop.
-        bool hasBareNoArgCtor = [&]() {
-            for (auto* f : MemberFunctionDefinitions(ctx))
-                if (!FunctionDeclaresReturnType(f) && getFunctionName(f) == baseName && !f->parameterTypeList())
-                    return true;
-            return false;
-        }();
-        // An all-defaulted ctor is ALSO a no-arg ctor: its cutoff-0 wrapper claims the same
-        // symbol, so emitting the synthetic one too collides (see AllParametersDefaulted).
-        bool hasAllDefaultedCtor = !hasBareNoArgCtor && [&]() {
-            for (auto* f : MemberFunctionDefinitions(ctx))
-                if (!FunctionDeclaresReturnType(f) && getFunctionName(f) == baseName && AllParametersDefaulted(f->parameterTypeList()))
-                    return true;
-            return false;
-        }();
-        bool hasExplicitNoArgCtor = !isUnion && (hasBareNoArgCtor || hasAllDefaultedCtor);
+        for (const auto& body : inlineBodies) EmitInlineAggregateBody(body);
         if (!isCppStruct) compiler->NoteStructDefinitionWalked(structName, hasExplicitNoArgCtor);
-        if (hasExplicitNoArgCtor && !isCppStruct)
-            explicitNoArgConstructors_.insert(structName);
         bool baseHasDefaultCtor = cppBaseName.empty();
         if (!cppBaseName.empty())
         {
@@ -8280,10 +8389,11 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
                     || compiler->IsNativeValueConstructor(structName, returnType, {}))
                 && compiler->currentFunctionAbiRecipe.retSlot.kind
                     == LLVMBackend::AbiSlot::SRetReturn;
-            // T407: a by-value ctor result is copied out of the ctor's frame (decided at module end).
-            // An in-place ctor letting 'this' escape is refused too: the object may move later.
-            if (!isUnion && (!sretCtor || compiler->InPlaceCtorRefusesThisEscape(structName)))
-                compiler->NoteThisClosureCopySite(structName, LLVMBackend::ThisClosureCopyKind::CtorReturn);
+            // T407: a by-value ctor result is copied out of the ctor's frame; an in-place one is refused
+            // only without a closure field. Both decided at module end: a field's ctor may come later.
+            if (!isUnion && (!sretCtor || compiler->IsInPlaceConstructedStruct(structName)))
+                compiler->NoteThisClosureCopySite(structName, LLVMBackend::ThisClosureCopyKind::CtorReturn,
+                                                  sretCtor);
             // A field default naming a member (field or method) runs against the object under
             // construction, so that default is built in place below.
             bool usesImplicitMember = false;
@@ -8486,29 +8596,6 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
 
         // Member function signatures were pre-declared above (before the flush).
 
-        // Pre-register destructor so 'delete' inside static methods can call it, AND so a member
-        // that constructs an instance of its own type (e.g. dictionary.copy() building a local
-        // dictionary) forces .dtorfull with the user destructor already resolved. The scanner only
-        // forward-declares the TEMPLATE's `~name`; a concrete instantiation's `~name__T` is not, so
-        // declare it here when missing - otherwise .dtorfull bakes a null user-dtor and caches it,
-        // leaking everything the hand-written destructor would have freed.
-        if (!isCppStruct && !MemberDestructorDefinitions(ctx).empty())
-        {
-            llvm::Function* dtorFn = compiler->GetFunction("~" + structName);
-            if (dtorFn == nullptr)
-            {
-                LLVMBackend::DeclTypeAndValue thisParam;
-                thisParam.TypeName = structName;
-                thisParam.VariableName = structName + "__";
-                thisParam.Pointer = true;
-                LLVMBackend::TypeAndValue voidReturn{ .TypeName = "void" };
-                compiler->CreateFunctionDeclaration("~" + structName, voidReturn, { thisParam });
-                dtorFn = compiler->GetFunction("~" + structName);
-            }
-            if (dtorFn != nullptr)
-                compiler->RegisterDestructor(structName, dtorFn);
-        }
-
         {
             GlobalScopeGuard scopeGuard(global_scope);
             size_t cppCtorIndex = hasGeneratedNoArgCtor ? 1 : 0;
@@ -8668,31 +8755,18 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
         // [Capability(I, ...)]: static conformance. The interfaces go on the STATIC list - never
         // the nominal one - so no vtable is built and the type can never become a fat pointer.
         // Runs after the member functions so VerifyInterfaceImplementation can see them.
+        for (const auto& ann : structAnnotations)
         {
-            std::vector<std::string> capIfaces;
-            for (const auto& ann : structAnnotations)
-            {
-                if (ann.Name != "Capability") continue;
-                for (const auto& ifaceName : ann.Values)
-                {
-                    if (!compiler->HasInterface(ifaceName))
-                    {
-                        LogErrorContext(ctx, std::format(
-                            "[Capability] on '{}': unknown interface '{}'",
-                            SpellType(*compiler, LLVMBackend::TypeAndValue{ .TypeName = structName }),
-                            SpellType(*compiler, LLVMBackend::TypeAndValue{ .TypeName = ifaceName })));
-                        continue;
-                    }
-                    capIfaces.push_back(compiler->ResolveInterfaceName(ifaceName));
-                }
-            }
-            if (!capIfaces.empty())
-            {
-                compiler->RegisterStructStaticInterfaces(structName, capIfaces);
-                for (const auto& ifaceName : capIfaces)
-                    compiler->VerifyInterfaceImplementation(structName, ifaceName);
-            }
+            if (ann.Name != "Capability") continue;
+            for (const auto& ifaceName : ann.Values)
+                if (!compiler->HasInterface(ifaceName))
+                    LogErrorContext(ctx, std::format(
+                        "[Capability] on '{}': unknown interface '{}'",
+                        SpellType(*compiler, LLVMBackend::TypeAndValue{ .TypeName = structName }),
+                        SpellType(*compiler, LLVMBackend::TypeAndValue{ .TypeName = ifaceName })));
         }
+        for (const auto& ifaceName : capIfaces)
+            compiler->VerifyInterfaceImplementation(structName, ifaceName);
 
         // Process any generic instantiations that were queued during this struct definition
         // ProcessPendingInstantiations();
@@ -10966,7 +11040,7 @@ void MainListener::ParseClassDefinition(CFlatParser::ClassDefinitionContext* ctx
         llvm::SaveAndRestore<bool> ahead(completingAhead_,
             nameOverride.empty() ? completingAhead_ : layingOutAhead_ && NestHasStaticMembers(ctx));
         llvm::SaveAndRestore<std::string> requestOwner(aheadRequestOwner_,
-            layingOutAhead_ && (!nameOverride.empty() || aheadRequestOwner_.empty())
+            layingOutAhead_ && !layoutOnly_ && (!nameOverride.empty() || aheadRequestOwner_.empty())
                 ? structName : aheadRequestOwner_);
         llvm::SaveAndRestore<bool> pastStatics(aheadPastStatics_, nameOverride.empty() && aheadPastStatics_);
         // An instance queues its field types and drains them later; a plain aggregate drains first.
@@ -10999,11 +11073,16 @@ void MainListener::ParseClassDefinition(CFlatParser::ClassDefinitionContext* ctx
         };
         const bool predeclareConcreteMembers = !nameOverride.empty()
             || hasInstantiatedGenericAncestor(namespaceName);
-        const auto enclosingData = compiler->dataStructures.find(namespaceName);
+        // Until the layout of an instance is set, drains build only what it needs.
+        llvm::SaveAndRestore pendingLayout(layoutPending_,
+            !nameOverride.empty() || (layoutPending_ && predeclareConcreteMembers));
+        llvm::SaveAndRestore onDemand(layoutsOnDemand_, layoutPending_);
+        llvm::SaveAndRestore stopAtLayout(layoutOnly_, layoutOnly_ && predeclareConcreteMembers);
+        // Bodies of inline aggregate fields, emitted once this instance has its layout.
+        std::vector<InlineAggregateBody> inlineBodies;
+        llvm::SaveAndRestore inlineTarget(inlineBodies_, predeclareConcreteMembers ? &inlineBodies : nullptr);
         const bool deferNestedBodiesForIncompleteParent = HasEnclosingAggregateContext(ctx)
-            && enclosingData != compiler->dataStructures.end()
-            && enclosingData->second.StructType != nullptr
-            && enclosingData->second.StructType->isOpaque();
+            && LacksMembers(namespaceName);
         // Mid-definition marker, as in ParseStructDefinition: nested flushes must not drain a
         // pointer-only record that names this class while its body is still being parsed.
         struct BeingDefinedScope
@@ -11014,6 +11093,11 @@ void MainListener::ParseClassDefinition(CFlatParser::ClassDefinitionContext* ctx
             ~BeingDefinedScope() { if (owned) names.erase(name); }
         } beingDefined{ compiler->gts.structsBeingDefined, structName,
             compiler->gts.structsBeingDefined.insert(structName).second };
+        // The full pass of an instance laid out before: its members are declared after its fields.
+        const bool laidOutBefore = !layoutOnly_ && !nameOverride.empty() && !LacksMembers(structName)
+            && compiler->GetDataStructureType(structName) != nullptr;
+        if (laidOutBefore) membersUndeclared_.insert(structName);
+        auto membersDeclared = llvm::make_scope_exit([&] { if (laidOutBefore) membersUndeclared_.erase(structName); });
         if (compiler->TrackAggregateDefinitionSite(structName, DefinitionSiteText(compiler, ctx),
                 ctx->genericTypeParameters() != nullptr))
             LogErrorContext(ctx, std::format("redefinition of '{}'", baseName));
@@ -11241,11 +11325,15 @@ void MainListener::ParseClassDefinition(CFlatParser::ClassDefinitionContext* ctx
                 || it == genericClassTemplates.end() || it->second != nestedClass)
                 nestedDefinitions.push_back(nestedClass);
         }
-        for (auto* nested : OrderNestedDefinitions(nestedDefinitions, structName, namespaceName))
-            if (auto* nestedStruct = RuleAs<CFlatParser::StructDefinitionContext>(nested))
-                ParseStructDefinition(nestedStruct, {}, structName);
-            else
-                ParseClassDefinition(RuleAs<CFlatParser::ClassDefinitionContext>(nested), {}, structName);
+        {
+            // This instance has no members yet: a nested definition builds only the instances it names.
+            HeldInstances held(*this, predeclareConcreteMembers && !layoutOnly_ && !nestedDefinitions.empty());
+            for (auto* nested : OrderNestedDefinitions(nestedDefinitions, structName, namespaceName))
+                if (auto* nestedStruct = RuleAs<CFlatParser::StructDefinitionContext>(nested))
+                    ParseStructDefinition(nestedStruct, {}, structName);
+                else
+                    ParseClassDefinition(RuleAs<CFlatParser::ClassDefinitionContext>(nested), {}, structName);
+        }
 
         // Push scope so unqualified nested type names resolve (e.g. Inner -> Outer.Inner)
         structScopeStack.push_back(structName);
@@ -11427,6 +11515,12 @@ void MainListener::ParseClassDefinition(CFlatParser::ClassDefinitionContext* ctx
         uint64_t userAlign = 0;
         if (auto* alignSpec = ctx->alignmentSpecifier())
             userAlign = ParseAlignmentSpecifier(alignSpec);
+        // A by-value member still queued gets its layout first: this one is padded and sized from it.
+        if (!LayOutByValueMembers(declList))
+        {
+            structScopeStack.pop_back();
+            return;
+        }
         // `alignas(N)` on a MEMBER: synthetic `__padN` slots align the member's slot, and the
         // strictest member alignment becomes the class's own (raising alignof and sizeof).
         uint64_t fieldAlign = 0;
@@ -11437,6 +11531,130 @@ void MainListener::ParseClassDefinition(CFlatParser::ClassDefinitionContext* ctx
         // so that alloca/sizeof work correctly (e.g. when passed via interface).
         if (structType->isOpaque())
             structType->setBody(llvm::ArrayRef<llvm::Type*>());
+        // Also in a layout alone: a holder built before this instance's members may cache the full destructor.
+        if (!MemberDestructorDefinitions(ctx).empty()) PreRegisterDestructor(structName);
+        PreRegisterInlineDestructors(inlineBodies);
+        // Record validated type-level annotations for annotationof(Type,"Ann") queries.
+        compiler->SetTypeAnnotations(structName, classAnnotations);
+        // If the user wrote an explicit no-arg constructor, skip the auto-generated one.
+        bool hasBareNoArgCtor = [&]() {
+            for (auto* f : MemberFunctionDefinitions(ctx))
+                if (!FunctionDeclaresReturnType(f) && getFunctionName(f) == baseName && !f->parameterTypeList())
+                    return true;
+            return false;
+        }();
+        // An all-defaulted ctor is ALSO a no-arg ctor: its cutoff-0 wrapper claims the same
+        // symbol, so emitting the synthetic one too collides (see AllParametersDefaulted).
+        bool hasAllDefaultedCtor = !hasBareNoArgCtor && [&]() {
+            for (auto* f : MemberFunctionDefinitions(ctx))
+                if (!FunctionDeclaresReturnType(f) && getFunctionName(f) == baseName && AllParametersDefaulted(f->parameterTypeList()))
+                    return true;
+            return false;
+        }();
+        bool hasExplicitNoArgCtor = hasBareNoArgCtor || hasAllDefaultedCtor;
+        if (hasExplicitNoArgCtor)
+            explicitNoArgConstructors_.insert(structName);
+        // Known with the layout, as the no-arg fact: brace lists over it keep construct-then-replace.
+        for (auto* f : MemberFunctionDefinitions(ctx))
+            if (!FunctionDeclaresReturnType(f) && getFunctionName(f) == baseName)
+                compiler->NoteUserConstructor(structName, hasExplicitNoArgCtor);
+        // Known with the layout: a body built while this instance waits asks for its interfaces.
+        auto resolveImplsTypeArgs = [&](CFlatParser::GenericTypeParametersContext* gtp) -> std::vector<std::string>
+        {
+            std::vector<std::string> args;
+            for (auto* entry : gtp->typeParameterList()->typeParameterEntry())
+            {
+                if (entry->Ellipsis() != nullptr)
+                {
+                    // Pack: expand T... -> [int, float, ...] via the pack substitution (keyed by the
+                    // bare parameter name). A non-substituted element keeps its `*`/`unique` suffix.
+                    std::string name = entry->typeSpecifier()
+                        ? CanonicalTemplateTypeArgument(entry) : entry->getText();
+                    auto packIt = activePackSubstitutions.find(name);
+                    if (packIt != activePackSubstitutions.end())
+                        for (const auto& t : packIt->second)
+                            args.push_back(t);
+                    else
+                        args.push_back(ResolveTypeArgEntry(entry));
+                }
+                else
+                {
+                    // Reconstruct the full type-arg spelling (element + `*`/`[]` + `unique`/`alias`)
+                    // via the canonical path; the bare typeSpecifier text dropped the declarator
+                    // suffix and `unique` on the explicit base-clause form (class PB : IB<R*>).
+                    args.push_back(ResolveTypeArgEntry(entry));
+                }
+            }
+            return args;
+        };
+
+        std::vector<std::string> ifaceNames;
+        struct GenericInterfaceBase
+        {
+            std::string TemplateName;
+            std::string InstanceName;
+            std::vector<std::string> TypeArgs;
+        };
+        std::vector<GenericInterfaceBase> genericInterfaceBases;
+        {
+            for (auto* spec : ctx->baseSpecifier())
+            {
+                std::string ifaceBaseName = BaseSpecifierName(spec);
+                if (ifaceBaseName.empty()) continue;
+                std::string ifaceName = ifaceBaseName;
+                if (spec->genericTypeParameters() != nullptr)
+                {
+                    // A base clause names the TEMPLATE, so the spelling resolves through the
+                    // generic key space (a bare 'IV<T>' inside namespace NS means NS.IV).
+                    auto concreteTypeArgs = resolveImplsTypeArgs(spec->genericTypeParameters());
+                    ifaceBaseName = compiler->ResolveGenericBaseAlias(ifaceBaseName);
+                    ifaceName = MangledGenericName(ifaceBaseName, concreteTypeArgs);
+                    // Built before the next body, so the list includes what it inherits from.
+                    if (genericInterfaceTemplates.count(ifaceBaseName) != 0
+                        && instantiatedGenerics.insert(ifaceName).second)
+                        QueuePendingInstantiation(ifaceBaseName, concreteTypeArgs, ifaceName);
+                    genericInterfaceBases.push_back(
+                        GenericInterfaceBase{ ifaceBaseName, ifaceName, std::move(concreteTypeArgs) });
+                }
+                else
+                {
+                    ifaceName = compiler->ResolveInterfaceName(ifaceBaseName);
+                }
+                ifaceNames.push_back(ifaceName);
+            }
+            if (!ifaceNames.empty() && !isWinrt)
+                compiler->RegisterStructInterfaces(structName, ifaceNames);
+        }
+        NoteDefaultedComparisons(MemberFunctionDefinitions(ctx), structName);
+        if (layoutOnly_)
+        {
+            compiler->FlushPendingFunctionDeclarations(false);
+            structScopeStack.pop_back();
+            return;
+        }
+        layoutPending_ = false;
+        if (laidOutBefore) membersUndeclared_.erase(structName);
+        DeclareInlineAggregateMembers(inlineBodies);
+
+        LLVMBackend::TypeAndValue returnType{ .TypeName = structName };
+        auto functionList = MemberFunctionDefinitions(ctx);
+        auto declaredFunctions = functionList;
+        for (auto* group : MemberLockFieldGroups(ctx))
+            for (auto* func : group->functionDefinition())
+                declaredFunctions.push_back(func);
+        // A static initializer that uses a queued instance (`Ot<T>.f()`) needs it whole, members included.
+        const bool drainBeforeStatics = !nameOverride.empty() && !completingAhead_
+            && StaticsNeedPendingInstances(sharedStatics);
+        if (drainBeforeStatics)
+        {
+            PreDeclareInstantiationMembers(compiler, declaredFunctions, baseName, structName, returnType,
+                false, true);
+            // Only those: another one may use these statics.
+            llvm::SaveAndRestore onlyNeeded(layoutPending_, true);
+            auto savedSubst = activeTypeSubstitutions;
+            ProcessPendingInstantiations();
+            activeTypeSubstitutions = savedSubst;
+        }
         if (nameOverride.empty())
             compiler->dataStructures[structName].StaticTraits = ComputeStaticTraits(compiler, ctx, structName);
         if (completingAhead_)
@@ -11444,6 +11662,7 @@ void MainListener::ParseClassDefinition(CFlatParser::ClassDefinitionContext* ctx
                                !nameOverride.empty());
         else
             EmitSharedStatics(ctx, structName, sharedStatics, declList, {});
+        layoutsOnDemand_ = false;
         if (aheadRequestOwner_ == structName) aheadPastStatics_ = true;
         compiler->FlushPendingFunctionDeclarations(false);
         RecheckPendingNontrivialCxxUnionMembers(structName);
@@ -11457,18 +11676,12 @@ void MainListener::ParseClassDefinition(CFlatParser::ClassDefinitionContext* ctx
                     deferBodiesForIncompleteTypeArgument = false;
                     break;
                 }
-        // Record validated type-level annotations for annotationof(Type,"Ann") queries.
-        compiler->SetTypeAnnotations(structName, classAnnotations);
         if (compiler->IsVerbose())
             std::cout << "[verbose]     create default ctor: " << structName << "\n";
-        LLVMBackend::TypeAndValue returnType{
-            .TypeName = structName,
-        };
         // Member functions of this class. Pre-declare their signatures (for
         // instantiations) BEFORE the dependency flush below, so a sibling
         // instantiation pulled in by the flush can resolve calls back into this
         // type's methods to a forward declaration. See PreDeclareInstantiationMembers.
-        auto functionList = MemberFunctionDefinitions(ctx);
         auto needsDeferredMemberBody = [&](antlr4::ParserRuleContext* member)
         {
             return deferBodiesForIncompleteTypeArgument
@@ -11501,9 +11714,40 @@ void MainListener::ParseClassDefinition(CFlatParser::ClassDefinitionContext* ctx
             usesImplicitMember = usesImplicitMember || FieldDefaultNamesMember(
                 FieldDefaultBraceList(typeValue), namesMember);
         }
-        if (predeclareConcreteMembers)
-            PreDeclareInstantiationMembers(compiler, functionList, baseName, structName, returnType,
+        if (predeclareConcreteMembers && !drainBeforeStatics)
+            PreDeclareInstantiationMembers(compiler, declaredFunctions, baseName, structName, returnType,
                 false, true);
+        // The class signatures have been pre-declared above, and its resolved interface list is
+        // registered with the layout so generic interface ownership can inspect those concrete symbols.
+        for (const auto& base : genericInterfaceBases)
+        {
+            std::unordered_map<std::string, std::string> ifaceSubstitutions;
+            std::unordered_map<std::string, std::string> ifaceValueSubstitutions;
+            std::unordered_map<std::string, std::vector<std::string>> ifacePackSubstitutions;
+            const auto& ifaceTypeParams = genericInterfaceTypeParams[base.TemplateName];
+            const auto& ifaceValueParams = genericInterfaceValueParams[base.TemplateName];
+            auto ifacePackIdxIt = genericInterfacePackIndex.find(base.TemplateName);
+            size_t ifacePackIdx = ifacePackIdxIt != genericInterfacePackIndex.end()
+                ? ifacePackIdxIt->second : std::string::npos;
+            if (ifacePackIdx == std::string::npos)
+            {
+                for (size_t i = 0; i < ifaceTypeParams.size() && i < base.TypeArgs.size(); i++)
+                {
+                    if (i < ifaceValueParams.size() && !ifaceValueParams[i].empty())
+                        ifaceValueSubstitutions[ifaceTypeParams[i]] = base.TypeArgs[i];
+                    else ifaceSubstitutions[ifaceTypeParams[i]] = base.TypeArgs[i];
+                }
+            }
+            else
+            {
+                for (size_t i = 0; i < ifacePackIdx && i < base.TypeArgs.size(); i++)
+                    ifaceSubstitutions[ifaceTypeParams[i]] = base.TypeArgs[i];
+                ifacePackSubstitutions[ifaceTypeParams[ifacePackIdx]] =
+                    std::vector<std::string>(base.TypeArgs.begin() + ifacePackIdx, base.TypeArgs.end());
+            }
+            InstantiateGenericInterface(base.TemplateName, base.InstanceName, ifaceSubstitutions,
+                ifacePackSubstitutions, ifaceValueSubstitutions);
+        }
         if (nestFrameScope.open && !completingAhead_) CompileWaitingNestMembers(nestFrameScope.deferredAtEntry);
         // Flush any nested generic instantiations queued while parsing field declarations,
         // so their constructors exist before this class's default constructor calls them.
@@ -11512,25 +11756,8 @@ void MainListener::ParseClassDefinition(CFlatParser::ClassDefinitionContext* ctx
             ProcessPendingInstantiations();
             activeTypeSubstitutions = savedSubst;
         }
-        // If the user wrote an explicit no-arg constructor, skip the auto-generated one.
-        bool hasBareNoArgCtor = [&]() {
-            for (auto* f : MemberFunctionDefinitions(ctx))
-                if (!FunctionDeclaresReturnType(f) && getFunctionName(f) == baseName && !f->parameterTypeList())
-                    return true;
-            return false;
-        }();
-        // An all-defaulted ctor is ALSO a no-arg ctor: its cutoff-0 wrapper claims the same
-        // symbol, so emitting the synthetic one too collides (see AllParametersDefaulted).
-        bool hasAllDefaultedCtor = !hasBareNoArgCtor && [&]() {
-            for (auto* f : MemberFunctionDefinitions(ctx))
-                if (!FunctionDeclaresReturnType(f) && getFunctionName(f) == baseName && AllParametersDefaulted(f->parameterTypeList()))
-                    return true;
-            return false;
-        }();
-        bool hasExplicitNoArgCtor = hasBareNoArgCtor || hasAllDefaultedCtor;
+        for (const auto& body : inlineBodies) EmitInlineAggregateBody(body);
         compiler->NoteStructDefinitionWalked(structName, hasExplicitNoArgCtor);
-        if (hasExplicitNoArgCtor)
-            explicitNoArgConstructors_.insert(structName);
 
         // Create default constructor (skipped when user provides an explicit no-arg ctor)
         auto emitDefaultCtor = [=, this]() mutable
@@ -11666,126 +11893,6 @@ void MainListener::ParseClassDefinition(CFlatParser::ClassDefinitionContext* ctx
         }
 
         // Member function signatures were pre-declared above (before the flush).
-
-        // Pre-register destructor so 'delete' inside static methods can call it, AND so a member
-        // that constructs an instance of its own type (e.g. dictionary.copy() building a local
-        // dictionary) forces .dtorfull with the user destructor already resolved. The scanner only
-        // forward-declares the TEMPLATE's `~name`; a concrete instantiation's `~name__T` is not, so
-        // declare it here when missing - otherwise .dtorfull bakes a null user-dtor and caches it,
-        // leaking everything the hand-written destructor would have freed.
-        if (!MemberDestructorDefinitions(ctx).empty())
-        {
-            llvm::Function* dtorFn = compiler->GetFunction("~" + structName);
-            if (dtorFn == nullptr)
-            {
-                LLVMBackend::DeclTypeAndValue thisParam;
-                thisParam.TypeName = structName;
-                thisParam.VariableName = structName + "__";
-                thisParam.Pointer = true;
-                LLVMBackend::TypeAndValue voidReturn{ .TypeName = "void" };
-                compiler->CreateFunctionDeclaration("~" + structName, voidReturn, { thisParam });
-                dtorFn = compiler->GetFunction("~" + structName);
-            }
-            if (dtorFn != nullptr)
-                compiler->RegisterDestructor(structName, dtorFn);
-        }
-
-        // Resolve interfaces before method bodies so both interface assignments and ownership
-        // checks see each generic base's substituted method signatures.
-        auto resolveImplsTypeArgs = [&](CFlatParser::GenericTypeParametersContext* gtp) -> std::vector<std::string>
-        {
-            std::vector<std::string> args;
-            for (auto* entry : gtp->typeParameterList()->typeParameterEntry())
-            {
-                if (entry->Ellipsis() != nullptr)
-                {
-                    // Pack: expand T... -> [int, float, ...] via the pack substitution (keyed by the
-                    // bare parameter name). A non-substituted element keeps its `*`/`unique` suffix.
-                    std::string name = entry->typeSpecifier()
-                        ? CanonicalTemplateTypeArgument(entry) : entry->getText();
-                    auto packIt = activePackSubstitutions.find(name);
-                    if (packIt != activePackSubstitutions.end())
-                        for (const auto& t : packIt->second)
-                            args.push_back(t);
-                    else
-                        args.push_back(ResolveTypeArgEntry(entry));
-                }
-                else
-                {
-                    // Reconstruct the full type-arg spelling (element + `*`/`[]` + `unique`/`alias`)
-                    // via the canonical path; the bare typeSpecifier text dropped the declarator
-                    // suffix and `unique` on the explicit base-clause form (class PB : IB<R*>).
-                    args.push_back(ResolveTypeArgEntry(entry));
-                }
-            }
-            return args;
-        };
-
-        std::vector<std::string> ifaceNames;
-        struct GenericInterfaceBase
-        {
-            std::string TemplateName;
-            std::string InstanceName;
-            std::vector<std::string> TypeArgs;
-        };
-        std::vector<GenericInterfaceBase> genericInterfaceBases;
-        {
-            for (auto* spec : ctx->baseSpecifier())
-            {
-                std::string ifaceBaseName = BaseSpecifierName(spec);
-                if (ifaceBaseName.empty()) continue;
-                std::string ifaceName = ifaceBaseName;
-                if (spec->genericTypeParameters() != nullptr)
-                {
-                    // A base clause names the TEMPLATE, so the spelling resolves through the
-                    // generic key space (a bare 'IV<T>' inside namespace NS means NS.IV).
-                    auto concreteTypeArgs = resolveImplsTypeArgs(spec->genericTypeParameters());
-                    ifaceBaseName = compiler->ResolveGenericBaseAlias(ifaceBaseName);
-                    ifaceName = MangledGenericName(ifaceBaseName, concreteTypeArgs);
-                    genericInterfaceBases.push_back(
-                        GenericInterfaceBase{ ifaceBaseName, ifaceName, std::move(concreteTypeArgs) });
-                }
-                else
-                {
-                    ifaceName = compiler->ResolveInterfaceName(ifaceBaseName);
-                }
-                ifaceNames.push_back(ifaceName);
-            }
-            if (!ifaceNames.empty() && !isWinrt)
-                compiler->RegisterStructInterfaces(structName, ifaceNames);
-        }
-
-        // The class signatures have been pre-declared above, and its resolved interface list is
-        // registered now so generic interface ownership can inspect those concrete symbols.
-        for (const auto& base : genericInterfaceBases)
-        {
-            std::unordered_map<std::string, std::string> ifaceSubstitutions;
-            std::unordered_map<std::string, std::string> ifaceValueSubstitutions;
-            std::unordered_map<std::string, std::vector<std::string>> ifacePackSubstitutions;
-            const auto& ifaceTypeParams = genericInterfaceTypeParams[base.TemplateName];
-            const auto& ifaceValueParams = genericInterfaceValueParams[base.TemplateName];
-            auto ifacePackIdxIt = genericInterfacePackIndex.find(base.TemplateName);
-            size_t ifacePackIdx = ifacePackIdxIt != genericInterfacePackIndex.end()
-                ? ifacePackIdxIt->second : std::string::npos;
-            if (ifacePackIdx == std::string::npos)
-            {
-                for (size_t i = 0; i < ifaceTypeParams.size() && i < base.TypeArgs.size(); i++)
-                {
-                    if (i < ifaceValueParams.size() && !ifaceValueParams[i].empty())
-                        ifaceValueSubstitutions[ifaceTypeParams[i]] = base.TypeArgs[i];
-                    else ifaceSubstitutions[ifaceTypeParams[i]] = base.TypeArgs[i];
-                }
-            }
-            else
-            {
-                for (size_t i = 0; i < ifacePackIdx && i < base.TypeArgs.size(); i++)
-                    ifaceSubstitutions[ifaceTypeParams[i]] = base.TypeArgs[i];
-                ifacePackSubstitutions[ifaceTypeParams[ifacePackIdx]] =
-                    std::vector<std::string>(base.TypeArgs.begin() + ifacePackIdx, base.TypeArgs.end());
-            }
-            InstantiateGenericInterface(base.TemplateName, base.InstanceName, ifaceSubstitutions,
-                ifacePackSubstitutions, ifaceValueSubstitutions);
-        }
 
         {
             GlobalScopeGuard scopeGuard(global_scope);
@@ -12035,6 +12142,9 @@ bool MainListener::CheckValueConstraints(
     const std::vector<std::string>& valueParams,
     const std::vector<std::string>& typeArgs) {
         if (whereClause == nullptr) return true;
+        // The caller bound the type arguments: `sizeof(T)` in a constraint measures the bound type.
+        const FoldTypeParamResolver resolveType = [this](const std::string& name) { return SubstitutedFoldType(name); };
+        FoldTypeParamScope typeParamScope(&resolveType);
 
         auto findValueParam = [&](antlr4::tree::ParseTree* node) {
             std::string found;
@@ -12633,8 +12743,9 @@ void MainListener::ParseConstructorDefinition(CFlatParser::FunctionDefinitionCon
         const bool sretCtor = compiler->currentFunctionAbiRecipe.hasLowering
             && compiler->currentFunctionAbiRecipe.retSlot.kind
                 == LLVMBackend::AbiSlot::SRetReturn;
-        if (!sretCtor || compiler->InPlaceCtorRefusesThisEscape(structName))
-            compiler->NoteThisClosureCopySite(structName, LLVMBackend::ThisClosureCopyKind::CtorReturn);
+        if (!sretCtor || compiler->IsInPlaceConstructedStruct(structName))
+            compiler->NoteThisClosureCopySite(structName, LLVMBackend::ThisClosureCopyKind::CtorReturn,
+                                              sretCtor);
         if (sretCtor && compiler->currentFunction != nullptr)
             thisAlloca = compiler->currentFunction->getArg(
                 compiler->SRetArgIndex(compiler->currentFunctionAbiRecipe));

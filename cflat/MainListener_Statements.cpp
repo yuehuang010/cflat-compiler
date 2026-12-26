@@ -631,6 +631,7 @@ bool MainListener::BodyMayMeetExpectedError(antlr4::ParserRuleContext* body) con
 MainListener::ExpectErrorRecoveryMark MainListener::MarkExpectErrorRecoveryState() const
 {
         ExpectErrorRecoveryMark mark;
+        mark.structScopeDepth = structScopeStack.size();
         mark.lambdaExpectedType = lambdaExpectedType;
         mark.lastLambdaType = lastLambdaType;
         mark.declExpectedType = declExpectedType;
@@ -690,6 +691,7 @@ MainListener::ExpectErrorRecoveryMark MainListener::MarkExpectErrorRecoveryState
 void MainListener::RestoreExpectErrorRecoveryState(const ExpectErrorRecoveryMark& mark,
                                                     llvm::Function* resumedFunction)
 {
+        if (structScopeStack.size() > mark.structScopeDepth) structScopeStack.resize(mark.structScopeDepth);
         lambdaExpectedType = mark.lambdaExpectedType;
         lastLambdaType = mark.lastLambdaType;
         declExpectedType = mark.declExpectedType;
@@ -3720,6 +3722,9 @@ struct HeldPointerWalk
     std::map<llvm::Value*, llvm::DenseSet<llvm::BasicBlock*>> Readers;
     std::map<llvm::Value*, bool> Escapes;
     std::map<std::pair<llvm::Function*, unsigned>, CallEffect> Effects;
+    // Owners whose scope already ended: the release that ends them frees what they hold, so it is not a
+    // write that drops the held pointer (the return below still reaches it through the freed owner).
+    std::set<const llvm::Value*> Released;
 
     static constexpr int64_t kUnknownOffset = INT64_MIN;
 
@@ -3832,15 +3837,29 @@ struct HeldPointerWalk
                 return read.Base == base && Overlaps(read, 8, at, size); }); });
     }
 
-    void WriteUnknown(State& state)
+    void WriteUnknown(State& state, const llvm::Value* released = nullptr)
     {
-        std::erase_if(state.Slots, [&](const Place& held) { return AddressEscapes(held.Base); });
+        std::erase_if(state.Slots, [&](const Place& held) {
+            return held.Base != released && AddressEscapes(held.Base); });
         std::erase_if(state.Facts, [&](const auto& fact) { return AddressEscapes(fact.first.Base); });
         std::erase_if(state.Loads, [&](const auto& load) { return AddressEscapes(load.second.Base); });
         std::erase_if(state.Stored, [&](const auto& slot) { return AddressEscapes(slot.first.Base); });
         std::erase_if(state.Answers, [&](const auto& answer) {
             return std::ranges::any_of(answer.second.Reads, [&](const Place& read) {
                 return AddressEscapes(read.Base); }); });
+    }
+
+    // `result` is the object read at `from`: the held pointers inside it are now in the value.
+    void ReadHeld(State& state, llvm::Value* result, const Place& from) const
+    {
+        const int64_t pointerSize = (int64_t)Layout.getPointerSize();
+        const int64_t size = (int64_t)Layout.getTypeStoreSize(result->getType());
+        std::vector<int64_t> found;
+        for (const Place& held : state.Slots)
+            if (held.Base == from.Base && held.Offset >= from.Offset
+                && held.Offset + pointerSize <= from.Offset + size)
+                found.push_back(held.Offset - from.Offset);
+        for (int64_t inside : found) state.Values.insert({ result, inside });
     }
 
     void Step(State& state, llvm::Instruction& inst)
@@ -3860,13 +3879,7 @@ struct HeldPointerWalk
             // Read now: the slot may change before the branch that tests this value.
             if (load->getType()->isIntegerTy(1))
                 if (const auto known = Evaluate(state, load)) state.Known[load] = *known;
-            const int64_t size = (int64_t)Layout.getTypeStoreSize(load->getType());
-            std::vector<int64_t> found;
-            for (const Place& held : state.Slots)
-                if (held.Base == from.Base && held.Offset >= from.Offset
-                    && held.Offset + pointerSize <= from.Offset + size)
-                    found.push_back(held.Offset - from.Offset);
-            for (int64_t inside : found) state.Values.insert({ load, inside });
+            ReadHeld(state, load, from);
         }
         else if (auto* store = llvm::dyn_cast<llvm::StoreInst>(&inst))
         {
@@ -3922,16 +3935,27 @@ struct HeldPointerWalk
                 intrinsic != nullptr && (intrinsic->isLifetimeStartOrEnd() || !intrinsic->mayWriteToMemory()
                     || llvm::isa<llvm::DbgInfoIntrinsic>(intrinsic)))
                 return;
+            // unique<T>::get() reads the object, as a load of the pointer it holds would.
+            if (Place from; Backend.IsCoreUniqueGet(call) && ResolvePlace(call->getArgOperand(0), from))
+            {
+                if (from.Offset != kUnknownOffset) ReadHeld(state, call, from);
+                return;
+            }
+            // The scope-end destructor of an ended owner frees what it holds: the slot still counts as holding it.
+            const llvm::Value* released = nullptr;
+            if (Place at; call->arg_size() != 0 && Backend.IsDestructorCall(call)
+                && ResolvePlace(call->getArgOperand(0), at) && Released.count(at.Base) != 0)
+                released = at.Base;
             for (unsigned i = 0; i < call->arg_size(); ++i)
             {
                 Place at;
                 if (!call->getArgOperand(i)->getType()->isPointerTy()
-                    || !ResolvePlace(call->getArgOperand(i), at)) continue;
+                    || !ResolvePlace(call->getArgOperand(i), at) || at.Base == released) continue;
                 const CallEffect& effect = EffectOf(call, i);
                 if (effect.Unknown || at.Offset == kUnknownOffset) Write(state, at.Base, kUnknownOffset, 0);
                 else for (auto [offset, size] : effect.Written) Write(state, at.Base, at.Offset + offset, size);
             }
-            if (!llvm::isa<llvm::IntrinsicInst>(call)) WriteUnknown(state);
+            if (!llvm::isa<llvm::IntrinsicInst>(call)) WriteUnknown(state, released);
         }
         else if (inst.mayWriteToMemory())
             WriteUnknown(state);
@@ -4187,6 +4211,8 @@ struct HeldPointerWalk
         llvm::Instruction* Last = nullptr;
         const std::set<llvm::AllocaInst*>* Owners = nullptr;
         bool* Held = nullptr;
+        int64_t Inside = 0;                 // where the pointer sits in Returned
+        llvm::Value* MovedOut = nullptr;    // the owner this return moves out
     };
 
     // Walks every path from the entry through `origin`, which reads the pointer at `inside` of its result out of
@@ -4195,7 +4221,7 @@ struct HeldPointerWalk
     // `refill` (one that may store a followed pointer into an owner). `steps` is the budget the whole function
     // shares: once it runs out, a target not marked yet is accepted.
     template <typename Owns, typename Owning>
-    void MarkHeldReturns(llvm::LoadInst* origin, Place owner, int64_t inside,
+    void MarkHeldReturns(llvm::Instruction* origin, Place owner, int64_t inside,
         const std::map<llvm::BasicBlock*, std::vector<Target>>& targets, const Owns& owns, const Owning& owning,
         const std::set<llvm::BasicBlock*>& refill, int64_t& steps)
     {
@@ -4258,7 +4284,7 @@ struct HeldPointerWalk
                 {
                     if (&inst != target.Last) continue;
                     ++judged;
-                    if (target.Returned != origin && state.Values.contains({ target.Returned, 0 })
+                    if (target.Returned != origin && state.Values.contains({ target.Returned, target.Inside })
                         && std::ranges::any_of(state.Slots, [&](const Place& slot) { return owns(slot, target); }))
                         *target.Held = true;
                 }
@@ -4340,6 +4366,7 @@ struct MainListener::OwnerBorrowReturns
         llvm::WeakVH Last;
         std::set<llvm::AllocaInst*> Owners; // the owning locals live at the return
         bool Held = false;
+        llvm::Value* MovedOut = nullptr;    // the owner moved out by this return, never a borrow
     };
     std::vector<Return> Returns;
     bool Judged = false;
@@ -4351,62 +4378,128 @@ struct MainListener::OwnerBorrowReturns
         std::map<llvm::BasicBlock*, std::vector<HeldPointerWalk::Target>> targets;
         std::vector<llvm::Value*> sources;
         std::unordered_set<llvm::Value*> seen;
+        for (const Return& ret : Returns)
+            if (auto* last = llvm::dyn_cast_or_null<llvm::Instruction>(static_cast<llvm::Value*>(ret.Last));
+                last != nullptr && last->getParent() != nullptr)
+            {
+                fn = last->getFunction();
+                break;
+            }
+        if (fn == nullptr) return;
+        // An owner whose scope ended (before this return, or in a loop around it) is judged like a live one.
+        const std::vector<llvm::AllocaInst*> endedSlots = compiler.EndedOwnerSlots(fn);
+        const std::set<llvm::AllocaInst*> ended(endedSlots.begin(), endedSlots.end());
+        if (ended.empty() && std::ranges::none_of(Returns, [](const Return& ret) { return !ret.Owners.empty(); }))
+            return;
+        const llvm::DataLayout& layout = fn->getParent()->getDataLayout();
+        const int64_t pointerSize = (int64_t)layout.getPointerSize();
+        llvm::Type* fatType = compiler.GetFatPtrType();
+        auto addSource = [&](llvm::Value* next) {
+            if (next != nullptr && !llvm::isa<llvm::Constant>(next) && seen.insert(next).second) sources.push_back(next);
+        };
+        bool fatTarget = false;
         for (Return& ret : Returns)
         {
             auto* last = llvm::dyn_cast_or_null<llvm::Instruction>(static_cast<llvm::Value*>(ret.Last));
-            auto* value = llvm::dyn_cast_or_null<llvm::LoadInst>(static_cast<llvm::Value*>(ret.Value));
-            if (last == nullptr || value == nullptr || last->getParent() == nullptr
-                || (fn != nullptr && last->getFunction() != fn))
+            llvm::Value* value = ret.Value;
+            if (last == nullptr || value == nullptr || last->getParent() == nullptr || last->getFunction() != fn)
                 continue;
-            fn = last->getFunction();
-            targets[last->getParent()].push_back({ value, last, &ret.Owners, &ret.Held });
-            if (seen.insert(value).second) sources.push_back(value);
+            // An interface value holds the followed pointer in its data half.
+            const bool fat = value->getType() == fatType;
+            fatTarget = fatTarget || fat;
+            targets[last->getParent()].push_back(
+                { value, last, &ret.Owners, &ret.Held, fat ? pointerSize : 0, ret.MovedOut });
+            addSource(value);
         }
-        if (fn == nullptr) return;
-        const llvm::DataLayout& layout = fn->getParent()->getDataLayout();
         HeldPointerWalk walk{ compiler, layout, fn, {}, {}, {} };
-        const int64_t pointerSize = (int64_t)layout.getPointerSize();
-        // The values stored into each pointer local whose address stays in this function.
-        std::map<llvm::AllocaInst*, std::vector<llvm::Value*>> storedInto;
+        walk.Released.insert(ended.begin(), ended.end());
+        // The pointer and interface locals whose address stays in this function, with their stores by block.
+        std::map<llvm::AllocaInst*, std::map<llvm::BasicBlock*, std::vector<llvm::StoreInst*>>> storedInto;
         std::set<llvm::AllocaInst*> escaped;
+        auto carries = [&](llvm::Type* type) { return type->isPointerTy() || type == fatType; };
         for (llvm::BasicBlock& block : *fn)
             for (llvm::Instruction& inst : block)
                 for (llvm::Use& use : inst.operands())
                 {
                     auto* slot = llvm::dyn_cast<llvm::AllocaInst>(use.get());
-                    if (slot == nullptr || !slot->getAllocatedType()->isPointerTy()) continue;
+                    if (slot == nullptr || !carries(slot->getAllocatedType())) continue;
                     auto* store = llvm::dyn_cast<llvm::StoreInst>(&inst);
-                    if (store != nullptr && use.getOperandNo() == 1 && store->getValueOperand()->getType()->isPointerTy())
-                        storedInto[slot].push_back(store->getValueOperand());
-                    else if (!(llvm::isa<llvm::LoadInst>(inst) && inst.getType()->isPointerTy())
+                    if (store != nullptr && use.getOperandNo() == 1 && carries(store->getValueOperand()->getType()))
+                        storedInto[slot][&block].push_back(store);
+                    else if (!(llvm::isa<llvm::LoadInst>(inst) && carries(inst.getType()))
+                        && !(llvm::isa<llvm::GetElementPtrInst>(inst) && std::ranges::all_of(inst.users(),
+                            [](const llvm::User* user) { return llvm::isa<llvm::LoadInst>(user); }))
                         && !llvm::isa<llvm::LifetimeIntrinsic, llvm::DbgInfoIntrinsic>(inst))
                         escaped.insert(slot);
                 }
-        // Every read out of an owner that may flow, through pointer locals, into a returned value.
-        struct Origin { llvm::LoadInst* Read; HeldPointerWalk::Place Owner; int64_t Inside; };
+        // The values of the stores that reach `load`. A block entry already searched for a slot has added its own.
+        std::map<llvm::AllocaInst*, std::set<llvm::BasicBlock*>> searched;
+        auto addReachingStores = [&](llvm::LoadInst* load, llvm::AllocaInst* slot) {
+            const auto stored = storedInto.find(slot);
+            if (stored == storedInto.end()) return;
+            llvm::BasicBlock* home = load->getParent();
+            if (const auto local = stored->second.find(home); local != stored->second.end())
+                for (auto store = local->second.rbegin(); store != local->second.rend(); ++store)
+                    if ((*store)->comesBefore(load))
+                    {
+                        addSource((*store)->getValueOperand());
+                        return;
+                    }
+            std::set<llvm::BasicBlock*>& visited = searched[slot];
+            std::vector<llvm::BasicBlock*> work(llvm::pred_begin(home), llvm::pred_end(home));
+            while (!work.empty())
+            {
+                llvm::BasicBlock* block = work.back();
+                work.pop_back();
+                if (!visited.insert(block).second) continue;
+                if (const auto local = stored->second.find(block); local != stored->second.end())
+                    addSource(local->second.back()->getValueOperand());
+                else
+                    work.insert(work.end(), llvm::pred_begin(block), llvm::pred_end(block));
+            }
+        };
+        // Every read out of an owner that may flow, through locals, into a returned value: searched back
+        // from the returns, so an owner no returned value can reach is never walked.
+        struct Origin { llvm::Instruction* Read; HeldPointerWalk::Place Owner; int64_t Inside; };
         std::vector<Origin> origins;
-        auto addSource = [&](llvm::Value* next) {
-            if (next != nullptr && !llvm::isa<llvm::Constant>(next) && seen.insert(next).second) sources.push_back(next);
+        auto addOrigins = [&](llvm::Instruction* read, llvm::Value* address) {
+            HeldPointerWalk::Place from;
+            if (!walk.ResolvePlace(address, from) || from.Offset == HeldPointerWalk::kUnknownOffset
+                || !llvm::isa<llvm::AllocaInst>(from.Base))
+                return;
+            for (int64_t inside = 0; inside + pointerSize <= (int64_t)layout.getTypeStoreSize(read->getType());
+                 inside += pointerSize)
+                if ((read->getType() != fatType || inside != 0) && CertainOwningPointerAt(&compiler, layout,
+                        llvm::cast<llvm::AllocaInst>(from.Base)->getAllocatedType(), from.Offset + inside))
+                    origins.push_back({ read, { from.Base, from.Offset + inside }, inside });
         };
         for (size_t i = 0; i < sources.size() && i < 4096; ++i)
         {
-            if (auto* extract = llvm::dyn_cast<llvm::ExtractValueInst>(sources[i]))
+            llvm::Value* source = sources[i];
+            if (auto* extract = llvm::dyn_cast<llvm::ExtractValueInst>(source))
                 addSource(extract->getAggregateOperand());
-            auto* load = llvm::dyn_cast<llvm::LoadInst>(sources[i]);
+            // An interface is also built from its data half, or joined from several arms.
+            if (source->getType() == fatType)
+            {
+                if (auto* insert = llvm::dyn_cast<llvm::InsertValueInst>(source))
+                {
+                    addSource(insert->getAggregateOperand());
+                    addSource(insert->getInsertedValueOperand());
+                }
+                if (auto* phi = llvm::dyn_cast<llvm::PHINode>(source))
+                    for (llvm::Value* incoming : phi->incoming_values()) addSource(incoming);
+            }
+            // An interface borrow of an owner may be read with unique<T>::get().
+            if (auto* call = llvm::dyn_cast<llvm::CallBase>(source);
+                call != nullptr && fatTarget && compiler.IsCoreUniqueGet(call))
+                addOrigins(call, call->getArgOperand(0));
+            auto* load = llvm::dyn_cast<llvm::LoadInst>(source);
             if (load == nullptr) continue;
-            HeldPointerWalk::Place from;
-            if (walk.ResolvePlace(load->getPointerOperand(), from) && from.Offset != HeldPointerWalk::kUnknownOffset
-                && llvm::isa<llvm::AllocaInst>(from.Base))
-                for (int64_t inside = 0; inside + pointerSize <= (int64_t)layout.getTypeStoreSize(load->getType());
-                     inside += pointerSize)
-                    if (CertainOwningPointerAt(&compiler, layout,
-                            llvm::cast<llvm::AllocaInst>(from.Base)->getAllocatedType(), from.Offset + inside))
-                        origins.push_back({ load, { from.Base, from.Offset + inside }, inside });
+            addOrigins(load, load->getPointerOperand());
             auto* slot = llvm::dyn_cast<llvm::AllocaInst>(load->getPointerOperand());
-            if (slot != nullptr && !escaped.contains(slot))
-                if (auto stored = storedInto.find(slot); stored != storedInto.end())
-                    for (llvm::Value* reaching : stored->second) addSource(reaching);
+            if (slot != nullptr && !escaped.contains(slot)) addReachingStores(load, slot);
         }
+        if (origins.empty()) return;
         // The blocks from which a store that may hand a followed pointer to an owner is reachable.
         std::set<llvm::BasicBlock*> refill;
         std::vector<llvm::BasicBlock*> blocks;
@@ -4445,13 +4538,14 @@ struct MainListener::OwnerBorrowReturns
         };
         auto owns = [&](const HeldPointerWalk::Place& place, const HeldPointerWalk::Target& target) {
             auto* slot = llvm::dyn_cast<llvm::AllocaInst>(place.Base);
-            return slot != nullptr && target.Owners->contains(slot)
+            return slot != nullptr && (target.Owners->contains(slot) || (ended.contains(slot) && slot != target.MovedOut))
                 && CertainOwningPointerAt(&compiler, layout, slot->getAllocatedType(), place.Offset);
         };
         // One budget for the whole function, linear in its size: past it the returns left are accepted.
         int64_t steps = kOwnerBorrowStepBase + kOwnerBorrowStepsPerBlock * (int64_t)fn->size();
         for (const Origin& origin : origins)
-            walk.MarkHeldReturns(origin.Read, origin.Owner, origin.Inside, targets, owns, owning, refill, steps);
+            if (steps > 0 && std::ranges::any_of(Returns, [](const Return& ret) { return !ret.Held; }))
+                walk.MarkHeldReturns(origin.Read, origin.Owner, origin.Inside, targets, owns, owning, refill, steps);
     }
 };
 
@@ -4462,8 +4556,11 @@ void MainListener::DeferOwnerBorrowReturnCheck(antlr4::ParserRuleContext* ctx, l
 {
         auto* compiler = compilerLLVM;
         llvm::BasicBlock* here = compiler->builder->GetInsertBlock();
-        // Only a pointer read back from a local can have been borrowed from one.
-        if (here == nullptr || here->empty() || !llvm::isa_and_nonnull<llvm::LoadInst>(value)) return;
+        // Only a pointer read back from a local can have been borrowed from one; an interface may also be a join.
+        if (here == nullptr || here->empty() || value == nullptr
+            || (value->getType() == compiler->GetFatPtrType() ? !llvm::isa<llvm::Instruction>(value)
+                                                              : !llvm::isa<llvm::LoadInst>(value)))
+            return;
         llvm::Function* fn = here->getParent();
         // The struct locals in scope, each judged by its oldest binding (an alias local shares its owner's slot).
         std::map<llvm::AllocaInst*, const LLVMBackend::NamedVariable*> bound;
@@ -4481,17 +4578,15 @@ void MainListener::DeferOwnerBorrowReturnCheck(antlr4::ParserRuleContext* ctx, l
             for (const auto& [name, nv] : frame.functionArgument) consider(nv);
         }
         std::set<llvm::AllocaInst*> owners;
+        // A borrowed parameter or a shallow alias copy is not destroyed here.
         for (const auto& [slot, owner] : bound)
-            // A borrowed parameter or a shallow alias copy is not destroyed here.
-            if (!owner->IsMoved && !owner->IsAliasBorrow && !owner->TypeAndValue.IsAlias
-                && (owner->IsOwning || (!owner->IsBorrowedOwningValue && !owner->IsBorrowed
-                    && compiler->IsOwningValueType(owner->TypeAndValue.TypeName))))
+            if (compiler->IsOwnerVariable(*owner))
                 owners.insert(slot);
-        if (owners.empty()) return;
+        // No live owner here is not the end: an owner whose scope ends later (or in a loop) is judged at body end.
         auto& group = ownerBorrowReturns_[fn];
         if (group == nullptr || group->Judged) group = std::make_shared<OwnerBorrowReturns>();
         const size_t index = group->Returns.size();
-        group->Returns.push_back({ llvm::WeakVH(value), llvm::WeakVH(&here->back()), std::move(owners) });
+        group->Returns.push_back({ llvm::WeakVH(value), llvm::WeakVH(&here->back()), std::move(owners), false, returned });
         LLVMBackend::PendingReturnDangleCheck check;
         check.Block = here;
         check.Line = static_cast<int>(ctx->getStart()->getLine());
@@ -8015,7 +8110,21 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
             && right->getType() == compiler->GetFatPtrType()
             && returnedFatFrameSlot == nullptr)
         {
-                if (auto* load = llvm::dyn_cast<llvm::LoadInst>(right))
+                // A '?:' / phi join is judged arm by arm: each load arm is a plain return of its slot.
+                std::vector<llvm::Value*> fatArms{ right };
+                std::unordered_set<llvm::Value*> armSeen{ right };
+                for (size_t i = 0; i < fatArms.size() && fatArms.size() < 64; ++i)
+                {
+                    llvm::SmallVector<llvm::Value*, 2> next;
+                    if (auto* phi = llvm::dyn_cast<llvm::PHINode>(fatArms[i]))
+                        for (llvm::Value* in : phi->incoming_values()) next.push_back(in);
+                    else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(fatArms[i]))
+                        next = { sel->getTrueValue(), sel->getFalseValue() };
+                    for (llvm::Value* arm : next)
+                        if (armSeen.insert(arm).second) fatArms.push_back(arm);
+                }
+                for (llvm::Value* arm : fatArms)
+                    if (auto* load = llvm::dyn_cast<llvm::LoadInst>(arm))
                     if (auto* slot = llvm::dyn_cast<llvm::AllocaInst>(
                             load->getPointerOperand()->stripPointerCasts()))
                     {
@@ -8058,6 +8167,12 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                             compiler->currentFunctionReturnTypeName);
                     }
         }
+        // ZEROTRIP: an interface returned from a local may hold what an owning local frees: walked at body end.
+        if (right != nullptr && right->getType() == compiler->GetFatPtrType() && returnedFatFrameSlot == nullptr
+            && compiler->currentFunction != nullptr
+            && compiler->currentFunction->getReturnType() == compiler->GetFatPtrType())
+            DeferOwnerBorrowReturnCheck(errCtx, right, retStorage, DeferredInterfaceReturnTexts(
+                *compiler, std::string(), compiler->currentFunctionReturnTypeName).second);
         // A heap box made from a produced class temp has no caller to free it: a non-'move'
         // return of such an owning local is refused, as its stack box was.
         if (right != nullptr && right->getType() == compiler->GetFatPtrType()
@@ -8887,7 +9002,6 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                 compiler->CreateBlockBreak(blockInner, false);
 
                 compiler->InitializeBlock(blockInner, true, blockCondition, blockResume, blockResume);
-                compiler->MarkLoopHeader(blockInner);
                 PrepareLoopConditionalDropFlags(innerStatement);
                 MarkCxxFactLoopEntersBody(true);
                 ParseControlledBody(innerStatement);
@@ -8933,7 +9047,6 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                 compiler->CreateBlockBreak(blockCondition, false);
 
                 compiler->InitializeBlock(blockCondition, true, blockCondition, blockResume, blockResume);
-                compiler->MarkLoopHeader(blockCondition);
                 auto condition = ParseConditionExpression(expression);
                 condition = compiler->CoerceToBoolCondition(condition, true, expression);
                 // Free owned-string temps from the condition in the condition block (see do-while).
@@ -9047,7 +9160,6 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
 
                     // Condition
                     compiler->InitializeBlock(blockCondition, false);
-                    compiler->MarkLoopHeader(blockCondition);
                     llvm::Value* condition = nullptr;
                     if (compareCtx == nullptr)
                         condition = llvm::ConstantInt::getTrue(*compiler->context);
@@ -9357,7 +9469,6 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
 
                         // Condition: get_HasCurrent.
                         compiler->InitializeBlock(blockCond, false);
-                        compiler->MarkLoopHeader(blockCond);
                         auto* iterC = compiler->builder->CreateLoad(i8PtrTy, iteratorAlloca);
                         auto* ppHas = compiler->builder->CreateBitCast(hasAlloca, i8PtrTy);
                         compiler->EmitWinrtThinSlotCall(iterC, iteratorName, "get_HasCurrent", { ppHas });
@@ -10052,7 +10163,6 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                         holdHeaderTemps();
                         compiler->CreateBlockBreak(blockCond, false);
                         compiler->InitializeBlock(blockCond, false);
-                        compiler->MarkLoopHeader(blockCond);
                         auto* beginValue = loadIterator(beginNV);
                         auto* endValue = loadIterator(endNV);
                         compiler->lastCxxRetTemp_ = nullptr;
@@ -10577,7 +10687,6 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
 
                     // Condition: i < count
                     compiler->InitializeBlock(blockCond, false);
-                    compiler->MarkLoopHeader(blockCond);
                     auto iVal   = compiler->CreateLoad(indexAlloca);
                     auto cntVal = compiler->CreateLoad(countAlloca);
                     auto cond   = compiler->builder->CreateICmpSLT(iVal, cntVal);
@@ -11281,48 +11390,9 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                         else if (compiler->HasInterface(entry.typeCaseName))
                         {
                             // Interface case: match if the concrete type implements this interface
-                            // Emit: if (typedesc == any_implementing_struct_typedesc) goto case block
-                            llvm::BasicBlock* anyMatchedBlock = entry.block;
-                            auto* nextStruct = nextCheck;
-
-                            // Enumerate all classes/structs that implement this interface
-                            for (auto& [sName, sd] : compiler->dataStructures)
-                            {
-                                if (!compiler->StructImplementsInterface(sName, entry.typeCaseName)) continue;
-                                if (!sd.typeDescriptor) continue;
-
-                                auto* matchBlock = compiler->CreateBasicBlock("typeswitch_match");
-                                auto* cmpNextStruct = compiler->CreateBasicBlock("typeswitch_cmp_next");
-
-                                auto* cmp = compiler->builder->CreateICmpEQ(loadedDesc, sd.typeDescriptor);
-                                compiler->builder->CreateCondBr(cmp, matchBlock, cmpNextStruct);
-
-                                compiler->SwitchToBlock(matchBlock);
-                                compiler->builder->CreateBr(anyMatchedBlock);
-
-                                compiler->SwitchToBlock(cmpNextStruct);
-                                nextStruct = cmpNextStruct;
-                            }
-                            // Also enumerate programs that implement this interface
-                            for (auto& [pName, pd] : compiler->programTable)
-                            {
-                                if (!compiler->StructImplementsInterface(pName, entry.typeCaseName)) continue;
-                                if (!pd.typeDescriptor) continue;
-
-                                auto* matchBlock = compiler->CreateBasicBlock("typeswitch_match");
-                                auto* cmpNextStruct = compiler->CreateBasicBlock("typeswitch_cmp_next");
-
-                                auto* cmp = compiler->builder->CreateICmpEQ(loadedDesc, pd.typeDescriptor);
-                                compiler->builder->CreateCondBr(cmp, matchBlock, cmpNextStruct);
-
-                                compiler->SwitchToBlock(matchBlock);
-                                compiler->builder->CreateBr(anyMatchedBlock);
-
-                                compiler->SwitchToBlock(cmpNextStruct);
-                                nextStruct = cmpNextStruct;
-                            }
-                            // Fall through nextStruct to nextCheck
-                            compiler->builder->CreateBr(nextCheck);
+                            compiler->builder->CreateCondBr(
+                                compiler->TypeDescImplementsInterface(loadedDesc, entry.typeCaseName),
+                                entry.block, nextCheck);
                         }
                         else
                         {
@@ -12102,6 +12172,24 @@ LLVMBackend::NamedVariable MainListener::EvaluateCFlatDefaultArgument(
         if (argument.RarePtrs.engaged()) argument.RarePtrs.mut().CxxEarlyCopySlot = nullptr;
         if (argument.RarePtrs.engaged()) argument.RarePtrs.mut().CxxEarlyCopyDecision = nullptr;
         if (argument.RarePtrs.engaged()) argument.RarePtrs.mut().CxxEarlyCopyJoin = nullptr;
+        // A temporary receiver reaches here with no home: a pointer value, or an object value. Give
+        // it a slot holding the address, as a named receiver has (GetThisPointer reads that slot).
+        if (formal.Pointer && argument.Storage == nullptr && argument.Primary != nullptr
+            && !compiler->IsCxxRecord(formal.TypeName))
+        {
+            if (actualArgument.TypeAndValue.Pointer && argument.Primary->getType()->isPointerTy())
+            {
+                argument.Storage = compiler->CreateAlloca(argument.Primary->getType());
+                compiler->builder->CreateStore(argument.Primary, argument.Storage);
+                argument.Primary = nullptr;
+            }
+            else if (!actualArgument.TypeAndValue.Pointer && argument.Primary->getType()->isStructTy())
+            {
+                argument.Storage = compiler->CreateAlloca(argument.Primary->getType());
+                compiler->builder->CreateStore(argument.Primary, argument.Storage);
+                argument.Primary = nullptr;
+            }
+        }
         // A method receiver arrives as the object's address; `this` binds a slot holding it,
         // like a method body's own `this`, so a nested implicit-this call never loads the object.
         if (formal.Pointer && !actualArgument.TypeAndValue.Pointer
@@ -12177,6 +12265,8 @@ LLVMBackend::NamedVariable MainListener::EvaluateCFlatDefaultArgument(
         llvm::SaveAndRestore<bool> ternaryFailed(compiler->pendingCxxTernaryDeclFailed_,
             ternarySlot != nullptr ? false : compiler->pendingCxxTernaryDeclFailed_);
         auto parsed = ParseAssignmentExpressionNamed(initializer->assignmentExpression());
+        // A literal default keeps its identity: `P a = 0` ranks the constructors as `P(0)` does.
+        LLVMBackend::StampLiteralIdentity(parsed, initializer->assignmentExpression()->getText());
         if (ternarySlot != nullptr && compiler->pendingCxxTernaryDeclConsumed_
             && !compiler->pendingCxxTernaryDeclFailed_)
         {
@@ -12684,9 +12774,10 @@ void MainListener::GenerateDefaultParamOverloads(
                         defNV = ParseAssignmentExpressionNamed(ae);
                         // Converting-ctor plan part B: a native struct default of another type is
                         // the spelled `T(expr)`, as at the call argument it fills.
-                        if (compiler->NativeConvertingCtorArgument(defNV, params[i]))
+                        if (compiler->NativeConvertingCtorArgument(defNV, params[i], ae->getText()))
                         {
-                            if (compiler->ConvertThroughNativeConvertingCtor(defNV, params[i])
+                            if (compiler->ConvertThroughNativeConvertingCtor(defNV, params[i],
+                                    /*cxxValueClass*/ false, ae->getText())
                                 != LLVMBackend::CxxConvertingCtorResult::Converted)
                                 return;
                         }

@@ -9,7 +9,7 @@ file is deleted when its bug is fixed; a lesson that changed an outcome more tha
 not be deleted with it. Every note below cost at least one confirmed defect to learn, and most
 of them cost the same defect twice.
 
-Active issues live one file per issue under `internal/issue/` (`p1/`-`p3/` bugs by severity, `p4/` small ratified-first features, `hold/` parked or awaiting a ruling; the `ui/` bucket was retired 2026-10-21 into p3). The old
+Active issues live one file per issue under `internal/issue/` (`p1/`-`p3/` bugs by severity, `p4/` tracked but WON'T FIX (maintainer 2026-12-24), `hold/` parked or awaiting a ruling; the `ui/` bucket was retired 2026-10-21 into p3). The old
 `internal/issue/interface-issue-queue.md` index was retired on 2026-08-08; its durable lessons
 were folded in below and its landed design records survive as the digest at the bottom of this
 file. `internal/testing-notes.md` holds the mechanics of the suites.
@@ -3510,7 +3510,7 @@ under `=0`. Cost: the first compile after any rebuild is cold; core bitcode stay
 | `p1/` | compiler crash / assert / LLVM verifier failure from plain source, or silent wrong code in common, idiomatic programs | must be zero |
 | `p2/` | silent wrong code (wrong value, double free, use-after-free, leak) that needs an unusual shape - aliasing through pointers, helpers, rebinds, rare C++ interop forms | fix, or turn into a located compile error |
 | `p3/` | safe but imperfect: false-positive refusal, extra copy/move vs clang, missing feature with a clear error, poor diagnostic, perf gap | does not block |
-| `p4/` | small unratified feature (ruling before build) | does not block |
+| `p4/` | tracked, WON'T FIX: nothing in it matters to a developer writing ordinary code; the file gives the reason (maintainer 2026-12-24, was: small unratified feature) | does not block |
 | `hold/` | a bug parked by the maintainer or waiting on a ruling (NEEDS RULING / ON HOLD); leaves `hold/` for its severity bucket once ruled | does not count against p1/p2 |
 
 - A refusal with a correct located diagnostic moves an item from p2 to p3 (refuse first, refine later).
@@ -3574,7 +3574,7 @@ silent UAF never acceptable). Per-item detail and probes (scratch/rulings1024/) 
 - `p3/cpp-implicit-self-move-field-return-refused`: `move p->f` of a non-owning value field through a borrow = plain copy, no nulling, any position.
 - `p3/cpp-new-virtual-base-class-unsized`: stays refused.
 - FYI items (T426 .borrow reading, T447 alias gap, alias-return item 3 hold, reverse member destruction, T443 part 2) stand as ruled on 2026-10-24.
-- Second round, same day (scan of remaining "needs ruling" files): `p2/iface-return-dangle-via-calls-aggregates-and-rebinds` (R17): Rust lifetime elision - a non-owning call result borrows from every pointer argument + receiver unless the callee summary proves fresh/global/param N; heap aggregate carrying a frame alias is refused the same way. `p3/self-pointer-struct-return-not-in-place`: C++ guaranteed elision - every ctor- or dtor-bearing native struct is returned via sret and `new`-constructed in place; plan first. `p3/returned-pointer-from-call-result-field-temp-dangles` item 1: REFUSE a temp-field pointer passed to a callee that may store it in an outliving arm (mixed-select legs -> err_, both-local stays). `p3/cpp-header-unreferenced-global-initializers-skipped`: follow clang, run every harvested header global's dynamic initializer, budget-gated.
+- Second round, same day (scan of remaining "needs ruling" files): `p2/iface-return-dangle-via-calls-aggregates-and-rebinds` (R17): Rust lifetime elision - a non-owning call result borrows from every pointer argument + receiver unless the callee summary proves fresh/global/param N; heap aggregate carrying a frame alias is refused the same way. `p3/self-pointer-struct-return-not-in-place`: C++ guaranteed elision - every ctor- or dtor-bearing native struct is returned via sret and `new`-constructed in place; plan first. `p3/returned-pointer-from-call-result-field-temp-dangles` item 1: REFUSE a temp-field pointer passed to a callee that may store it in an outliving arm (mixed-select legs -> err_, both-local stays). `p4/cpp-header-unreferenced-global-initializers-skipped`: follow clang, run every harvested header global's dynamic initializer, budget-gated.
 
 
 ## Rulings 2026-10-27: main-session sweep of the box-4 leftovers (maintainer may veto any line)
@@ -3785,7 +3785,7 @@ statically known (not owed).
 RULED 2026-12-05 (maintainer): a `char` value formatted to text is the CHARACTER (`"{'z'}"`, `"{c}"` give `z`, `c.toString()` is the
 one-character string); `i8` / `u8` stay numbers (`"{k}"` for `i8 k = 122` is `122`). Prior art: C++ std::format, C# interpolation, Rust
 format! all print the character; precedent 2026-09-20 "char literal is char everywhere". Rejected: printing the code (122). NOT decided:
-c8/c16/c32/wchar formatting, a stringbuilder.append(char) overload. Landed: NARROWSTR 9e1e9910c (an integer / float is never viable for
+c8/c16/c32/wchar formatting. RULED 2026-12-24: stringbuilder.append(char) appends the character too (RULLIB c50072c4b). Landed: NARROWSTR 9e1e9910c (an integer / float is never viable for
 a char* parameter), CHARFMT 9e1e9910c + FMTLOOKUP e00e61cbb (the ruling), NARROWRES 9e1e9910c (u32/ulong ambiguities), NARROWMSG
 f71830dec (no-viable message names the real argument type and the narrowing-only candidate, verified by re-running the resolver with
 that argument at the parameter type). Calls still never narrow implicitly (2026-09-04 ruling); f(3000000000u) into f(int) is accepted

@@ -59,3 +59,14 @@ int t36ImportedVoidFirst(void* v) { return 1; }
 int t36ImportedVoidFirst(int** v) { return 2; }
 int t36ImportedTypedFirst(int** v) { return 2; }
 int t36ImportedTypedFirst(void* v) { return 1; }
+
+// A struct with a written no-arg constructor, defined in another file than the struct holding it.
+int importedCtorCount = 0;
+int importedDtorCount = 0;
+struct ImportedCounted
+{
+    int v = 0;
+    ImportedCounted() { importedCtorCount++; v = 1; }
+    ImportedCounted(int a) { importedCtorCount++; v = a; }
+    ~ImportedCounted() { importedDtorCount++; }
+};

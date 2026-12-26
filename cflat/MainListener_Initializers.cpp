@@ -288,6 +288,7 @@ std::string MainListener::ParseGenericTypeName(
             && (base = ResolveAliasedNestedGenericBase(compiler, typeSpec, base)) != spelledTypeBase;
         if (aliasedNestedGenericBase)
         {
+            NeedPendingInstance(base.substr(0, base.rfind('.')));
             LLVMBackend::BuilderStateGuard savedState(compiler);
             ProcessPendingInstantiations();
         }
@@ -303,6 +304,7 @@ std::string MainListener::ParseGenericTypeName(
         if (aliasedNestedGenericBase && compiler->AnyGenericTypeTemplateNamed(base))
         {
             QueueGenericInstantiation(base, args, mangledName, ctx);
+            NeedPendingInstance(mangledName);
             LLVMBackend::BuilderStateGuard savedState(compiler);
             ProcessPendingInstantiations();
             return compiler->ResolveTypeAlias(mangledName);
@@ -310,6 +312,7 @@ std::string MainListener::ParseGenericTypeName(
         if (processPending && compiler->AnyGenericTypeTemplateNamed(base))
         {
             QueueGenericInstantiation(base, args, mangledName, ctx);
+            NeedPendingInstance(mangledName);
             LLVMBackend::BuilderStateGuard savedState(compiler);
             ProcessPendingInstantiations();
         }
@@ -6106,6 +6109,18 @@ void MainListener::EmitPositionalFixedArrayIntoSlot(
 
             if (RejectUnusableElementCopy(fi, nv, fixedElemTV, i, name))
                 continue;
+
+            // A scalar element of a struct array is `T(u)`, as a struct brace field is (plan part 2).
+            if (elemStructTy != nullptr && !fixedElemTV.Pointer && fixedElemTV.ConstArraySize == 0
+                && !nv.TypeAndValue.Pointer
+                && (val->getType()->isIntegerTy() || val->getType()->isFloatingPointTy())
+                && compiler->ConvertThroughNativeConvertingCtor(nv, fixedElemTV,
+                    /*cxxValueClass*/ true, assignment->getText())
+                    == LLVMBackend::CxxConvertingCtorResult::Converted)
+            {
+                val = nv.Primary != nullptr ? nv.Primary : LoadNamedVariable(nv);
+                if (val == nullptr) continue;
+            }
 
             // A class-holding struct is built, moved or copied in the slot, never stored by bits.
             if (loweredCxxElement && !dropLiveElements && !nv.TypeAndValue.Pointer

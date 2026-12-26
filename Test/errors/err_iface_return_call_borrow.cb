@@ -1799,6 +1799,132 @@ expect_error("cannot return local value 'Thing' as interface 'IThing'") {
     }
 }
 
+// ZEROTRIP r1 (RULED 2026-12-24): a frame-rooted interface local replaced only inside a loop that may
+// run zero times, or before a 'break', or by a '?:' return inside the loop, is refused (no trip counting).
+interface IZt1 { int area(); };
+class Zt1Sq : IZt1 { int n = 4; int area() { return n; } };
+Zt1Sq zt1Gs = default;
+IZt1 zt1Heap() { return zt1Gs as IZt1; }
+int zt1Unknown() { return 1; }
+
+expect_error("cannot return local value 'Zt1Sq' as interface 'IZt1'") {
+    IZt1 zt1ZeroTrip(int n)
+    {
+        Zt1Sq loc = default;
+        IZt1 r = loc as IZt1;
+        for (int i = 0; i < n; i++) { r = zt1Heap(); }
+        return r;
+    }
+}
+
+expect_error("cannot return local value 'Zt1Sq' as interface 'IZt1'") {
+    IZt1 zt1BreakFirst()
+    {
+        Zt1Sq loc = default;
+        IZt1 r = loc as IZt1;
+        while (true) { if (zt1Unknown() != 0) break; r = zt1Heap(); }
+        return r;
+    }
+}
+
+expect_error("cannot return local value 'Zt1Sq' as interface 'IZt1'") {
+    IZt1 zt1TernaryInLoop(int n)
+    {
+        Zt1Sq loc = default;
+        IZt1 r = loc as IZt1;
+        for (int i = 0; i < 3; i++) { if (i == n) return n > 0 ? r : r; r = zt1Heap(); }
+        return zt1Heap();
+    }
+}
+
+// ZEROTRIP r1 (RULED 2026-12-24): a raw pointer or interface borrow of an owner whose block scope ended
+// before the return is refused with the owner text (a value moved out of the owner stays accepted).
+struct Zt2Th { int v = 3; ~Zt2Th() { v = -1; } };
+struct Zt2H { unique Zt2Th* p = nullptr; int k = 1; };
+interface IZt2 { int value(); };
+class Zt2Box : IZt2 { int n = 4; int value() { return n; } ~Zt2Box() { n = -1; } };
+Zt2Box zt2Gb = default;
+IZt2 zt2Heap() { return zt2Gb as IZt2; }
+
+expect_error("cannot return a borrow of a local owner as 'Zt2Th*'") {
+    Zt2Th* zt2InnerOwner()
+    {
+        Zt2Th* q = nullptr;
+        { unique Zt2Th* o = new Zt2Th(); q = o; }
+        return q;
+    }
+}
+
+expect_error("cannot return a borrow of a local owner as 'Zt2Th*'") {
+    Zt2Th* zt2InnerField()
+    {
+        Zt2Th* q = nullptr;
+        { Zt2H h = default; h.p = new Zt2Th(); q = h.p; }
+        return q;
+    }
+}
+
+expect_error("cannot return a borrow of a local owner as 'Zt2Th*'") {
+    Zt2Th* zt2LoopOwner()
+    {
+        Zt2Th* q = nullptr;
+        for (int i = 0; i < 2; i++) { if (i == 1) return q; unique Zt2Th* o = new Zt2Th(); q = o; }
+        return nullptr;
+    }
+}
+
+expect_error("cannot return a borrow of a local owner as interface 'IZt2'") {
+    IZt2 zt2InnerIface()
+    {
+        IZt2 r = zt2Heap();
+        { unique IZt2 o = new Zt2Box(); IZt2 v = o; r = v; }
+        return r;
+    }
+}
+
+expect_error("cannot return local value 'Zt1Sq' as interface 'IZt1'") {
+    IZt1 zt3RuntimeBound(int n)
+    {
+        Zt1Sq loc = default; loc.n = 3;
+        IZt1 r = loc as IZt1; int i = 0;
+        while (i < n) { Zt1Sq* h = new Zt1Sq(); h.n = 9; r = h as IZt1; i++; }
+        return r;
+    }
+}
+
+expect_error("cannot return local value 'Zt1Sq' as interface 'IZt1'") {
+    IZt1 zt3ForBreak(int n)
+    {
+        Zt1Sq loc = default; loc.n = 3;
+        IZt1 r = loc as IZt1;
+        for (int i = 0; i < n; i++) { if (i == 7) { break; } Zt1Sq* h = new Zt1Sq(); h.n = 9; r = h as IZt1; }
+        return r;
+    }
+}
+
+expect_error("cannot return local value 'Zt1Sq' as interface 'IZt1'") {
+    IZt1 zt3InnerStoreThenReturn(int n)
+    {
+        Zt1Sq loc = default; loc.n = 3;
+        IZt1 r = loc as IZt1;
+        for (int o = 0; o < 2; o++)
+        {
+            for (int i = 0; i < n; i++) { Zt1Sq* h = new Zt1Sq(); h.n = 9; r = h as IZt1; }
+            if (o == 0) { return r; }
+        }
+        return zt1Heap();
+    }
+}
+
+expect_error("cannot return a borrow of a local owner as interface 'IZt2'") {
+    IZt2 zt4InnerAsOwner()
+    {
+        IZt2 r = zt2Heap();
+        { unique IZt2 o = new Zt2Box(); r = o as IZt2; }
+        return r;
+    }
+}
+
 extern int main()
 {
     return 0;

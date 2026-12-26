@@ -1211,20 +1211,29 @@ bool LLVMBackend::IsInterfaceType(const std::string& name) const
         return HasInterface(name);
     }
 
+// The kind is known from the moment an instance is queued; its methods (FindInterface) only once it is built.
 bool LLVMBackend::HasInterface(const std::string& name) const
 {
-        return FindInterface(name) != nullptr;
+        if (FindInterface(name) != nullptr) return true;
+        if (interfaceKinds_.empty()) return false;
+        return interfaceKinds_.contains(name)
+            || (!IsUnaliasedBareName(name) && interfaceKinds_.contains(ResolveTypeAlias(name)));
     }
 
-const std::vector<LLVMBackend::InterfaceMethod>* LLVMBackend::FindInterface(const std::string& name) const
+// A bare name at file scope that no alias can rewrite resolves to itself: every scoped
+// lookup is root-only there and ResolveQualifiedName returns it unchanged.
+bool LLVMBackend::IsUnaliasedBareName(const std::string& name) const
 {
-        // A bare name at file scope that no alias can rewrite resolves to itself: every scoped
-        // lookup below is root-only there and ResolveQualifiedName returns it unchanged.
-        if (currentNamespace_.empty() && name.find('.') == std::string::npos
+        return currentNamespace_.empty() && name.find('.') == std::string::npos
             && !typeAliasLeafNames_.contains(name)
             && (cxxLazyGlobalTypedefs_.empty() || cxxLazyGlobalTypedefs_.count(name) == 0)
             && std::none_of(aliasScopeStack_.begin(), aliasScopeStack_.end(),
-                   [&](const auto& frame) { return frame.typeAliases.count(name) != 0; }))
+                   [&](const auto& frame) { return frame.typeAliases.count(name) != 0; });
+}
+
+const std::vector<LLVMBackend::InterfaceMethod>* LLVMBackend::FindInterface(const std::string& name) const
+{
+        if (IsUnaliasedBareName(name))
         {
             auto it = interfaceTable.find(name);
             return it == interfaceTable.end() ? nullptr : &it->second;
@@ -1713,7 +1722,7 @@ llvm::Function* LLVMBackend::GetOrCreateReverseAbiFunctionThunk(
                                                            : llvm::Function::InternalLinkage,
                                            key, *module);
         }
-        if (const std::string slot = CxxSlotMisreadWithoutPlan(plan.ret, plan.params); !slot.empty())
+        if (const std::string slot = CxxRefusedCallbackClass(plan.ret, plan.params); !slot.empty())
             cxxUnplannedCallbackThunks_[thunk] = slot;
         // A C++ exception thrown by the CFlat body must unwind through the thunk to a C++ catch.
         thunk->setUWTableKind(llvm::UWTableKind::Default);
@@ -2046,25 +2055,226 @@ const LLVMBackend::AbiRecipe* LLVMBackend::CxxSignaturePlanRecipe(
 std::string LLVMBackend::CxxSlotMisreadWithoutPlan(const TypeAndValue& ret,
                                                    const std::vector<TypeAndValue>& params)
 {
-    if (CxxSignaturePlanRecipe(ret, params) != nullptr) return {};
     auto misread = [this](const TypeAndValue& tv) {
         if (tv.Pointer || tv.IsAlias || tv.IsArrayView || !IsCxxRecord(tv.TypeName)
             || IsForeignNontrivialCxxClass(tv.TypeName))
             return false;
         const CxxClassInfo* info = GetCxxClassInfo(tv.TypeName);
-        return info != nullptr && info->passedInFpRegisters && CxxRecordHidesAbiFields(tv.TypeName);
+        if (info == nullptr || !info->passedInFpRegisters || !CxxRecordHidesAbiFields(tv.TypeName))
+            return false;
+        auto record = dataStructures.find(ResolveTypeAlias(tv.TypeName));
+        return record == dataStructures.end()
+            || cxxFpRecordLeaves_.find(record->second.StructType) == cxxFpRecordLeaves_.end();
     };
-    if (misread(ret)) return ret.TypeName;
+    std::string found;
+    if (misread(ret)) found = ret.TypeName;
+    for (size_t i = 0; i < params.size() && found.empty(); ++i)
+        if (misread(params[i])) found = params[i].TypeName;
+    if (found.empty() || CxxSignaturePlanRecipe(ret, params) != nullptr) return {};
+    return found;
+}
+
+std::string LLVMBackend::CxxUndeclaredCallbackClass(const TypeAndValue& ret,
+                                                    const std::vector<TypeAndValue>& params)
+{
     for (const auto& p : params)
-        if (misread(p)) return p.TypeName;
+    {
+        if (p.Pointer || p.IsAlias || p.IsArrayView || !IsCxxRecord(p.TypeName)
+            || IsForeignNontrivialCxxClass(p.TypeName))
+            continue;
+        const CxxClassInfo* info = GetCxxClassInfo(p.TypeName);
+        if (info != nullptr && info->passedInFpRegisters && CxxRecordHidesAbiFields(p.TypeName))
+            return CxxSignaturePlanRecipe(ret, params) != nullptr ? std::string() : p.TypeName;
+    }
     return {};
+}
+
+std::string LLVMBackend::CxxRefusedCallbackClass(const TypeAndValue& ret,
+                                                 const std::vector<TypeAndValue>& params)
+{
+    const std::string misread = CxxSlotMisreadWithoutPlan(ret, params);
+    return misread.empty() ? CxxUndeclaredCallbackClass(ret, params) : misread;
 }
 
 void LLVMBackend::RefuseUnplannedCxxCallback(const std::string& typeName)
 {
+    TypeAndValue type;
+    type.TypeName = ResolveTypeAlias(typeName);
     LogError(std::format("callback passing C++ class type '{}' by value is not supported here: the header "
                          "declares no function pointer type with this signature; take a pointer or reference",
-                         typeName));
+                         SpellType(*this, type)));
+}
+
+bool LLVMBackend::CallbackValueIsNotCFlat(llvm::Value* value, bool localHistory, int depth) const
+{
+        if (value == nullptr || depth > 8) return false;
+        value = value->stripPointerCasts();
+        if (llvm::isa<llvm::ConstantPointerNull>(value)) return true;
+        if (auto* fn = llvm::dyn_cast<llvm::Function>(value)) return IsCxxFunctionSymbol(fn);
+        if (auto* call = llvm::dyn_cast<llvm::CallBase>(value))
+            return IsCxxFunctionSymbol(call->getCalledFunction());
+        if (auto* phi = llvm::dyn_cast<llvm::PHINode>(value))
+            return phi->getNumIncomingValues() != 0
+                && llvm::all_of(phi->incoming_values(), [&](const llvm::Use& arm) {
+                       return CallbackValueIsNotCFlat(arm.get(), localHistory, depth + 1);
+                   });
+        if (auto* select = llvm::dyn_cast<llvm::SelectInst>(value))
+            return CallbackValueIsNotCFlat(select->getTrueValue(), localHistory, depth + 1)
+                && CallbackValueIsNotCFlat(select->getFalseValue(), localHistory, depth + 1);
+        auto* load = llvm::dyn_cast<llvm::LoadInst>(value);
+        return load != nullptr && CallbackSlotHoldsNoCFlat(load->getPointerOperand(), localHistory, depth);
+}
+
+bool LLVMBackend::IsCxxFunctionSymbol(const llvm::Function* fn) const
+{
+        const FunctionSymbol* symbol = fn != nullptr ? FindSymbolForFunction(fn) : nullptr;
+        return symbol != nullptr && symbol->IsCxx;
+}
+
+bool LLVMBackend::CallbackSlotHoldsNoCFlat(llvm::Value* address, bool localHistory, int depth) const
+{
+        address = address->stripPointerCasts();
+        // A member of a C++ class object, a C++ global, or the address a C++ call returned.
+        for (int step = 0; step < 16; ++step)
+        {
+            auto* gep = llvm::dyn_cast<llvm::GEPOperator>(address);
+            if (gep == nullptr) break;
+            if (auto* st = llvm::dyn_cast<llvm::StructType>(gep->getSourceElementType());
+                st != nullptr && !st->isLiteral() && IsCxxRecord(ResolveTypeAlias(st->getName().str())))
+                return true;
+            address = gep->getPointerOperand()->stripPointerCasts();
+        }
+        if (auto* global = llvm::dyn_cast<llvm::GlobalVariable>(address)) return global->isDeclaration();
+        if (auto* call = llvm::dyn_cast<llvm::CallBase>(address))
+            return IsCxxFunctionSymbol(call->getCalledFunction());
+        auto* slot = llvm::dyn_cast<llvm::AllocaInst>(address);
+        if (slot == nullptr || !localHistory) return false;
+        // A local: every value stored so far, and no other use of its address.
+        bool stored = false;
+        for (llvm::User* user : slot->users())
+        {
+            if (llvm::isa<llvm::LoadInst>(user)) continue;
+            auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
+            if (store == nullptr || store->getPointerOperand() != slot
+                || !CallbackValueIsNotCFlat(store->getValueOperand(), localHistory, depth + 1))
+                return false;
+            stored = true;
+        }
+        return stored;
+}
+
+std::string LLVMBackend::RefusedCallbackArgument(const NamedVariable& arg, bool& bareFunction, bool& misread)
+{
+        bareFunction = misread = false;
+        const TypeAndValue& original = arg.HasOriginalArgumentType ? arg.OriginalArgumentType.get()
+                                                                   : arg.TypeAndValue;
+        llvm::Value* value = arg.Primary != nullptr ? arg.Primary->stripPointerCasts() : nullptr;
+        if (auto* fn = llvm::dyn_cast_or_null<llvm::Function>(value))
+        {
+            bareFunction = true;
+            if (auto it = cxxUnplannedCallbackThunks_.find(fn); it != cxxUnplannedCallbackThunks_.end())
+                return it->second;
+        }
+        const TypeAndValue* signature = original.IsThinFnPtr() ? &original
+            : arg.TypeAndValue.IsThinFnPtr() ? &arg.TypeAndValue : nullptr;
+        if (signature == nullptr) return {};
+        TypeAndValue ret;
+        std::vector<TypeAndValue> params;
+        UnpackFuncPtrSignature(*signature, ret, params);
+        std::string refused = CxxRefusedCallbackClass(ret, params);
+        if (refused.empty()) return {};
+        // A misread shape is garbage once a CFlat function gets there: what a local held so far is no proof.
+        misread = !CxxSlotMisreadWithoutPlan(ret, params).empty();
+        // An argument not loaded yet still names its slot.
+        const bool fromSlot = value != nullptr && arg.Storage != nullptr
+            && value == arg.Storage->stripPointerCasts();
+        // A C++ class field at offset 0 strips to its object: only a pointer-typed local is a CFlat slot.
+        if (auto* local = fromSlot ? llvm::dyn_cast<llvm::AllocaInst>(value) : nullptr;
+            fromSlot && signature->FuncPtrFromCxx
+            && (local == nullptr || !local->getAllocatedType()->isPointerTy()))
+            return {};
+        if (fromSlot ? CallbackSlotHoldsNoCFlat(value, !misread) : CallbackValueIsNotCFlat(value, !misread)) return {};
+        return refused;
+}
+
+bool LLVMBackend::CxxInstanceNamesCallback(const std::string& typeName, const TypeAndValue& callback) const
+{
+        TypeAndValue wantedRet;
+        std::vector<TypeAndValue> wantedParams;
+        UnpackFuncPtrSignature(callback, wantedRet, wantedParams);
+        const std::string wanted = FunctionPointerAbiKey(wantedRet, wantedParams);
+        auto names = [&](auto&& self, const TypeSpelling& type) -> bool {
+            for (const TypeSpelling& arg : type.args)
+            {
+                if (arg.thinClosure && !arg.bareFunction)
+                    if (const TypeAndValue* thin = GetEncodedClosureType(MangleType(*this, arg)))
+                    {
+                        TypeAndValue ret;
+                        std::vector<TypeAndValue> params;
+                        UnpackFuncPtrSignature(*thin, ret, params);
+                        if (FunctionPointerAbiKey(ret, params) == wanted) return true;
+                    }
+                if (!arg.closure && self(self, arg)) return true;
+            }
+            return false;
+        };
+        TypeSpelling type;
+        return !typeName.empty() && DemangleType(*this, ResolveTypeAlias(typeName), type) && names(names, type);
+}
+
+void LLVMBackend::JudgeCxxTemplateCallbacks(const std::string& calleeName, const std::string& ownerType,
+                                            const std::vector<NamedVariable>& arguments)
+{
+        std::string bindKinds;
+        bool judged = false;
+        for (size_t i = 0; i < arguments.size(); ++i)
+        {
+            bool bareFunction = false, misread = false;
+            const std::string refused = RefusedCallbackArgument(arguments[i], bareFunction, misread);
+            if (refused.empty()) continue;
+            if (!judged)
+                if (auto sigs = cxxFunctionSignatures_.find(calleeName);
+                    sigs != cxxFunctionSignatures_.end() && !sigs->second.empty())
+                    bindKinds = sigs->second.back().paramBindKinds;
+            judged = true;
+            // A reference to a function<> variable is a C++ slot of that pointer type (std::swap).
+            const char kind = i < bindKinds.size() ? bindKinds[i] : '.';
+            const std::string owner = !ownerType.empty() ? ownerType : arguments.front().TypeAndValue.TypeName;
+            if (!bareFunction && !misread && (kind == 'r' || kind == 'R' || kind == 'k')
+                && !IsStdFunctionSpecialization(ResolveTypeAlias(owner)))
+                continue;
+            const TypeAndValue& original = arguments[i].HasOriginalArgumentType
+                ? arguments[i].OriginalArgumentType.get() : arguments[i].TypeAndValue;
+            if (!misread && original.IsThinFnPtr() && CxxInstanceNamesCallback(owner, original)) continue;
+            RefuseUnplannedCxxCallback(refused);
+        }
+        if (judged) cxxAcceptedCallbackCallees_.insert(calleeName);
+}
+
+void LLVMBackend::RefuseUnplannedCallbackConversion(const NamedVariable& arg, const std::string& typeName)
+{
+        bool bareFunction = false, misread = false;
+        const std::string refused = RefusedCallbackArgument(arg, bareFunction, misread);
+        if (refused.empty()) return;
+        const TypeAndValue& original = arg.HasOriginalArgumentType ? arg.OriginalArgumentType.get()
+                                                                   : arg.TypeAndValue;
+        if (!bareFunction && !misread && original.IsThinFnPtr() && CxxInstanceNamesCallback(typeName, original)) return;
+        RefuseUnplannedCxxCallback(refused);
+}
+
+void LLVMBackend::RefuseUnplannedCallbackStore(const TypeAndValue& slot, llvm::Value* value,
+                                               llvm::Value* address)
+{
+    // A CFlat local holding the pointer is not a hand-over; null is no function.
+    if (!slot.IsThinFnPtr() || !slot.FuncPtrFromCxx
+        || llvm::isa_and_nonnull<llvm::ConstantPointerNull>(value)
+        || llvm::isa_and_nonnull<llvm::AllocaInst>(address))
+        return;
+    TypeAndValue ret;
+    std::vector<TypeAndValue> params;
+    UnpackFuncPtrSignature(slot, ret, params);
+    if (const std::string misread = CxxSlotMisreadWithoutPlan(ret, params); !misread.empty())
+        RefuseUnplannedCxxCallback(misread);
 }
 
 void LLVMBackend::RefuseUnplannedCallbackArguments(const std::vector<llvm::Value*>& args)
@@ -2078,7 +2288,7 @@ void LLVMBackend::RefuseUnplannedCallbackArguments(const std::vector<llvm::Value
 
 bool LLVMBackend::CxxRecordHidesAbiFields(const std::string& typeName) const
 {
-    auto it = dataStructures.find(typeName);
+    auto it = dataStructures.find(ResolveTypeAlias(typeName));
     if (it == dataStructures.end()) return false;
     // A union is laid out as storage for its largest member, so its register class is not visible.
     if (it->second.IsUnion || cxxOpaqueFieldOwners_.count(it->second.StructType) != 0) return true;
@@ -2243,6 +2453,7 @@ llvm::Function* LLVMBackend::GetOrCreateNativeExternCAbiEntry(
 
 llvm::Value* LLVMBackend::BareFunctionToThinValue(llvm::Value* val, const TypeAndValue* thinTV)
 {
+        if (thinTV != nullptr) RefuseUnplannedCallbackStore(*thinTV, val, nullptr);
         auto* fn = llvm::dyn_cast_or_null<llvm::Function>(val);
         if (fn == nullptr) return val;
         if (thinTV != nullptr) return MakeThinFnPtrValue(fn, *thinTV);
@@ -2287,8 +2498,11 @@ llvm::Value* LLVMBackend::MakeThinFnPtrValue(llvm::Value* fn, const TypeAndValue
         if (auto* lowered = llvm::dyn_cast_or_null<llvm::Function>(fn);
             lowered != nullptr && lowered->getName().starts_with("__cflat_reverse_abi_"))
         {
-            if (auto it = cxxUnplannedCallbackThunks_.find(lowered); it != cxxUnplannedCallbackThunks_.end())
-                RefuseUnplannedCxxCallback(it->second);
+            TypeAndValue ret;
+            std::vector<TypeAndValue> params;
+            UnpackFuncPtrSignature(fpTV, ret, params);
+            if (const std::string slot = CxxSlotMisreadWithoutPlan(ret, params); !slot.empty())
+                RefuseUnplannedCxxCallback(slot);
             return fn;
         }
         if (auto* function = llvm::dyn_cast_or_null<llvm::Function>(fn))
@@ -2954,7 +3168,7 @@ std::string LLVMBackend::GetOrCreateCxxClosureAbiEntry(const std::string& signat
         }
         else
         {
-            if (const std::string slot = CxxSlotMisreadWithoutPlan(plan.ret, plan.params); !slot.empty())
+            if (const std::string slot = CxxRefusedCallbackClass(plan.ret, plan.params); !slot.empty())
             {
                 RefuseUnplannedCxxCallback(slot);
                 return {};
@@ -3882,7 +4096,7 @@ llvm::GlobalVariable* LLVMBackend::GetOrCreateVTable(const std::string& structNa
         return vtableGlobal;
     }
 
-llvm::Value* LLVMBackend::BuildInterfaceFatValue(llvm::GlobalVariable* vtable, llvm::Value* dataPtr)
+llvm::Value* LLVMBackend::BuildInterfaceFatValue(llvm::Value* vtable, llvm::Value* dataPtr)
 {
         auto fatTy = GetFatPtrType();
         auto ptrTy = cflat_llvm::PointerTo(builder->getInt8Ty());
@@ -4247,6 +4461,22 @@ llvm::Value* LLVMBackend::RebuildInterfaceFatValue(llvm::Value* fatVal, const st
         return builder->CreateCall(thunk->getFunctionType(), thunk, { fatVal }, "up_rebox");
     }
 
+llvm::Value* LLVMBackend::TypeDescImplementsInterface(llvm::Value* typeDesc, const std::string& ifaceName)
+{
+        auto* fnTy = llvm::FunctionType::get(builder->getInt1Ty(),
+            { cflat_llvm::PointerTo(builder->getInt8Ty()) }, false);
+        auto* thunk = GetOrCreateDeferredInterfaceThunk(InterfaceThunk::Test, ifaceName, fnTy, nullptr);
+        return builder->CreateCall(fnTy, thunk, { typeDesc }, "is_iface");
+    }
+
+llvm::Value* LLVMBackend::InterfaceVTableOfTypeDesc(llvm::Value* typeDesc, const std::string& ifaceName)
+{
+        auto* ptrTy = cflat_llvm::PointerTo(builder->getInt8Ty());
+        auto* fnTy = llvm::FunctionType::get(ptrTy, { ptrTy }, false);
+        auto* thunk = GetOrCreateDeferredInterfaceThunk(InterfaceThunk::VTable, ifaceName, fnTy, nullptr);
+        return builder->CreateCall(fnTy, thunk, { typeDesc }, "as_vtable");
+    }
+
 llvm::Function* LLVMBackend::GetOrCreateInterfaceReboxThunk(const std::string& dstIface)
 {
         // Capture the site's context now: at finalization importCompileDepth_ is 0 and the
@@ -4254,19 +4484,27 @@ llvm::Function* LLVMBackend::GetOrCreateInterfaceReboxThunk(const std::string& d
         InterfaceReboxSite site{ sourceFileName, currentLine, currentColumn,
                                  importCompileDepth_ > 0,
                                  InterfaceImplementorSetIsUncertain(dstIface) };
-
-        if (auto it = deferredIfaceReboxIndex_.find(dstIface); it != deferredIfaceReboxIndex_.end())
-        {
-            deferredIfaceRebox_[it->second].Sites.push_back(std::move(site));
-            return deferredIfaceRebox_[it->second].Thunk;
-        }
         auto* fatTy = GetFatPtrType();
-        auto* fnTy = llvm::FunctionType::get(fatTy, { fatTy }, false);
-        auto* fn = llvm::Function::Create(fnTy, llvm::Function::InternalLinkage,
-                                          std::string(kInterfaceReboxPrefix) + dstIface, *module);
+        return GetOrCreateDeferredInterfaceThunk(InterfaceThunk::Rebox, dstIface,
+            llvm::FunctionType::get(fatTy, { fatTy }, false), &site);
+    }
+
+llvm::Function* LLVMBackend::GetOrCreateDeferredInterfaceThunk(InterfaceThunk kind,
+    const std::string& iface, llvm::FunctionType* fnTy, const InterfaceReboxSite* site)
+{
+        const std::string name = std::string(InterfaceThunkPrefix(kind)) + iface;
+        if (auto it = deferredIfaceReboxIndex_.find(name); it != deferredIfaceReboxIndex_.end())
+        {
+            auto& known = deferredIfaceRebox_[it->second];
+            if (site != nullptr) known.Sites.push_back(*site);
+            return known.Thunk;
+        }
+        auto* fn = llvm::Function::Create(fnTy, llvm::Function::InternalLinkage, name, *module);
         fn->arg_begin()->setName("src");
-        deferredIfaceReboxIndex_[dstIface] = deferredIfaceRebox_.size();
-        deferredIfaceRebox_.push_back(DeferredInterfaceRebox{ dstIface, fn, { std::move(site) } });
+        deferredIfaceReboxIndex_[name] = deferredIfaceRebox_.size();
+        DeferredInterfaceRebox thunk{ iface, fn, {}, kind };
+        if (site != nullptr) thunk.Sites.push_back(*site);
+        deferredIfaceRebox_.push_back(std::move(thunk));
         // Backstop: a bodyless internal function fails the verifier, so a late thunk is filled
         // in on the spot. It fires MID-BODY, so it needs the full builder bracket.
         if (deferredIfaceReboxDrained_)
@@ -4283,18 +4521,31 @@ void LLVMBackend::AdoptInterfaceReboxThunksFromModule()
         for (llvm::Function& fn : module->functions())
         {
             if (!fn.empty() || fn.isMaterializable()) continue;
-            llvm::StringRef name = fn.getName();
-            llvm::StringRef prefix(kInterfaceReboxPrefix.data(), kInterfaceReboxPrefix.size());
-            if (!name.starts_with(prefix)) continue;
-            std::string dstIface = name.substr(prefix.size()).str();
-            if (deferredIfaceReboxIndex_.count(dstIface) > 0) continue;
+            const std::string name = fn.getName().str();
+            const auto kind = name.starts_with(kInterfaceTestPrefix) ? InterfaceThunk::Test
+                : name.starts_with(kInterfaceVTablePrefix) ? InterfaceThunk::VTable : InterfaceThunk::Rebox;
+            if (!name.starts_with(InterfaceThunkPrefix(kind))) continue;
+            if (deferredIfaceReboxIndex_.count(name) > 0) continue;
             // The real site is in the core library this cache was built from, and is long gone.
             // Record it as an import site so the diagnostic never reports an empty location.
             InterfaceReboxSite site{ std::string(kCoreBitcodeCacheOrigin), 0, 0, true, true };
-            deferredIfaceReboxIndex_[dstIface] = deferredIfaceRebox_.size();
-            deferredIfaceRebox_.push_back(
-                DeferredInterfaceRebox{ dstIface, &fn, { std::move(site) } });
+            deferredIfaceReboxIndex_[name] = deferredIfaceRebox_.size();
+            deferredIfaceRebox_.push_back(DeferredInterfaceRebox{
+                name.substr(InterfaceThunkPrefix(kind).size()), &fn, { std::move(site) }, kind });
         }
+    }
+
+std::vector<std::pair<std::string, llvm::GlobalVariable*>> LLVMBackend::InterfaceImplementors(
+    const std::string& ifaceName) const
+{
+        std::vector<std::pair<std::string, llvm::GlobalVariable*>> impls;
+        for (auto& [sName, sd] : dataStructures)
+            if (sd.typeDescriptor && StructImplementsInterface(sName, ifaceName))
+                impls.emplace_back(sName, sd.typeDescriptor);
+        for (auto& [pName, pd] : programTable)
+            if (pd.typeDescriptor && StructImplementsInterface(pName, ifaceName))
+                impls.emplace_back(pName, pd.typeDescriptor);
+        return impls;
     }
 
 void LLVMBackend::EmitDeferredInterfaceReboxBodies()
@@ -4311,10 +4562,30 @@ void LLVMBackend::EmitDeferredInterfaceReboxBodies()
             EmitInterfaceReboxBody(deferredIfaceRebox_[i]);
     }
 
+void LLVMBackend::EmitTypeDescLookupBody(const DeferredInterfaceRebox& site)
+{
+        currentFunction = site.Thunk;
+        SwitchToBlock(llvm::BasicBlock::Create(*context, "entry", site.Thunk));
+        llvm::Value* result = llvm::Constant::getNullValue(site.Thunk->getReturnType());
+        for (const auto& [implName, typeDesc] : InterfaceImplementors(site.DstInterface))
+        {
+            llvm::Value* answer = builder->getInt1(true);
+            if (site.Kind == InterfaceThunk::VTable) answer = GetOrCreateVTable(implName, site.DstInterface);
+            result = builder->CreateSelect(
+                builder->CreateICmpEQ(&*site.Thunk->arg_begin(), typeDesc), answer, result);
+        }
+        builder->CreateRet(result);
+    }
+
 void LLVMBackend::EmitInterfaceReboxBody(DeferredInterfaceRebox site)
 {
         llvm::Function* fn = site.Thunk;
         if (!fn->empty() || fn->isMaterializable()) return;
+        if (site.Kind != InterfaceThunk::Rebox)
+        {
+            EmitTypeDescLookupBody(site);
+            return;
+        }
         const std::string& dstIface = site.DstInterface;
 
         auto fatTy = GetFatPtrType();
@@ -4353,13 +4624,7 @@ void LLVMBackend::EmitInterfaceReboxBody(DeferredInterfaceRebox site)
 
         // Snapshot the implementor names first: GetOrCreateVTable inside emitCase can register
         // further types and invalidate an iterator over dataStructures / programTable.
-        std::vector<std::pair<std::string, llvm::GlobalVariable*>> impls;
-        for (auto& [sName, sd] : dataStructures)
-            if (sd.typeDescriptor && StructImplementsInterface(sName, dstIface))
-                impls.emplace_back(sName, sd.typeDescriptor);
-        for (auto& [pName, pd] : programTable)
-            if (pd.typeDescriptor && StructImplementsInterface(pName, dstIface))
-                impls.emplace_back(pName, pd.typeDescriptor);
+        const auto impls = InterfaceImplementors(dstIface);
         for (const auto& [implName, typeDesc] : impls)
             emitCase(implName, typeDesc);
 

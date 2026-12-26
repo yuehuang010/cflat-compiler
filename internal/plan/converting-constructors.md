@@ -7,8 +7,7 @@ brace element, field default, return) landed 2c0221a2b (CONVCTOR2); phase 2 part
 user-defined conversion ranked below every standard one, position-aware ambiguity, function values / lambdas, param
 defaults; unconvertible struct defaults refused) landed 2c0221a2b (CONVCTOR3); phase 4 (docs) open. Known CONVCTOR3
 divergences from clang, all from point 4 (CFlat call rules): os/od/om/on cells in the CONVCTOR3 matrix
-(scratch/repro_keep/convctor3/); a constant-zero struct DEFAULT (`Meters m = 0`) is refused pending the native
-constant zero ruling below (master emitted invalid IR).
+(scratch/repro_keep/convctor3/); constant zero landed 2035c33b6 (ZEROCTOR, ruling below).
 Replaces the p4 issue `cpp-converting-constructor-at-copy-init-and-assignment.md` (deleted; its
 repro is below).
 
@@ -161,7 +160,7 @@ extern int main()
   and j03 (nlohmann `j["x"] = 3`) pass. Eigen `c = a * 3.0` also needs
   `internal/issue/p3/cpp-operator-returning-unrequested-specialization-not-bound.md`.
 
-## PROPOSED 2026-11-23 (needs maintainer ruling): native constant zero
+## RULED 2026-12-24 (was PROPOSED 2026-11-23): native constant zero
 
 Phase 2 review (CONVCTOR2) found: a native one-arg ctor target fed a CONSTANT zero
 (`A a = 0;`, folded `A a = 1 - 1;`, `D d = 0.0;` with `D(double)`) zero-fills the slot without
@@ -171,6 +170,17 @@ Pick: constant zero converts like any other value (`A a = 0;` == `A(0)`), per po
 one-arg ctor converts"; zero-fill stays only for types WITHOUT a one-arg ctor taking the zero.
 Alternative: keep `= 0` as the zero-init spelling for every struct (document it; C++ differs).
 C++ targets already follow clang (`P1 p = 0;` runs `P1(0)`).
+
+RULED 2026-12-24 (Fable, delegated by the maintainer; PRECEDENT 2026-09-26 (maintainer) "every one-argument constructor converts ... as if the user wrote T(source)"; veto open):
+a constant zero converts like any other value - `T a = 0;` is `T(0)` at every copy-init position (declaration, `=`, field and
+element store, call argument, return, parameter and field default, global). Zero-fill stays only for a type with no one-argument
+constructor that takes the zero; `nullptr` is unchanged. Rejected: `= 0` as a zero-init spelling for every struct (a constant and a
+runtime zero giving different objects). Changes a running program: with `T(int a) { v = a + 100; }`, `T a = 0;` and `c = 0` give
+100, were 0; `f(0)` into `f(T)` is accepted, was refused; `f(0)` over `f(S)` / `f(T)` becomes ambiguous. Test consequence:
+test_basic dyn_zero_* legs, the err zero leg dropped.
+LANDED 2035c33b6 (2026-12-24, ZEROCTOR). A literal keeps its int identity at parameter defaults, function values, compound
+assignment on native receivers and `new` arguments. Left as before: `P c = b ? 0 : 0` into `P(int*)` refused; a static member
+`static S s = 0;` stays per object (cflat-static-fields.md); an owning global `= 0` refused like `= 5`.
 
 Known gap (CONVCTOR2 review 2, 2026-11-23, pre-existing): once a C++ class's `operator=` has been
 projected (e.g. by an earlier `Amb x = 5;`), `x = 0` / `h.a = 0` take the C++ `operator=` argument

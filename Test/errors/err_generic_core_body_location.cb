@@ -1,10 +1,24 @@
 import "genloc_holder.cb";
 struct K { int a = 0; };
+// GENHOLD r3: a holder of a type still being defined reports its body error where it is requested.
+struct GhErrH<U> { U* p = nullptr; int bad() { return p.nosuch; } };
+struct GhErrS<T> { T x = 3; GhErrH<GhErrS<T>> h = default; };
+// GENHOLD r4: an error swallowed during the early unique<> drain keeps the records that were set aside.
+struct GhErrIn<T> { T v = 1; int f() { return v.nosuch; } };
+struct GhErrBox<T> { unique int* p = nullptr; GhErrIn<T> i = default; };
+struct GhErrOt<T> { T a = 4; int m() { return a; } };
+struct GhErrPl<T> { GhErrOt<T> own = default; GhErrBox<T> bx = default; };
+void GhErrFirst() { expect_error("nosuch") { GhErrPl<int> o = default; } }
+void GhErrAfter() { GhErrFirst(); GhErrOt<int> z = default; int kept = z.m(); }
 extern int main()
 {
     expect_error("Unknown identifier 'missing'. (in 'Holder<K>' instantiated at") {
         Holder<K> h;
         h.touch();
     }
+    expect_error("Unknown identifier 'nosuch'.") {
+        GhErrS<int> s = default;
+    }
+    GhErrAfter();
     return 0;
 }

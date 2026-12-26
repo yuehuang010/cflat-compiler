@@ -96,13 +96,6 @@ expect_error("redeclaration of global 'dynDupK'") {
     int dynDupK = 1; int dynDupK = 2;
 }
 
-// A zero constant is not handed to the converting constructor: the global stays refused.
-struct DynFromInt { int v = 3; DynFromInt(int p) { v = 70 + p; } };
-
-expect_error("from a single scalar value - it names struct storage") {
-    DynFromInt dynZeroRefusedG = 0;
-}
-
 // A thread_local C++ class global with an expression initializer stays refused (GLOBCXX: not in scope).
 import cpp "cpp_globcxx_rv.hpp";
 globcxx.Foo dynTlFoo = default;

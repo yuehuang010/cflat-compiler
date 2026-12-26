@@ -1,5 +1,6 @@
 #pragma warning(push)
 #pragma warning(disable: 4244 4267)
+#include <llvm/Support/SaveAndRestore.h>
 #include <limits>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/LLVMContext.h>
@@ -1685,7 +1686,8 @@ void LLVMBackend::ApplyFuncPtrSinkTransfer(const std::string& functionName,
                         return !source.DeferredDiagnostic.empty();
                     });
             });
-        if (!anySink && !hasDeferredDiagnostic) return;
+        const bool checkConsumes = beforeCall && !consumeLog_.empty();
+        if (!anySink && !hasDeferredDiagnostic && !checkConsumes) return;
         // A DECLARED `move` param takes the same ApplyMoveParamTransfer path a direct call takes
         // (FuncPtrParamAsTypeAndValue carries IsMove); an INFERRED sink keeps IsMove false.
         std::vector<TypeAndValue> synth;
@@ -1694,6 +1696,11 @@ void LLVMBackend::ApplyFuncPtrSinkTransfer(const std::string& functionName,
             synth.push_back(FuncPtrParamAsTypeAndValue(params[i], i));
             // An unnamed function<> parameter reads as its position in sink diagnostics, not '0'.
             synth.back().VariableName = std::format("parameter {}", i + 1);
+        }
+        if (!anySink && !hasDeferredDiagnostic)
+        {
+            CheckConsumedCallArguments(synth, args, /*calleeIsMethod*/ false);
+            return;
         }
         ApplyMoveParamTransfer(functionName, synth, args, /*paramsCarryAllocAlign*/ true,
             /*calleeIsMethod*/ false, beforeCall);
@@ -3808,6 +3815,459 @@ LLVM_ATTRIBUTE_NOINLINE void LLVMBackend::CheckDuplicateMoveParamSources(
         }
 }
 
+namespace
+{
+    // `prefix` names `path` itself or a part containing it. An unknown index matches nothing.
+    bool PlacePathContains(const std::string& prefix, const std::string& path)
+    {
+        if (prefix.find("[?]") != std::string::npos || path.find("[?]") != std::string::npos) return false;
+        if (prefix.empty() || prefix == path) return true;
+        return path.size() > prefix.size() && path.compare(0, prefix.size(), prefix) == 0
+            && (path[prefix.size()] == '.' || path[prefix.size()] == '[');
+    }
+
+    std::string PlaceIndexComponent(antlr4::tree::ParseTree* index)
+    {
+        if (auto* identifier = BareIdentifierInExpression(index)) return "[$" + identifier->getText() + "]";
+        while (auto* rule = TreeAs<antlr4::ParserRuleContext>(index))
+        {
+            if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(rule);
+                primary != nullptr && primary->Constant() != nullptr)
+                return "[" + primary->Constant()->getText() + "]";
+            if (rule->children.size() != 1) break;
+            index = rule->children.front();
+        }
+        return "[?]";
+    }
+}
+
+/*
+ * The variables (and field / element paths) an argument expression hands on: through parentheses,
+ * casts, unary `&` / `*`, member and element access, `?:` / `??` arms and pointer arithmetic.
+ * `consuming` also looks through `move`. A call result is unknown and yields nothing.
+ */
+void LLVMBackend::CollectArgumentPlaces(antlr4::tree::ParseTree* node, bool consuming,
+        bool pointerArithmetic, bool address, std::vector<ArgumentPlace>& places)
+{
+        if (node == nullptr) return;
+        auto recurse = [&](antlr4::tree::ParseTree* child, bool childAddress) {
+            CollectArgumentPlaces(child, consuming, pointerArithmetic, childAddress, places);
+        };
+        const size_t first = places.size();
+        if (auto* conditional = RuleAs<CFlatParser::ConditionalExpressionContext>(node);
+            conditional != nullptr && conditional->children.size() > 1)
+        {
+            if (conditional->QuestionQuestion() == nullptr) recurse(conditional->expression(), address);
+            else recurse(conditional->logicalOrExpression(), address);
+            recurse(conditional->conditionalExpression(), address);
+            for (size_t p = first; p < places.size(); ++p) places[p].arm = true;
+            return;
+        }
+        if (auto* additive = RuleAs<CFlatParser::AdditiveExpressionContext>(node);
+            additive != nullptr && additive->children.size() > 1)
+        {
+            if (pointerArithmetic)
+                for (auto* child : additive->multiplicativeExpression()) recurse(child, address);
+            for (size_t p = first; p < places.size(); ++p) places[p].offset = true;
+            return;
+        }
+        if (auto* cast = RuleAs<CFlatParser::CastExpressionContext>(node);
+            cast != nullptr && cast->castExpression() != nullptr)
+            return recurse(cast->castExpression(), address);
+        if (auto* move = RuleAs<CFlatParser::MoveExpressionContext>(node))
+        {
+            if (consuming) recurse(move->unaryExpression(), address);
+            return;
+        }
+        if (auto* unary = RuleAs<CFlatParser::UnaryExpressionContext>(node);
+            unary != nullptr && unary->unaryOperator() != nullptr && unary->castExpression() != nullptr
+            && unary->children.front() == unary->unaryOperator())
+        {
+            const auto kind = unary->unaryOperator()->getStart()->getType();
+            if (kind == CFlatParser::And) recurse(unary->castExpression(), true);
+            else if (kind == CFlatParser::Star)
+            {
+                recurse(unary->castExpression(), address);
+                for (size_t p = first; p < places.size(); ++p) places[p].deref = true;
+            }
+            return;
+        }
+        if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node))
+        {
+            if (primary->expression() != nullptr && primary->NameOf() == nullptr && primary->TypeOf() == nullptr)
+                return recurse(primary->expression(), address);
+            auto* identifier = primary->genericIdentifier();
+            if (identifier == nullptr || identifier->Identifier() == nullptr
+                || identifier->genericTypeParameters() != nullptr || primary->children.size() != 1)
+                return;
+            const std::string name = identifier->Identifier()->getText();
+            // A field named bare inside a method is `this.name`.
+            if (FindLiveNamedVariable(name) == nullptr)
+                if (const NamedVariable* self = FindLiveNamedVariable("this"))
+                {
+                    const StructData record = GetDataStructure(self->TypeAndValue.TypeName);
+                    for (const auto& field : record.StructFields)
+                        if (field.VariableName == name)
+                        {
+                            places.push_back({ "this", name, address });
+                            return;
+                        }
+                }
+            places.push_back({ name, {}, address });
+            return;
+        }
+        if (auto* postfix = RuleAs<CFlatParser::PostfixExpressionContext>(node);
+            postfix != nullptr && postfix->children.size() > 1)
+        {
+            CollectPostfixPlaces(postfix, postfix->children.size(), consuming, pointerArithmetic, address, places);
+            return;
+        }
+        if (auto* rule = TreeAs<antlr4::ParserRuleContext>(node);
+            rule != nullptr && rule->children.size() == 1)
+            recurse(rule->children.front(), address);
+}
+
+// `a.b.m(x)`: the places of `a.b`, found through an explicit argument's tree. `m(x)` names `this`.
+void LLVMBackend::CollectReceiverPlaces(const std::vector<NamedVariable>& args,
+        std::vector<ArgumentPlace>& places)
+{
+        antlr4::tree::ParseTree* list = nullptr;
+        for (size_t i = 1; i < args.size() && list == nullptr; ++i)
+            for (antlr4::tree::ParseTree* node = args[i].ConsumeContext; node != nullptr; node = node->parent)
+                if (RuleAs<CFlatParser::ArgumentExpressionListContext>(node) != nullptr)
+                {
+                    list = node;
+                    break;
+                }
+        auto* postfix = list == nullptr ? nullptr
+            : RuleAs<CFlatParser::PostfixExpressionContext>(list->parent);
+        if (postfix == nullptr) return;
+        size_t end = 0;
+        while (end < postfix->children.size() && postfix->children[end] != list) ++end;
+        // Back over `(`, the generic arguments and the member name to the `.` / `->`.
+        while (end > 1)
+        {
+            auto* terminal = dynamic_cast<antlr4::tree::TerminalNode*>(postfix->children[--end]);
+            const size_t kind = terminal != nullptr ? terminal->getSymbol()->getType() : 0;
+            if (kind == CFlatParser::Dot || kind == CFlatParser::Arrow || kind == CFlatParser::QuestionDot)
+            {
+                CollectPostfixPlaces(postfix, end, false, false, false, places);
+                return;
+            }
+        }
+        places.push_back({ "this", {}, false });
+}
+
+// The places of the first `end` children of a postfix chain.
+void LLVMBackend::CollectPostfixPlaces(antlr4::ParserRuleContext* postfix, size_t end, bool consuming,
+        bool pointerArithmetic, bool address, std::vector<ArgumentPlace>& places)
+{
+        const size_t first = places.size();
+        CollectArgumentPlaces(postfix->children.front(), consuming, pointerArithmetic, address, places);
+        for (size_t i = 1; i < end; ++i)
+        {
+            auto* terminal = dynamic_cast<antlr4::tree::TerminalNode*>(postfix->children[i]);
+            const size_t kind = terminal != nullptr ? terminal->getSymbol()->getType() : 0;
+            std::string step;
+            if (kind == CFlatParser::LeftBracket && i + 2 < end)
+            {
+                step = PlaceIndexComponent(postfix->children[i + 1]);
+                auto* index = TreeAs<antlr4::ParserRuleContext>(postfix->children[i + 1]);
+                for (size_t p = first; p < places.size(); ++p) places[p].subscripts.push_back(index);
+                i += 2;
+            }
+            else if ((kind == CFlatParser::Dot || kind == CFlatParser::Arrow
+                      || kind == CFlatParser::QuestionDot) && i + 1 < end
+                     && RuleAs<CFlatParser::MemberNameTokenContext>(postfix->children[i + 1]) != nullptr)
+                step = "." + postfix->children[++i]->getText();
+            else
+            {
+                places.resize(first);   // a call, `++`, ...: the result is not this place
+                return;
+            }
+            for (size_t p = first; p < places.size(); ++p)
+                places[p].path += places[p].path.empty() && step.front() == '.' ? step.substr(1) : step;
+        }
+}
+
+// A non-owning raw pointer or array view: moving its holder leaves what it leads to alone.
+bool LLVMBackend::LeadsToOtherObject(const TypeAndValue& type) const
+{
+        return (type.Pointer || type.IsArrayView) && type.ConstArraySize == 0 && !type.IsUnique
+            && !IsCoreUniqueType(type.TypeName);
+}
+
+std::optional<LLVMBackend::TypeAndValue> LLVMBackend::PlaceType(const ArgumentPlace& place, bool& isCall,
+        size_t& through) const
+{
+        isCall = false;
+        through = 0;
+        size_t subscript = 0;
+        TypeAndValue type;
+        auto* self = const_cast<LLVMBackend*>(this);
+        if (const NamedVariable* local = self->FindLiveNamedVariable(place.name)) type = local->TypeAndValue;
+        else if (auto global = globalVariableTypes.find(place.name); global != globalVariableTypes.end())
+            type = global->second;
+        else return std::nullopt;
+        auto record = [&](const std::string& name) {
+            return dataStructures.find(ResolveTypeAlias(name));
+        };
+        // `unique<T>` holds its target in its only field.
+        auto unwrap = [&]() {
+            if (!IsCoreUniqueType(type.TypeName)) return true;
+            auto found = record(type.TypeName);
+            if (found == dataStructures.end() || found->second.StructFields.empty()) return false;
+            type = found->second.StructFields.front();
+            return true;
+        };
+        const std::string& path = place.path;
+        for (size_t at = 0; at < path.size();)
+        {
+            // What a raw pointer or a view leads to belongs to another object.
+            if (LeadsToOtherObject(type)) through = at;
+            if (path[at] == '.') ++at;
+            if (path[at] != '[')
+            {
+                const size_t end = std::min(path.find_first_of(".[", at), path.size());
+                const std::string field = path.substr(at, end - at);
+                at = end;
+                if (!unwrap()) return std::nullopt;
+                auto found = record(type.TypeName);
+                if (found == dataStructures.end()) return std::nullopt;
+                const auto& fields = found->second.StructFields;
+                auto match = std::find_if(fields.begin(), fields.end(),
+                    [&](const auto& candidate) { return candidate.VariableName == field; });
+                if (match == fields.end()) return std::nullopt;
+                type = *match;
+                continue;
+            }
+            const bool throughDeref = place.deref && at == 0;
+            at = path.find(']', at);
+            if (at == std::string::npos) return std::nullopt;
+            ++at;
+            const size_t index = subscript++;
+            if (type.ConstArraySize > 0)
+            {
+                if (!type.Rare.get().ConstInnerDimensions.empty()) return std::nullopt;
+                type.ConstArraySize = 0;
+                continue;
+            }
+            if (type.IsArrayView) return std::nullopt;
+            if (throughDeref && !unwrap()) return std::nullopt;
+            if (type.Pointer && !throughDeref)
+            {
+                if (type.ValuePointerDepth() > 1) return std::nullopt;
+                type.Pointer = false;
+                continue;
+            }
+            // The overload the call resolved decides; a subscript that calls none falls back.
+            if (index < place.subscripts.size())
+                if (auto resolved = subscriptResults_.find(place.subscripts[index]); resolved != subscriptResults_.end())
+                {
+                    if (!resolved->second.IsAlias)
+                    {
+                        isCall = true;
+                        return std::nullopt;
+                    }
+                    type = resolved->second;
+                    continue;
+                }
+            auto operators = functionTable.find("operator[]");
+            if (operators == functionTable.end() || IsCoreUniqueType(type.TypeName)) return std::nullopt;
+            const std::string owner = ResolveTypeAlias(type.TypeName);
+            auto match = std::find_if(operators->second.begin(), operators->second.end(), [&](const auto& symbol) {
+                return !symbol.Parameters.empty() && ResolveTypeAlias(symbol.Parameters.front().TypeName) == owner;
+            });
+            if (match == operators->second.end()) return std::nullopt;
+            if (!match->ReturnsAlias && !match->ReturnType.IsAlias)
+            {
+                isCall = true;
+                return std::nullopt;
+            }
+            type = match->ReturnType;
+        }
+        // `*p` reads what the final pointer leads to.
+        if (place.deref && LeadsToOtherObject(type)) through = path.size();
+        return type;
+}
+
+// After a call: every place it took ownership of, for the enclosing call's argument checks.
+LLVM_ATTRIBUTE_NOINLINE void LLVMBackend::NoteCallArgumentConsumes(
+        const std::vector<TypeAndValue>& params, const std::vector<NamedVariable>& args)
+{
+        if (!builder || !builder->GetInsertBlock()) return;
+        std::vector<ArgumentPlace> places;
+        for (size_t i = 0; i < params.size() && i < args.size(); ++i)
+        {
+            const TypeAndValue& param = params[i];
+            if (args[i].ConsumeContext == nullptr || (!param.IsMove && !args[i].IsExplicitMove))
+                continue;
+            const bool cxxValue = !param.Pointer && IsCxxRecord(param.TypeName) && !IsCppStructName(param.TypeName);
+            if (cxxValue || (!param.Pointer && !param.IsFatInterfaceValue() && !param.IsFunctionPointer
+                             && !IsCoreUniqueType(param.TypeName) && !IsOwningValueType(param.TypeName)))
+                continue;
+            places.clear();
+            CollectArgumentPlaces(args[i].ConsumeContext, true, false, false, places);
+            for (const auto& place : places)
+            {
+                consumeLog_.push_back({ builder->GetInsertBlock()->getParent(), place.name, place.path,
+                                        consumeArgTag_ });
+                if (!place.path.empty()) consumedFieldRoots_.push_back(place.name);
+            }
+        }
+}
+
+/*
+ * Arguments evaluate left to right and this runs before the call: refuse an argument that borrows a
+ * place a later argument's nested call consumed, and one that reads a unique<T> an earlier argument
+ * of this call moves. The same steps written as separate statements are refused.
+ */
+LLVM_ATTRIBUTE_NOINLINE void LLVMBackend::CheckConsumedCallArguments(
+        const std::vector<TypeAndValue>& params, const std::vector<NamedVariable>& args,
+        bool calleeIsMethod, const std::vector<std::vector<ArgumentPlace>>* collected)
+{
+        if (!builder || !builder->GetInsertBlock()) return;
+        llvm::Function* function = builder->GetInsertBlock()->getParent();
+        const size_t count = std::min(params.size(), args.size());
+        std::vector<ArgumentPlace> places;
+        auto refuseAt = [&](antlr4::ParserRuleContext* at, const std::string& message) {
+            if (at != nullptr && at->getStart() != nullptr)
+            {
+                currentLine = static_cast<int>(at->getStart()->getLine());
+                currentColumn = static_cast<int>(at->getStart()->getCharPositionInLine());
+            }
+            LogError(message);
+        };
+        // Entries past the last argument are this call's own lowering.
+        size_t evaluated = 0;
+        for (size_t i = 0; i < count; ++i)
+            evaluated = std::max<size_t>(evaluated, args[i].ConsumeMark);
+        evaluated = std::min(evaluated == 0 ? 0 : evaluated - 1, consumeLog_.size());
+        for (size_t i = 0; i < count && evaluated != 0; ++i)
+        {
+            const NamedVariable& arg = args[i];
+            const TypeAndValue& param = params[i];
+            if (arg.ConsumeMark == 0 || arg.ConsumeMark - 1 >= evaluated || param.IsMove)
+                continue;
+            const bool receiver = calleeIsMethod && i == 0;
+            const bool byRef = param.IsAlias || param.CxxConstRef();
+            const bool cxxClass = IsCxxRecord(param.TypeName) && !IsCppStructName(param.TypeName);
+            // A by-value native argument owning heap shares it with the source: a borrow too.
+            const bool ownerCopy = arg.ConsumeBorrowed || (!param.Pointer && !byRef && !cxxClass
+                && (param.IsFatInterfaceValue() || param.IsArrayView || param.IsFunctionPointer
+                    || IsOwningValueType(param.TypeName) || GetEncodedClosureType(param.TypeName) != nullptr));
+            if (!param.Pointer && !byRef && !ownerCopy && !receiver && !param.IsArrayView) continue;
+            places.clear();
+            if (receiver)
+                CollectReceiverPlaces(args, places);
+            if (collected != nullptr)
+                places = (*collected)[i];
+            else if (arg.ConsumeContext != nullptr)
+                CollectArgumentPlaces(arg.ConsumeContext, false, param.Pointer, false, places);
+            else if (places.empty() && !arg.ConsumeName.empty())
+                places.push_back({ arg.ConsumeName, arg.ConsumePath, false });
+            for (const auto& place : places)
+            {
+                bool isCall = false;
+                size_t through = 0;
+                const std::optional<TypeAndValue> type = PlaceType(place, isCall, through);
+                if (isCall) continue;
+                const bool rawPlace = type && LeadsToOtherObject(*type);
+                // A method on a raw pointer takes the pointer's value, not the place.
+                const bool storage = place.address || byRef
+                    || (receiver && !arg.TypeAndValue.Pointer && !rawPlace);
+                // A moved-from C++ object stays readable.
+                if (storage && cxxClass && param.PointerDepth <= 1) continue;
+                // A moved global or `this` field stays usable: only a moved local may not be re-read.
+                if (storage && (place.name == "this"
+                        ? !place.path.empty() && place.path.find_first_of(".[") == std::string::npos
+                        : place.path.empty() && globalNamedVariable.count(place.name) != 0
+                            && FindLiveNamedVariable(place.name) == nullptr))
+                    continue;
+                // An integer offset lends nothing; a `?:` join copies a `string` or closure arm.
+                if (type && place.offset && !place.address && !type->Pointer && type->ConstArraySize == 0 && !type->IsArrayView
+                    && !IsCoreUniqueType(type->TypeName))
+                    continue;
+                if (type && place.arm && !place.address && !type->Pointer && type->ConstArraySize == 0
+                    && (ResolveTypeAlias(type->TypeName) == "string" || type->IsFunctionPointer
+                        || GetEncodedClosureType(type->TypeName) != nullptr))
+                    continue;
+                // The value of a raw pointer or a view does not live in the object its holder is moved out of, and
+                // nothing reached through one does.
+                if (!storage && rawPlace) through = place.path.size();
+                const std::string stepped = place.path.substr(0, through);
+                for (size_t e = arg.ConsumeMark - 1; e < evaluated; ++e)
+                {
+                    const ConsumeRecord& consume = consumeLog_[e];
+                    if (consume.function != function || consume.name != place.name) continue;
+                    if (!PlacePathContains(consume.path, place.path)
+                        && !(ownerCopy && PlacePathContains(place.path, consume.path)))
+                        continue;
+                    if (through != 0 && consume.path != stepped && PlacePathContains(consume.path, stepped))
+                        continue;
+                    bool ownMove = false;
+                    antlr4::ParserRuleContext* consumer = nullptr;
+                    uint32_t consumerMark = 0;
+                    for (size_t k = 0; k < count; ++k)
+                    {
+                        if (consume.directArg != nullptr && args[k].ConsumeContext == consume.directArg)
+                            ownMove = true;
+                        if (args[k].ConsumeMark > e + 1 && (consumer == nullptr || args[k].ConsumeMark < consumerMark))
+                        {
+                            consumer = args[k].ConsumeContext;
+                            consumerMark = args[k].ConsumeMark;
+                        }
+                    }
+                    if (ownMove) continue;
+                    // Spelled as consumed: `a`, `r.own`, `a[0]`.
+                    std::string moved = consume.name == "this" && !consume.path.empty() ? consume.path
+                        : consume.path.empty() || consume.path.front() == '['
+                            ? consume.name + consume.path : consume.name + "." + consume.path;
+                    std::erase(moved, '$');
+                    refuseAt(consumer, std::format("use of moved variable '{}': an earlier argument "
+                        "borrows it and a later argument of this call moves it", moved));
+                    return;
+                }
+            }
+        }
+        for (size_t i = calleeIsMethod ? 1 : 0; i < count; ++i)
+        {
+            const NamedVariable& arg = args[i];
+            // Only an explicit `move`: a bare owner handed to a sink stays readable until the call.
+            if (arg.ConsumeContext == nullptr || !arg.IsExplicitMove)
+                continue;
+            places.clear();
+            CollectArgumentPlaces(arg.ConsumeContext, true, false, false, places);
+            if (places.size() != 1 || !places.front().path.empty()) continue;
+            const NamedVariable* moved = FindLiveNamedVariable(places.front().name);
+            if (moved == nullptr || !IsCoreUniqueType(moved->TypeAndValue.TypeName)) continue;
+            const auto log = moveEventLog_.find(function);
+            if (log == moveEventLog_.end()) continue;
+            for (size_t e = arg.MoveEventMark; e < log->second.size(); ++e)
+            {
+                const movedf::Event& use = log->second[e];
+                if (use.kind != movedf::EventKind::Use || use.name != places.front().name) continue;
+                for (size_t j = 0; j < count; ++j)
+                {
+                    auto* later = args[j].ConsumeContext;
+                    if (later == nullptr || later->getStart()->getTokenIndex()
+                            <= arg.ConsumeContext->getStop()->getTokenIndex())
+                        continue;
+                    const std::pair<size_t, size_t> at{ use.line, use.col };
+                    if (at < std::pair<size_t, size_t>{ later->getStart()->getLine(),
+                                                        later->getStart()->getCharPositionInLine() }
+                        || at > std::pair<size_t, size_t>{ later->getStop()->getLine(),
+                                                           later->getStop()->getCharPositionInLine() })
+                        continue;
+                    currentLine = use.line;
+                    currentColumn = use.col;
+                    LogError(std::format("use of moved variable '{}'", use.name));
+                    return;
+                }
+            }
+        }
+}
+
 LLVM_ATTRIBUTE_NOINLINE void LLVMBackend::CheckConditionalMoveParamDiagnostics(
         const std::string& functionName, const TypeAndValue& param,
         const NamedVariable& arg)
@@ -4137,9 +4597,13 @@ void LLVMBackend::ApplyMoveParamTransfer(const std::string& functionName,
         const std::vector<TypeAndValue>& params, const std::vector<NamedVariable>& args,
         bool paramsCarryAllocAlign, bool calleeIsMethod, bool beforeCall, bool calleeIsCxx)
 {
+        // A moved field or element also marks its root variable below: keep only the exact place.
+        llvm::SaveAndRestore<std::vector<std::string>> fieldRoots(consumedFieldRoots_, {});
+        if (!beforeCall) NoteCallArgumentConsumes(params, args);
         if (beforeCall)
         {
             CheckDuplicateMoveParamSources(params, args);
+            CheckConsumedCallArguments(params, args, calleeIsMethod);
             RegisterOwnedStringRvalueArguments(args);
         }
         auto argumentType = [&](const NamedVariable& arg) -> const TypeAndValue& {
@@ -4379,6 +4843,28 @@ void LLVMBackend::ApplyMoveParamTransfer(const std::string& functionName,
                             "takes over the value (move it in the body), or pass a copy with 'copy()'.",
                             SpellFunctionSymbol(*this, functionName), params[i].VariableName,
                             source.CallerName));
+            // A `?:` arm that names a by-value owning parameter is refused as a plain argument is:
+            // the joined value must not launder the borrow past the consume check below.
+            // The join copies a `string` or closure arm: only a struct / list value shares its heap.
+            if (beforeCall && paramConsumesOwningValue && !coreUniqueWrapperCall && args[i].CallerName.empty()
+                && args[i].ConsumeContext != nullptr && ResolveTypeAlias(params[i].TypeName) != "string"
+                && IsDataStructure(params[i].TypeName) && !params[i].IsFunctionPointer
+                && GetEncodedClosureType(params[i].TypeName) == nullptr)
+            {
+                std::vector<ArgumentPlace> places;
+                CollectArgumentPlaces(args[i].ConsumeContext, false, false, false, places);
+                for (const auto& place : places)
+                    if (place.path.empty() && !place.address && IsVariableBorrowedOwningValue(place.name))
+                    {
+                        LogErrorMessage(
+                            "call to '{}': parameter '{}' takes ownership of a value this function only "
+                            "borrows ('{}' is a by-value parameter, so the caller keeps ownership). Accept "
+                            "the parameter as a sink ({} it in the body), or pass a copy with '{}'.",
+                            { SpellFunctionSymbol(*this, functionName), params[i].VariableName,
+                              place.name, "move", "copy()" });
+                        break;
+                    }
+            }
             if (paramConsumesOwningValue && args[i].IsTupleLiteral)
             {
                 auto findBorrowedTupleParam = [&](auto&& self, const NamedVariable& value) -> std::string {
@@ -5053,6 +5539,63 @@ llvm::Value* LLVMBackend::LowerClosureFatToThinFnPtr(llvm::Value* val, llvm::Typ
         return nullptr;   // unreachable: LogError above does not return
     }
 
+// B2ADJ: the parameter viewed as the plain pointer it refers to (`B2* const&` -> `B2*`).
+static auto CxxRefToPointerView(const auto& param)
+{
+        auto pointer = param;
+        pointer.IsCxxRefToPointer = false;
+        pointer.IsAlias = false;
+        pointer.IsRvalueRef = false;
+        pointer.ElemPointer = false;
+        pointer.Pointer = true;
+        pointer.PointerDepth = 1;
+        return pointer;
+}
+
+// B2ADJ: a derived or virtual-base pointer bound to a C++ reference to a base pointer. The
+// conversion is the one a by-value base pointer gets (EmitCxxArgumentBaseAdjust); null stays null.
+bool LLVMBackend::CxxPointerRefNeedsBaseConversion(const NamedVariable& arg, const TypeAndValue& param) const
+{
+        // A `T*&&` parameter is flagged by ElemPointer, as in IsCxxNonPointerForPointerReference.
+        const bool refToPointer = param.IsCxxRefToPointer || (param.IsRvalueRef && param.ElemPointer);
+        if (!refToPointer || param.IsFunctionPointer || param.IsArrayView)
+            return false;
+        // A fixed array decays to a pointer to its element class (CxxArrayArgumentPointer).
+        const TypeAndValue at = CxxArrayArgumentPointer(arg, nullptr);
+        if (!at.Pointer)
+            return false;
+        // A pointer to a derived pointer (`DD**`, or `&p` of a `DD*`) never converts to a base
+        // pointer-to-pointer: refused in the conversion below.
+        if (at.ElemPointer || at.PointerDepth > 1)
+            return IsCxxRecord(at.TypeName) && IsCxxRecord(param.TypeName) && at.TypeName != param.TypeName
+                && IsCxxBaseOf(param.TypeName, at.TypeName);
+        const TypeAndValue pointer = CxxRefToPointerView(param);
+        // A private or protected base is still a conversion: it is refused in the conversion, not bound.
+        uint64_t off = 0;
+        bool inaccessible = false;
+        const bool hiddenBase = IsCxxRecord(at.TypeName) && IsCxxRecord(param.TypeName)
+            && at.TypeName != param.TypeName
+            && !FindCxxBaseOffset(at.TypeName, param.TypeName, off, inaccessible) && inaccessible;
+        return hiddenBase || IsCxxDerivedToBasePointer(at, pointer) || IsCxxDerivedToClangBasePointer(at, pointer);
+}
+
+llvm::Value* LLVMBackend::ConvertCxxPointerRefValue(const NamedVariable& arg, const TypeAndValue& param,
+                                                    llvm::Value* value)
+{
+        if (value == nullptr || !CxxPointerRefNeedsBaseConversion(arg, param))
+            return value;
+        const TypeAndValue at = CxxArrayArgumentPointer(arg, value);
+        if (at.ElemPointer || at.PointerDepth > 1)
+        {
+            LogError(std::format("cannot convert '{}*' to '{}*' for the argument: a pointer to a derived "
+                "pointer does not convert to a pointer to its base pointer", at.TypeName, param.TypeName));
+            return value;
+        }
+        // The same conversion and its diagnostics (a private or ambiguous base) as a by-value pointer.
+        const TypeAndValue pointer = CxxRefToPointerView(param);
+        return AdjustCxxPointerForStore(pointer, at, value, "the argument");
+}
+
 llvm::Value* LLVMBackend::LowerAliasByPointerArg(const NamedVariable& arg,
                                                  const TypeAndValue& param,
                                                  bool strictCxxScalarType,
@@ -5175,8 +5718,11 @@ llvm::Value* LLVMBackend::LowerAliasByPointerArg(const NamedVariable& arg,
                         "cannot bind a pointer conversion", param.VariableName));
             }
             // C++ T*& borrows the caller's T* slot; converted expressions need a temporary.
+            // Opaque pointers make BaseType equal for a derived and a base pointer: the base test decides.
+            // A fixed array decays to a pointer value: its storage is the element, not a pointer slot to borrow.
             if (arg.Storage != nullptr && arg.TypeAndValue.Pointer && arg.BaseType == paramTy
-                && !arg.IsRvalue)
+                && arg.TypeAndValue.ConstArraySize == 0 && !arg.IsRvalue
+                && !CxxPointerRefNeedsBaseConversion(arg, param))
                 return arg.Storage;
             // A `?:` join with a string-literal arm (also through a nested `?:`) is a pointer
             // prvalue with no slot: clang refuses it. Incoming PHIs are followed, each once.
@@ -5192,10 +5738,11 @@ llvm::Value* LLVMBackend::LowerAliasByPointerArg(const NamedVariable& arg,
                     if (self(self, incoming)) return true;
                 return false;
             };
-            const bool literalArmJoin = llvm::isa<llvm::PHINode>(arg.Primary)
+            // A function-pointer callee's argument has no Primary (its slot is Storage only).
+            const bool literalArmJoin = llvm::isa_and_nonnull<llvm::PHINode>(arg.Primary)
                 && reachesLiteralArm(reachesLiteralArm, arg.Primary);
             // A pointer join with a prvalue arm (`x + 1`, a call) is marked by the ternary builder.
-            const auto* armJoin = llvm::dyn_cast<llvm::PHINode>(arg.Primary);
+            const auto* armJoin = llvm::dyn_cast_or_null<llvm::PHINode>(arg.Primary);
             const bool prvalueArmJoin = armJoin != nullptr
                 && armJoin->getMetadata("cflat.ptr.prvalue.join") != nullptr;
             if ((literalArmJoin || prvalueArmJoin) && arg.Storage == nullptr && !param.CxxConstRef()
@@ -5206,6 +5753,29 @@ llvm::Value* LLVMBackend::LowerAliasByPointerArg(const NamedVariable& arg,
                 return llvm::ConstantPointerNull::get(cflat_llvm::PointerTo(paramTy));
             }
             llvm::Value* value = arg.Primary != nullptr ? arg.Primary : LoadArgStorage(arg);
+            // A fixed array of pointers decays to the address of its first element (a pointer to pointer),
+            // not to the value stored there: take the array's address as the pointer value.
+            if (arg.TypeAndValue.ConstArraySize > 0 && arg.Storage != nullptr)
+            {
+                llvm::Type* stored = nullptr;
+                if (auto* alloca = llvm::dyn_cast<llvm::AllocaInst>(arg.Storage))
+                    stored = alloca->getAllocatedType();
+                else if (auto* global = llvm::dyn_cast<llvm::GlobalVariable>(arg.Storage))
+                    stored = global->getValueType();
+                if (auto* array = llvm::dyn_cast_or_null<llvm::ArrayType>(stored);
+                    array != nullptr && array->getElementType()->isPointerTy())
+                    value = arg.Storage;
+            }
+            // A bare function behind a reference needs the same thin entry as the by-value slot.
+            if (auto* fn = llvm::dyn_cast_or_null<llvm::Function>(value); fn != nullptr && param.IsThinFnPtr())
+            {
+                TypeAndValue thin = param;
+                thin.Pointer = thin.IsAlias = thin.IsRvalueRef = false;
+                value = MakeThinFnPtrValue(fn, thin);
+            }
+            llvm::Value* unconverted = value;
+            value = ConvertCxxPointerRefValue(arg, param, value);
+            const bool converted = value != unconverted;
             value = LowerByValueArg(value, param, arg);
             if (value == nullptr)
                 return llvm::ConstantPointerNull::get(cflat_llvm::PointerTo(paramTy));
@@ -5218,7 +5788,8 @@ llvm::Value* LLVMBackend::LowerAliasByPointerArg(const NamedVariable& arg,
             }
             auto* temp = AllocaAtEntry(paramTy, nullptr, "cxx.refptr.arg");
             CreateAssignment(value, temp, arg.TypeAndValue.IsUnsignedInteger() != -1);
-            rrefSpillValues_[temp] = value;
+            // A converted value spills its source: the ownership walk follows the caller's pointer.
+            rrefSpillValues_[temp] = converted ? unconverted : value;
             return temp;
         }
         // The caller's own slot is the borrow. Only an exact type match may be handed over -
@@ -5245,6 +5816,8 @@ llvm::Value* LLVMBackend::LowerAliasByPointerArg(const NamedVariable& arg,
         if (!functionReferenceValue && sameSlot != nullptr && arg.BaseType == paramTy && sameReferentType
             && !arg.TypeAndValue.IsInterface)
             return sameSlot;
+        if (arg.Storage == nullptr && arg.BaseType == paramTy && sameReferentType)
+            if (llvm::Value* home = FindOperandHome(arg.Primary)) return home;
         llvm::Value* value = arg.Primary != nullptr ? arg.Primary : LoadArgStorage(arg);
         value = ConvertCxxOperatorFloatOperand(value, arg, param);
         // An integer null constant of another width (`0UL` into `const int&`) is the zero of the
@@ -5307,10 +5880,11 @@ llvm::Value* LLVMBackend::LowerRvalueRefArg(const NamedVariable& arg, const Type
                 // A borrowed local (a lambda capture or `static` too) stays readable, bound as is; so
                 // does a fixed array or view.
                 if (!arg.IsOwning && (llvm::isa<llvm::AllocaInst>(slot) || FindVariableByStorage(slot) != nullptr
-                        || arg.TypeAndValue.ConstArraySize != 0 || arg.TypeAndValue.IsArrayView))
+                        || arg.TypeAndValue.ConstArraySize != 0 || arg.TypeAndValue.IsArrayView)
+                    && !CxxPointerRefNeedsBaseConversion(arg, param))
                     return slot;
                 auto* ptrTy = builder->getPtrTy();
-                llvm::Value* value = builder->CreateLoad(ptrTy, slot);
+                llvm::Value* value = ConvertCxxPointerRefValue(arg, param, builder->CreateLoad(ptrTy, slot));
                 auto* temp = AllocaAtEntry(ptrTy, nullptr, "cxx.moveref.arg");
                 builder->CreateStore(value, temp);
                 // A borrowed `T *const` object is only read: C++ moves from it by copying.
@@ -5346,9 +5920,11 @@ llvm::Value* LLVMBackend::LowerRvalueRefArg(const NamedVariable& arg, const Type
                     ? static_cast<llvm::Value*>(llvm::ConstantPointerNull::get(
                         llvm::cast<llvm::PointerType>(refTy)))
                     : (arg.Primary != nullptr ? arg.Primary : LoadArgStorage(arg));
+                llvm::Value* unconverted = value;
+                value = ConvertCxxPointerRefValue(arg, param, value);
                 auto* temp = AllocaAtEntry(refTy, nullptr, "cxx.rrefarg");
                 builder->CreateStore(value, temp);
-                rrefSpillValues_[temp] = value;
+                rrefSpillValues_[temp] = value != unconverted ? unconverted : value;
                 return temp;
             }
         }
@@ -7200,6 +7776,16 @@ llvm::Value* LLVMBackend::CallInterfaceMethod(llvm::Value* ifacePtr, const std::
             }
         }
         moveTransferConsumedTemps_.clear();
+        if (userReceiver != nullptr && !consumeLog_.empty())
+        {
+            std::vector<TypeAndValue> boundParams(1);
+            boundParams.front().TypeName = ifaceName;
+            boundParams.front().Pointer = true;
+            boundParams.insert(boundParams.end(), transferParams.begin(), transferParams.end());
+            std::vector<NamedVariable> boundArgs{ *userReceiver };
+            boundArgs.insert(boundArgs.end(), callArgNVs.begin(), callArgNVs.end());
+            CheckConsumedCallArguments(boundParams, boundArgs, /*calleeIsMethod*/ true);
+        }
         ApplyMoveParamTransfer(ifaceName + "." + methodName, transferParams, callArgNVs,
             true, false, true);
         {

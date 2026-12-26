@@ -6465,11 +6465,13 @@ IShape ft1EnumIf() { Square loc = default; loc.s = 3; IShape r = loc as IShape; 
 IShape ft1NullFlag() { Square loc = default; loc.s = 3; IShape r = loc as IShape; Square* best = nullptr;
     for (int i = 0; i < 4; i++) { if (best != nullptr) { return r; } best = &loc; r = ft1Box9(); }
     return nullptr; }
-IShape ft1RuntimeBound(int n) { Square loc = default; loc.s = 3; IShape r = loc as IShape; int i = 0;
+// (ruled 2026-12-24) r starts from nullptr: a zero-trip loop must not return a stack local.
+IShape ft1RuntimeBound(int n) { IShape r = nullptr; int i = 0;
     while (i < n) { Square* h = new Square(); h.s = 9; r = h as IShape; i++; } return r; }
 IShape ft1Foreach() { Square loc = default; loc.s = 3; IShape r = loc as IShape; int[3] a = {1, 2, 3};
     for (int v in a) { Square* h = new Square(); h.s = 9; r = h as IShape; } return r; }
-IShape ft1ForBreak(int n) { Square loc = default; loc.s = 3; IShape r = loc as IShape;
+// (ruled 2026-12-24) r starts from nullptr: a zero-trip loop must not return a stack local.
+IShape ft1ForBreak(int n) { IShape r = nullptr;
     for (int i = 0; i < n; i++) { if (i == 7) { break; } Square* h = new Square(); h.s = 9; r = h as IShape; } return r; }
 IShape ft1Search(int n) { Square loc = default; loc.s = 3; IShape r = loc as IShape; bool found = false;
     for (int i = 0; i < 4; i++) { if (i == n) { Square* h = new Square(); h.s = 9; r = h as IShape; found = true; }
@@ -6477,7 +6479,8 @@ IShape ft1Search(int n) { Square loc = default; loc.s = 3; IShape r = loc as ISh
 IShape ft1TwoLoops(int n) { Square loc = default; loc.s = 3; IShape r = loc as IShape;
     for (int i = 0; i < 2; i++) { Square* h = new Square(); h.s = 9; r = h as IShape; }
     for (int j = 0; j < 3; j++) { if (j == n) { return r; } } return r; }
-IShape ft1InnerStoreThenReturn(int n) { Square loc = default; loc.s = 3; IShape r = loc as IShape;
+// (ruled 2026-12-24) r starts from nullptr: a zero-trip loop must not return a stack local.
+IShape ft1InnerStoreThenReturn(int n) { IShape r = nullptr;
     for (int o = 0; o < 2; o++) { for (int i = 0; i < n; i++) { Square* h = new Square(); h.s = 9; r = h as IShape; }
         if (o == 0) { return r; } } return ft1Box9(); }
 IShape ft1InnerInduction() { Square loc = default; loc.s = 3; IShape r = loc as IShape;
@@ -6513,6 +6516,126 @@ bool testInterfaceReturnLoopShapesAcceptSet()
     ok = ft1Is81(ft1EnumIf()) && ok;
     ok = ft1Is81(ft1NullFlag()) && ok;
     return ok;
+}
+// ZEROTRIP r1 accept controls: a frame-rooted interface local is replaced on every path to the return,
+// or an owner's value is moved out before its scope ends. The refused neighbours are in
+// Test/errors/err_iface_return_call_borrow.cb (zt1*, zt2*).
+Square ztaGlobal = default;
+IShape ztaHeap() { return ztaGlobal as IShape; }
+class ZtaTh { int v = 3; ~ZtaTh() { v = -1; } };
+interface IZta { int value(); };
+class ZtaBox : IZta { int n = 4; int value() { return n; } ~ZtaBox() { n = -1; } };
+ZtaBox ztaBoxGlobal = default;
+IZta ztaIfaceHeap() { return ztaBoxGlobal as IZta; }
+IShape ztaStoreThenExit(int n)
+{
+    Square loc = default; loc.s = 3;
+    IShape r = loc as IShape;
+    for (int i = 0; i < 3; i++) { r = ztaHeap(); if (i == n) return r; }
+    return ztaHeap();
+}
+IShape ztaDoWhile(int n)
+{
+    Square loc = default; loc.s = 3;
+    IShape r = loc as IShape;
+    int i = 0;
+    do { r = ztaHeap(); i++; } while (i < n);
+    return r;
+}
+IShape ztaConstTrips()
+{
+    Square loc = default; loc.s = 3;
+    IShape r = loc as IShape;
+    for (int i = 0; i < 3; i++) { r = ztaHeap(); }
+    return r;
+}
+IShape ztaStoreBeforeBreak(int n)
+{
+    Square loc = default; loc.s = 3;
+    IShape r = loc as IShape;
+    int k = 0;
+    while (true) { r = ztaHeap(); if (k++ >= n) break; }
+    return r;
+}
+ZtaTh* ztaMovedOut()
+{
+    ZtaTh* q = nullptr;
+    { unique ZtaTh* o = new ZtaTh(); q = move o; }
+    return q;
+}
+IZta ztaReassignedAfterBlock()
+{
+    IZta r = ztaIfaceHeap();
+    { unique IZta o = new ZtaBox(); IZta v = o; r = v; }
+    r = ztaIfaceHeap();
+    return r;
+}
+bool testZerotripOwnerScopeAcceptSet()
+{
+    ztaGlobal.s = 9;
+    IShape a = ztaStoreThenExit(1);
+    IShape b = ztaDoWhile(0);
+    IShape c = ztaConstTrips();
+    IShape d = ztaStoreBeforeBreak(2);
+    bool ok = a.area() == 81 && b.area() == 81 && c.area() == 81 && d.area() == 81;
+    ZtaTh* moved = ztaMovedOut();
+    ok = ok && moved->v == 3;
+    delete moved;
+    IZta reassigned = ztaReassignedAfterBlock();
+    ok = ok && reassigned.value() == 4;
+    return ok;
+}
+// ZEROTRIP r3 F1: a borrowed field of a struct that also owns something is not a borrow of an owner.
+struct ZtbRec { string name = default; IZta shape = nullptr; unique ZtaTh* own = nullptr; };
+IZta ztbBorrowedField(IZta p)
+{
+    IZta q = nullptr;
+    { ZtbRec r = default; r.name = "abc"; r.own = new ZtaTh(); r.shape = p; q = r.shape; }
+    return q;
+}
+// F2: the owner was moved out between the borrow and its scope end.
+unique IZta ztbKeptIface = nullptr;
+IZta ztbMovedIfaceOwner()
+{
+    IZta q = nullptr;
+    { unique IZta o = new ZtaBox(); IZta w = o; q = w; ztbKeptIface = move o; }
+    return q;
+}
+// F3: a call moved the owner out; only the scope-end destructor leaves the pointer behind.
+struct ZtbHolder { unique ZtaTh* p = nullptr; };
+unique ZtaTh* ztbKeptPtr = nullptr;
+void ztbStash(ZtbHolder* h) { ztbKeptPtr = move h.p; }
+ZtaTh* ztbMovedByCall()
+{
+    ZtaTh* q = nullptr;
+    { ZtbHolder h = default; h.p = new ZtaTh(); q = h.p; ztbStash(&h); }
+    return q;
+}
+// F4: a user method named 'get' is ordinary code, not unique<T>::get().
+struct ZtbReg { string name = default; ZtaBox* c = nullptr; ZtaBox* get() { return c; } };
+IZta ztbUserGet(ZtaBox* p)
+{
+    IZta q = nullptr;
+    { ZtbReg r = default; r.name = "abc"; r.c = p; q = r.get() as IZta; }
+    return q;
+}
+bool testZerotripBorrowedFieldAccept() { return ztbBorrowedField(ztaIfaceHeap()).value() == 4; }
+bool testZerotripMovedIfaceOwnerAccept()
+{
+    bool ok = ztbMovedIfaceOwner().value() == 4;
+    ztbKeptIface = nullptr;
+    return ok;
+}
+bool testZerotripMovedByCallAccept()
+{
+    bool ok = ztbMovedByCall()->v == 3;
+    ztbKeptPtr = nullptr;
+    return ok;
+}
+bool testZerotripUserGetAccept()
+{
+    ZtaBox b = default;
+    return ztbUserGet(&b).value() == 4;
 }
 bool testExplicitInterfaceHeapResourceRoundTrip()
 {
@@ -8675,6 +8798,11 @@ extern int main()
     total++; passed += testInterfaceReturnCallBorrowAcceptSet()          ? 1 : 0;
     total++; passed += testInterfaceReturnFirstTripAcceptSet()           ? 1 : 0;
     total++; passed += testInterfaceReturnLoopShapesAcceptSet()          ? 1 : 0;
+    total++; passed += testZerotripOwnerScopeAcceptSet()                  ? 1 : 0;
+    total++; passed += testZerotripBorrowedFieldAccept() ? 1 : 0;
+    total++; passed += testZerotripMovedIfaceOwnerAccept() ? 1 : 0;
+    total++; passed += testZerotripMovedByCallAccept() ? 1 : 0;
+    total++; passed += testZerotripUserGetAccept() ? 1 : 0;
 
     total++; passed += testAutoCopyInterface()                          ? 1 : 0;
     total++; passed += testInterfaceValuePointerArguments()              ? 1 : 0;

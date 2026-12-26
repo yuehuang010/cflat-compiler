@@ -123,3 +123,24 @@ Generic instances (unique<T>, list<T> elements) also keep the by-value ctor ABI.
 2026-12-22 (SELFNEST eae2af028): a by-value struct field with a constructor is built in its slot (sibling defaults, generic
 members, `[cpp]` structs, brace defaults, any declaration order). Still copied: `H mk() { H x; return x; }` with a `[cpp]` H (no NRVO,
 counts are right), a ternary field default `M o = a > 1 ? M(7) : M(8);`.
+
+## Ruling 2026-12-24: a field given in braces does not evaluate its default (FLDINCR assumption, box 23)
+
+RULED 2026-12-24 (Fable, delegated by the maintainer; PARENT MEANING C++ aggregate initialization + SPIKE; veto open): in a brace initializer a field that is GIVEN
+(`{.a = f()}` / `{a = f()}`) is built from the given value only; its default (a written constructor call, `new T()`, any
+expression) is NOT evaluated, on every path, not only when something else forces field-by-field building. Fields not given take
+their defaults in declaration order. Rejected: construct the default, then replace it (C# object-initializer order; it runs a
+constructor the program did not ask for, and for a raw pointer default it leaks the first object). Changes a running program:
+constructor / destructor counts and side effects of the skipped default. Test consequence: legs that pin the extra construction
+move to clang's counts.
+LANDED 75ac23840 (box 23 BRACEDEF): the probe prints clang's counts; 1010 generated programs against clang++ twins / master. The
+rule looks at the brace list's OWN type: with a written constructor (any arguments) construct-then-replace stays where a bare
+`new T()` default or a member's constructor is the only effect. Assumption (main session, veto open): legs moved by exactly the
+default objects no longer built; what still differs from clang there is CFlat's older drop of replaced / moved-out values.
+Still open (same before the fix): braces over a struct IMPORTED from another .cb skip that struct's own no-arg constructor when a
+default is not a constant (`3 1` below; `3 5` with all of it in one file):
+```cflat
+// lib.cb: int f() { return 1; }  struct B { int v = 1; int w = f(); B() { w = 5; } };
+import "cruntime.cb"; import "lib.cb";
+extern int main() { B b = { v = 3 }; printf("%d %d\n", b.v, b.w); return 0; }
+```

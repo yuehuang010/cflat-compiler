@@ -7690,7 +7690,7 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
             return aBetter && bBetter;
         };
 
-        enum class TieKind { IdenticalParameters, RankedStandardOnly, InheritedBaseAmbiguity, Other };
+        enum class TieKind { IdenticalParameters, NativeOverCxx, RankedStandardOnly, InheritedBaseAmbiguity, Other };
         auto classifyTie = [&](const Ranked& a, const Ranked& b) {
             const auto& aParams = a.pair->second.Parameters;
             const auto& bParams = b.pair->second.Parameters;
@@ -7763,6 +7763,11 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                     && !b.pair->second.CxxInheritedOwner.empty()
                     && a.pair->second.CxxInheritedOwner != b.pair->second.CxxInheritedOwner)
                     return TieKind::InheritedBaseAmbiguity;
+                // A CFlat free function and an imported C++ one with the same parameters: the CFlat one wins.
+                if (a.pair->second.HasCFlatDefinition() != b.pair->second.HasCFlatDefinition()
+                    && a.pair->second.IsCxx != b.pair->second.IsCxx
+                    && !a.pair->second.IsMethod && !b.pair->second.IsMethod)
+                    return TieKind::NativeOverCxx;
                 return (a.pair->second.IsCxx || b.pair->second.IsCxx) ? TieKind::Other
                                                                       : TieKind::IdenticalParameters;
             }
@@ -7784,12 +7789,14 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
             bool allIdentical = true;
             bool anyRankedOnly = false;
             bool anyInheritedBaseAmbiguity = false;
+            bool anyNativeOverCxx = false;
             bool anyOther = false;
             for (size_t i = 0; i < best.size(); ++i)
                 for (size_t j = i + 1; j < best.size(); ++j)
                 {
                     TieKind kind = classifyTie(*best[i], *best[j]);
                     allIdentical &= kind == TieKind::IdenticalParameters;
+                    anyNativeOverCxx |= kind == TieKind::NativeOverCxx;
                     anyRankedOnly |= kind == TieKind::RankedStandardOnly;
                     anyInheritedBaseAmbiguity |= kind == TieKind::InheritedBaseAmbiguity;
                     anyOther |= kind == TieKind::Other;
@@ -7808,6 +7815,11 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                     tiedOut->push_back(r->pair->second);
                 return nullptr;
             }
+            // Only CFlat-vs-C++ pairs of equal parameters: the CFlat definition is the one CFlat code calls.
+            if (anyNativeOverCxx && !anyOther && !anyRankedOnly && !anyInheritedBaseAmbiguity)
+                for (const Ranked* r : best)
+                    if (!r->pair->second.IsCxx)
+                        return r;
             return legacyLastWins ? best.back() : best.front();
         };
 
@@ -10755,7 +10767,11 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                 }
                 ApplyOperandSource(*operatorValueReceiver);
                 nativeOperatorFreeReceiver = &*operatorValueReceiver;
+                if (!arguments.empty() && arguments.front().ConsumeMark == 0)
+                    CopyConsumeFacts(arguments.front(), *operatorValueReceiver);
             }
+            if (arguments.size() > 1 && arguments.back().ConsumeMark == 0)
+                StampCallArgument(arguments.back());
         }
         // These describe only the call being lowered. Clear them before overload probing so a
         // later non-C++ call cannot make a chained result reuse an earlier sret temporary.
@@ -14534,6 +14550,14 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
         for (size_t i = 0; i < matched.size() && i < candidate.Parameters.size(); ++i)
         {
             const auto& param = candidate.Parameters[i];
+            // Before any converting constructor turns a stored function<> into a C++ class (std::function).
+            const bool ctorWrapper = i > 0 && candidate.UniqueName.starts_with("__cflat_ctor_");
+            if (candidate.IsCxx && (ctorWrapper || IsCxxRecord(param.TypeName)))
+                RefuseUnplannedCallbackConversion(matched[i],
+                    ctorWrapper ? candidate.Parameters.front().TypeName : param.TypeName);
+            // A bare name or lambda at a function-pointer (or reference) parameter is a hand-over too.
+            if (candidate.IsCxx && (!param.Pointer || param.IsAlias || param.IsRvalueRef))
+                RefuseUnplannedCallbackStore(param, matched[i].Primary, nullptr);
             const size_t sourceTemplate = matched[i].TypeAndValue.TypeName.find('$');
             const size_t targetTemplate = param.TypeName.find('$');
             const bool bothTemplateSpecializations = sourceTemplate != std::string::npos
@@ -15673,7 +15697,11 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                                       arg.CallerName, candParamItr->VariableName });
                     return nullptr;
                 }
-                argList.push_back(const_cast<llvm::Function*>(fn));
+                // `R (&)(A)` is the function's address: a CFlat one needs the thin entry a by-value slot gets.
+                TypeAndValue thin = *candParamItr;
+                thin.Pointer = thin.IsAlias = thin.IsRvalueRef = false;
+                argList.push_back(symbol->IsCxx || symbol->External ? const_cast<llvm::Function*>(fn)
+                    : MakeThinFnPtrValue(const_cast<llvm::Function*>(fn), thin));
             }
             // FNREFARG: a C++ call returning a function reference passes its code address (`&` and `&&`).
             else if (!inVariadicRange && candidate.IsCxx && candParamItr->IsFunctionPointer
@@ -15829,6 +15857,11 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                                         diagnosticFunctionName));
                     }
                     argList.push_back(address);
+                }
+                else if (llvm::Value* home = !arg.TypeAndValue.Pointer && arg.Storage == nullptr
+                             ? FindOperandHome(arg.Primary) : nullptr)
+                {
+                    argList.push_back(home);
                 }
                 else if (!arg.TypeAndValue.Pointer && arg.Storage == nullptr
                          && arg.Primary != nullptr && arg.Primary->getType()->isStructTy())
@@ -17641,7 +17674,11 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                                                  "cxx.closure.result");
             argList.push_back(cxxClosureResultSlot);
         }
-        if (candidate.IsCxx) RefuseUnplannedCallbackArguments(argList);
+        // A concrete function pointer parameter declares the shape; a template wrapper was judged already.
+        if (candidate.IsCxx && cxxAcceptedCallbackCallees_.count(functionName) == 0
+            && std::none_of(candidate.Parameters.begin(), candidate.Parameters.end(),
+                            [](const TypeAndValue& p) { return p.IsThinFnPtr(); }))
+            RefuseUnplannedCallbackArguments(argList);
         llvm::Value* result = candidate.Recipe.hasLowering || callRecipe != nullptr
             ? EmitAbiLoweredCall(candidate, argList, cxxSretDest,
                                  cxxIndirectArgAddrs.empty() ? nullptr : &cxxIndirectArgAddrs,
@@ -18399,6 +18436,19 @@ llvm::Function* LLVMBackend::GetFunctionForFuncPtr(std::string functionName, int
         }
 
         const auto& overloads = viable;
+        // An imported C++ free function is shadowed by a CFlat one of the same parameters (C6).
+        auto shadowedByCflat = [&](const FunctionSymbol* cxx) {
+            if (!cxx->IsCxx || cxx->IsMethod) return false;
+            return std::any_of(overloads.begin(), overloads.end(), [&](const FunctionSymbol* other) {
+                if (!other->HasCFlatDefinition() || other->IsMethod || other->Parameters.size() != cxx->Parameters.size())
+                    return false;
+                for (size_t i = 0; i < cxx->Parameters.size(); ++i)
+                    if (other->Parameters[i].IsMove != cxx->Parameters[i].IsMove
+                        || !other->Parameters[i].SameUniqueString(cxx->Parameters[i], *this))
+                        return false;
+                return true;
+            });
+        };
         // A bare name resolves through here on the ORDINARY call path too, so the alias-param
         // rejection fires only when a function-pointer destination is actually being bound.
         const bool bindingFuncPtr = expectedParams != nullptr
@@ -18461,7 +18511,7 @@ llvm::Function* LLVMBackend::GetFunctionForFuncPtr(std::string functionName, int
             std::vector<const FunctionSymbol*> exactMatches;
             for (const auto* sym : overloads)
             {
-                if (sym->IsMethod || !moveFlagsMatch(*sym)
+                if (sym->IsMethod || shadowedByCflat(sym) || !moveFlagsMatch(*sym)
                     || sym->Parameters.size() != expectedArguments.size()
                     || (expectedParamCount >= 0
                         && static_cast<int>(sym->Parameters.size()) != expectedParamCount))
@@ -18503,7 +18553,7 @@ llvm::Function* LLVMBackend::GetFunctionForFuncPtr(std::string functionName, int
             size_t sameArity = 0;
             for (const auto* sym : overloads)
             {
-                if (sym->IsMethod) continue;
+                if (sym->IsMethod || shadowedByCflat(sym)) continue;
                 if (expectedParamCount >= 0 && (int)sym->Parameters.size() != expectedParamCount) continue;
                 ++sameArity;
                 if (moveFlagsMatch(*sym)) ++matching;
@@ -18516,7 +18566,7 @@ llvm::Function* LLVMBackend::GetFunctionForFuncPtr(std::string functionName, int
         // Pass 1: non-method, param count + move flags match.
         for (const auto* sym : overloads)
         {
-            if (sym->IsMethod) continue;
+            if (sym->IsMethod || shadowedByCflat(sym)) continue;
             if (expectedParamCount >= 0 && (int)sym->Parameters.size() != expectedParamCount) continue;
             if (!moveFlagsMatch(*sym)) continue;
             return chosen(sym);
@@ -18524,7 +18574,7 @@ llvm::Function* LLVMBackend::GetFunctionForFuncPtr(std::string functionName, int
         // Pass 2: non-method, count only (legacy behavior when no expectedParams).
         for (const auto* sym : overloads)
         {
-            if (sym->IsMethod) continue;
+            if (sym->IsMethod || shadowedByCflat(sym)) continue;
             if (expectedParamCount < 0 || (int)sym->Parameters.size() == expectedParamCount)
                 return chosen(sym);
         }
@@ -19165,7 +19215,11 @@ llvm::Value* LLVMBackend::CreateCoreUniqueRawPointerCall(
         if (consumesCoreUnique && !arg.CallerName.empty())
         {
             RecordNullSet(arg.CallerName);
+            // A moved field marks its root here; NoteCallArgumentConsumes records the exact place.
+            const bool partSource = !arg.FieldName.empty() || arg.IsElementAccess;
+            if (partSource) consumedFieldRoots_.push_back(arg.CallerName);
             MarkVariableExplicitlyMovedNull(arg.CallerName);
+            if (partSource) consumedFieldRoots_.pop_back();
         }
         auto receiver = arg;
         // Resolve the wrapper observer/release method through a pointer receiver so a pointee
@@ -19431,9 +19485,45 @@ void LLVMBackend::RejectOwningLocalIntoBorrowingHelper(const std::string& functi
               SpellFunctionSymbol(*this, functionName), arg.CallerName });
     }
 
+void LLVMBackend::NoteConsume(const std::string& name, const std::string& path)
+{
+        if (name.empty() || !builder || !builder->GetInsertBlock()) return;
+        // A bare field moved inside a method is recorded by its path (NoteCallArgumentConsumes).
+        if (path.empty() && name == "this") return;
+        if (path.empty() && std::find(consumedFieldRoots_.begin(), consumedFieldRoots_.end(), name)
+                != consumedFieldRoots_.end())
+            return;
+        // A moved plain value or C++ object stays readable: only pointers and owners dangle.
+        if (path.empty())
+            if (const NamedVariable* source = FindLiveNamedVariable(name))
+            {
+                const TypeAndValue& type = source->TypeAndValue;
+                const bool cxxValue = !type.Pointer && IsCxxRecord(type.TypeName) && !IsCppStructName(type.TypeName);
+                if (cxxValue || (!type.Pointer && !type.IsFatInterfaceValue() && !type.IsFunctionPointer
+                                 && !IsCoreUniqueType(type.TypeName) && !IsOwningValueType(type.TypeName)))
+                    return;
+            }
+        consumeLog_.push_back({ builder->GetInsertBlock()->getParent(), name, path, consumeArgTag_ });
+}
+
+void LLVMBackend::StampCallArgument(NamedVariable& argument, antlr4::ParserRuleContext* context)
+{
+        argument.ConsumeContext = context;
+        if (context == nullptr && !argument.CallerName.empty())
+        {
+            argument.ConsumeName = argument.CallerName.get();
+            argument.ConsumePath = FieldMoveKey(argument);
+        }
+        argument.ConsumeMark = static_cast<uint32_t>(consumeLog_.size()) + 1;
+        llvm::BasicBlock* bb = builder ? builder->GetInsertBlock() : nullptr;
+        auto log = bb ? moveEventLog_.find(bb->getParent()) : moveEventLog_.end();
+        argument.MoveEventMark = log == moveEventLog_.end() ? 0 : static_cast<uint32_t>(log->second.size());
+}
+
 void LLVMBackend::MarkVariableMoved(const std::string& name, bool pointeeMove)
 {
         if (name.empty()) return;
+        NoteConsume(name, {});
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
             if (auto it = frame.namedVariable.find(name); it != frame.namedVariable.end())
@@ -19477,6 +19567,7 @@ void LLVMBackend::MarkVariableMoved(const std::string& name, bool pointeeMove)
 void LLVMBackend::MarkVariableMovedIntoInterface(const std::string& name)
 {
         if (name.empty()) return;
+        NoteConsume(name, {});
         RecordMoveKill(name);
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
@@ -20633,6 +20724,7 @@ void LLVMBackend::MarkVariableExplicitlyMovedNull(const std::string& name, bool 
         if (name.empty() || !builder) return;
         llvm::BasicBlock* bb = builder->GetInsertBlock();
         if (!bb) return;
+        NoteConsume(name, {});
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
             if (auto it = frame.namedVariable.find(name); it != frame.namedVariable.end())
@@ -20934,6 +21026,7 @@ void LLVMBackend::MarkVariableFieldMoved(const std::string& name, const std::str
                                          const llvm::Value* fieldAddress)
 {
         if (name.empty() || field.empty()) return;
+        NoteConsume(name, field);
         RecordMoveKillField(name, field);
         // The kill just logged: a path another name may reach (pointer, parameter, `this`,
         // static, alias, element) is clobberable like nulldf's indirect SetNull; a struct value

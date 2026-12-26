@@ -2981,8 +2981,8 @@ void LLVMBackend::RegisterCGlobals(const std::vector<CGlobalEntry>& globals, con
                     llvm::MDNode::get(*context, llvm::MDString::get(*context, "true")));
             if (isConstant)
             {
-                SetConstGlobalInt(e.name, e.constantValue);
-                SetConstGlobalInt(global->getName().str(), e.constantValue);
+                SetCxxConstGlobalInt(e.name, tv, init, e.constantValue);
+                SetCxxConstGlobalInt(global->getName().str(), tv, init, e.constantValue);
             }
 
             if (auto* s = GetSymbolSink())
@@ -5292,6 +5292,7 @@ void LLVMBackend::RegisterCRecords(std::vector<CRecordEntry>& records, const std
             if (r.isCxx)
             {
                 cxxRecords_.insert(r.name);
+                RecordCxxFpRecordLeaves(r.name, r.fpLeaves);
                 if (r.isTriviallyRelocatable) cxxTriviallyRelocatableRecords_.insert(r.name);
                 const bool stdValueRecord = r.name.starts_with("std.pair$")
                                           || r.name.starts_with("std.optional$")
@@ -6769,14 +6770,17 @@ void LLVMBackend::EmitCxxArgumentBaseAdjust(const FunctionSymbol& candidate,
         const TypeAndValue at = CxxArrayArgumentPointer(matched[i], argList[i]);
         uint64_t off = 0;
         bool inaccessible = false;
-        if ((IsCxxDerivedToBasePointer(at, pt) && !at.ElemPointer)
-            || IsCxxDerivedToClangBasePointer(at, pt))
+        // B2ADJ: a C++ reference to a pointer is converted in its temp slot when lowered
+        // (ConvertCxxPointerRefValue); argList[i] is that slot, so no offset is added here.
+        const bool convertedAtBinding = pt.IsCxxRefToPointer || (pt.IsRvalueRef && pt.ElemPointer);
+        if (!convertedAtBinding && ((IsCxxDerivedToBasePointer(at, pt) && !at.ElemPointer)
+            || IsCxxDerivedToClangBasePointer(at, pt)))
         {
             argList[i] = LowerCxxPointerToBase(at.TypeName, pt.TypeName, false, argList[i],
                                                SpellType(*this, at), SpellType(*this, pt),
                                                "the argument");
         }
-        else if (IsCxxDerivedToBasePointer(at, pt))
+        else if (!convertedAtBinding && IsCxxDerivedToBasePointer(at, pt))
         {
             if (FindCxxBaseOffset(at.TypeName, pt.TypeName, off, inaccessible))
                 argList[i] = EmitCxxBaseAdjust(argList[i], off);
@@ -8433,6 +8437,7 @@ void LLVMBackend::RegisterCxxClassMembers(const CRecordEntry& r, const std::stri
                 st.rhsConstRef = m.isCopyAssign && m.paramTypes.size() > 1 && m.paramTypes[1].starts_with("const ");
                 st.needsLocalDefinition = m.needsLocalDefinition;
                 st.isNoexcept = m.isNoexcept;
+                st.isTemplateSpecialization = m.isTemplateSpecialization;
                 st.refQualifier = m.refQualifier;
                 st.access = m.access;
                 st.abi = m.abi;
@@ -8665,8 +8670,8 @@ void LLVMBackend::RegisterCxxClassMembers(const CRecordEntry& r, const std::stri
                 cxxStaticMemberSymbols_.insert(staticGlobal->getName().str());
             if (sv.isCompileTimeConstant)
             {
-                SetConstGlobalInt(regName, sv.constantValue);
-                SetConstGlobalInt(staticGlobal->getName().str(), sv.constantValue);
+                SetCxxConstGlobalInt(regName, tv, init, sv.constantValue);
+                SetCxxConstGlobalInt(staticGlobal->getName().str(), tv, init, sv.constantValue);
             }
             if (auto* s = GetSymbolSink())
                 s->Register(SymbolKind::Variable, regName,
@@ -9375,7 +9380,8 @@ LLVMBackend::CxxStaticDataValueStatus LLVMBackend::LookupCxxStaticDataValue(
             ? CxxStaticDataValueStatus::IntegerConstant : CxxStaticDataValueStatus::NotConstant;
 }
 
-bool LLVMBackend::CxxStaticDataIsUnsigned(const std::string& owner, const std::string& member)
+bool LLVMBackend::CxxStaticDataIsUnsigned(const std::string& owner, const std::string& member,
+                                          std::string* typeName)
 {
         const std::string resolvedOwner = ResolveTypeAlias(owner);
         auto record = cxxRecordEntries_.find(resolvedOwner);
@@ -9384,7 +9390,9 @@ bool LLVMBackend::CxxStaticDataIsUnsigned(const std::string& owner, const std::s
                                      [&](const auto& candidate) { return candidate.name == member; });
         if (variable == record->second.staticVars.end()) return false;
         TypeAndValue tv;
-        return MapCTypeToTypeAndValue(variable->ctype, tv, /*cxxBoundary*/ true) && tv.IsUnsignedInteger() > 0;
+        if (!MapCTypeToTypeAndValue(variable->ctype, tv, /*cxxBoundary*/ true)) return false;
+        if (typeName != nullptr && !tv.Pointer) *typeName = tv.TypeName;
+        return tv.IsUnsignedInteger() > 0;
 }
 
 /*

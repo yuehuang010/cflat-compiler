@@ -207,6 +207,7 @@ std::string ValidateImportLeadingMarker(CFlatParser::ImportDeclarationContext* i
 // Returns true when a function's entire body is a single 'return { ... };' statement,
 // marking it as a return-block function (to be inlined at every call site).
 bool IsReturnBlockFunction(CFlatParser::FunctionDefinitionContext* func);
+CFlatParser::CompoundStatementContext* ReturnBlockBody(CFlatParser::FunctionDefinitionContext* func);
 
 // The grammar nests `arrayDimSpec` and the illegal trailing-'*' `arrayPtrSuffix` under a
 // shared `arrayTypeSuffix` wrapper (so the declaration and cast/sizeof paths cannot drift).
@@ -492,6 +493,7 @@ struct StaticMemberFoldResult
     bool IsIntegerConstant = false;
     bool IsUnsigned = false;
     int64_t Value = 0;
+    std::string TypeName;   // declared type of the member, "" when it is not a plain scalar
 };
 StaticMemberFoldResult ResolveCxxStaticMemberPath(
     LLVMBackend* compiler, antlr4::tree::ParseTree* node);
@@ -543,12 +545,14 @@ private:
 std::optional<int64_t> FoldIfConstChecked(LLVMBackend* compiler, antlr4::tree::ParseTree* node);
 // FoldCompileTimeInt with C++ integer typing: 64-bit and unsigned literals, consts and casts fold with
 // the usual arithmetic conversions; a signed overflow or a value beyond int64 is not a constant.
-// unsigned64 (optional) receives whether the folded value is a 64-bit unsigned (a bit pattern at or above 2^63 is < 0).
+// unsigned64 (optional) receives whether the folded value is a 64-bit unsigned (a bit pattern at or above 2^63 is < 0),
+// fromSizeof whether it is sizeof / alignof arithmetic. enumInitializer also folds imported enumerators.
 std::optional<int64_t> FoldCompileTimeIntWide(LLVMBackend* compiler, antlr4::tree::ParseTree* node,
-    bool* unsigned64 = nullptr);
+    bool* unsigned64 = nullptr, bool* fromSizeof = nullptr, bool enumInitializer = false);
 // The spelling of a value argument: FoldCompileTimeIntWide in its own C type (a u64 above INT64_MAX unsigned).
+// wide128 (optional) receives whether a 128-bit type took part, so a failed fold can be retried by emission.
 std::optional<std::string> FoldCompileTimeValueArgSpelling(LLVMBackend* compiler, antlr4::tree::ParseTree* node,
-    bool fromScanner = false);
+    bool fromScanner = false, bool* wide128 = nullptr);
 // Drops the sizeof-object sizes the scanner recorded; called per file by ResetForReanalysis.
 void ClearScannerSizeofFolds();
 // Fold a qualified type-argument spelling when it names a constant or enum member.
@@ -566,7 +570,8 @@ void SeedScanTimeLocalVariableTypes(LLVMBackend* compiler,
 std::optional<int64_t> FoldCompileTimeIntLeaf(LLVMBackend* compiler, antlr4::tree::ParseTree* node);
 
 // A const integer local folds only when its value is exactly representable in its own type.
-bool ConstLocalFoldFits(llvm::IntegerType* type, int64_t value, bool isUnsigned);
+// sourceUnsigned64: the fold's value is a u64 bit pattern, which a 128-bit type cannot take from int64.
+bool ConstLocalFoldFits(llvm::IntegerType* type, int64_t value, bool isUnsigned, bool sourceUnsigned64);
 
 /*
  * A pre-pass has no local frames, so a value generic argument naming a const integer local
@@ -3317,7 +3322,8 @@ public:
     void PreRegisterConditionalAliases(CFlatParser::IfConstDeclarationContext* ctx);
 
     // Seed file-scope const integer globals into the scanner's compile-time macro set.
-    void SeedConstIntGlobals(CFlatParser::TranslationUnitContext* tu);
+    // typedefTypedOnly: the pass after declarations, for consts whose type a typedef then named.
+    void SeedConstIntGlobals(CFlatParser::TranslationUnitContext* tu, bool typedefTypedOnly = false);
     void SeedConstFloatingGlobals(CFlatParser::TranslationUnitContext* tu);
 
     // Resolve a type-argument entry to the same string MainListener::ResolveTypeArgEntry
@@ -4093,6 +4099,7 @@ private:
     // Scoped expect_error recovery restores this checkpoint before resuming the outer walk.
     struct ExpectErrorRecoveryMark
     {
+        size_t structScopeDepth = 0;   // an abandoned aggregate body leaves its scope pushed
         EmptyFastSet<llvm::Function*> openFunctions;
         LLVMBackend::TypeAndValue lambdaExpectedType;
         LLVMBackend::TypeAndValue lastLambdaType;
@@ -5483,19 +5490,24 @@ public:
             for (const auto& entry : values) Park(entry.first);
         }
 
-        // A declared integral type (<= 64 bits) gives the macro that width and the tag "value:<type>":
+        // A declared integral type (<= 128 bits) gives the macro that width and the tag "value:<type>":
         // the fold and the emitted use then read the parameter as its declared C type.
-        void Bind(const std::string& name, int64_t value, const std::string& declaredType = {})
+        // `spelled` is the canonical value argument: without '-' it is non-negative, so a wider type zero-extends.
+        void Bind(const std::string& name, const std::string& spelled, const std::string& declaredType = {})
         {
+            const int64_t value = ParseValueArg(spelled);
             Record(name);
             if (!declaredType.empty())
             {
                 auto* type = llvm::dyn_cast_or_null<llvm::IntegerType>(
                     compiler->GetType(LLVMBackend::TypeAndValue{ .TypeName = declaredType }));
-                if (type != nullptr && type->getBitWidth() <= 64)
+                if (type != nullptr && type->getBitWidth() <= 128)
                 {
+                    const bool negative = !spelled.empty() && spelled.front() == '-';
                     compiler->SetCompileTimeMacro(name,
-                        llvm::ConstantInt::get(type, (uint64_t)value, true, /*ImplicitTrunc=*/true), "value:" + declaredType);
+                        llvm::ConstantInt::get(type, (uint64_t)value,
+                            type->getBitWidth() <= 64 || negative, /*ImplicitTrunc=*/true),
+                        "value:" + declaredType);
                     return;
                 }
             }
@@ -8288,6 +8300,10 @@ public:
     LLVMBackend::TypedValue ParseShiftExpression(CFlatParser::ShiftExpressionContext* ctx,
                                                   ResultUse use = ResultUse::Value);
 
+    bool FoldByEmission(antlr4::ParserRuleContext* ctx, const std::function<llvm::Value*()>& emit,
+                        llvm::APInt& out);
+    std::optional<std::string> FoldValueArgByEmission(CFlatParser::ShiftExpressionContext* expr);
+
     void LogVoidPointerArithmetic(antlr4::ParserRuleContext* ctx);
     void LogArrayViewArithmetic(antlr4::ParserRuleContext* ctx);
     // "Is opaque pointee": a C++ record no import completed has no size, so `p + n`, `p++`, `delete p`
@@ -10087,6 +10103,37 @@ public:
     // Process all pending generic instantiations that were queued during parsing.
     // This is called when it's safe to emit code (e.g., after a declaration completes).
     void ProcessPendingInstantiations();
+    static bool IsSizeOperand(antlr4::tree::ParseTree* site);
+    void InstantiatePendingRecord(PendingInstantiation pending, bool layoutOnly);
+    // Before a by-value use: gives a queued instance its layout, and nothing else (no member is compiled).
+    bool LayOutPendingInstance(const std::string& mangledName);
+    bool LayOutByValueMembers(const std::vector<LLVMBackend::DeclTypeAndValue>& fields);
+    // While a layout is pending, a drain builds only the records marked here. No effect otherwise.
+    void NeedPendingInstance(const std::string& mangledName);
+    bool IsKindOnlyRecord(const PendingInstantiation& record);
+    void BuildPendingInterfaces();
+    bool interfacesQueued_ = false;   // some queued record may be an interface
+    // An instance named as the owner of a static in something a pending layout evaluates (`int[Ot<N>.size]`).
+    void BuildOwnerForPendingLayout(const std::string& mangledName);
+    bool StaticsNeedPendingInstances(const SharedStaticMembers& statics);
+    void PreRegisterDestructor(const std::string& structName);
+    std::unordered_set<std::string> membersUndeclared_;   // see LacksMembers
+    bool LacksMembers(const std::string& typeName);
+    bool signaturesOnly_ = false;  // an interface or an instance is resolving its signatures
+    bool layoutPending_ = false;      // an instance is being parsed whose layout is not set yet
+    bool layoutOnly_ = false;         // ParseStructDefinition / ParseClassDefinition stop after the layout
+    bool layoutsOnDemand_ = false;    // sizeof and the like may lay out a queued instance
+    size_t heldLevel_ = 0;
+    // Keeps what is queued now out of the drains of a scope, unless the scope names it.
+    struct HeldInstances
+    {
+        HeldInstances(MainListener& owner, bool holds);
+        ~HeldInstances();
+        MainListener& listener;
+        bool holds;
+    };
+    bool anyNeededNow_ = false;       // some queued record may be marked neededNow
+    std::vector<std::string>* requestedInstances_ = nullptr;   // by-value uses met by a scan
     // Scoped expect_error recovery: count the queued records before a block; on a swallowed error,
     // drop only the records above that count (and their instantiatedGenerics marks).
     std::unordered_map<std::string, size_t> MarkPendingInstantiations() const;
@@ -10108,6 +10155,8 @@ public:
         const LLVMBackend::TypeAndValue& returnType,
         bool staticOnly = false,
         bool skipStatic = false);
+    void NoteDefaultedComparisons(const std::vector<CFlatParser::FunctionDefinitionContext*>& functions,
+                                  const std::string& structName);
 
     // The program-owned inbox/outbox channel is always arena_channel<IMessage>.
     static std::string ArenaChannelTypeName(const LLVMBackend& compiler)
@@ -10127,6 +10176,18 @@ public:
         unsigned& anonymousIndex);
     void ValidateAnonymousMemberNames(
         const std::vector<CFlatParser::AggregateMemberContext*>& members);
+    struct InlineAggregateBody
+    {
+        std::string typeName;
+        bool isUnion = false;
+        std::vector<CFlatParser::AggregateMemberContext*> members;
+        llvm::StructType* structType = nullptr;
+    };
+    // Set while an instance's fields are parsed: inline bodies wait here for the instance's layout.
+    std::vector<InlineAggregateBody>* inlineBodies_ = nullptr;
+    void DeclareInlineAggregateMembers(const std::vector<InlineAggregateBody>& bodies);
+    void PreRegisterInlineDestructors(const std::vector<InlineAggregateBody>& bodies);
+    void EmitInlineAggregateBody(const InlineAggregateBody& body);
     void ParseInlineAggregateBody(const std::string& typeName, bool isUnion,
         const std::vector<CFlatParser::AggregateMemberContext*>& members,
         CFlatParser::AlignmentSpecifierContext* alignment, unsigned& anonymousIndex,

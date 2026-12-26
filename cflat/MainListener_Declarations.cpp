@@ -36,6 +36,17 @@ static bool IsFunctionBodyDeclaration(
             && RuleAs<CFlatParser::FunctionDefinitionContext>(declSpecs->parent) == nullptr;
     }
 
+// True inside a compound statement, false for a field, a parameter or any other member signature.
+static bool IsInCompoundStatement(const antlr4::tree::ParseTree* node)
+{
+        for (; node != nullptr; node = node->parent)
+        {
+            if (dynamic_cast<const CFlatParser::CompoundStatementContext*>(node) != nullptr) return true;
+            if (dynamic_cast<const CFlatParser::AggregateMemberContext*>(node) != nullptr) return false;
+        }
+        return false;
+}
+
 static bool IsCoreUniqueArrayViewInstantiation(
     const LLVMBackend* compiler,
     const std::string& mangledName,
@@ -680,7 +691,10 @@ std::string MainListener::ResolveTypeArgEntryRaw(CFlatParser::TypeParameterEntry
             LexicalConstParserScope lexicalScope(&parseType);
             const FoldTypeParamResolver resolveType = [this](const std::string& name) { return SubstitutedFoldType(name); };
             FoldTypeParamScope typeParamScope(&resolveType);
-            auto folded = FoldCompileTimeValueArgSpelling(Compiler(entry), entry->shiftExpression());
+            bool wide128 = false;
+            auto folded = FoldCompileTimeValueArgSpelling(Compiler(entry), entry->shiftExpression(),
+                /*fromScanner*/ false, &wide128);
+            if (!folded && wide128) folded = FoldValueArgByEmission(entry->shiftExpression());
             if (!folded)
             {
                 if (outUnresolvedTypeArgument != nullptr)
@@ -1200,6 +1214,19 @@ std::string MainListener::ResolveTypeArgEntryRaw(CFlatParser::TypeParameterEntry
         return resolved;
     }
 
+// The `Ot<T>` of `sizeof(Ot<T>)`: a use that needs a layout, not the members.
+bool MainListener::IsSizeOperand(antlr4::tree::ParseTree* site)
+{
+        for (auto* node = site; node != nullptr; node = node->parent)
+        {
+            if (auto* unary = RuleAs<CFlatParser::UnaryExpressionContext>(node))
+                if (unary->typeName() != nullptr || !unary->Sizeof().empty()) return true;
+            if (RuleAs<CFlatParser::InitializerContext>(node) != nullptr
+                || RuleAs<CFlatParser::ArgumentExpressionListContext>(node) != nullptr) return false;
+        }
+        return false;
+}
+
 void MainListener::QueueGenericInstantiation(const std::string& baseName,
                                    const std::vector<std::string>& typeArgs,
                                    const std::string& mangledName,
@@ -1248,6 +1275,8 @@ void MainListener::QueueGenericInstantiation(const std::string& baseName,
 #endif
         if (IsCoreUniqueArrayViewInstantiation(compiler, resolvedName, typeArgs))
             Compiler()->LogError(CoreUniqueArrayViewMessage(typeArgs));
+        if (requestedInstances_ != nullptr && !pointerOnly && !IsSizeOperand(site))
+            requestedInstances_->push_back(resolvedName);
         if (instantiatedGenerics.count(resolvedName))
         {
             if (!pointerOnly) PromotePointerOnlyInstantiation(resolvedName);
@@ -1263,6 +1292,8 @@ void MainListener::QueueGenericInstantiation(const std::string& baseName,
         // One predicate for "is this base an interface name", shared with the three scanner sites.
         if (compiler->IsGenericInterfaceTemplateName(resolvedBase))
             compiler->gts.genericInterfaceInstances.insert(resolvedName);
+        // A layout in progress asks for the kind of what it names: an interface is built at once.
+        if (layoutPending_ && isInterface) BuildPendingInterfaces();
         if (isStructOrClass)
         {
             if (!compiler->GetDataStructureType(resolvedName))
@@ -2105,6 +2136,7 @@ LLVMBackend::DeclTypeAndValue MainListener::ParseDeclarationSpecifiers(CFlatPars
                     const bool aliasedNestedGenericBase = baseName != originalBase;
                     if (aliasedNestedGenericBase)
                     {
+                        NeedPendingInstance(baseName.substr(0, baseName.rfind('.')));
                         LLVMBackend::BuilderStateGuard savedState(Compiler(declSpecs));
                         ProcessPendingInstantiations();
                     }
@@ -2223,6 +2255,10 @@ LLVMBackend::DeclTypeAndValue MainListener::ParseDeclarationSpecifiers(CFlatPars
                             }
                         }
                     }
+                    // A field of an inline aggregate is not scanned ahead: its interface is first named here.
+                    if (layoutPending_ && !instantiatedGenerics.count(mangledName)
+                        && genericInterfaceTemplates.count(baseName))
+                        QueueGenericInstantiation(baseName, typeArgs, mangledName, genParams);
                     if (!activeTypeSubstitutions.empty() && instantiatedGenerics.count(mangledName))
                         NoteInstanceRequest(baseName, typeArgs, mangledName, genParams,
                                             IsPointerOnlyTypeUse(typeSpec));
@@ -6701,9 +6737,7 @@ void MainListener::ParseFunctionDefinition(CFlatParser::FunctionDefinitionContex
         // Return-block function: store the inner block for inlining at call sites.
         if (IsReturnBlockFunction(func))
         {
-            auto* blockBody = func->compoundStatement()->blockItemList()->blockItem()[0]
-                ->statement()->jumpStatement()->compoundStatement();
-            compiler->RegisterReturnBlock(name, blockBody, params, returnType);
+            compiler->RegisterReturnBlock(name, ReturnBlockBody(func), params, returnType);
             return;
         }
 
@@ -8529,78 +8563,117 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
         return allocList;
     }
 
+/*
+ * The constant codegen itself computes for an expression, at its own full width: emit it into a
+ * throwaway function and read the result. False when it is not a constant.
+ */
+bool MainListener::FoldByEmission(antlr4::ParserRuleContext* ctx,
+        const std::function<llvm::Value*()>& emit, llvm::APInt& out) {
+        // File scope has no insert block: emit into a throwaway function (as the global
+        // initializer does) so a load of an enumerator or a global never derefs a null block.
+        auto* backend = Compiler(ctx);
+        auto savedState = backend->SaveBuilderState();
+        auto* savedFn = backend->currentFunction;
+        auto* tmpFn = llvm::Function::Create(
+            llvm::FunctionType::get(backend->builder->getVoidTy(), false),
+            llvm::Function::PrivateLinkage, "__enum_init_tmp", backend->module.get());
+        ConditionalCallMoveSlotFunctionScope conditionalCallMoveSlotScope(deferredConditionalCallMoveSlot_);
+        backend->builder->SetInsertPoint(
+            llvm::BasicBlock::Create(*backend->context, "entry", tmpFn));
+        // currentFunction stays as is, like the global initializer: a constant `?:` keeps
+        // the eager Select form (branch lowering only applies inside the current function).
+        auto restore = [&]() {
+            backend->currentFunction = savedFn;
+            tmpFn->eraseFromParent();
+            backend->RestoreBuilderState(savedState);
+        };
+        bool ok = false;
+        try
+        {
+            llvm::Value* v = nullptr;
+            bool pendingPostfix = false;
+            {
+                // A postfix ++/-- is deferred to the statement's end; isolate it so it is seen.
+                PendingPostfixScope postfixScope(this);
+                AdlSuppressScope constantFold(nativeConstantFoldDepth_, true);
+                v = emit();
+                pendingPostfix = !PlusPlus.empty();
+            }
+            // `V = (g = 5)` / `E.A++` fold to a value but write memory: never constant.
+            if (pendingPostfix
+                || EmittedSideEffect(EmissionMark{ &tmpFn->getEntryBlock(), nullptr,
+                                                &tmpFn->getEntryBlock(), nullptr }))
+                v = nullptr;
+            // Natural width, no extension: the caller knows the signedness.
+            if (auto* ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(v))
+            {
+                out = ci->getValue();
+                ok = true;
+            }
+            // A load of an enum member (CFlat or imported C/C++ enumerator) folds from
+            // its constant initializer; a mutable global or a call does not.
+            else if (uint64_t folded = 0; v != nullptr && v->getType()->isIntegerTy()
+                && TryFoldConstInt(v, folded, &constFoldableGlobals_,
+                                   &backend->ImportedEnumeratorGlobals()))
+            {
+                out = llvm::APInt(v->getType()->getIntegerBitWidth(), folded,
+                                  /*isSigned*/ true, /*implicitTrunc*/ true);
+                ok = true;
+            }
+        }
+        catch (...)
+        {
+            restore();
+            throw;
+        }
+        restore();
+        return ok;
+}
+
+// A value argument whose fold met a 128-bit value int64 cannot hold: take codegen's own constant.
+std::optional<std::string> MainListener::FoldValueArgByEmission(CFlatParser::ShiftExpressionContext* expr) {
+        // Function bodies only: the scanner pre-resolves signature and file-scope types without codegen.
+        bool inBody = false;
+        for (antlr4::tree::ParseTree* up = expr->parent; up != nullptr; up = up->parent)
+        {
+            if (RuleAs<CFlatParser::CompoundStatementContext>(up) != nullptr) inBody = true;
+            else if (RuleAs<CFlatParser::FunctionDefinitionContext>(up) != nullptr) break;
+            if (up->parent == nullptr) inBody = false;
+        }
+        if (!inBody) return std::nullopt;
+        bool isUnsigned = false;
+        llvm::APInt value;
+        if (!FoldByEmission(expr, [&] {
+                auto typed = ParseShiftExpression(expr);
+                isUnsigned = typed.isUnsigned;
+                return typed.value;
+            }, value))
+            return std::nullopt;
+        if (value.getBitWidth() == 1) isUnsigned = true;
+        if (isUnsigned ? value.getActiveBits() > 64 : value.getSignificantBits() > 64) return std::nullopt;
+        return isUnsigned ? std::to_string(value.getZExtValue()) : std::to_string(value.getSExtValue());
+}
+
 void MainListener::ParseEnumSpecifier(CFlatParser::EnumSpecifierContext* ctx, const std::string& namespaceName) {
         if (!ctx) return;
         // Codegen-pass folder for an initializer the pre-pass could not evaluate statically.
         std::function<bool(CFlatParser::ConditionalExpressionContext*, llvm::APInt&)> dynamicEval =
             [this, ctx](CFlatParser::ConditionalExpressionContext* cond, llvm::APInt& out) -> bool {
-                if (IsGroupedFoldCandidate(cond))
-                    if (auto folded = FoldCompileTimeInt(Compiler(ctx), cond))
-                    {
-                        out = llvm::APInt(out.getBitWidth(), static_cast<uint64_t>(*folded), true);
-                        return true;
-                    }
+                // The typed wide fold first: its value is the C value (a u8 constant is 200, not the i8 -56).
+                // A u64 above INT64_MAX is its bit pattern here: zero-extend it, sign-extend the rest.
+                bool unsigned64 = false;
+                bool fromSizeof = false;
+                if (auto folded = FoldCompileTimeIntWide(Compiler(ctx), cond, &unsigned64, &fromSizeof,
+                        /*enumInitializer*/ true))
+                {
+                    // sizeof arithmetic is a 64-bit value, so an unsigned backing takes `~sizeof(int)` whole.
+                    out = fromSizeof ? llvm::APInt(64, static_cast<uint64_t>(*folded))
+                        : llvm::APInt(out.getBitWidth(), static_cast<uint64_t>(*folded), !unsigned64);
+                    return true;
+                }
                 // A cast group skips the int64 folder; its &&/|| lowering needs a live function.
                 if (IsStructurallyGrouped(cond) && !HasNoTypedCast(cond) && HasShortCircuit(cond)) return false;
-                // File scope has no insert block: emit into a throwaway function (as the global
-                // initializer does) so a load of an enumerator or a global never derefs a null block.
-                auto* backend = Compiler(ctx);
-                auto savedState = backend->SaveBuilderState();
-                auto* savedFn = backend->currentFunction;
-                auto* tmpFn = llvm::Function::Create(
-                    llvm::FunctionType::get(backend->builder->getVoidTy(), false),
-                    llvm::Function::PrivateLinkage, "__enum_init_tmp", backend->module.get());
-                ConditionalCallMoveSlotFunctionScope conditionalCallMoveSlotScope(deferredConditionalCallMoveSlot_);
-                backend->builder->SetInsertPoint(
-                    llvm::BasicBlock::Create(*backend->context, "entry", tmpFn));
-                // currentFunction stays as is, like the global initializer: a constant `?:` keeps
-                // the eager Select form (branch lowering only applies inside the current function).
-                auto restore = [&]() {
-                    backend->currentFunction = savedFn;
-                    tmpFn->eraseFromParent();
-                    backend->RestoreBuilderState(savedState);
-                };
-                bool ok = false;
-                try
-                {
-                    llvm::Value* v = nullptr;
-                    bool pendingPostfix = false;
-                    {
-                        // A postfix ++/-- is deferred to the statement's end; isolate it so it is seen.
-                        PendingPostfixScope postfixScope(this);
-                        AdlSuppressScope constantFold(nativeConstantFoldDepth_, true);
-                        v = ParseConditionalExpression(cond);
-                        pendingPostfix = !PlusPlus.empty();
-                    }
-                    // `V = (g = 5)` / `E.A++` fold to a value but write memory: never constant.
-                    if (pendingPostfix
-                        || EmittedSideEffect(EmissionMark{ &tmpFn->getEntryBlock(), nullptr,
-                                                        &tmpFn->getEntryBlock(), nullptr }))
-                        v = nullptr;
-                    // Natural width, no extension: the caller knows the backing signedness.
-                    if (auto* ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(v))
-                    {
-                        out = ci->getValue();
-                        ok = true;
-                    }
-                    // A load of an enum member (CFlat or imported C/C++ enumerator) folds from
-                    // its constant initializer; a mutable global or a call does not.
-                    else if (uint64_t folded = 0; v != nullptr && v->getType()->isIntegerTy()
-                        && TryFoldConstInt(v, folded, &constFoldableGlobals_,
-                                           &backend->ImportedEnumeratorGlobals()))
-                    {
-                        out = llvm::APInt(v->getType()->getIntegerBitWidth(), folded,
-                                          /*isSigned*/ true, /*implicitTrunc*/ true);
-                        ok = true;
-                    }
-                }
-                catch (...)
-                {
-                    restore();
-                    throw;
-                }
-                restore();
-                return ok;
+                return FoldByEmission(ctx, [this, cond] { return ParseConditionalExpression(cond); }, out);
             };
         auto* compiler = Compiler(ctx);
         compiler->RegisterEnumSpecifier(ctx, namespaceName, &constFoldableGlobals_, dynamicEval);
@@ -9552,9 +9625,13 @@ void MainListener::PrepareCxxBraceElement(LLVMBackend::NamedVariable& element,
         {
             auto* global = llvm::cast<llvm::GlobalVariable>(element.Storage);
             auto* init = llvm::dyn_cast_or_null<llvm::ConstantInt>(LLVMBackend::GlobalConstantValue(global));
-            if (init != nullptr && element.TypeAndValue.IsConstObject() && element.TypeAndValue.IsInteger() != -1
+            int constBits = 0;
+            bool constUnsigned = false;
+            if (init != nullptr && element.TypeAndValue.IsConstObject()
+                && element.TypeAndValue.TypeName != "bool"
+                && compiler->TryGetConstIntegerType(element.TypeAndValue.TypeName, constBits, constUnsigned)
                 && compiler->ResolveEnumTypeName(element.TypeAndValue.TypeName).empty())
-                element.ConstFoldInt = element.TypeAndValue.IsUnsignedInteger() != -1
+                element.ConstFoldInt = constUnsigned
                     ? static_cast<int64_t>(init->getZExtValue()) : init->getSExtValue();
             element.Primary = compiler->builder->CreateLoad(compiler->GetType(element.TypeAndValue),
                 element.Storage, "cref.global.load");
@@ -20377,9 +20454,15 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                 uint64_t foldedInt = 0;
                                 if (TryFoldConstInt(right, foldedInt, &constFoldableGlobals_,
                                                     &compiler->ImportedEnumeratorGlobals()))
+                                {
+                                    // The fold sign-extends: a narrower unsigned source widens by zero.
+                                    auto* from = llvm::dyn_cast<llvm::IntegerType>(right->getType());
+                                    if (srcIsUnsigned && from != nullptr && from->getBitWidth() < 64)
+                                        foldedInt &= (uint64_t{1} << from->getBitWidth()) - 1;
                                     right = llvm::ConstantInt::get(initType,
                                         llvm::APInt(initType->getIntegerBitWidth(), foldedInt,
                                                     /*isSigned=*/false, /*implicitTrunc=*/true));
+                                }
                             }
                             else if (initType != nullptr
                                 && (initType->isFloatingPointTy() || initType->isIntegerTy()))
@@ -20395,9 +20478,16 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                         && !compiler->TypeHasDestructor(typeAndValue.TypeName)
                         && !compiler->IsOwningValueOrClosureType(typeAndValue.TypeName)
                         && compiler->HasNativeConvertingCtorCandidate(typeAndValue.TypeName)
-                        // A zero constant keeps the constant path's diagnostic.
-                        && !(llvm::isa<llvm::Constant>(right)
-                            && llvm::cast<llvm::Constant>(right)->isNullValue());
+                        // A zero no constructor takes keeps the constant path's diagnostic.
+                        && [&] {
+                            auto* literal = llvm::dyn_cast<llvm::Constant>(right);
+                            if (literal == nullptr || !literal->isNullValue()) return true;
+                            LLVMBackend::NamedVariable probe;
+                            probe.Primary = right;
+                            probe.BaseType = right->getType();
+                            return compiler->NativeConvertingCtorArgument(probe, typeAndValue,
+                                initializer->assignmentExpression()->getText());
+                        }();
                     if (right != nullptr && (llvm::dyn_cast_or_null<llvm::Constant>(right) == nullptr
                         || constantNeedsCtor))
                     {
@@ -21415,10 +21505,11 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                             LexicalConstParserScope lexicalScope(&parseType);
                             const FoldTypeParamResolver resolveType = [this](const std::string& name) { return SubstitutedFoldType(name); };
                             FoldTypeParamScope typeParamScope(&resolveType);
+                            bool unsigned64 = false;
                             if (auto folded = FoldCompileTimeIntWide(compiler,
-                                    initializer->assignmentExpression());
+                                    initializer->assignmentExpression(), &unsigned64);
                                 folded && ConstLocalFoldFits(intTy, *folded,
-                                    typeAndValue.IsUnsignedInteger() != -1))
+                                    typeAndValue.IsUnsignedInteger() != -1, unsigned64))
                                 compiler->GetOrCreateStackVariable(name).ConstFoldInt = *folded;
                         }
                     // A native constructor's default result is adopted like `T x = T()`: the
@@ -26047,7 +26138,7 @@ bool MainListener::EnsureAggregateAliases(const std::string& owner) {
                 if (i < valueParams.size() && !valueParams[i].empty())
                 {
                     activeValueSubstitutions[typeParams[i]] = typeArgs[i];
-                    valueMacros.Bind(typeParams[i], ParseValueArg(typeArgs[i]), valueParams[i]);
+                    valueMacros.Bind(typeParams[i], typeArgs[i], valueParams[i]);
                 }
                 else
                     activeTypeSubstitutions.Bind(typeParams[i], typeArgs[i]);
@@ -26210,11 +26301,17 @@ std::string MainListener::ResolveMemberTypeChain(
             if (member.TypeArgs == nullptr)
             {
                 next = compiler->ResolveMemberType(owner, name, result);
-                // The owner instance may still be queued (`B<bool>.I` as a type alone): build it, then look again.
-                if (next.empty() && result == LLVMBackend::MemberTypeResult::NotFound && !nestedCxxTemplate
+                // The owner instance may still be queued (`B<bool>.I` as a type alone), or laid out only:
+                // build it, then look again.
+                const bool unbuilt = next.empty() ? result == LLVMBackend::MemberTypeResult::NotFound
+                    : !layoutPending_;
+                if (unbuilt && !nestedCxxTemplate
                     && std::any_of(pendingInstantiations.begin(), pendingInstantiations.end(),
                         [&](const auto& pending) { return pending.mangledName == owner; }))
                 {
+                    NeedPendingInstance(owner);
+                    // A body may construct the nested type, so an owner that only waits is built too.
+                    if (IsInCompoundStatement(site)) PromotePointerOnlyInstantiation(owner);
                     LLVMBackend::BuilderStateGuard savedState(compiler);
                     ProcessPendingInstantiations();
                     next = compiler->ResolveMemberType(owner, name, result);
@@ -26246,6 +26343,7 @@ std::string MainListener::ResolveMemberTypeChain(
                     if (std::any_of(pendingInstantiations.begin(), pendingInstantiations.end(),
                             [&](const auto& pending) { return pending.mangledName == owner; }))
                     {
+                        NeedPendingInstance(owner);
                         LLVMBackend::BuilderStateGuard savedState(compiler);
                         ProcessPendingInstantiations();
                     }

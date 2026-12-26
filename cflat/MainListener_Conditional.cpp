@@ -6746,9 +6746,10 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                     auto* movedTemp = compiler->AllocaAtEntry(trueValue->getType(), nullptr, "argtemp");
                     compiler->builder->CreateStore(trueValue, movedTemp);
                     compiler->RegisterOwnedStructTemp(movedTemp, armTypeName);
+                    compiler->NoteArmOwnedSlot(trueValue, movedTemp);
                 }
-                else
-                    compiler->RegisterBorrowedOwningStructTemp(armNV, true);
+                else if (llvm::Value* armSlot = compiler->RegisterBorrowedOwningStructTemp(armNV, true))
+                    compiler->NoteArmOwnedSlot(trueValue, armSlot);
             }
             keepUnconsumedMovedArm(trueKeepMove, trueValue, trueStorage, trueShape, trueMark,
                 expressionTrueCtx);
@@ -6996,9 +6997,10 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                     auto* movedTemp = compiler->AllocaAtEntry(falseValue->getType(), nullptr, "argtemp");
                     compiler->builder->CreateStore(falseValue, movedTemp);
                     compiler->RegisterOwnedStructTemp(movedTemp, armTypeName);
+                    compiler->NoteArmOwnedSlot(falseValue, movedTemp);
                 }
-                else
-                    compiler->RegisterBorrowedOwningStructTemp(armNV, true);
+                else if (llvm::Value* armSlot = compiler->RegisterBorrowedOwningStructTemp(armNV, true))
+                    compiler->NoteArmOwnedSlot(falseValue, armSlot);
             }
             keepUnconsumedMovedArm(falseKeepMove, falseValue, falseStorage, falseShape, falseMark,
                 expressionFalseCtx);
@@ -9537,14 +9539,60 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             return {};
         }
         // `(c ? a : b) - 1` on native records: an operator runs on the SELECTED object, owning arms too.
+        // An owning rvalue arm's registered temp is its object: the join selects those slots.
+        llvm::Value* trueArmSlot = compiler->FindOperandHomeInBlock(trueValue, trueBr);
+        llvm::Value* falseArmSlot = compiler->FindOperandHomeInBlock(falseValue, falseBr);
+        // A temporary's part against a named object: a copyable type joins by value (C++), writing neither.
+        const bool mixedCopyJoin = compiler->IsTemporaryHome(trueArmSlot) != compiler->IsTemporaryHome(falseArmSlot)
+            && nativeRecordArm(trueValue)
+            && !compiler->BitCopySharesOwner(trueValue->getType()->getStructName().str());
+        if (mixedCopyJoin) trueArmSlot = falseArmSlot = nullptr;
         const bool operatorReceiverJoin = TernaryIsOperatorReceiver(ctx)
             && nativeRecordArm(trueValue) && nativeRecordArm(falseValue)
             && trueValue->getType() == falseValue->getType()
-            && !trueArmIsRvalue && !falseArmIsRvalue
+            && (trueArmSlot != nullptr || !trueArmIsRvalue)
+            && (falseArmSlot != nullptr || !falseArmIsRvalue)
             && !isExplicitValueCastArm(expressionTrueCtx) && !isExplicitValueCastArm(expressionFalseCtx)
             && !trueShape.isExplicitMove && !falseShape.isExplicitMove
-            && isAddressableLvalue(trueValue, trueStorage) && isAddressableLvalue(falseValue, falseStorage)
-            && !trueTempField && !falseTempField;
+            && (trueArmSlot != nullptr || isAddressableLvalue(trueValue, trueStorage))
+            && (falseArmSlot != nullptr || isAddressableLvalue(falseValue, falseStorage))
+            && (!trueTempField || trueArmSlot != nullptr) && (!falseTempField || falseArmSlot != nullptr);
+        /*
+         * A record `?:` with an owned home in one arm, or two named objects: the joined value lives in
+         * the SELECTED object, so a receiver or `alias` operand binds it instead of a copy of the value.
+         */
+        if (auto* valuePhi = llvm::dyn_cast_or_null<llvm::PHINode>(phi);
+            valuePhi != nullptr && valuePhi->getType()->isStructTy() && valuePhi->getNumIncomingValues() == 2
+            && loweredJoinTemp == nullptr && !mixedCopyJoin)   // a C++-field struct's join is its own object
+        {
+            auto namedArmSlot = [&](llvm::Value* value, llvm::Value* storage, bool cast, bool moved,
+                                    bool tempField) -> llvm::Value* {
+                if (cast || moved || tempField || !nativeRecordArm(value)
+                    || !isAddressableLvalue(value, storage)) return nullptr;
+                return storage;
+            };
+            llvm::Value* trueSlot = trueArmSlot != nullptr ? trueArmSlot
+                : namedArmSlot(trueValue, trueStorage, isExplicitValueCastArm(expressionTrueCtx),
+                               trueShape.isExplicitMove, trueTempField);
+            llvm::Value* falseSlot = falseArmSlot != nullptr ? falseArmSlot
+                : namedArmSlot(falseValue, falseStorage, isExplicitValueCastArm(expressionFalseCtx),
+                               falseShape.isExplicitMove, falseTempField);
+            if (trueSlot != nullptr && falseSlot != nullptr)
+            {
+                const auto savedIP = compiler->builder->saveIP();
+                compiler->builder->SetInsertPoint(valuePhi->getParent(), std::next(valuePhi->getIterator()));
+                auto* slotPhi = compiler->builder->CreatePHI(compiler->builder->getPtrTy(), 2, "ternary.slot");
+                slotPhi->addIncoming(trueSlot, trueEnd);
+                slotPhi->addIncoming(falseSlot, falseEnd);
+                compiler->builder->restoreIP(savedIP);
+                compiler->NoteArmOwnedSlot(valuePhi, slotPhi);
+            }
+        }
+        if (operatorReceiverJoin)
+        {
+            if (trueArmSlot != nullptr) trueStorage = trueArmSlot;
+            if (falseArmSlot != nullptr) falseStorage = falseArmSlot;
+        }
         const bool collapseStorageJoin = collapseLvalueArms || collapseSinkJoin || addressLvalueJoin
             || memberReceiverJoin || compoundScalarOperandJoin || assignTargetJoin || operatorReceiverJoin;
         // A scalar arm rewritten after its load (`i++`, `i--`) names no lvalue slot; records keep their join.
@@ -11777,11 +11825,13 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
         DeclExpectedTypeGate declExpectedGate(&declExpectedType,
             ctx->children.size() == 1
                 || (declExpectedType.Pointer && compiler->IsCxxRecord(declExpectedType.TypeName)));
-        auto adjustCxxPointerArm = [&](llvm::Value*& value, const LLVMBackend::TypeAndValue& dest) {
+        // A recorded arm source (an address-of, cast, element or `new`) decides the base when given.
+        auto adjustCxxPointerArm = [&](llvm::Value*& value, const LLVMBackend::TypeAndValue& dest,
+                                       const LLVMBackend::TypeAndValue* sourceOverride = nullptr) {
             if (value == nullptr || !dest.Pointer || !value->getType()->isPointerTy()
                 || !compiler->IsCxxRecord(dest.TypeName)) return;
             if (compiler->builder->GetInsertBlock() == nullptr) return;
-            auto source = InferTernaryArmType(value);
+            auto source = sourceOverride != nullptr ? *sourceOverride : InferTernaryArmType(value);
             if (!source.Pointer || !compiler->IsCxxRecord(source.TypeName)) return;
             value = compiler->AdjustCxxPointerForStore(dest, source, value, "conditional expression");
         };
@@ -11999,7 +12049,9 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
                 compiler->MarkUniqueFieldReadExplicitMove(lhs, lhsTv.receiverStorage,
                     compiler->builder->GetInsertBlock());
             auto pointerJoinDest = cxxPointerJoinDest();
-            adjustCxxPointerArm(lhs, pointerJoinDest);
+            const auto lhsSource = InferTernaryArmType(lhsTv);
+            adjustCxxPointerArm(lhs, pointerJoinDest,
+                lhsTv.hasSourceType && lhsSource.Pointer ? &lhsSource : nullptr);
             const auto coalesceLeftExpected = InferTernaryArmType(lhsTv);
             const auto coalesceFunctionExpected = isFunctionValueDestination(
                 coalesceLeftExpected) ? coalesceLeftExpected : outerExpected;
@@ -12264,6 +12316,8 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
             compiler->SwitchToBlock(nullBlock);
             nullCoalesceControlScope.emplace(compiler);
             llvm::Value* rhs = nullptr;
+            // A join with no destination (a call argument) carries the left arm's class when the right arm derives from it.
+            std::string coalesceJoinClass;
             llvm::Value* rhsStorage = nullptr;
             LLVMBackend::TypedValue rhsShape;
             bool lhsAlias = compiler->IsAliasValue(lhs);
@@ -12423,7 +12477,45 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
                             }
                         }
                     }
-                    adjustCxxPointerArm(rhs, pointerJoinDest);
+                    const auto rhsSource = InferTernaryArmType(rhsShape);
+                    adjustCxxPointerArm(rhs, pointerJoinDest,
+                        rhsShape.hasSourceType && rhsSource.Pointer ? &rhsSource : nullptr);
+                    // A fixed array arm decays to a pointer to its element class (a call argument does the same).
+                    const auto decayedArm = [](LLVMBackend::TypeAndValue arm) {
+                        if (!arm.Pointer && arm.ConstArraySize > 0 && !arm.IsArrayView)
+                        {
+                            arm.Pointer = true;
+                            arm.PointerDepth = 1;
+                            arm.ElemPointer = false;
+                        }
+                        return arm;
+                    };
+                    const auto lhsCls = decayedArm(lhsSource);
+                    const auto rhsCls = decayedArm(rhsSource);
+                    // Without a destination (a call argument) a derived right arm joins as the left arm's class.
+                    if (!pointerJoinDest.Pointer && lhsCls.Pointer && rhsCls.Pointer
+                        && compiler->IsCxxRecord(lhsCls.TypeName) && compiler->IsCxxRecord(rhsCls.TypeName)
+                        && (lhsCls.TypeName == rhsCls.TypeName
+                            || compiler->IsCxxDerivedToBasePointer(rhsCls, lhsCls)))
+                    {
+                        if (lhsCls.TypeName != rhsCls.TypeName)
+                            rhs = compiler->AdjustCxxPointerForStore(lhsCls, rhsCls, rhs,
+                                "null-coalescing expression");
+                        coalesceJoinClass = lhsCls.TypeName;
+                    }
+                    // A derived LEFT arm with no destination joins as the right arm's (base) class. The left
+                    // was stored on its edge before the right arm was known: convert it again on that edge.
+                    else if (!pointerJoinDest.Pointer && lhsCls.Pointer && rhsCls.Pointer
+                        && compiler->IsCxxRecord(lhsCls.TypeName) && compiler->IsCxxRecord(rhsCls.TypeName)
+                        && compiler->IsCxxDerivedToBasePointer(lhsCls, rhsCls))
+                    {
+                        llvm::IRBuilderBase::InsertPointGuard guard(*compiler->builder);
+                        compiler->builder->SetInsertPoint(lhsBr);
+                        lhs = compiler->AdjustCxxPointerForStore(rhsCls, lhsCls, lhs,
+                            "null-coalescing expression");
+                        compiler->builder->CreateStore(lhs, resultAlloca);
+                        coalesceJoinClass = rhsCls.TypeName;
+                    }
                     rhsUniqueFieldRead = compiler->IsUniqueFieldReadValue(rhs);
                     rhsAlias = !rhsCxxReferencePointer && compiler->IsAliasValue(rhs);
                     rhsTempField = compiler->IsTempFieldValue(rhs);
@@ -12689,6 +12781,8 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
                 compiler->RegisterAddressIntoTempValue(joined);
             if (joined != nullptr && pointerJoinDest.Pointer)
                 compiler->RegisterValueElementTypeName(joined, pointerJoinDest.TypeName);
+            else if (joined != nullptr && !coalesceJoinClass.empty() && joined->getType()->isPointerTy())
+                compiler->RegisterValueElementTypeName(joined, coalesceJoinClass);
             if (joinAlias) compiler->RegisterAliasValue(joined);
             if (lhsTempField || rhsTempField) compiler->RegisterTempFieldValue(joined);
             // A '??' joins two views exactly as '?:' does, and the join is a plain load off a
@@ -12852,6 +12946,11 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
                 && joined != nullptr && joined->getType()->isPointerTy())
                 result.isRvalue = true;
             JoinTernaryClassPointee(result, lhsTv, rhsShape);
+            // A '??' with no destination joins as one class pointer at depth 1 (coalesceJoinClass). Name that
+            // pointee on the join, or a call argument reads it with an unknown depth and skips the T*&& slot.
+            if (!coalesceJoinClass.empty() && !result.hasSourceType && result.pointerDepth == 1
+                && result.value != nullptr && result.value->getType()->isPointerTy())
+                result.sourceTypeName = coalesceJoinClass;
             bool joinedIsCoreUniqueStruct = false;
             if (joined != nullptr)
                 if (auto* st = llvm::dyn_cast<llvm::StructType>(joined->getType());

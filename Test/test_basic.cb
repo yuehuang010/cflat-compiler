@@ -11777,6 +11777,31 @@ enum CTFoldByteEnum:u8{A=1,B=2};
 const i64 CTFoldByteI64 = alignof(CTFoldByteEnum) + (i64)CTFoldByteEnum.B;
 const u8 CTFoldByteU8 = (u8)(alignof(CTFoldByteEnum) + (i64)CTFoldByteEnum.B);
 
+// constfold r1: a uint / u8 const folds at its declared type (widen, enum backing, static, array extent).
+const uint CFoldU = 4000000000;
+const i64 CFoldW = CFoldU;
+const i64 CFoldWP = CFoldU + 1;
+const u8 CFoldQ = 200;
+enum CFoldF : u8 { CFX = CFoldQ, CFY };
+const uint CFoldN = 3;
+int[CFoldN] cfoldArr;
+struct CFoldS { static i64 M = CFoldU + 1; };
+
+// constfold r2: alignas, 128-bit operands, sizeof complement, typedef / using consts.
+struct alignas(32) CFoldAl32 { char c = default; };
+u8[alignof(CFoldAl32)] cfoldAlArr;
+enum CFoldAlE : i64 { CFAL = alignof(CFoldAl32) };
+const u128 CFoldHuge = 18446744073709551615;
+enum CFoldHugeE : i64 { CFHC = (i64)(CFoldHuge > 5 ? 1 : 0), CFHS = (i64)((CFoldHuge + 1) >> 64) };
+enum CFoldNotE : u64 { CFN = ~sizeof(int), CFM = -sizeof(int) };
+typedef uint CFoldWord;
+using CFoldByte = u8;
+const CFoldWord CFoldTK = 4000000000;
+const CFoldByte CFoldBK = 200;
+const i64 CFoldTR = CFoldTK;
+const i64 CFoldBR = CFoldBK;
+enum CFoldAliasE : i64 { CFT = CFoldTK, CFB = CFoldBK };
+
 bool testWidefoldGlobalConsts()
 {
     bool result = true;
@@ -11808,6 +11833,26 @@ bool testWidefoldGlobalConsts()
     i64 localFloatOperand = 3000000000;
     double localFloatMixed = localFloatOperand + 0.5;
     result &= Test("widefold local double mixed literal", localFloatMixed == 3000000000.5, true);
+    result &= Test("constfold uint const widens to i64", CFoldW, (i64)4000000000);
+    result &= Test("constfold uint const plus one widens", CFoldWP, (i64)4000000001);
+    result &= Test("constfold u8 const as enum backing", (int)CFoldF.CFX, 200);
+    result &= Test("constfold u8 const enum next member", (int)CFoldF.CFY, 201);
+    result &= Test("constfold uint const static member", CFoldS.M, (i64)4000000001);
+    result &= Test("constfold uint const array extent", (int)(sizeof(cfoldArr) / sizeof(int)), 3);
+    result &= Test("constfold alignof alignas array extent", (i64)(sizeof(cfoldAlArr)), (i64)32);
+    result &= Test("constfold alignof alignas enumerator", (i64)CFoldAlE.CFAL, (i64)32);
+    result &= Test("constfold u128 compare in enum", (i64)CFoldHugeE.CFHC, (i64)1);
+    result &= Test("constfold u128 carry in enum", (i64)CFoldHugeE.CFHS, (i64)1);
+    result &= Test("constfold complement of sizeof in u64 enum", (u64)CFoldNotE.CFN == (u64)18446744073709551611, true);
+    result &= Test("constfold negated sizeof in u64 enum", (u64)CFoldNotE.CFM == (u64)18446744073709551612, true);
+    result &= Test("constfold typedef const widens", CFoldTR, (i64)4000000000);
+    result &= Test("constfold using const widens", CFoldBR, (i64)200);
+    result &= Test("constfold typedef const enumerator", (i64)CFoldAliasE.CFT, (i64)4000000000);
+    result &= Test("constfold using const enumerator", (i64)CFoldAliasE.CFB, (i64)200);
+    u128 huge = CFoldHuge;
+    int hugeHit = 0;
+    switch (huge) { case CFoldHuge: hugeHit = 1; break; default: hugeHit = 2; }
+    result &= Test("constfold u128 constant case label", hugeHit, 1);
     return result;
 }
 
@@ -12113,6 +12158,31 @@ int testGlobalBraceFold()
     return passed;
 }
 
+// A zero constant runs the converting constructor that takes it, as `T(0)` does.
+struct DynZero { int v = 3; DynZero(int p) { v = 70 + p; } };
+struct DynZeroBool { int v = 3; DynZeroBool(bool p) { v = p ? 71 : 70; } };
+struct DynZeroReal { int v = 3; DynZeroReal(double p) { v = 70 + (int)p; } };
+struct DynZeroPtr { int v = 3; DynZeroPtr(int* p) { v = p == nullptr ? 70 : 71; } };
+struct DynZeroHolder { DynZero s = 0; int k = 1; };
+DynZero dynZeroG = 0;
+DynZeroBool dynZeroBoolG = false;
+DynZeroReal dynZeroRealG = 0.0;
+DynZeroPtr dynZeroPtrG = 0;
+int dynZeroTake(DynZero s) { return s.v; }
+int dynZeroDefault(DynZero s = 0) { return s.v; }
+DynZero dynZeroMake() { return 0; }
+int dynZeroGen<T>() { T c = 0; return c.v; }
+// A constant zero picks its constructor as `T(0)` does: X(int) over X(char) in every call shape.
+struct ZeroRank { int v = 3; ZeroRank(int p) { v = 100 + p; } ZeroRank(char c) { v = 4; } };
+struct ZeroAcc { int v = 1; void operator+=(ZeroRank b) { v = b.v; } };
+struct ZeroTwo { int k = 1; ZeroTwo(ZeroRank a, int z) { k = a.v + z; } };
+int zeroRankDefault(ZeroRank s = 0) { return s.v; }
+int dynZeroPtrDefault(DynZeroPtr s = 0) { return s.v; }
+void zeroAliasSet(alias ZeroRank b) { b = 0; }
+ZeroRank zeroRankG = ZeroRank(5);
+alias ZeroRank zeroAliasOf() { return zeroRankG; }
+ZeroRank[2] zeroBraceG = { 0, ZeroRank(1) };
+
 int testDynamicGlobalInit()
 {
     int passed = 0;
@@ -12220,6 +12290,61 @@ int testDynamicGlobalInit()
     passed += Test("dyn_r3_local_list_field_copies", r3BraceFields(), 920);
     passed += Test("dyn_r3_moved_field", *r3Moved.u * 10 + (r3Given == nullptr ? 1 : 0), 61);
     passed += Test("dyn_r3_generic_static_order", r3StaticOrder(), 3412);
+    passed += Test("dyn_zero_global", dynZeroG.v, 70);
+    passed += Test("dyn_zero_global_bool", dynZeroBoolG.v, 70);
+    passed += Test("dyn_zero_global_double", dynZeroRealG.v, 70);
+    passed += Test("dyn_zero_global_pointer", dynZeroPtrG.v, 70);
+    DynZero dynZeroL = 0;
+    passed += Test("dyn_zero_local", dynZeroL.v, 70);
+    DynZero dynZeroA = default;
+    dynZeroA = 0;
+    passed += Test("dyn_zero_assign", dynZeroA.v, 70);
+    passed += Test("dyn_zero_argument", dynZeroTake(0), 70);
+    passed += Test("dyn_zero_default_argument", dynZeroDefault(), 70);
+    passed += Test("dyn_zero_return", dynZeroMake().v, 70);
+    DynZeroHolder dynZeroH = default;
+    passed += Test("dyn_zero_field_default", dynZeroH.s.v, 70);
+    DynZeroHolder dynZeroB = {s = 0};
+    passed += Test("dyn_zero_brace_field", dynZeroB.s.v, 70);
+    DynZero dynZeroD = default;
+    DynZero* dynZeroP = &dynZeroD;
+    *dynZeroP = 0;
+    passed += Test("dyn_zero_deref_store", dynZeroD.v, 70);
+    DynZeroHolder dynZeroF = default;
+    dynZeroF.s = 0;
+    passed += Test("dyn_zero_field_store", dynZeroF.s.v, 70);
+    static DynZero dynZeroS = 0;
+    passed += Test("dyn_zero_static_local", dynZeroS.v, 70);
+    passed += Test("dyn_zero_generic", dynZeroGen<DynZero>(), 70);
+    passed += Test("zero_rank_default_argument", zeroRankDefault(), 100);
+    passed += Test("zero_pointer_default_argument", dynZeroPtrDefault(), 70);
+    function<int(ZeroRank)> zeroFn = (ZeroRank a) => { return a.v; };
+    passed += Test("zero_function_value_call", zeroFn(0), 100);
+    ZeroAcc zeroAcc = default;
+    zeroAcc += 0;
+    passed += Test("zero_compound_operator", zeroAcc.v, 100);
+    ZeroTwo* zeroHeap = new ZeroTwo(0, 1);
+    passed += Test("zero_new_constructor_argument", zeroHeap.k, 101);
+    delete zeroHeap;
+    ZeroRank zeroAliasSource = ZeroRank(5);
+    alias ZeroRank zeroAliasRef = zeroAliasSource;
+    zeroAliasRef = 0;
+    passed += Test("zero_alias_local_store", zeroAliasSource.v, 100);
+    ZeroRank zeroAliasArg = ZeroRank(5);
+    zeroAliasSet(zeroAliasArg);
+    passed += Test("zero_alias_parameter_store", zeroAliasArg.v, 100);
+    ZeroRank[2] zeroBraceL = { 0, ZeroRank(1) };
+    passed += Test("zero_brace_element_local", zeroBraceL[0].v * 1000 + zeroBraceL[1].v, 100101);
+    passed += Test("zero_brace_element_global", zeroBraceG[0].v * 1000 + zeroBraceG[1].v, 100101);
+    alias ZeroRank zeroAliasRet = zeroAliasOf();
+    zeroAliasRet = 0;
+    passed += Test("zero_alias_return_store", zeroRankG.v, 100);
+    list<ZeroRank> zeroList = default;
+    zeroList.add(ZeroRank(5));
+    for (alias ZeroRank e in zeroList) e = 0;
+    passed += Test("zero_for_alias_store", zeroList[0].v, 100);
+    zeroList[0] = 0;
+    passed += Test("zero_list_element_store", zeroList[0].v, 100);
     return passed;
 }
 
@@ -12322,7 +12447,7 @@ extern int main()
     int passed = 0;
     int total  = 0;
     total += 34; passed += testGlobalBraceFold();
-    total += 100; passed += testDynamicGlobalInit();
+    total += 127; passed += testDynamicGlobalInit();
     total += 29; passed += testGlobalAliasAndFoldDefaults();
     total++; passed += testNovrvAliasRvalueRank() ? 1 : 0;
     total++; passed += testAliasWideRvalueRank() ? 1 : 0;

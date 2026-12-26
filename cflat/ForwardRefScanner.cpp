@@ -2992,7 +2992,7 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
         std::move(staticGlobalStoreEdges));
 }
 
-void ForwardRefScanner::SeedConstIntGlobals(CFlatParser::TranslationUnitContext* tu)
+void ForwardRefScanner::SeedConstIntGlobals(CFlatParser::TranslationUnitContext* tu, bool typedefTypedOnly)
 {
     if (tu == nullptr || compilerLLVM == nullptr) return;
 
@@ -3012,14 +3012,19 @@ void ForwardRefScanner::SeedConstIntGlobals(CFlatParser::TranslationUnitContext*
                 isConst = true;
             if (auto* type = spec->typeSpecifier())
             {
-                if (typeName.empty()) typeName = compilerLLVM->ResolveTypeAlias(type->getText());
+                if (typeName.empty())
+                {
+                    typeName = compilerLLVM->ResolveTypeAlias(type->getText());
+                    if (typedefTypedOnly && typeName == type->getText()) return false;
+                }
                 hasPointer = hasPointer || spec->pointer() != nullptr || spec->arrayTypeSuffix() != nullptr;
             }
         }
         if (!isConst || hasPointer || typeName.empty()) return false;
-        LLVMBackend::TypeAndValue tv{ .TypeName = typeName };
         // An enum-typed const seeds too once its enum is registered (second seed pass).
-        if (tv.IsInteger() == -1 && tv.IsUnsignedInteger() == -1 && typeName != "bool"
+        int constBits = 0;
+        bool constUnsigned = false;
+        if (!compilerLLVM->TryGetConstIntegerType(typeName, constBits, constUnsigned)
             && compilerLLVM->ResolveEnumTypeName(typeName).empty())
             return false;
         for (auto* init : list->initDeclarator()) out.push_back(init);

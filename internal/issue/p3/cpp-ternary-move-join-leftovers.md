@@ -149,7 +149,7 @@ local. Table: scratch/repro_keep/ternres/scratch/briefs/ternres_report.md.
 
 1. Conversion-operator join `return k ? px : PC(y);`: already RULED 2026-11-23 (stays refused); nothing added, the veto is open.
 
-2. `_ = move w.lu` on a `[cpp]` struct field. PROPOSED 2026-12-16 (Fable, PRECEDENT 2026-09-27 rule A (maintainer) "a struct with
+2. `_ = move w.lu` on a `[cpp]` struct field. RULED 2026-12-24, see "Rulings 2026-12-24" below. Was PROPOSED 2026-12-16 (Fable, PRECEDENT 2026-09-27 rule A (maintainer) "a struct with
 C++ fields is lowered like C++: member-wise specials"): move-construct a temporary through the member-wise move constructor,
 destroy it at once, leave the field in the C++ moved-from state and destroy it once with its owner - clang's `v=-1, 0/0/1/2`.
 Left as a question because it narrows the 2026-10-31 maintainer ruling "value-type destructors ALWAYS run on the zero-filled
@@ -163,7 +163,8 @@ struct. Not in question: native structs (2026-10-31 stands), and a plain C++ cla
 Measured 2026-12-16 on master f68c2f7cd for a C++ class field of a NATIVE struct (`struct W { h9.C lu = h9.C(0); }`, counting
 class h9::C): `_ = move w.lu;` gives ctor/copy/move/dtor 0/0/1/1 at the statement and 0/0/0/1 at scope end = clang.
 
-3. A native CFlat struct place leaf under a member access, `cft((j ? MkN(4) : nl).a)`. PROPOSED 2026-12-16 (Fable, PRECEDENT
+3. A native CFlat struct place leaf under a member access, `cft((j ? MkN(4) : nl).a)`. DROPPED 2026-12-24 (stays refused), see
+"Rulings 2026-12-24" below. Was PROPOSED 2026-12-16 (Fable, PRECEDENT
 2026-09-21 #1 (maintainer) "a ternary collapses to the selected arm", extended from two lvalues to a prvalue + a place): ACCEPT,
 each arm meaning what it means written alone - the prvalue arm's member is moved out and the temporary destroyed, the place arm's
 member is read in place; no whole-struct temporary copy of the place arm. Left as a question because the refusal is the
@@ -178,7 +179,29 @@ join `cft((j ? MkN(4) : nl).a)` rc 1 "the '?:' arms handle ownership differently
 existing value ..."; alone `cft(MkN(4).a)` r=4 2/0/1/3; alone `cft(nl.a)` r=90 1/1/0/2. clang++ -std=c++20: join j=true r=4
 2/0/1/3, join j=false r=90 1/1/1/3, alone forms 2/0/1/3 and 1/1/0/2.
 
+## Rulings 2026-12-24 (items 2 and 3)
+
+Item 2. RULED 2026-12-24 (Fable, delegated by the maintainer; COMPILER SAFETY, under 2026-09-27 rule A (maintainer); veto open): option A - `_ = move w.lu` on a `[cpp]`
+struct field or local moves through the member-wise move constructor into a temporary, destroys the temporary, and leaves the
+source in the C++ moved-from state to be destroyed once with its owner: clang's `v=-1, 0/0/1/2`. Master destroys the object in
+place, zero-fills it and runs the C++ member's destructor AGAIN on zero bytes it never constructed, which is not a valid state for
+every C++ class. The 2026-10-31 ruling is kept, not narrowed: the source's destructor still always runs; only bitwise move +
+zero-fill is not used where a C++ member needs its move constructor (rule A). Changes a running program: counts only (one move
+more, `item.v` -1 instead of 0). Native structs unchanged. Test consequence: one value leg in test_cpp_interop.cb. Ready to build.
+
+Item 3. RULED 2026-12-24 (Fable, delegated by the maintainer; PRECEDENT 2026-09-03 (maintainer) "a mixed owning / borrow ?: join is a compile error"; veto open): STAYS
+REFUSED; the 2026-12-16 proposal to accept it is dropped. Measured on master 3d918ddb8: the plain declaration `N x = j ? MkN(4) :
+nl;` is refused with the same text, so the member form is no special case, and 2026-09-21 #1 covers two lvalues only. The
+accepted spelling exists and has clang's counts: `int s = j ? cft(MkN(4).a) : cft(nl.a);` rc 0, j=true r=4 2/0/1/3. No program
+changes, no leg moves. NOT decided: mixed value joins of copyable structs in general (would need the maintainer to narrow 2026-09-03).
+
 ## Cast join through a parenthesised deref (after TERNCAST, box 22)
 `M* pc = &c; (*pc).w = (W)(j == 1 ? a.w : b.w);` (W { D d }, D with copy()) still double-frees, master too. `pc.w = (W)(...)` and
 `c.w = (W)(...)` are fixed: the TERNCAST cast check finds the destination by its leading variable name, and `(*pc)` has none.
 Probe: scratch/repro_keep/terncast/rev/tc/ (p.sh prelude).
+
+## Box 23 RULCXX note on item 2 (2026-12-24)
+Item 2 (`_ = move w.lu` moves out of a [cpp] field) is still OPEN. A first version was taken out: ParseMoveExpression zeroes the source
+BEFORE the discard moves out of it (MainListener_NewDeleteMove.cpp), so the old contents were never destroyed (shared_ptr member:
+use_count 2 2, wanted 1 1; a unique field leaked). Right order: move-construct the temporary from the live source, then destroy it;
+the slotMove path stores the value back first. Same for `_ = move *p` and `_ = move a[i]`. A leg must check the contents, not only counts.

@@ -19,6 +19,7 @@ int g_t113Dead = 0;
 struct P { int v = 0; };
 struct T113Res { int id = 0; ~T113Res() { g_t113Dead++; } };
 import "hashset.cb";
+import "mutex.cb";
 import "diagnostic/heap_audit.cb";
 import "test_helper.cb";
 
@@ -2478,6 +2479,380 @@ int testAliasOwnerGlobalStore()
     return passed;
 }
 
+// GENHOLD: a list of a generic element inside a generic holder. The element's destructor must run
+// when the holder dies, also when the holder is the first thing that names the element type.
+int ghDtor = 0;
+struct GhHold<T> { list<GhBox<T>> l = default; };
+struct GhBox<T> { T v = default; ~GhBox() { ghDtor++; } GhBox(T a) { v = a; } };
+struct GhOwn<T> { T v = default; unique int* h = nullptr; ~GhOwn() { ghDtor++; } GhOwn(T a) { v = a; h = new int(4); } };
+struct GhHoldOwn<T> { list<GhOwn<T>> l = default; };
+struct GhWrap<T> { list<T> l = default; };
+struct GhTop<T> { GhWrap<GhBox<T>> w = default; };
+
+void ghFieldRun() { GhHold<int> g = default; g.l.add(GhBox<int>(1)); }
+void ghOwnRun() { GhHoldOwn<int> h = default; h.l.add(GhOwn<int>(1)); }
+void ghTopRun() { GhTop<int> t = default; t.w.l.add(GhBox<int>(1)); }
+GhHold<int> ghMake() { GhHold<int> x = default; x.l.add(GhBox<int>(1)); return x; }
+void ghRetRun() { GhHold<int> y = ghMake(); }
+
+int ghFieldCount() { ghDtor = 0; ghFieldRun(); return ghDtor; }
+int ghOwnCount() { ghDtor = 0; ghOwnRun(); return ghDtor; }
+int ghTopCount() { ghDtor = 0; ghTopRun(); return ghDtor; }
+int ghRetCount() { ghDtor = 0; ghRetRun(); return ghDtor; }
+
+// GENHOLD r2: a generic node whose container holds pointers to its own type. Its destructor must
+// run in every position a local, parameter, return, field, array or element can put it.
+int gnDtor = 0;
+struct GnNode<T> { list<GnNode<T>*> kids = default; ~GnNode() { gnDtor++; } };
+struct GnUNode<T> { list<unique GnNode<T>*> kids = default; ~GnUNode() { gnDtor++; } };
+struct GnDNode<T> { dictionary<int, GnDNode<T>*> kids = default; ~GnDNode() { gnDtor++; } };
+struct GnHolder<U> { list<U> l = default; };
+struct GnHNode<T> { GnHolder<GnHNode<T>*> kids = default; ~GnHNode() { gnDtor++; } };
+struct GnLNode<T> { Lambda<int(GnLNode<T>*)> kids = nullptr; ~GnLNode() { gnDtor++; } };
+struct GnFNode<T> { function<int(GnFNode<T>*)> kids = nullptr; ~GnFNode() { gnDtor++; } };
+class GnCNode<T> { list<GnCNode<T>*> kids = default; ~GnCNode() { gnDtor++; } };
+struct GnMA<T> { list<GnMB<T>*> b = default; ~GnMA() { gnDtor++; } };
+struct GnMB<T> { GnMA<T>* a = nullptr; ~GnMB() { gnDtor++; } };
+struct GnOuter { GnNode<int> f = default; };
+void gnTake(move GnNode<int> p) { }
+GnNode<int> gnMake() { GnNode<int> x = default; return x; }
+
+void gnLocalRun() { GnNode<int> n = default; }
+void gnParamRun() { GnNode<int> x = default; gnTake(move x); }
+void gnRetRun() { GnNode<int> y = gnMake(); }
+void gnFieldRun() { GnOuter o = default; }
+void gnArrRun() { GnNode<int>[2] a; }
+void gnElemRun() { list<GnNode<int>> l = default; GnNode<int> z = default; l.add(z); }
+void gnMoveRun() { GnNode<int> n = default; _ = move n; }
+void gnUniqRun() { GnUNode<int> u = default; }
+void gnDictRun() { GnDNode<int> d = default; }
+void gnHolderRun() { GnHNode<int> h = default; }
+void gnLambdaRun() { GnLNode<int> l = default; }
+void gnFuncRun() { GnFNode<int> f = default; }
+void gnMutualRun() { GnMA<int> a = default; }
+void gnClassRun() { GnCNode<int> c = default; }
+
+int gnCount(int which)
+{
+    gnDtor = 0;
+    if (which == 0) gnLocalRun();
+    if (which == 1) gnParamRun();
+    if (which == 2) gnRetRun();
+    if (which == 3) gnFieldRun();
+    if (which == 4) gnArrRun();
+    if (which == 5) gnElemRun();
+    if (which == 6) gnMoveRun();
+    if (which == 7) gnUniqRun();
+    if (which == 8) gnDictRun();
+    if (which == 9) gnHolderRun();
+    if (which == 10) gnLambdaRun();
+    if (which == 11) gnFuncRun();
+    if (which == 12) gnMutualRun();
+    if (which == 13) gnClassRun();
+    return gnDtor;
+}
+
+// GENHOLD r3: an element with a unique field is complete before a holder's methods are compiled.
+struct GhUq<T> { T v = default; unique int* p = nullptr; T get() { return v; } GhUq(T a) { v = a; p = new int(a); } ~GhUq() { ghDtor++; } };
+struct GhSum<T> { list<GhUq<T>> l = default; T sum() { return l[0].v + l[0].get(); } };
+struct GhDictHold<T> { dictionary<int, GhUq<T>> q = default; };
+struct GhUqPtr<T> { list<unique GhUq<T>*> l = default; T first() { return l[0].v; } };
+
+int ghSumRun() { GhSum<int> g = default; g.l.add(GhUq<int>(2)); return g.sum(); }
+int ghDictRun() { GhDictHold<int> g = default; g.q[1] = GhUq<int>(2); return g.q.count(); }
+int ghUqPtrRun() { GhUqPtr<int> g = default; g.l.add(new GhUq<int>(2)); return g.first(); }
+
+// GENHOLD r3: a type uses a holder of itself inside its own definition.
+struct GhRef<U> { U* p = nullptr; int k = 2; GhRef(U* a, int b = 7) { p = a; k = b; } string operator string() { return "q" + "k"; } };
+struct GhLk<U> { U* p = nullptr; mutex m = default; lock (m) { int k = 5; int lk() { lock (m) { return k; } } } };
+struct GhSelfG<T> { T x = 3; GhRef<GhSelfG<T>> h = default; int go() { h = GhRef<GhSelfG<T>>(this); return h.k; } };
+struct GhSelfP { GhRef<GhSelfP>* h = nullptr; int go() { GhRef<GhSelfP> a = GhRef<GhSelfP>(this); return a.k; } };
+struct GhSelfS { GhRef<GhSelfS>* h = nullptr; int go() { GhRef<GhSelfS> a = default; string s = (string)a; return s.length(); } };
+struct GhSelfL { GhLk<GhSelfL>* h = nullptr; int go() { GhLk<GhSelfL> a = default; return a.lk(); } };
+struct GhSelfV { GhRef<GhSelfV> h = default; int go() { h = GhRef<GhSelfV>(this); return h.k; } };
+struct GhSelfF { GhRef<GhSelfF> h = default; int y = GhRef<GhSelfF>(nullptr).k; };
+
+int ghSelfGRun() { GhSelfG<int> s = default; return s.go(); }
+int ghSelfPRun() { GhSelfP s = default; return s.go(); }
+int ghSelfSRun() { GhSelfS s = default; return s.go(); }
+int ghSelfLRun() { GhSelfL s = default; return s.go(); }
+int ghSelfVRun() { GhSelfV s = default; return s.go(); }
+int ghSelfFRun() { GhSelfF s = default; return s.y; }
+
+// GENHOLD r4: only what the layout needs is built early; a holder of the unfinished type waits.
+struct GhTree<T> { T v = default; unique int* h = nullptr; list<GhTree<T>> kids = default; GhTree(T a) { v = a; h = new int(1); } };
+struct GhMutA<T> { unique int* h = nullptr; list<GhMutB<T>> b = default; T v = 1; GhMutA() { h = new int(2); } };
+struct GhMutB<T> { unique int* h = nullptr; list<GhMutA<T>> a = default; T v = 3; GhMutB() { h = new int(2); } };
+struct GhWrapSelf<T> { list<GhWrapBox<T>> l = default; int n = 4; };
+struct GhWrapBox<T> { T v = 3; unique int* p = nullptr; GhWrapSelf<T> w = default; };
+struct GhTupBox<T> { T v = 3; tuple<int, T> t = default; GhTupBox(T a) { v = a; } };
+struct GhTupHold<T> { list<GhTupBox<T>> c = default; T first() { return c[0].v; } };
+struct GhPair<T> { T a = 4; T b = 5; };
+struct GhStatP { int q = 0; };
+struct GhStat<T> { unique GhStatP* p = nullptr; static int sz = (int)sizeof(GhPair<T>); GhPair<T> pr = default; };
+
+int ghTreeRun() { GhTree<int> t = GhTree<int>(1); t.kids.add(GhTree<int>(2)); return t.kids[0].v; }
+int ghMutRun() { GhMutA<int> a = default; a.b.add(GhMutB<int>()); a.b[0].a.add(GhMutA<int>()); return a.b[0].v * 10 + a.b[0].a[0].v; }
+int ghWrapRun() { GhWrapBox<int> b = default; b.w.l.add(GhWrapBox<int>()); return b.w.l[0].v * 10 + b.w.n; }
+int ghTupRun() { GhTupHold<int> g = default; g.c.add(GhTupBox<int>(5)); return g.first(); }
+int ghStatRun() { GhStat<int> s = default; return GhStat<int>.sz + s.pr.b; }
+
+// GENHOLD r5: a type that only points back at the unfinished one still has a size, statics and an
+// alignment while that one is laid out.
+i64 ghOff(void* a, void* b) { return (char*)a - (char*)b; }
+struct GhBack<T> { T v = 1; GhSized<T>* owner = nullptr; static int cnt = 6; static int f() { return 7; } };
+struct GhSized<T> { unique int* p = nullptr; static int sz = (int)sizeof(GhBack<T>); };
+struct GhCalls<T> { unique int* p = nullptr; static int call = GhBackC<T>.f(); static int cnt = GhBackC<T>.cnt; static GhBackC<T> so = default; };
+struct GhBackC<T> { T v = 1; GhCalls<T>* owner = nullptr; static int cnt = 6; static int f() { return 7; } };
+struct GhNamed<T> { T v = 1; int GhNamedBox = 5; };
+struct GhNamedBox<T> { unique int* p = nullptr; static int sz = (int)sizeof(GhNamed<T>); };
+struct GhBackN<T> { T v = 1; GhValue<3>* owner = nullptr; static const int dim = 4; };
+struct GhValue<int N> { int[N] a; static int sz = (int)sizeof(GhBackN<int>); GhBackN<int> o = default; int[GhBackN<int>.dim] d; int z = 5; };
+struct GhAlign<T> { T v = 1; alignas(32) int w = 2; GhNest<T>* owner = nullptr; GhTup<T>* other = nullptr; };
+struct GhAlignIn<T> { unique int* q = nullptr; GhAlign<T> i = default; };
+struct GhNest<T> { unique int* p = nullptr; GhAlignIn<T> o = default; T z = 4; };
+struct GhTup<T> { unique int* p = nullptr; tuple<int, GhAlign<T>> o = default; T z = 4; };
+struct GhTupIn<T> { char c = 1; tuple<char, GhAlign<T>> t = default; };
+struct GhTupTop<T> { T a = 1; GhTupIn<T> i = default; T z = 4; };
+struct GhPlainAl<T> { char a = 1; GhPair<T> p = default; alignas(32) int w = 2; };
+union GhUnion<T> { GhPair<T> p; char c; };
+
+int ghNestRun()
+{
+    GhNest<int> b = default;
+    if ((int)sizeof(GhAlignIn<int>) != 96 || (int)sizeof(GhNest<int>) != 160) return 1;
+    return ghOff(&b.o, &b) == 32 && ghOff(&b.z, &b) == 128 ? 0 : 2;
+}
+int ghTupAlignRun()
+{
+    GhTup<int> b = default;
+    if ((int)sizeof(GhTup<int>) != 160) return 1;
+    return ghOff(&b.o, &b) == 32 && ghOff(&b.z, &b) == 128 ? 0 : 2;
+}
+int ghTupTopRun()
+{
+    GhTupTop<int> b = default;
+    if ((int)sizeof(GhTupIn<int>) != 128 || (int)sizeof(GhTupTop<int>) != 192 || (int)alignof(GhTupTop<int>) != 32) return 1;
+    if (ghOff(&b.i, &b) != 32 || ghOff(&b.i.t, &b) != 64 || ghOff(&b.z, &b) != 160) return 2;
+    return ghOff(&b.i.t.item_1.w, &b) % 32 == 0 ? 0 : 3;
+}
+int ghPlainAlignRun()
+{
+    GhPlainAl<int> b = default;
+    return (int)sizeof(GhPlainAl<int>) == 64 && ghOff(&b.w, &b) == 32 && b.p.b == 5 ? 0 : 1;
+}
+int ghValueRun()
+{
+    GhValue<3> b;
+    return (int)sizeof(GhValue<3>) == 56 && b.z == 5 ? GhValue<3>.sz : 0;
+}
+
+// GENHOLD r6: an inline aggregate field emits nothing while its owner is only laid out, and the kind of a
+// generic interface is known before any layout that names it.
+interface GhIfc<T> { T a(); };
+class GhImpl<T> : GhIfc<T> { T v = 3; T a() { return v; } };
+struct GhInl<T> { struct { T x = 2; T y = 3; T sum() { return x + y; } } inn; T v = 1; };
+struct GhInlBox<T> { GhInl<T> t = default; T z = 6; };
+struct GhInlArr<T> { GhInl<T>[2] t; tuple<int, GhInl<T>> u = default; };
+struct GhAnon<T> { struct { T p = 4; union { T q; char c; }; }; };
+struct GhAnonBox<T> { GhAnon<T> t = default; T z = 6; };
+struct GhInlVal<T> { struct Pt { GhInl<T> deep = default; T x = 5; T twice() { return x * 2; } } inn; };
+class GhInlValBox<T> { GhInlVal<T> t = default; T z = 6; };
+struct GhInlIfc<T> { struct { GhIfc<T> i = nullptr; T y = 3; } inn; };
+struct GhInlIfcBox<T> { GhInlIfc<T> t = default; T z = 6; };
+struct GhHd<U> { U* raw = nullptr; int x = 1; };
+struct GhHdBox<T> { GhHd<GhIfc<T>> s = default; T z = 1; };
+struct GhUqIfc<T> { unique GhIfc<T> u = nullptr; T z = 6; };
+struct GhQueIfc<T> { queue<GhIfc<T>> s = default; T z = 1; };
+struct GhNestUse<T> { static T go() { GhInlVal<T>.Pt q = default; q.x = 5; return q.twice(); } };
+struct GhNestBox<T> { unique int* p = nullptr; GhInlVal<T> t = default; static int s = GhNestUse<T>.go(); };
+struct GhCh1<T> { T v = 1; static int k = 1; };
+struct GhCh2<T> { GhCh1<T> a = default; static int k = 2 + GhCh1<T>.k; };
+struct GhCh3<T> { GhCh2<T> b = default; static int k = 3 + GhCh2<T>.k; };
+struct GhCh4<T> { GhCh3<T> c = default; static int k = 4 + GhCh3<T>.k + GhCh1<T>.k; };
+
+int ghInlRun() { GhInlBox<int> b = default; return b.t.inn.sum() * 100 + (int)sizeof(GhInlBox<int>); }
+int ghInlArrRun() { GhInlArr<int> b = default; b.t[1].inn.y = 9; return (b.t[1].inn.sum() + b.u.item_1.inn.sum()) * 100 + (int)sizeof(GhInlArr<int>); }
+int ghAnonRun() { GhAnonBox<int> b = default; b.t.q = 7; return (b.t.p + b.t.q) * 100 + (int)sizeof(GhAnonBox<int>); }
+int ghInlValRun() { GhInlValBox<int> b = default; return b.t.inn.deep.inn.sum() * 100 + b.t.inn.twice(); }
+int ghInlIfcRun() { GhImpl<int> k = default; GhInlIfcBox<int> b = default; b.t.inn.i = k; return b.t.inn.i.a() * 10 + b.t.inn.y; }
+int ghHdRun() { GhHdBox<int> b = default; return (int)sizeof(GhHdBox<int>) + b.s.x; }
+int ghUqIfcRun() { GhUqIfc<int> b = default; b.u = new GhImpl<int>(); return b.u.a() * 10 + b.z; }
+int ghQueIfcRun() { GhImpl<int> k = default; GhQueIfc<int> b = default; b.s.enqueue(k); return b.s.count(); }
+int ghNestRun6() { GhNestBox<int> b = default; return GhNestBox<int>.s * 10 + b.t.inn.x; }
+int ghChainRun() { char[64] t; snprintf(t, 64, "%d %d", GhCh4<int>.k, GhCh1<int>.k); return strcmp(t, "11 1") == 0 ? GhCh2<int>.k : 0; }
+int ghLateRun() { return (int)sizeof(GhHd<GhLate<int>>); }
+interface GhLate<T> { T a(); };
+
+// GENHOLD r7: the kind of a generic interface is known while its own signatures are resolved, and an
+// instance they name is only laid out; a nested definition builds only the instances it names.
+struct GhSg<T> { struct Pt { T x = 1; }; unique GhSgIfc<T> i = nullptr; T w = 5; };
+interface GhSgIfc<T> { T a(GhSg<T>.Pt* p); };
+struct GhSgBox<T> { GhSg<T> t = default; T z = 1; };
+struct GhSa<T> { using P = list<T>; queue<GhSaIfc<T>> q = default; T y = 2; };
+interface GhSaIfc<T> { T a(GhSa<T>.P* p); };
+class GhSaImpl<T> : GhSaIfc<T> { T v = 4; T a(list<T>* p) { return p.count() + v; } };
+struct GhSaBox<T> { GhSa<T> t = default; T z = 1; };
+struct GhSz<T> { struct Pt { T x = 1; }; GhHd<GhSzIfc<T>> i = default; T z = 1; };
+interface GhSzIfc<T> { T a(GhSz<T>.Pt* p); };
+struct GhSzBox<T> { GhSz<T> t = default; T z = 1; };
+interface GhSpBase<T> { T b(GhSp<T>.Pt p); };
+interface GhSpIfc<T> : GhSpBase<T> { list<GhSp<T>.Pt>* a(); };
+class GhSp<T> : GhSpIfc<T> { struct Pt { T x = 7; }; GhHd<GhSpIfc<T>> h = default; T b(Pt p) { return p.x; } list<GhSp<T>.Pt>* a() { return nullptr; } };
+struct GhSpBox<T> { GhSp<T> t = default; T z = 1; };
+struct GhNd<T> { struct Pt { T x = 1; }; T v = 1; GhNd() { v = 2; } GhNd(T a) { v = a; } T m(T k = 5) { return v + k; } };
+struct GhNdUse<T> { T f() { GhNd<T> o = GhNd<T>(3); return o.m(); } };
+struct GhNdBox<T> { GhNdUse<T> u = default; GhNd<T> t = default; };
+int ghNdDtor = 0;
+struct GhNt<T> { struct Pt { T n = 1; }; ~GhNt() { ghNdDtor++; } };
+struct GhNtMid<T> { struct { GhNt<T>[2] v; } nd; };
+struct GhNtHold<T> { list<GhNtMid<T>*> l = default; tuple<int, GhNt<T>> t = default; ~GhNtHold() { } };
+struct GhNtBox<T> { GhNtHold<T>[2] f; };
+
+int ghSgRun() { GhSgBox<int> b = default; GhSg<int>.Pt p = default; return (int)sizeof(GhSgBox<int>) + b.t.w * 10 + p.x; }
+int ghSaRun() { GhSaImpl<int> k = default; GhSaBox<int> b = default; b.t.q.enqueue(k); list<int> l = default; l.add(3); return b.t.q.count() * 10 + k.a(&l); }
+int ghSzRun() { GhSzBox<int> b = default; return (int)sizeof(GhSzBox<int>) + b.z; }
+int ghSpRun() { GhSpBox<int> b = default; GhSpIfc<int> i = b.t; GhSp<int>.Pt p = default; return i.b(p) * 100 + (int)sizeof(GhHd<GhSpIfc<int>>); }
+int ghNdRun() { GhNdBox<int> b = default; return b.u.f(); }
+int ghNtRun() { ghNdDtor = 0; { GhNtBox<int> a = default; GhNtHold<int> b = default; GhNt<int> c = default; } return ghNdDtor; }
+
+// GENHOLD r8: what an instance is (interfaces, comparisons, constructors) is known with its layout; a run-time
+// test of an interface also sees a class instantiated after the body that asks.
+interface GhStI<T> { T sc(); };
+interface GhStD<T> : GhStI<T> { T dv(); };
+interface GhNmI { int nm(); };
+int ghLtrIs(GhStI<int> s) { return (s is GhNmI ? 1 : 0) + (s is GhStI<int> ? 2 : 0); }
+int ghLtrAs(GhStI<int> s) { GhNmI n = s as GhNmI; return n == nullptr ? 0 : n.nm(); }
+int ghLtrSw(GhStI<int> s) { switch (s) { case GhNmI: return 5; default: return 6; } }
+class GhLtr<T> : GhStI<T>, GhNmI { T v = 1; T sc() { return v; } int nm() { return 7; } };
+class GhIdle<T> : GhStD<T>, GhNmI { T v = 3; T sc() { return v; } T dv() { return 4; } int nm() { return 7; } };
+struct GhMiS<T> { GhIdle<T> own = default; int go() { return (own is GhStD<T> ? 1 : 0) + (own is GhStI<T> ? 2 : 0) + (own is GhNmI ? 4 : 0); } };
+struct GhMiR<T> { GhIdle<T> own = default; int go() { unique GhStD<T> s = new GhIdle<T>(); return (s is GhStI<T> ? 1 : 0) + (s is GhNmI ? 2 : 0); } };
+struct GhMiA<T> { GhIdle<T> own = default; int go() { unique GhStD<T> s = new GhIdle<T>(); GhNmI n = s as GhNmI; return n == nullptr ? 0 : n.nm(); } };
+struct GhMiW<T> { GhIdle<T> own = default; int go() { GhStD<T> s = own; switch (s) { case GhNmI: return 5; default: return 6; } } };
+struct GhMiD<T> { GhIdle<T> own = default; unique GhStI<T> s = new GhIdle<T>(); int go() { return s.sc(); } };
+struct GhMiP<T> { GhIdle<T> own = default; T tk(GhStI<T> s) { return s.sc(); } int go() { return tk(own); } };
+struct GhMiL<T> { GhIdle<T> own = default; list<GhNmI> l = default; int go() { l.add(own); return l[0].nm() + l.count(); } };
+struct GhEqv<T> { T v = 5; bool operator==(GhEqv<T> o) = default; };
+struct GhMiE<T> { GhEqv<T> own = default; int go() { GhEqv<T> z = default; z.v = 4; return own == z ? 1 : 2; } };
+struct GhLkm<T> { T v = 5; mutex m = default; lock (m) { T k = 5; T lk() { lock (m) { return k; } } } };
+struct GhMiK<T> { GhLkm<T> own = default; int go() { return own.lk(); } };
+struct GhStr<T> { T v = 5; string operator string() { return "qk"; } };
+struct GhMiT<T> { GhStr<T> own = default; int go() { string s = (string)own; return (int)s.length(); } };
+struct GhClo<T> { T v = 5; Lambda<T()> f = default; GhClo() { f = () => { return v; }; } };
+struct GhMiC<T> { GhClo<T> own = default; int go() { own.v = 8; return own.f(); } };
+struct GhRtb<T> { T v = 5; static inline T ck(T x) { return { if (x == 5) { return 9; } }; } };
+struct GhMiB<T> { GhRtb<T> own = default; int go() { GhRtb<T>.ck(5); return own.v; } };
+struct GhBiB<T> { GhMiB<T> m = default; };
+struct GhWhr<T> where T : GhNmI { int go(T* p) { return p.nm(); } };
+struct GhMiG<T> { GhWhr<GhIdle<T>> w = default; int go() { GhIdle<T> i = default; return w.go(&i); } };
+struct GhBiS<T> { GhMiS<T> m = default; }; struct GhBiR<T> { GhMiR<T> m = default; }; struct GhBiA<T> { GhMiA<T> m = default; };
+struct GhBiW<T> { GhMiW<T> m = default; }; struct GhBiD<T> { GhMiD<T> m = default; }; struct GhBiP<T> { GhMiP<T> m = default; };
+struct GhBiL<T> { GhMiL<T> m = default; }; struct GhBiE<T> { GhMiE<T> m = default; }; struct GhBiK<T> { GhMiK<T> m = default; };
+struct GhBiT<T> { GhMiT<T> m = default; }; struct GhBiC<T> { GhMiC<T> m = default; };
+
+int ghMiSRun() { GhBiS<int> r = default; return r.m.go(); }
+int ghMiRRun() { GhBiR<int> r = default; return r.m.go(); }
+int ghMiARun() { GhBiA<int> r = default; return r.m.go(); }
+int ghMiWRun() { GhBiW<int> r = default; return r.m.go(); }
+int ghMiDRun() { GhBiD<int> r = default; return r.m.go(); }
+int ghMiPRun() { GhBiP<int> r = default; return r.m.go(); }
+int ghMiLRun() { GhBiL<int> r = default; return r.m.go(); }
+int ghMiERun() { GhBiE<int> r = default; return r.m.go(); }
+int ghMiKRun() { GhBiK<int> r = default; return r.m.go(); }
+int ghMiTRun() { GhBiT<int> r = default; return r.m.go(); }
+int ghMiCRun() { GhBiC<int> r = default; return r.m.go(); }
+int ghMiBRun() { GhBiB<int> r = default; return r.m.go(); }
+int ghMiGRun() { GhMiG<int> r = default; return r.go(); }
+// `return e as I`: the object is followed through the cast, back to the global it came from.
+interface GhAsA { int a(); int count(); GhAsA child(int i); }; interface GhAsB { int b(); };
+class GhAsC : GhAsA, GhAsB { int v = 3; list<GhAsA> kids = default; int a() { return v; } int count() { return kids.count(); } GhAsA child(int i) { return kids[i]; } int b() { return v + 1; } };
+GhAsA ghAsRoot = nullptr;
+GhAsA ghAsFind(GhAsA r, string p, int k) { if (r == nullptr) return nullptr; if (r.a() == k) return r; for (int i = 0; i < r.count(); i++) { GhAsA h = ghAsFind(r.child(i), p + "x", k); if (h != nullptr) return h; } return nullptr; }
+GhAsB ghAsPick(int k) { if (ghAsRoot == nullptr) return nullptr; GhAsA e = ghAsFind(ghAsRoot, "a" + "b", k); if (e == nullptr) return nullptr; return e as GhAsB; }
+int ghAsRun() { GhAsC c = default; GhAsC d = default; d.v = 5; c.kids.add(&d); ghAsRoot = &c; GhAsB q = ghAsPick(5); int r = q == nullptr ? 0 : q.b(); ghAsRoot = nullptr; return r; }
+int ghLtrRun() { GhLtr<int> v = default; return ghLtrIs(v) * 100 + ghLtrAs(v) * 10 + ghLtrSw(v); }
+
+int testGenericHolderElementDtors()
+{
+    int passed = 0;
+    passed += Test("generic holder: list<GhBox<T>> element dtor runs", ghFieldCount(), 2);
+    passed += Test("generic holder: unique-owning element dtor runs", ghOwnCount(), 2);
+    passed += Test("generic holder: three levels deep element dtor runs", ghTopCount(), 2);
+    passed += Test("generic holder: returned holder element dtor runs", ghRetCount(), 2);
+    passed += Test("GENHOLD r2: self-ref list local dtor runs", gnCount(0), 1);
+    passed += Test("GENHOLD r2: self-ref list by-value param dtor runs", gnCount(1), 2);
+    passed += Test("GENHOLD r2: self-ref list returned dtor runs", gnCount(2), 1);
+    passed += Test("GENHOLD r2: self-ref list field of another struct runs", gnCount(3), 1);
+    passed += Test("GENHOLD r2: self-ref list T[2] runs", gnCount(4), 2);
+    passed += Test("GENHOLD r2: list<self-ref> element runs", gnCount(5), 2);
+    passed += Test("GENHOLD r2: self-ref list _ = move runs", gnCount(6), 2);
+    passed += Test("GENHOLD r2: list<unique self-ref*> local runs", gnCount(7), 1);
+    passed += Test("GENHOLD r2: dictionary<int, self-ref*> local runs", gnCount(8), 1);
+    passed += Test("GENHOLD r2: holder<self-ref*> local runs", gnCount(9), 1);
+    passed += Test("GENHOLD r2: Lambda<self-ref*> field local runs", gnCount(10), 1);
+    passed += Test("GENHOLD r2: function<self-ref*> field local runs", gnCount(11), 1);
+    passed += Test("GENHOLD r2: mutual pair A<T> with list<B<T>*> runs", gnCount(12), 1);
+    passed += Test("GENHOLD r2: class with self-ref list local runs", gnCount(13), 1);
+    passed += Test("GENHOLD r3: holder method reads a unique-owning element", ghSumRun(), 4);
+    passed += Test("GENHOLD r3: dictionary of a unique-owning element", ghDictRun(), 1);
+    passed += Test("GENHOLD r3: holder method reads through list<unique elem*>", ghUqPtrRun(), 2);
+    passed += Test("GENHOLD r3: generic type calls its holder's defaulted ctor", ghSelfGRun(), 7);
+    passed += Test("GENHOLD r3: type calls its holder's defaulted ctor", ghSelfPRun(), 7);
+    passed += Test("GENHOLD r3: type converts its holder to string", ghSelfSRun(), 2);
+    passed += Test("GENHOLD r3: type calls its holder's lock-group method", ghSelfLRun(), 5);
+    passed += Test("GENHOLD r3: by-value holder field, defaulted ctor", ghSelfVRun(), 7);
+    passed += Test("GENHOLD r3: by-value holder field, ctor in a field default", ghSelfFRun(), 7);
+    passed += Test("GENHOLD r4: unique-owning type with a list of itself", ghTreeRun(), 2);
+    passed += Test("GENHOLD r4: unique-owning types holding lists of each other", ghMutRun(), 31);
+    passed += Test("GENHOLD r4: by-value wrapper holding a list of its holder", ghWrapRun(), 34);
+    passed += Test("GENHOLD r4: list element with a tuple field", ghTupRun(), 5);
+    passed += Test("GENHOLD r4: static sizeof of a by-value member of a unique owner", ghStatRun(), 13);
+    passed += Test("GENHOLD r5: static sizeof of a type that points back", GhSized<int>.sz, 16);
+    passed += Test("GENHOLD r5: static call into a type that points back", GhCalls<int>.call, 7);
+    passed += Test("GENHOLD r5: static member of a type that points back", GhCalls<int>.cnt * 10 + GhCalls<int>.so.v, 61);
+    passed += Test("GENHOLD r5: a member named like the unfinished type", GhNamedBox<int>.sz, 8);
+    passed += Test("GENHOLD r5: value instance, static size and array dimension", ghValueRun(), 16);
+    passed += Test("GENHOLD r5: alignas member two by-value levels down", ghNestRun(), 0);
+    passed += Test("GENHOLD r5: alignas member inside a tuple field", ghTupAlignRun(), 0);
+    passed += Test("GENHOLD r5: alignas member in a tuple of a nested member", ghTupTopRun(), 0);
+    passed += Test("GENHOLD r5: alignas member after a queued by-value field", ghPlainAlignRun(), 0);
+    passed += Test("GENHOLD r5: union of a queued by-value member", (int)sizeof(GhUnion<int>), 8);
+    passed += Test("GENHOLD r6: inline aggregate field in a by-value member", ghInlRun(), 516);
+    passed += Test("GENHOLD r6: inline aggregate field in array and tuple elements", ghInlArrRun(), 1640);
+    passed += Test("GENHOLD r6: anonymous struct and union fields", ghAnonRun(), 1112);
+    passed += Test("GENHOLD r6: inline aggregate with a queued by-value field", ghInlValRun(), 510);
+    passed += Test("GENHOLD r6: interface first named in an inline aggregate", ghInlIfcRun(), 33);
+    passed += Test("GENHOLD r6: pointer to an interface type argument", ghHdRun(), 25);
+    passed += Test("GENHOLD r6: unique interface field", ghUqIfcRun(), 36);
+    passed += Test("GENHOLD r6: queue of an interface instance", ghQueIfcRun(), 1);
+    passed += Test("GENHOLD r6: nested type of an owner that is only laid out", ghNestRun6(), 105);
+    passed += Test("GENHOLD r6: static chain through by-value members", ghChainRun(), 3);
+    passed += Test("GENHOLD r6: interface declared after the use that names it", ghLateRun(), 16);
+    passed += Test("GENHOLD r7: interface signature names a nested type of its holder", ghSgRun(), 83);
+    passed += Test("GENHOLD r7: interface signature names an alias of its holder", ghSaRun(), 15);
+    passed += Test("GENHOLD r7: size of a holder named by its interface", ghSzRun(), 33);
+    passed += Test("GENHOLD r7: parent interface and implementor nested type", ghSpRun(), 716);
+    passed += Test("GENHOLD r7: a method uses an instance that has a nested type", ghNdRun(), 8);
+    passed += Test("GENHOLD r7: destructors of elements with a nested type", ghNtRun(), 4);
+    passed += Test("GENHOLD r8: holder built first, is of a member by value", ghMiSRun(), 7);
+    passed += Test("GENHOLD r8: holder built first, is through an interface", ghMiRRun(), 3);
+    passed += Test("GENHOLD r8: holder built first, as through an interface", ghMiARun(), 7);
+    passed += Test("GENHOLD r8: holder built first, type switch", ghMiWRun(), 5);
+    passed += Test("GENHOLD r8: holder built first, unique interface field default", ghMiDRun(), 3);
+    passed += Test("GENHOLD r8: holder built first, interface argument", ghMiPRun(), 3);
+    passed += Test("GENHOLD r8: holder built first, list of interfaces add", ghMiLRun(), 8);
+    passed += Test("GENHOLD r8: holder built first, defaulted operator==", ghMiERun(), 2);
+    passed += Test("GENHOLD r8: holder built first, lock-group method", ghMiKRun(), 5);
+    passed += Test("GENHOLD r8: holder built first, operator string", ghMiTRun(), 2);
+    passed += Test("GENHOLD r8: holder built first, constructor closure over this", ghMiCRun(), 8);
+    passed += Test("GENHOLD r8: holder built first, static return-block function", ghMiBRun(), 9);
+    passed += Test("GENHOLD r8: a generic class under an interface constraint", ghMiGRun(), 7);
+    passed += Test("GENHOLD r8: a class instantiated after the test", ghLtrRun(), 375);
+    passed += Test("GENHOLD r8: returned as-cast of a searched interface", ghAsRun(), 6);
+    return passed;
+}
+
 extern int main()
 {
     HeapAudit.enable();
@@ -2530,6 +2905,7 @@ extern int main()
     total += 43; passed += testHelperShapeAcceptSet();
     total += 20; passed += testOwnhuntRangeForAndSubscript();
     total += 11; passed += testIndexedElementOwningFieldStore();
+    total += 74; passed += testGenericHolderElementDtors();
 
     // Every ownership rule above is only meaningful if nothing leaked.
     int leaks = (int)HeapAudit.reportLeaks();

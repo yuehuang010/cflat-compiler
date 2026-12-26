@@ -1639,6 +1639,7 @@ bool LLVMBackend::ParseCFunctionPointerSpelling(const std::string& s, TypeAndVal
         out = TypeAndValue();
         out.IsFunctionPointer = true;
         out.TypeName = "__c_fn_ptr";       // thin: a C function pointer is the thin `function<T>`
+        out.FuncPtrFromCxx = cxxBoundary;
         if (functionPointerLvalueRef || functionPointerRvalueRef)
         {
             out.Pointer = true;

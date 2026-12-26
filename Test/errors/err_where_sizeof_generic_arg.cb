@@ -1,0 +1,10 @@
+// A where clause measuring a generic type argument folds, and a false one still refuses.
+struct Two<T> { T x = default; T y = default; };
+struct Small<T> where sizeof(T) <= 16 { int n = 0; };
+
+extern int main()
+{
+    Small<Two<i64>> fits = default;
+    expect_error("is not satisfied") { Small<Two<Two<i64>>> tooBig = default; }
+    return 0;
+}

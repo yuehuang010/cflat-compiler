@@ -537,6 +537,7 @@ LLVMBackend::NamedVariable MainListener::ParseAssignmentExpressionNamed(CFlatPar
         }
         // A row `m[1]` of a multi-dimensional array passed whole is the one-dimensional array it
         // is (`T[2]`), so parameter matching decays it like a named fixed array.
+        if (directCallArgument) compilerLLVM->StampCallArgument(result, ctx);
         if (directCallArgument && result.TypeAndValue.ConstArraySize == 0
             && !result.TypeAndValue.Rare.get().ConstInnerDimensions.empty()
             && llvm::isa_and_nonnull<llvm::ArrayType>(result.BaseType))
@@ -8951,8 +8952,11 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                                 && compiler->ResolveTypeAlias(symbol.Parameters[0].TypeName)
                                     == assignedType;
                         });
+                // An alias target converts as its plain type: the store writes the object it names.
+                LLVMBackend::TypeAndValue convertTarget = namedVar.TypeAndValue;
+                convertTarget.IsAlias = false;
                 if (!nativeAssignOperator)
-                    compiler->ConvertThroughNativeConvertingCtor(rightNV, namedVar.TypeAndValue,
+                    compiler->ConvertThroughNativeConvertingCtor(rightNV, convertTarget,
                         /*cxxValueClass*/ true, assignCtx->getText());
             }
             if (operatorText == "=" && rightNV.IsTupleLiteral)
@@ -10958,6 +10962,8 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                     right = llvm::UndefValue::get(compiler->BuildThinFnPtrType(namedVar.TypeAndValue));
                 }
             }
+            if (operatorText == "=" && right)
+                compiler->RefuseUnplannedCallbackStore(namedVar.TypeAndValue, right, namedVar.Storage);
             if (operatorText == "=" && right && !namedVar.TypeAndValue.Pointer
                 && (namedVar.TypeAndValue.IsFunctionPointer
                     || compiler->GetEncodedClosureType(namedVar.TypeAndValue.TypeName) != nullptr))
@@ -11519,6 +11525,12 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
             };
             bool rhsUnsigned = rightNV.TypeAndValue.IsUnsignedInteger() != -1;
             bool usedCompoundOverload = false;
+            // A literal operand keeps its identity on a native receiver: `o += 0` ranks X(int) as `o += X(0)`.
+            // An imported C++ receiver leaves the verdict (and its text) to clang.
+            std::string compoundRhsIdentity = rightNV.CxxArithIdentity;
+            if (compoundRhsIdentity.empty() && ctx->assignmentExpression() != nullptr
+                && !compiler->IsCxxRecord(namedVar.TypeAndValue.TypeName))
+                compoundRhsIdentity = CxxLiteralOperandIdentity(ctx->assignmentExpression());
             // A C++ compound operator mutates the receiver in place; expression uses keep its
             // declared result type, while a discarded statement result is ignored.
             bool cxxCompoundInPlace = false;
@@ -11599,6 +11611,11 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                 CheckMovedReceiver(namedVar);
                 // The C++ overload lookup below runs on an incomplete class's storage (see derefOrPoison).
                 llvm::Value* left = derefOrPoison();
+                // The left operand carries the facts `f(x, k)` would, so a `move` parameter clears its source.
+                // A `?:` join keeps a plain struct, as the call does; an owning value is still consumed.
+                if (!llvm::isa_and_nonnull<llvm::PHINode>(namedVar.Storage)
+                    || compiler->IsOwningValueType(namedVar.TypeAndValue.TypeName))
+                    compiler->NoteOperandSource(left, namedVar);
                 bool lhsUnsigned = namedVar.TypeAndValue.IsUnsignedInteger() != -1;
 
                 // A pointer is not a number: `p -= q` would store the element difference into
@@ -11669,7 +11686,8 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                     // with the statement, as for `(mk(5)).f(k)`; a copy would leave it stale.
                     if (namedVar.Storage != nullptr && !namedVar.TernaryTempAlreadyRegistered
                         && (namedVar.IsParenthesizedProducedTemp || namedVar.FromOwningTempField)
-                        && compiler->IsNativeOperandStruct(namedVar.TypeAndValue.TypeName))
+                        && (compiler->IsNativeOperandStruct(namedVar.TypeAndValue.TypeName)
+                            || compiler->IsLoweredCFlatOnlyStruct(namedVar.TypeAndValue.TypeName)))
                     {
                         namedVar.IsRvalue = false;
                         if (llvm::isa<llvm::AllocaInst>(namedVar.Storage) && namedVar.FieldName.empty()
@@ -11690,7 +11708,7 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                             namedVar.IsElementAccess,
                             {}, {}, false, namedVar.ConditionalMoveSources, {},
                             rightNV.TypeAndValue.PointeeConstBit()
-                                && rightNV.TypeAndValue.Pointer, {}, rightNV.CxxArithIdentity,
+                                && rightNV.TypeAndValue.Pointer, {}, compoundRhsIdentity,
                                 rightNV.IsExplicitMove, namedVar.IsExplicitMove,
                                 namedVar.TypeAndValue.IsCxxNullptrT,
                                 rightNV.TypeAndValue.IsCxxNullptrT, namedVar.IsRvalue,
@@ -11866,7 +11884,7 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                             namedVar.IsElementAccess,
                             {}, {}, false, namedVar.ConditionalMoveSources, {},
                             rightNV.TypeAndValue.PointeeConstBit()
-                                && rightNV.TypeAndValue.Pointer, {}, rightNV.CxxArithIdentity,
+                                && rightNV.TypeAndValue.Pointer, {}, compoundRhsIdentity,
                                 rightNV.IsExplicitMove, namedVar.IsExplicitMove,
                                 namedVar.TypeAndValue.IsCxxNullptrT,
                                 rightNV.TypeAndValue.IsCxxNullptrT, false,

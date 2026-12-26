@@ -43,13 +43,13 @@ it. CFlat's own `new`/`delete` do not change.
    memory.cb. Cross-language scalar `new`/`delete` in both directions becomes legal: legs in test_cpp_interop flip
    from documented-error to value legs; the LANGUAGE.md "two families" line becomes "one family". Windows --run stops
    binding the operator new family to the host static runtime (WINRUN2) and binds the image's definitions.
-2. Free routing (NEEDS RULING before build). Once both languages share the dispatch, a pointer can be freed under a
+2. Free routing (RULED 2026-12-24: address-range ownership, see "Rulings 2026-12-24"). Once both languages share the dispatch, a pointer can be freed under a
    different active allocator than the one that allocated it: C++ static-init memory (malloc, before any program)
    freed on a program thread, a C++-internal cache filled on one program thread and freed on another. Today only
    `__try_owner_dealloc` covers cross-program frees. Candidates: an allocator `owns(ptr)` query by address range
    (BlockAllocator knows its blocks), or an allocator-side header (NOT ruled in - see the 2026-09-04 note in
    delete-form-static-analysis.md). Pick one with the maintainer.
-3. `program` teardown vs escaped C++ allocations (NEEDS RULING before build). The program allocator is freed at program
+3. `program` teardown vs escaped C++ allocations (RULED 2026-12-24: retire, do not release, see "Rulings 2026-12-24"). The program allocator is freed at program
    exit, but C++ can park program-thread allocations in storage that outlives the program: function-local statics,
    libc++ locale / iostream caches, a C++ global container. Candidates: route allocations made under a C++ static-init
    guard (`__cxa_guard_acquire` window, MSVC `_Init_thread_header`) to malloc; or keep the allocator's blocks alive
@@ -129,3 +129,23 @@ Facts for the open rulings (no decision):
 Not measured: Windows; .c files; dyld-time frees; -dead_strip / export-list effects; --run image sites without
 repl; libc++ internals without repl; Bucket/Arena as program allocators; aligned forwarding in a program;
 --run with --asan / --heap-audit. --run + program runs (rc 0) though doc/CLI.md says rejected.
+
+## Rulings 2026-12-24 (phases 2 and 3)
+
+Phase 2, free routing. RULED 2026-12-24 (Fable, delegated by the maintainer; DEFAULT - no layout / ABI change; the 2026-09-04 note keeps the header out; veto open):
+a free finds its allocator BY ADDRESS RANGE. `delete` first asks the thread's active allocator whether it owns the pointer, then the
+registered allocators through the existing `__try_owner_dealloc` hook (BlockAllocator registers its ranges like arena and bucket do),
+and a pointer nobody owns goes to malloc's `free`. Rejected: a per-allocation header (changes every block's layout, and malloc blocks
+made before any program have none). Cost: one range test per free, only while a non-malloc allocator is active or registered; the
+default MallocAllocator path is unchanged. Test consequence: p8a (main-thread malloc block freed on a program thread) is freed by
+malloc instead of silently ignored. NOT decided: BlockAllocator's 64 B cap (C++ `string(100)` throws bad_alloc there), Windows.
+
+Phase 3, teardown. RULED 2026-12-24 (Fable, delegated by the maintainer; COMPILER SAFETY - the release at program exit is the compiler's act; veto open):
+a program allocator that still holds LIVE C++-FAMILY allocations at program exit is RETIRED, not released - its blocks stay mapped
+until the process ends and its range stays registered, so a later `delete` of such a pointer (a static destructor, another thread)
+is a no-op and a later read is valid. Each allocator counts live allocations that entered through the C++ replacement functions; a
+count of zero releases the allocator as today, and CFlat-only programs do not change. Rejected: routing static-init guard windows to
+malloc (misses libc++.1 internal caches and a C++ global container grown on a program thread, needs per-platform guard hooks);
+refusing C++ statics on a program thread (libc++ makes them itself). Cost: a program whose C++ code parks or leaks one block keeps
+its allocator's memory. Test consequence: p8b (rc 134 today with BlockAllocator) exits 0. NOT decided: HeapAudit wording for
+blocks in a retired allocator (phase 4 already demands no false LEAK), Windows.

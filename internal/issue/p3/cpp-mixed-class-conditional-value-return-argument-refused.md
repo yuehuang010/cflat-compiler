@@ -133,7 +133,11 @@ C++ aggregate return"; `h9.P2 p = {3, 4}; return p;` and `h9.P2 p{3, 4};` print 
 for a real aggregate, `struct AG { int a; int b; };` in the same header, `h9.AG mk() { return {3, 4}; }` (clang accepts).
 LANDED box 22 (CXXLIST): `return {args};` into a C++ class builds `T tmp = {args};` in the return slot (P2 7, `explicit` refused with
 clang's text, aggregate AG 3 4, copy-only, move-only, std::string, nested, generic, method, lambda; counts match clang++ -std=c++20).
-`return {};` into a C++ class stays refused: `return {}` is the return-block form in CFlat's grammar; changing that is a separate decision.
+`return {};` into a C++ class is not supported: `return {}` is the return-block form in CFlat's grammar; changing that is a separate decision.
+Measured 2026-12-24 (master 8e7180b33): it is NOT always refused. `std.string f(bool b) { if (b) return {}; return std.string("x"); }`
+compiles and `f(true)` gives "x" (the empty return block does nothing and the function goes on; clang ""). The same with a CFlat struct
+`P f(bool b) { if (b) return {}; P q = {a = 1}; return q; }` gives 1. Silent wrong value; at least refuse `return {}` in a function
+that returns a value. Meaning `T()` there NEEDS A RULING.
 STILL OPEN after CXXLIST (review 2026-12-16, INCOMPLETE, not a regression): a call inside the return braces is moved, not built in place.
 `pb.P retcall() { return {plain()}; }` gives c1 cp0 mv1 d2 (clang c1 cp0 mv0 d1), and a class with neither copy nor move constructor is
 refused (`return {nm()};` "call to deleted constructor"; clang prints 6). The declaration form `T x = {f()};` builds in place through

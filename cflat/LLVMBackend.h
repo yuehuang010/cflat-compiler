@@ -337,6 +337,10 @@ struct GenericTemplateState
         bool pointerOnly = false;
         // The instance is built already: the walk creates its statics where it first asks for it.
         bool staticsOnly = false;
+        // While a layout is pending, drains build only what it needs (neededNow); a record that waits
+        // for that layout has the level of the drain that set it aside (0: none).
+        bool neededNow = false;
+        size_t heldLevel = 0;
         // This record as a level below the bodies that queued it.
         Chain chain;
     };
@@ -1539,6 +1543,8 @@ public:
         bool FuncPtrVariadic : 1 = false;
         // C `R (*)()` has no prototype; unlike `(void)` it does not constrain call arity.
         bool FuncPtrNoPrototype : 1 = false;
+        // Mapped from a C++ spelling: a store into such a slot hands the value to C++.
+        bool FuncPtrFromCxx : 1 = false;
         // simd<T,N>: lowers to LLVM <N x T>. Register-resident primitive - never combined with
         // Pointer or ConstArraySize.
         bool IsSimd : 1 = false;
@@ -2074,6 +2080,7 @@ public:
         bool FuncPtrReturnAlias = false;
         bool FuncPtrVariadic = false;
         bool FuncPtrNoPrototype = false;
+        bool FuncPtrFromCxx = false;
         int FuncPtrReturnPointerDepth = 0;
         std::string FuncPtrReturnResolvedKey;
         int64_t FuncPtrReturnConstMask = -1;
@@ -2171,6 +2178,7 @@ public:
             s.FuncPtrReturnAlias = t.FuncPtrReturnAlias;
             s.FuncPtrVariadic = t.FuncPtrVariadic;
             s.FuncPtrNoPrototype = t.FuncPtrNoPrototype;
+            s.FuncPtrFromCxx = t.FuncPtrFromCxx;
             s.FuncPtrReturnPointerDepth = t.FuncPtrReturnPointerDepth;
             s.FuncPtrReturnResolvedKey = t.Rare.get().FuncPtrReturnResolvedKey;
             s.FuncPtrReturnConstMask = t.FuncPtrReturnConstMask;
@@ -2271,6 +2279,7 @@ public:
             t.FuncPtrReturnAlias = FuncPtrReturnAlias;
             t.FuncPtrVariadic = FuncPtrVariadic;
             t.FuncPtrNoPrototype = FuncPtrNoPrototype;
+            t.FuncPtrFromCxx = FuncPtrFromCxx;
             t.FuncPtrReturnPointerDepth = FuncPtrReturnPointerDepth;
             if (!FuncPtrReturnResolvedKey.empty() || t.Rare.engaged()) t.Rare.mut().FuncPtrReturnResolvedKey = FuncPtrReturnResolvedKey;
             t.FuncPtrReturnConstMask = FuncPtrReturnConstMask;
@@ -2685,6 +2694,15 @@ public:
         ColdField<std::string> FieldPathRoot;
         ColdField<std::string> ThisFieldPath;
         antlr4::ParserRuleContext* SourceExpressionContext = nullptr;
+        // Call arguments and operands only: consumeLog_ length + 1 and move-event count after their
+        // own evaluation (0 = not recorded), and the argument's tree or operand's name. Not cached.
+        uint32_t ConsumeMark = 0;
+        uint32_t MoveEventMark = 0;
+        antlr4::ParserRuleContext* ConsumeContext = nullptr;
+        ColdField<std::string> ConsumeName;
+        ColdField<std::string> ConsumePath;
+        // A converting constructor reads this argument's source after every argument has run.
+        bool ConsumeBorrowed = false;
         // Expression-local count produced by `new T[n]`. A bound local stores this immediately
         // in RawArrayLengthStorage so branch-local SSA never survives as binding metadata.
         // Runtime array state for a local pointer/view binding. -1 means scalar/unknown; values
@@ -3616,6 +3634,8 @@ public:
     // Return-result alloc-align channel (mirror of lastCallReturnsOwned). Set from the callee's
     // return-type AllocAlignValue at the call; consumed in ParseDeclaration into NamedVariable.AllocAlignment.
     uint64_t lastCallReturnsAllocAlign = 0;
+    std::unordered_set<std::string> interfaceKinds_;   // generic interface instances queued or half built
+    bool layoutStepActive = false;   // a generic instance is only being laid out: no body may be emitted
     bool currentFunctionReturnsOwned = false; // true when current function is declared with move T* or move string return type
     bool currentFunctionReturnIsArrayView = false; // true when the current function's return type is a `T[]` array-view
     std::string currentFunctionReturnTypeName; // declared return TypeName of the current function (e.g. an interface name); used to box a returned concrete pointer into the interface fat pointer
@@ -3919,6 +3939,8 @@ public:
     };
     std::vector<AliasReturnTempSlot> aliasReturnTempSlots_;
     std::vector<llvm::Value*> tempFieldValues_;
+    // Objects a by-value operator[] on a temporary's field returned: temporaries themselves (see RegisterTempSubscriptValue).
+    std::vector<llvm::WeakVH> tempSubscriptValues_;
     EmptyFastMap<const llvm::Value*, std::vector<std::string>> bondedValues_;
 
     std::vector<NullCoalesceJoin> nullCoalesceJoins_;
@@ -3977,6 +3999,9 @@ public:
     void PropagateAliasValue(llvm::Value* trueValue, llvm::Value* falseValue,
                              llvm::Value* joined);
     void RegisterTempFieldValue(llvm::Value* value);
+    // An element of such a value is borrowed from a temporary, also through parentheses or a cast.
+    void RegisterTempSubscriptValue(llvm::Value* value);
+    bool IsTempSubscriptValue(const llvm::Value* value) const;
     bool IsTempFieldValue(const llvm::Value* value) const;
     void PropagateTempFieldValue(llvm::Value* trueValue, llvm::Value* falseValue,
                                  llvm::Value* joined);
@@ -4455,16 +4480,6 @@ private:
     };
     EmptyFastMap<llvm::Function*, std::vector<PendingReturnDangleCheck>> pendingReturnDangleChecks_;
 
-    // A source loop statement: its first repeated block and its 'break' target.
-    struct LexicalLoop
-    {
-        llvm::WeakVH Header;
-        llvm::WeakVH Resume;
-    };
-    EmptyFastMap<llvm::Function*, std::vector<LexicalLoop>> lexicalLoops_;
-
-    // Call while the loop's own scope frame is the innermost one (its resumeBlock is taken).
-    void MarkLoopHeader(llvm::BasicBlock* header);
 
     void RecordPendingReturnDangleCheck(llvm::AllocaInst* slot, llvm::LoadInst* returnedLoad,
                                         int line, int col, const std::string& ifaceName);
@@ -4473,6 +4488,21 @@ private:
     // Drop a function's pending return-dangle checks without analyzing them (an aborted body
     // has a partial CFG - same rationale as DiscardNullDerefEvents).
     void DiscardPendingReturnDangleChecks(llvm::Function* F);
+
+    // Owning locals whose block scope ended in a function (its exit ran their destructor). A borrow of
+    // one that a return can reach dangles like a live owner's; the return judges them at body end.
+    struct EndedOwner
+    {
+        llvm::AllocaInst* Slot = nullptr;
+        uint64_t BindOrder = 0;  // the oldest binding of a slot decides
+        bool Owner = false;      // the owner predicate, fixed when the scope ended
+    };
+    EmptyFastMap<llvm::Function*, std::vector<EndedOwner>> endedOwners_;
+    void RecordEndedOwners(const StackState& frame);
+    // The slots of F's ended owners whose oldest binding is an owner.
+    std::vector<llvm::AllocaInst*> EndedOwnerSlots(llvm::Function* F) const;
+    // The owner predicate for a named local: it frees its value when its scope exits.
+    bool IsOwnerVariable(const NamedVariable& nv);
 
     /*
      * Deferred definitely-null interface dispatch check (see
@@ -4706,6 +4736,7 @@ private:
     // Held by pointer so BuilderState can park it (ValueMap cannot move). One function body's worth.
     using OperandSourceMap = llvm::ValueMap<llvm::Value*, NamedVariable>;
     std::shared_ptr<OperandSourceMap> operandSources_;
+    llvm::ValueMap<llvm::Value*, llvm::Value*> armOwnedSlots_;  // entries drop with their value
     OperandSourceMap& OperandSources()
     {
         if (!operandSources_) operandSources_ = std::make_shared<OperandSourceMap>();
@@ -5318,6 +5349,19 @@ private:
     // Per-llvm::Function move-event log (move-dataflow). Appended in emission
     // order; consumed and cleared by RunMoveDataflow. Cleared by ResetForReanalysis.
     EmptyFastMap<llvm::Function*, std::vector<movedf::Event>> moveEventLog_;
+    // MOVCALL: every ownership transfer of a named source, in emission order. A call argument
+    // records the log length (NamedVariable::ConsumeMark); entries past it came from later arguments.
+    // `directArg` is the call argument whose own `move` made the entry: that call ignores it.
+    struct ConsumeRecord { const llvm::Function* function; std::string name; std::string path;
+                           const antlr4::ParserRuleContext* directArg; };
+    std::vector<ConsumeRecord> consumeLog_;
+    // What the `operator[]` overload resolved at each subscript returns, keyed by the index expression.
+    std::unordered_map<const antlr4::ParserRuleContext*, TypeAndValue> subscriptResults_;
+    const antlr4::ParserRuleContext* consumeArgTag_ = nullptr;
+    std::vector<std::string> consumedFieldRoots_;
+    void NoteConsume(const std::string& name, const std::string& path);
+    // A call argument or operand has just been evaluated: later consumes are past these marks.
+    void StampCallArgument(NamedVariable& argument, antlr4::ParserRuleContext* context = nullptr);
     // Per-llvm::Function explicit-move null-state event log. Separate stream from moveEventLog_
     // on purpose (see the nulldf namespace comment); consumed per function by
     // RunNullDerefDataflow and swept by RunMoveDataflow. Cleared by ResetForReanalysis.
@@ -5624,6 +5668,8 @@ private:
     EmptyFastMap<std::string, AbiRecipe> cxxLazyFunctionPointerRecipes_;
     // Reverse thunks built with no plan over a slot the C rules misread; fine to call from CFlat only.
     std::map<const llvm::Function*, std::string> cxxUnplannedCallbackThunks_;
+    // C++ template wrappers whose callback arguments were judged and accepted.
+    std::set<std::string> cxxAcceptedCallbackCallees_;
     // Spellings only a callback plan's own request could map; import had them unmapped before it.
     std::set<std::string> cxxCallbackRequestedSpellings_;
     EmptyFastMap<std::string, std::vector<FunctionSymbol>> functionTable;
@@ -6746,6 +6792,7 @@ private:
         bool canPassInRegisters = false;       // trivial_abi: clang passes and returns it in registers
         bool isEmptyRecord = false;            // clang isEmpty(): no register slot at all
         bool passedInFpRegisters = false;      // HFA / SSE class: integer storage cannot mimic it
+        std::string fpLeaves;                  // its scalar leaves (RawRecord::fpLeaves)
         bool hasDeletedDefaultCtor = false;
         bool hasDeletedCopyCtor = false;
         bool hasDefaultCtor = false;
@@ -7250,14 +7297,18 @@ private:
     // finalization, when every implementor is registered. Every site that shares the thunk is
     // recorded, not just the first: the diagnostic must report the user's line rather than a
     // library's, and must stay silent if ANY sharer could not be reasoned about.
+    // Rebox: fat value -> fat value of DstInterface. Test (`is`) and VTable (`as`): typedesc -> whether it
+    // implements DstInterface / its vtable for it, null when it does not.
+    enum class InterfaceThunk { Rebox, Test, VTable };
     struct DeferredInterfaceRebox
     {
         std::string DstInterface;
         llvm::Function* Thunk = nullptr;
         std::vector<InterfaceReboxSite> Sites;
+        InterfaceThunk Kind = InterfaceThunk::Rebox;
     };
     std::vector<DeferredInterfaceRebox> deferredIfaceRebox_;
-    EmptyFastMap<std::string, size_t> deferredIfaceReboxIndex_;
+    EmptyFastMap<std::string, size_t> deferredIfaceReboxIndex_;  // by thunk name
     // Set once EmitDeferredInterfaceReboxBodies has run. A thunk handed out after that would
     // reach the verifier bodyless (internal linkage), so it is emitted on the spot instead.
     bool deferredIfaceReboxDrained_ = false;
@@ -7741,7 +7792,29 @@ private:
     // and give the operator call's argument the same facts a function-call argument would carry.
     void ForgetOperandSource(llvm::Value* value) { if (operandSources_) operandSources_->erase(value); }
     void NoteOperandSource(llvm::Value* value, const NamedVariable& source);
+    // The slot a `?:` arm registered as the owner of its value: a receiver operator runs on that slot.
+    void NoteArmOwnedSlot(llvm::Value* value, llvm::Value* slot)
+    {
+        if (value != nullptr && slot != nullptr) armOwnedSlots_[value] = slot;
+    }
+    llvm::Value* FindArmOwnedSlot(const llvm::Value* value) const
+    {
+        if (value == nullptr) return nullptr;
+        auto found = armOwnedSlots_.find(const_cast<llvm::Value*>(value));
+        return found != armOwnedSlots_.end() ? found->second : nullptr;
+    }
     void ApplyOperandSource(NamedVariable& argument);
+    /*
+     * The one answer to "which slot does this struct operand already live in": a registered arm
+     * slot, a subobject of a statement temporary, or the temporary holding the value itself. Its
+     * owner destroys it, so a caller binds it and never spills or registers a copy. nullptr when
+     * the value has no owned home (a named lvalue keeps its NamedVariable storage).
+     */
+    llvm::Value* FindOperandHome(llvm::Value* value);
+    llvm::Value* FindOperandHomeInBlock(llvm::Value* value, llvm::Instruction* before);
+    bool IsOwnedTempAddress(const llvm::Value* address) const;
+    // A home a statement temporary owns; a join of named objects' slots is not one.
+    bool IsTemporaryHome(const llvm::Value* slot) const;
     // The operator lowering already owns this `?:` operand's temporary.
     void NoteOperandTempRegistered(llvm::Value* value, const std::string& typeName);
     llvm::Value* OperatorReceiverTempSlot(const NamedVariable& arg);
@@ -7755,6 +7828,7 @@ private:
     };
     PendingOperatorReceiver pendingOperatorReceiver_;
     static void CopyArgumentOwnershipFacts(NamedVariable& argument, const NamedVariable& source);
+    static void CopyConsumeFacts(NamedVariable& argument, const NamedVariable& source);
     // A call result, direct or reloaded from the slot of an ABI-lowered call (`function<string()>`).
     bool IsProducedStringCallResult(llvm::Value* value) const;
     // A string value with no storage and no known owner: a call result, or a field read off a temporary.
@@ -7958,6 +8032,8 @@ private:
     // Symbol prefix of the deferred interface -> interface rebox thunks. The destination
     // interface name follows verbatim, so the pair round-trips through a bitcode module.
     static constexpr std::string_view kInterfaceReboxPrefix = "__iface_rebox.";
+    static constexpr std::string_view kInterfaceTestPrefix = "__iface_is.";
+    static constexpr std::string_view kInterfaceVTablePrefix = "__iface_vtable.";
     // A pointer load out of a place a hand-over empties; the slot a `?:` move records its source in.
     static constexpr const char* kTakenPointerMD = "cflat.taken-pointer";
     static constexpr const char* kMoveSourceSlotMD = "cflat.move-source-slot";
@@ -8890,6 +8966,7 @@ private:
         decltype(aliasTransferResults_) aliasTransferResults_;
         decltype(aliasReturnTempSlots_) aliasReturnTempSlots_;
         decltype(tempFieldValues_) tempFieldValues_;
+        decltype(tempSubscriptValues_) tempSubscriptValues_;
     };
     DetectionLedgerSnapshot SnapshotDetectionLedgers() const;
     void RestoreDetectionLedgers(DetectionLedgerSnapshot snapshot);
@@ -9157,6 +9234,9 @@ private:
     // malformed registry cannot recurse forever.
     bool TypeOwnsUniquePointer(const std::string& typeName, std::string* outPath = nullptr,
                                std::unordered_set<std::string>* seen = nullptr) const;
+
+    // A bitwise copy shares an owner a callee may replace: non-copyable, or a string / closure field.
+    bool BitCopySharesOwner(const std::string& typeName) const;
 
     bool HasCopyOverloadFor(const std::string& typeName) const;
 
@@ -9790,6 +9870,8 @@ private:
                                         std::string& error,
                                         const std::string& infixOperator,
                                         bool uniqueRegistration);
+    std::vector<std::string> FunctionValueSignatureTypes(const NamedVariable& arg) const;
+    void DecodeThinElementArguments(std::vector<NamedVariable>& arguments);
     bool RequestCxxFunctionTemplate(const std::string& functionName,
                                     const std::string& ownerType,
                                     const std::vector<std::string>& explicitArgs,
@@ -10313,7 +10395,7 @@ public:
     bool FoldableStaticValue(const cflat_cinterop::RawCxxStaticVar& variable, int64_t value);
     CxxStaticDataValueStatus LookupCxxStaticDataValue(
         const std::string& owner, const std::string& member, int64_t& value);
-    bool CxxStaticDataIsUnsigned(const std::string& owner, const std::string& member);
+    bool CxxStaticDataIsUnsigned(const std::string& owner, const std::string& member, std::string* typeName = nullptr);
     bool IsCxxAnonymousNamespaceClassName(const std::string& name) const;
 private:
     // Binds a constant C++ namespace-scope variable (or variable-template specialization)
@@ -11146,6 +11228,7 @@ public:
         std::vector<llvm::Value*> aliasTransferResults;
         std::vector<AliasReturnTempSlot> aliasReturnTempSlots;
         std::vector<llvm::Value*> tempFieldValues;
+        std::vector<llvm::WeakVH> tempSubscriptValues;
         // Per-function global ledgers: a nested emission's function entry clears them.
         EmptyFastMap<const llvm::Value*, std::string> globalAssignBorrowOrigin;
         EmptyFastSet<const llvm::Value*> globalAssignBorrowedAddress;
@@ -11448,6 +11531,7 @@ public:
 
     // Canonical interface lookup. Callers must not choose between a bare key and a qualified key
     // themselves: a namespace-local interface shadows a global interface of the same tail name.
+    bool IsUnaliasedBareName(const std::string& name) const;
     bool HasInterface(const std::string& name) const;
     const std::vector<InterfaceMethod>* FindInterface(const std::string& name) const;
 
@@ -11794,7 +11878,7 @@ public:
 
     llvm::GlobalVariable* GetOrCreateVTable(const std::string& structName, const std::string& ifaceName);
 
-    llvm::Value* BuildInterfaceFatValue(llvm::GlobalVariable* vtable, llvm::Value* dataPtr);
+    llvm::Value* BuildInterfaceFatValue(llvm::Value* vtable, llvm::Value* dataPtr);
 
     // Coerce ONE call argument to an INTERFACE-typed parameter: box a concrete class/struct
     // (value or pointer) into a fat pointer, or upcast an already-boxed interface value.
@@ -11935,6 +12019,10 @@ public:
     ReceiverEffect CallReceiverEffect(const llvm::CallBase* call) const;
     // unique<T>::valid() / operator!: true / false = the call answers "holds an object" / "holds none".
     std::optional<bool> CoreUniqueNullTest(const llvm::CallBase* call) const;
+    // A call to the library unique<T>::get(), which hands out the pointer its receiver holds.
+    bool IsCoreUniqueGet(const llvm::CallBase* call) const;
+    // A call to a struct's destructor, as a scope's cleanup makes.
+    bool IsDestructorCall(const llvm::CallBase* call) const;
     // Answers whether this parameter/return consumes ownership: explicit move, or a by-value core unique<T>.
     bool IsMoveOrCoreUniqueValue(const TypeAndValue& t) const;
     // Interface by-value ownership: explicit move/unique, or a non-copyable value type.
@@ -12009,6 +12097,9 @@ public:
     // Get-or-create the empty `__iface_rebox.<dstIface>` thunk. One thunk per destination
     // interface: the lowering depends only on dstIface, so every site can share it.
     llvm::Function* GetOrCreateInterfaceReboxThunk(const std::string& dstIface);
+    // The shared bodyless thunk of `iface`; `site` null records no diagnostic site.
+    llvm::Function* GetOrCreateDeferredInterfaceThunk(InterfaceThunk kind, const std::string& iface,
+        llvm::FunctionType* fnTy, const InterfaceReboxSite* site);
 
     // Exception-safe bracket around SaveBuilderState/RestoreBuilderState. Needed wherever a
     // nested emission happens MID-BODY: it also parks the enclosing function's return contract,
@@ -12097,6 +12188,20 @@ public:
     // destination vtable. No match yields a zeroed fat pointer, like a failed `as <Interface>`.
     // Taken BY VALUE: emitting a body can append to deferredIfaceRebox_ and reallocate it.
     void EmitInterfaceReboxBody(DeferredInterfaceRebox site);
+    static constexpr std::string_view InterfaceThunkPrefix(InterfaceThunk kind)
+    {
+        return kind == InterfaceThunk::Test ? kInterfaceTestPrefix
+            : kind == InterfaceThunk::VTable ? kInterfaceVTablePrefix : kInterfaceReboxPrefix;
+    }
+    void EmitTypeDescLookupBody(const DeferredInterfaceRebox& site);
+
+    // The run-time `is` / `case` test of a typedesc (null: false) against an interface, answered at
+    // finalization like a rebox: an implementor registered after the asking body still counts.
+    llvm::Value* TypeDescImplementsInterface(llvm::Value* typeDesc, const std::string& ifaceName);
+    // The same for `as`: the vtable to pair with the object, null when the class does not implement it.
+    llvm::Value* InterfaceVTableOfTypeDesc(llvm::Value* typeDesc, const std::string& ifaceName);
+    std::vector<std::pair<std::string, llvm::GlobalVariable*>> InterfaceImplementors(
+        const std::string& ifaceName) const;
 
     // With no case to match, every call of the thunk returns a null vtable that the next method
     // call dispatches through. An empty case list is NOT by itself proof of that: a generic
@@ -12482,6 +12587,24 @@ public:
     bool NullExplicitFunctionMoveToValue(const TypeAndValue& param, const NamedVariable& arg);
     LLVM_ATTRIBUTE_NOINLINE void CheckDuplicateMoveParamSources(
         const std::vector<TypeAndValue>& params, const std::vector<NamedVariable>& args);
+    // `arm`: reached through `?:` / `??`; `offset`: an operand of `+` / `-`; `deref`: through `*`.
+    struct ArgumentPlace { std::string name; std::string path; bool address;
+                           bool arm = false; bool offset = false; bool deref = false;
+                           std::vector<antlr4::ParserRuleContext*> subscripts = {}; };
+    // The declared type the place names, when known. `isCall`: a by-value `operator[]` is on the way.
+    // `through`: length of the path up to the last raw pointer it steps through.
+    bool LeadsToOtherObject(const TypeAndValue& type) const;
+    std::optional<TypeAndValue> PlaceType(const ArgumentPlace& place, bool& isCall, size_t& through) const;
+    void CollectArgumentPlaces(antlr4::tree::ParseTree* node, bool consuming, bool pointerArithmetic,
+                               bool address, std::vector<ArgumentPlace>& places);
+    void CollectPostfixPlaces(antlr4::ParserRuleContext* postfix, size_t end, bool consuming,
+                              bool pointerArithmetic, bool address, std::vector<ArgumentPlace>& places);
+    void CollectReceiverPlaces(const std::vector<NamedVariable>& args, std::vector<ArgumentPlace>& places);
+    LLVM_ATTRIBUTE_NOINLINE void NoteCallArgumentConsumes(
+        const std::vector<TypeAndValue>& params, const std::vector<NamedVariable>& args);
+    LLVM_ATTRIBUTE_NOINLINE void CheckConsumedCallArguments(
+        const std::vector<TypeAndValue>& params, const std::vector<NamedVariable>& args,
+        bool calleeIsMethod, const std::vector<std::vector<ArgumentPlace>>* collected = nullptr);
     LLVM_ATTRIBUTE_NOINLINE void CheckConditionalMoveParamDiagnostics(
         const std::string& functionName, const TypeAndValue& param,
         const NamedVariable& arg);
@@ -12625,6 +12748,10 @@ public:
                                         bool strictCxxScalarType = false,
                                         bool allowPointerRefTemporary = false);
     llvm::Value* LowerRvalueRefArg(const NamedVariable& arg, const TypeAndValue& param, bool cxxCallee = false);
+    // B2ADJ: a derived or virtual-base pointer bound to a C++ `T* const&` / `T*&&` converts first.
+    bool CxxPointerRefNeedsBaseConversion(const NamedVariable& arg, const TypeAndValue& param) const;
+    llvm::Value* ConvertCxxPointerRefValue(const NamedVariable& arg, const TypeAndValue& param,
+                                           llvm::Value* value);
 
     /*
      * Is this argument PROVABLY unusable for this parameter? Deliberately one-sided, and NOT
@@ -13740,6 +13867,7 @@ public:
             bool rhsConstRef = false;       // a copy assignment whose source parameter is `const T&`
             bool needsLocalDefinition = false;
             bool isNoexcept = false;
+            bool isTemplateSpecialization = false;   // deduced from the call, so no header names its params
             int refQualifier = cflat_cinterop::CxxRefQualifierNone;
             int access = 0;
             cflat_cinterop::RawAbi abi;
@@ -13943,11 +14071,20 @@ public:
         return walkedStructDefinitions_.count(typeName) != 0
             && userNoArgCtorTypes_.count(typeName) == 0;
     }
+    // Written constructors, noted with the layout and shared by every file of the compile.
+    void NoteUserConstructor(const std::string& typeName, bool noArg)
+    {
+        userCtorTypes_.insert(typeName);
+        if (noArg) userNoArgCtorTypes_.insert(typeName);
+    }
+    bool HasUserConstructor(const std::string& typeName) const { return userCtorTypes_.count(typeName) != 0; }
+    bool HasUserNoArgConstructor(const std::string& typeName) const { return userNoArgCtorTypes_.count(typeName) != 0; }
     // Built-in structs whose fields carry no initializers (the compiler declares them, nothing to
     // walk). Kept across ResetForReanalysis, unlike the walk facts above.
     EmptyFastSet<std::string> builtinStructDefaults_;
     EmptyFastSet<std::string> walkedStructDefinitions_;
     EmptyFastSet<std::string> userNoArgCtorTypes_;
+    EmptyFastSet<std::string> userCtorTypes_;
 
     // T272: true when a CFlat struct declares no constructor that takes parameters (only the
     // synthesized no-arg one, or none): a constructor call with arguments can never bind to it.
@@ -14678,6 +14815,9 @@ public:
                                              llvm::Value* intoSlot = nullptr,
                                              bool allowTemplateClassConversion = false,
                                              bool allowScalarNarrowing = false);
+    bool MaterializeImplicitCxxClassArgumentImpl(NamedVariable& arg, const TypeAndValue& param,
+                                                 llvm::Value* intoSlot, bool allowTemplateClassConversion,
+                                                 bool allowScalarNarrowing);
     // Construct `targetType` through the generated C++ constructor wrapper `wrapperName` fed
     // `source`; `arg` becomes the built object (an owned temporary, or `intoSlot` when given).
     void ConstructThroughCxxCtorWrapper(NamedVariable& arg, const NamedVariable& source,
@@ -14714,7 +14854,8 @@ public:
                                                                bool probeOnly = false);
     // Part B (call arguments): `arg` reaches the by-value native struct parameter `param` only
     // through one of its converting constructors. Probe only; never emits.
-    bool NativeConvertingCtorArgument(const NamedVariable& arg, const TypeAndValue& param);
+    bool NativeConvertingCtorArgument(const NamedVariable& arg, const TypeAndValue& param,
+                                      std::string_view sourceText = {});
     std::string UnconvertibleNativeStructSource(const NamedVariable& source, llvm::Value* value,
                                                 const TypeAndValue& param,
                                                 bool* pointerSource = nullptr);
@@ -15325,6 +15466,10 @@ public:
     void RegisterPendingSyntheticCRecord(const std::string& ctype);
     // C++ records laid out with an opaque-bytes field, keyed by LLVM type (BindLazyCxxStdField).
     EmptyFastMap<llvm::StructType*, std::string> cxxOpaqueFieldOwners_;
+    // Imported classes clang passes in FP registers: byte offset and type of every scalar leaf, so the
+    // C rules classify them right whatever storage CFlat gives them.
+    EmptyFastMap<llvm::StructType*, std::vector<std::pair<uint64_t, llvm::Type*>>> cxxFpRecordLeaves_;
+    void RecordCxxFpRecordLeaves(const std::string& typeName, const std::string& leaves);
     // Fields of imported records too deep to carry (opaque bytes): a read is refused, layout stays.
     EmptyFastMap<llvm::StructType*, std::set<std::string>> tooDeepOpaqueFields_;
     bool IsTooDeepOpaqueField(llvm::StructType* owner, const std::string& field) const
@@ -17139,6 +17284,9 @@ public:
      * this map; every ordinary use of the global still goes through the normal global path.
      */
     void SetConstGlobalInt(const std::string& name, int64_t value, const std::string& typeName = {});
+    // A C++ namespace or class constant: typed when it is a plain integer of at most 64 bits.
+    void SetCxxConstGlobalInt(const std::string& name, const TypeAndValue& type, const llvm::Constant* init,
+                              int64_t value);
     void EraseConstGlobalInt(const std::string& name);
     // A namespace global hides an outer const of its name from its declaration on.
     void RecordNamespaceGlobalSite(const std::string& key, antlr4::ParserRuleContext* declarator);
@@ -17232,9 +17380,36 @@ public:
     bool IsEmptyCxxValueOmittedOnItanium(const TypeAndValue& tv);
     // A record CFlat lays out as opaque integer storage (std::complex).
     bool CxxRecordHidesAbiFields(const std::string& typeName) const;
-    // The class of a by-value slot the C rules misread with no plan (hidden storage in FP registers).
+    // The class of a by-value slot the C rules misread with no plan: hidden storage in FP registers
+    // whose scalar leaves are not known either (a vector, a 16-bit or extended float).
     std::string CxxSlotMisreadWithoutPlan(const TypeAndValue& ret, const std::vector<TypeAndValue>& params);
+    // The class of a by-value parameter with hidden FP storage when no imported header declares a
+    // function pointer of this signature. The C rules lower it right, so this only decides which
+    // hand-overs to a C++ template or std::function are refused.
+    std::string CxxUndeclaredCallbackClass(const TypeAndValue& ret, const std::vector<TypeAndValue>& params);
+    // Both, as every refusal reads them.
+    std::string CxxRefusedCallbackClass(const TypeAndValue& ret, const std::vector<TypeAndValue>& params);
     void RefuseUnplannedCxxCallback(const std::string& typeName);
+    // The refused class of the CFlat function value this argument passes ("" = none: another shape,
+    // null, a value C++ made). bareFunction: a function name or lambda, not a function<> value. misread:
+    // the C rules lower the shape wrong, so only a value proven to come from C++ is exempt.
+    std::string RefusedCallbackArgument(const NamedVariable& arg, bool& bareFunction, bool& misread);
+    // The value is null, or was read from a C++ slot or C++ call: no CFlat function reaches C++.
+    // localHistory: a local counts when every value stored into it so far qualifies.
+    bool CallbackValueIsNotCFlat(llvm::Value* value, bool localHistory, int depth = 0) const;
+    bool CallbackSlotHoldsNoCFlat(llvm::Value* address, bool localHistory, int depth = 0) const;
+    bool IsCxxFunctionSymbol(const llvm::Function* fn) const;
+    // A template argument of this class (at any depth) is the function pointer type itself, so the
+    // instance declares the shape: vector<F>, map<int, F>, swap's own T.
+    bool CxxInstanceNamesCallback(const std::string& typeName, const TypeAndValue& callback) const;
+    // Refuses the undeclared CFlat callbacks of one C++ template call (bindKinds: RawSig::paramBindKinds);
+    // an accepted callee is remembered, so the call itself does not judge its lowered arguments again.
+    void JudgeCxxTemplateCallbacks(const std::string& calleeName, const std::string& ownerType,
+                                   const std::vector<NamedVariable>& arguments);
+    // The argument converts to this C++ class (std::function, std::optional<F>, a template constructor).
+    void RefuseUnplannedCallbackConversion(const NamedVariable& arg, const std::string& typeName);
+    // A function value stored into a C++-typed slot: refused only when its shape cannot be lowered.
+    void RefuseUnplannedCallbackStore(const TypeAndValue& slot, llvm::Value* value, llvm::Value* address);
     // Refuses a C++ call that receives a reverse thunk recorded in cxxUnplannedCallbackThunks_.
     void RefuseUnplannedCallbackArguments(const std::vector<llvm::Value*>& args);
     llvm::Value* EmitAbiLoweredCall(const FunctionSymbol& candidate, std::vector<llvm::Value*>& argList,
@@ -17678,6 +17853,7 @@ public:
         size_t Owner = 0;
         const llvm::Function* Function = nullptr;   // identity only
         bool FromGenericAggregateBody = false;
+        bool InPlaceCtor = false;                   // a CtorReturn site of a ctor building in its slot
     };
     std::vector<ThisClosureCopySite> thisClosureCopySites_;
     // Every Function of a pushed non-CtorReturn site from a generic aggregate body (grow-only, so a
@@ -17691,10 +17867,11 @@ public:
     }
     // Ctor functions returning their object by value: their CtorReturn site stands for every
     // relocation inside them.
-    EmptyFastMap<const llvm::Function*, std::string> byValueCtorStructs_;
+    EmptyFastMap<const llvm::Function*, ThisClosureCopySite> byValueCtorStructs_;
     bool MakeThisClosureCopySite(const std::string& typeName, ThisClosureCopyKind kind,
                                  ThisClosureCopySite& site);
-    void NoteThisClosureCopySite(const std::string& typeName, ThisClosureCopyKind kind);
+    void NoteThisClosureCopySite(const std::string& typeName, ThisClosureCopyKind kind,
+                                 bool inPlaceCtor = false);
     void NoteThisClosureMemberCall(const llvm::Function* callee);
     // The type itself, or one held by value in it, that stores a this-capturing closure; empty
     // when none does.
@@ -18198,7 +18375,11 @@ public:
         const std::string& parameterName, std::string& out) const;
     bool TryGetScanTimeFieldOffset(const std::string& typeName, const std::vector<std::string>& path,
                                    int64_t& out) const;
+    // The width and signedness of a constant's declared integer type (bool is 1 bit, unsigned), unpromoted.
+    // The one reader of a constant's type for every fold: `uint` is u32 here, enums read their backing.
+    bool TryGetConstIntegerType(const std::string& typeName, int& bits, bool& isUnsigned) const;
     bool TryGetScanTimeIntegerCast(const std::string& typeName, int64_t value, int64_t& out) const;
+    bool TryGetScanTimeTypeAlign(const std::string& typeName, int64_t& out) const;
     bool IsNamespace(const std::string& name, bool rootOnly = false) const;
     bool IsImportAlias(const std::string& name) const;
     bool IsImportAliasMember(const std::string& alias, const std::string& member) const;

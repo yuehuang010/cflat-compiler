@@ -21,4 +21,4 @@ Still refused (clang accepts): `>>` on statics; `v > -1` style mixed-sign compar
 
 MOVED 2026-11-18: the bug (compiler error until the feature is built) is
 `internal/issue/p3/non-constant-array-bound-silently-one-element.md`; the feature (C VLA, optional) is
-`internal/issue/p4/runtime-sized-arrays-vla.md`.
+`internal/issue/p3/runtime-sized-arrays-vla.md`.

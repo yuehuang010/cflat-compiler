@@ -152,7 +152,7 @@ The gap is NARROW: move dataflow checks direct field reads on a moved owning-str
 NOT a method/operator call where the moved local is the RECEIVER (`a->id` via `operator->`,
 `a.valid()`). Fixing that one dataflow hole gives library `unique<T>` the builtin's
 use-after-move story, and benefits EVERY owning value type (ComPtr, list, ...), not just
-unique<T>. Related existing issue: `p3/deref-of-moved-pointer-guard-inside-callee.md`.
+unique<T>. Related existing issue: `p4/deref-of-moved-pointer-guard-inside-callee.md`.
 
 **Guiding balance rule (from the maintainer 2026-08-31): keep the builtin's helpful errors.**
 Operationalized as: compiler blessing of `unique<T>` is limited to DIAGNOSTIC WORDING and

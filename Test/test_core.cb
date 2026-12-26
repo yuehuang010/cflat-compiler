@@ -3775,6 +3775,26 @@ int testStringAPI()
     sbb.append(2.718);
     passed += Test("sb append double", sbb.toString(), "2.718");
 
+    // stringbuilder: append(char) is the character, append(i8) stays a number
+    char sbLetter = 'A';
+    const char* sbText = "xyz";
+    i8 sbSmall = 5;
+    sbb.clear();
+    sbb.append('!');
+    sbb.append(sbLetter);
+    sbb.append(sbText[1]);
+    passed += Test("sb append char", sbb.toString(), "!Ay");
+    sbb.clear();
+    sbb.append(sbSmall);
+    sbb.append((u8)6);
+    sbb.append(65);
+    passed += Test("sb append small ints", sbb.toString(), "5665");
+    sbb.clear();
+    sbb.append((i16)-300);
+    sbb.append('|');
+    sbb.append((u16)60000);
+    passed += Test("sb append i16 char u16", sbb.toString(), "-300|60000");
+
     // stringbuilder: append(string_view)
     string svsrc = "hello world";
     string_view* sv = svsrc.view();
@@ -7655,7 +7675,7 @@ int testNarrowstrAcceptSet()
     passed += Test("nstr_accept_append_bool", nstrBuilder.toString(), "true");
     nstrBuilder.clear();
     nstrBuilder.append(nstrChar);
-    passed += Test("nstr_accept_append_char", nstrBuilder.toString(), "81");
+    passed += Test("nstr_accept_append_char", nstrBuilder.toString(), "Q");
     nstrBuilder.clear();
     nstrBuilder.append(nstrI8);
     passed += Test("nstr_accept_append_i8", nstrBuilder.toString(), "-5");
@@ -7856,7 +7876,7 @@ extern int main()
     r = testStringBuilder();    passed += r; total += 28;
     r = testNumericRoundTripFormatting(); passed += r; total += 159;
     r = testStringView();       passed += r; total += 75;
-    r = testStringAPI();        passed += r; total += 218;
+    r = testStringAPI();        passed += r; total += 221;
     r = testNarrowstrAcceptSet(); passed += r; total += 214;
     r = testDiscard();          passed += r; total += 6;
     r = testDirectReturnOwnership(); passed += r; total += 6;

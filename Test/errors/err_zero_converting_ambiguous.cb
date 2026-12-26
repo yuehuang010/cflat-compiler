@@ -1,0 +1,13 @@
+// A zero constant reaches two one-argument constructors of equal rank: the call is ambiguous.
+struct ZcAmbA { int v = 3; ZcAmbA(int a) { v = a + 100; } };
+struct ZcAmbB { int v = 3; ZcAmbB(int a) { v = a + 200; } };
+int zcAmbOv(ZcAmbA a) { return a.v; }
+int zcAmbOv(ZcAmbB a) { return a.v; }
+
+extern int main()
+{
+    expect_error("ambiguous call to 'zcAmbOv'") {
+        int r = zcAmbOv(0);
+    }
+    return 0;
+}

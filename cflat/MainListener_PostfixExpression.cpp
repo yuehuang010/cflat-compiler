@@ -4670,6 +4670,14 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
             // A produced receiver owns its value through this statement.
             auto RegisterProducedReceiver = [&](LLVMBackend::NamedVariable& receiver) {
                 auto* compiler = Compiler(ctx);
+                // A value with an owned home: that slot is the receiver.
+                if (!receiver.TypeAndValue.Pointer)
+                    if (llvm::Value* home = compiler->FindOperandHome(receiver.Primary))
+                    {
+                        receiver.Storage = home;
+                        receiver.TernaryTempAlreadyRegistered = true;
+                        return;
+                    }
                 if (receiver.TypeAndValue.Pointer || receiver.TypeAndValue.IsAlias
                     || receiver.TernaryTempAlreadyRegistered || receiver.FromOwningTempField
                     || !compiler->IsOwningValueType(receiver.TypeAndValue.TypeName)
@@ -4797,6 +4805,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
             size_t childIndex = 0;
             // The '(' of the call being lowered: the site key of codegen's overload choice.
             antlr4::tree::TerminalNode* callParen = nullptr;
+            bool isPostfixMemberCall = false;  // the current call link is `.name(`
             auto RecordPendingCallResult = [&](const antlr4::tree::TerminalNode* paren,
                                                llvm::Value* result)
             {
@@ -5139,6 +5148,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                     }
                     case CFlatParser::LeftParen:
                     {
+                        // Taken once per call link: no dispatch branch can leave it for the next call.
+                        isPostfixMemberCall = std::exchange(postfixMemberCallPending, false);
                         // A call made ON the chain (after its first member link) hands the root to the
                         // call's own this-argument rule; the call that produced the root does not.
                         if (ncChainRootChecked) ncChainCalled = true;
@@ -5155,6 +5166,12 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         if (namedVar.Primary != nullptr && namedVar.Primary->getType()->isVoidTy())
                             LogErrorContext(ctx, "a void call result cannot be used as a chain receiver");
                         prevToken = tokenType;
+                        // Read through, a `unique` operator[] result is an ordinary produced temporary: the statement frees it.
+                        if (Compiler(ctx)->IsTempSubscriptValue(namedVar.Primary))
+                        {
+                            namedVar.FromOwningTempField = namedVar.OwningTempParent = false;
+                            structVar.FromOwningTempField = structVar.OwningTempParent = false;
+                        }
                         if (!namedVar.TypeAndValue.IsFunctionPointer)
                             ConvertCMacroPointerValue(namedVar, /*keepLvalue*/ true);
                         nullConditionalPending = (tokenType == CFlatParser::QuestionDot);
@@ -7682,6 +7699,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             if (isGenericType
                                 && IsFollowedByDot(ctx, parseTree))
                             {
+                                BuildOwnerForPendingLayout(mangledName);
                                 namespaceContext = mangledName;
                                 primaryIdentifier = mangledName;
                                 namedVar.Reset();
@@ -7859,6 +7877,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     || (!Compiler(ctx)->GetEnumBackingType(resolvedTypeAlias).empty()
                                         && Compiler(ctx)->IsNamespace(resolvedTypeAlias))))
                             {
+                                BuildOwnerForPendingLayout(resolvedTypeAlias);
                                 namespaceContext = resolvedTypeAlias;
                                 primaryIdentifier = namespaceContext;
                                 namedVar.Reset();
@@ -8557,6 +8576,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             }
                             // A redundant inner paren already spilled the temp and proved the flag;
                             // carry it out, or `((makeBox())).m()` leaks the receiver.
+                            llvm::Value* parenthesizedHome = nullptr;  // FindOperandHome of the inner value
                             bool parenthesizedProducedTemp = prevPrimary->expression() != nullptr
                                 && (parenInnerNamed.IsParenthesizedProducedTemp
                                 || (parenInnerNamed.Storage == nullptr
@@ -8618,6 +8638,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         && namedVar.Primary == Compiler(ctx)->lastLoweredRetValue_
                                         && joinTemp->getAllocatedType() == sd.StructType)
                                         namedVar.Storage = joinTemp;
+                                    else if (namedVar.Storage == nullptr
+                                        && (parenthesizedHome = Compiler(ctx)->FindOperandHome(namedVar.Primary)) != nullptr)
+                                        namedVar.Storage = parenthesizedHome;
                                     else if (namedVar.Storage == nullptr)
                                     {
                                         auto* tmp = Compiler(ctx)->CreateAlloca(sd.StructType);
@@ -8629,7 +8652,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             if (parenthesizedProducedTemp)
                             {
                                 namedVar.IsParenthesizedProducedTemp = true;
-                                namedVar.TernaryTempAlreadyRegistered = parenInnerNamed.TernaryTempAlreadyRegistered;
+                                namedVar.TernaryTempAlreadyRegistered = parenInnerNamed.TernaryTempAlreadyRegistered
+                                    || parenthesizedHome != nullptr;
                             }
                             namedVar.ConditionalMoveSources = parenInnerNamed.ConditionalMoveSources;
                             // A parenthesized POINTER lvalue keeps its element type too: the
@@ -8826,9 +8850,17 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         {
                             LLVMBackend::NamedVariable thisNV = structVar;
                             thisNV.TypeAndValue.VariableName = "";
+                            // A value with an owned home is that object, not a copy of it.
+                            if (!thisNV.TypeAndValue.Pointer)
+                                if (llvm::Value* home = Compiler(ctx)->FindOperandHome(thisNV.Primary))
+                                {
+                                    thisNV.Storage = home;
+                                    thisNV.TernaryTempAlreadyRegistered = true;
+                                }
                             // An owning temporary receiver is registered as a method receiver is: the
                             // by-pointer `this` is not a by-value argument, so nothing else frees it.
-                            if (Compiler(ctx)->IsNativeOperandStruct(thisNV.TypeAndValue.TypeName)
+                            if ((Compiler(ctx)->IsNativeOperandStruct(thisNV.TypeAndValue.TypeName)
+                                    || Compiler(ctx)->IsLoweredCFlatOnlyStruct(thisNV.TypeAndValue.TypeName))
                                 && (thisNV.IsParenthesizedProducedTemp
                                     || (thisNV.Storage == nullptr && thisNV.Primary != nullptr
                                         && (Compiler(ctx)->IsProducedTempValue(thisNV.Primary)
@@ -8924,8 +8956,11 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
 
                             CheckMovedReceiver(structVar);
                             FlushCallPostfix();
+                            const bool onTempSubscript = Compiler(ctx)->IsTempSubscriptValue(structVar.Primary);
                             Compiler(ctx)->pendingCallSite_ = callParen;
                             auto* result = Compiler(ctx)->CreateOverloadedFunctionCall("operator[]", { thisNV, idxNV });
+                            if (result)
+                                Compiler(ctx)->subscriptResults_[expressCtx] = Compiler(ctx)->lastCallReturnType;
                             RecordPendingCallResult(callParen, result);
                             Compiler(ctx)->pendingCallSite_ = nullptr;
                             if (result)
@@ -8934,6 +8969,21 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 namedVar.Storage  = nullptr;
                                 namedVar.BaseType = result->getType();
                                 namedVar.TypeAndValue = Compiler(ctx)->lastCallReturnType;
+                                namedVar.MovableTempField = false;  // an element, not the temporary's field
+                                // A value the operator returned is its own object. An alias or pointer may reach into the
+                                // temporary, and a `unique` result dies with the statement: both stay a temporary's part.
+                                if (namedVar.TypeAndValue.IsAlias || namedVar.TypeAndValue.Pointer)
+                                {
+                                    if (onTempSubscript) namedVar.FromOwningTempField = namedVar.OwningTempParent = true;
+                                }
+                                else
+                                {
+                                    if (namedVar.FromOwningTempField || namedVar.OwningTempParent || onTempSubscript)
+                                        Compiler(ctx)->RegisterTempSubscriptValue(result);
+                                    if (!Compiler(ctx)->IsCoreUniqueType(namedVar.TypeAndValue.TypeName)
+                                        && MangledBase(namedVar.TypeAndValue.TypeName) != "unique")
+                                        namedVar.FromOwningTempField = namedVar.OwningTempParent = false;
+                                }
                                 // A direct call produces a fresh temporary; preserve that value
                                 // category for a foreign C++ rvalue-reference parameter.
                                 PrepareAliasCallResult(ctx, namedVar, true);
@@ -9024,8 +9074,13 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         if (namedVar.Storage == nullptr && namedVar.Primary != nullptr
                             && namedVar.BaseType && llvm::isa<llvm::ArrayType>(namedVar.BaseType))
                         {
-                            auto* spill = Compiler(ctx)->CreateAlloca(namedVar.BaseType);
-                            Compiler(ctx)->CreateAssignment(namedVar.Primary, spill);
+                            // An owned home is the array itself; either way it stays a temporary's slot.
+                            llvm::Value* spill = Compiler(ctx)->FindOperandHome(namedVar.Primary);
+                            if (spill == nullptr)
+                            {
+                                spill = Compiler(ctx)->CreateAlloca(namedVar.BaseType);
+                                Compiler(ctx)->CreateAssignment(namedVar.Primary, spill);
+                            }
                             namedVar.Storage = spill;
                             namedVar.IsTempSpillStorage = true;
                         }
@@ -9378,6 +9433,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             {
                                 QueueGenericInstantiation(
                                     nativeGenericAggregate, typeArgs, mangled, genParams);
+                                NeedPendingInstance(mangled);
                                 LLVMBackend::BuilderStateGuard savedState(compiler);
                                 ProcessPendingInstantiations();
                             }
@@ -9837,7 +9893,10 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         bool resolvedStructValue = structVar.BaseType != nullptr
                             && (namedVar.Primary != nullptr || namedVar.Storage != nullptr)
                             && !namedVar.TypeAndValue.IsFunctionPointer;
-                        if ((childLimit > 1 && PostfixTokenIs(ctx->children[1], CFlatParser::LeftParen) || resolvedStructValue)
+                        // A pending `.name(` call on a receiver names a method, never operator(); children[1]
+                        // is the chain head's paren (`mk(3).go(1)`), not this link's.
+                        if (!isPostfixMemberCall
+                            && (childLimit > 1 && PostfixTokenIs(ctx->children[1], CFlatParser::LeftParen) || resolvedStructValue)
                             && structVar.BaseType != nullptr
                             && !structVar.TypeAndValue.IsInterface)
                         {
@@ -10279,7 +10338,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         // Intrinsic spellings are free calls; member receiver calls must reach lookup.
                         // Construct into raw storage. This is deliberately a call-site builtin so
                         // '=' remains assignment to every live object, including container elements.
-                        if (!postfixMemberCallPending && functionName == "construct_at"
+                        if (!isPostfixMemberCall && functionName == "construct_at"
                             && structVar.BaseType == nullptr)
                         {
                             auto* compiler = Compiler(ctx);
@@ -10525,7 +10584,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         }
 
                         // countof is an unevaluated expression intrinsic. Ordinary symbols resolve first.
-                        if (!postfixMemberCallPending && functionName == "countof"
+                        if (!isPostfixMemberCall && functionName == "countof"
                             && namedVar.Primary == nullptr && namedVar.Storage == nullptr
                             && namedVar.TypeAndValue.TypeName.empty() && namedVar.CallerName.empty())
                         {
@@ -10598,7 +10657,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         // itself (e.g. a class's [winrt]). Returns the annotation's argument value as
                         // a string constant, "1" for a present no-arg annotation, or "" if absent.
                         // Usable with `if const` to branch on annotation presence.
-                        if (!postfixMemberCallPending && functionName == "annotationof")
+                        if (!isPostfixMemberCall && functionName == "annotationof")
                         {
                             std::string annValue;
                             auto* compiler = Compiler(ctx);
@@ -10684,7 +10743,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
 
                         // Compile-time literal folds: json_const and xml_const share this walker.
 
-                        if (!postfixMemberCallPending
+                        if (!isPostfixMemberCall
                             && (functionName == "json_const" || functionName == "xml_const"))
                         {
                             auto* compiler = Compiler(ctx);
@@ -10711,7 +10770,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         // Intrinsic: reflect(obj, visitor)
                         // Compile-time resolves obj's struct type T, synthesizes __reflect_T if needed,
                         // then emits: visitor.beginObject(""); __reflect_T(obj, visitor); visitor.endObject();
-                        if (!postfixMemberCallPending && functionName == "reflect")
+                        if (!isPostfixMemberCall && functionName == "reflect")
                         {
                             auto* compiler = Compiler(ctx);
 
@@ -11260,7 +11319,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         // Symmetric dual of reflect(). Walks obj's struct fields at compile time,
                         // calls src.getXxx(fieldName) for each, and stores the result back into obj.
                         // src must be an IJSON interface value. Respects [Private] and [JsonName].
-                        if (!postfixMemberCallPending && functionName == "reflect_set")
+                        if (!isPostfixMemberCall && functionName == "reflect_set")
                         {
                             auto* compiler = Compiler(ctx);
 
@@ -11335,6 +11394,20 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         compiler->builder->CreateLoad(fatTy, slot), { 1u }, "rset_iface_data");
                                     return compiler->builder->CreateICmpNE(data,
                                         llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(data->getType())));
+                                };
+                                // i1: the double d is not a finite value that float cannot hold (it rounds to inf). inf / NaN pass.
+                                auto floatFits = [&](llvm::Value* d) -> llvm::Value*
+                                {
+                                    auto& B = *compiler->builder;
+                                    auto* fTy = B.getFloatTy();
+                                    auto* f = B.CreateFPTrunc(d, fTy);
+                                    auto* posInf = llvm::ConstantFP::getInfinity(fTy, false);
+                                    auto* negInf = llvm::ConstantFP::getInfinity(fTy, true);
+                                    auto* fInf = B.CreateOr(B.CreateFCmpOEQ(f, posInf), B.CreateFCmpOEQ(f, negInf));
+                                    auto* dPos = llvm::ConstantFP::getInfinity(d->getType(), false);
+                                    auto* dNeg = llvm::ConstantFP::getInfinity(d->getType(), true);
+                                    auto* dFinite = B.CreateAnd(B.CreateFCmpONE(d, dPos), B.CreateFCmpONE(d, dNeg));
+                                    return B.CreateNot(B.CreateAnd(fInf, dFinite));
                                 };
                                 // A missing, null or wrong-kind object reads as {}: every field keeps its default.
                                 auto* fieldsBB = compiler->CreateBasicBlock("rset_fields");
@@ -11452,8 +11525,15 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     else if ((typeName == "float" || typeName == "double" || typeName == "longdouble") && !field.Pointer)
                                     {
                                         // double / longdouble read at double precision; only float narrows.
-                                        auto* fVal = compiler->CallInterfaceMethod(srcA, "IJSON",
-                                            typeName == "float" ? "getFloat" : "getDouble", {nameNV});
+                                        auto* fVal = compiler->CallInterfaceMethod(srcA, "IJSON", "getDouble", {nameNV});
+                                        if (typeName == "float")
+                                        {
+                                            // A finite value float cannot hold keeps the field's default.
+                                            auto* setBB = compiler->CreateBasicBlock("rset_float_set");
+                                            compiler->builder->CreateCondBr(floatFits(fVal), setBB, scalarDoneBB);
+                                            compiler->builder->SetInsertPoint(setBB);
+                                            fVal = compiler->CallInterfaceMethod(srcA, "IJSON", "getFloat", {nameNV});
+                                        }
                                         auto* fieldTy = compiler->GetType(field);
                                         if (fVal->getType() != fieldTy)
                                             fVal = compiler->builder->CreateFPCast(fVal, fieldTy);
@@ -11545,15 +11625,20 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
 
                                         LLVMBackend::TypeAndValue elemTV;
                                         elemTV.TypeName = elemTypeName;
-                                        // Scalar elements follow the scalar field rule: one that is not of the element's
-                                        // kind (integral and in range for integers) is skipped, the rest still fill.
+                                        // Scalar elements follow the does-not-fit rule (kind 1 / 2 / 3, a float range check); a struct
+                                        // element whose getObject(index) is null is skipped. The rest still fill.
                                         const std::string intName = ReflectIntegerTypeName(compiler, elemTypeName);
                                         llvm::Type* intTy = intName.empty() ? nullptr
                                             : compiler->GetType(LLVMBackend::TypeAndValue{ .TypeName = intName });
                                         const bool scalarElem = elemTypeName == "bool" || elemTypeName == "string"
                                             || elemTypeName == "float" || elemTypeName == "double" || elemTypeName == "longdouble"
                                             || intTy != nullptr;
-                                        llvm::BasicBlock* elemNextBB = nullptr;
+                                        // string is a struct in dataStructures: scalar (text) branch. A nested container is no object.
+                                        const bool structElem = !scalarElem && MangledBase(elemTypeName) != "list"
+                                            && MangledBase(elemTypeName) != "dictionary"
+                                            && compiler->dataStructures.count(elemTypeName) != 0;
+                                        llvm::BasicBlock* elemNextBB = (scalarElem || structElem)
+                                            ? compiler->CreateBasicBlock("rset_elem_next") : nullptr;
                                         if (scalarElem)
                                         {
                                             LLVMBackend::NamedVariable kindNV;
@@ -11562,7 +11647,6 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             kindNV.TypeAndValue.TypeName = "int";
                                             auto* kindBB = compiler->CreateBasicBlock("rset_elem_kind");
                                             auto* setBB = compiler->CreateBasicBlock("rset_elem_set");
-                                            elemNextBB = compiler->CreateBasicBlock("rset_elem_next");
                                             compiler->builder->CreateCondBr(ifaceNonNull(arrKindsA), kindBB, setBB);
                                             compiler->builder->SetInsertPoint(kindBB);
                                             auto* okVal = compiler->CallInterfaceMethod(arrKindsA, "IJSONKinds", "hasKindAt",
@@ -11590,8 +11674,14 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         }
                                         else if (elemTypeName == "float" || elemTypeName == "double" || elemTypeName == "longdouble")
                                         {
-                                            auto* v = compiler->CallInterfaceMethod(arrAlloca, "IJSONArray",
-                                                elemTypeName == "float" ? "getFloat" : "getDouble", {idxNV});
+                                            auto* v = compiler->CallInterfaceMethod(arrAlloca, "IJSONArray", "getDouble", {idxNV});
+                                            if (elemTypeName == "float")
+                                            {
+                                                auto* fitBB = compiler->CreateBasicBlock("rset_elem_float_fits");
+                                                compiler->builder->CreateCondBr(floatFits(v), fitBB, elemNextBB);
+                                                compiler->builder->SetInsertPoint(fitBB);
+                                                v = compiler->CallInterfaceMethod(arrAlloca, "IJSONArray", "getFloat", {idxNV});
+                                            }
                                             auto* elemTy = compiler->GetType(elemTV);
                                             if (v->getType() != elemTy)
                                                 v = compiler->builder->CreateFPCast(v, elemTy);
@@ -11639,6 +11729,13 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             auto* elemAlloca = compiler->builder->CreateAlloca(nestedData.StructType, nullptr, "rset_arr_elem");
                                             compiler->builder->CreateStore(
                                                 llvm::Constant::getNullValue(nestedData.StructType), elemAlloca);
+                                            // A struct element is an object only when getObject(index) returns one; else skipped.
+                                            if (structElem)
+                                            {
+                                                auto* objBB = compiler->CreateBasicBlock("rset_arr_obj");
+                                                compiler->builder->CreateCondBr(ifaceNonNull(subAlloca), objBB, elemNextBB);
+                                                compiler->builder->SetInsertPoint(objBB);
+                                            }
                                             emitFieldSets(nestedData, elemAlloca, subAlloca);
 
                                             LLVMBackend::NamedVariable elemNV;
@@ -11718,7 +11815,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         // Compile-time intrinsic: is_pointer(T) - returns 1 if the type parameter T
                         // resolves to a pointer type in the current generic instantiation, 0 otherwise.
                         // Useful with `if const` to branch on pointer vs value element types.
-                        if (!postfixMemberCallPending && functionName == "is_pointer")
+                        if (!isPostfixMemberCall && functionName == "is_pointer")
                         {
                             bool isPtr = false;
                             if (argumentList.size() > 0)
@@ -11754,7 +11851,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         // 0 otherwise. Orthogonal to is_pointer (unique Circle* is both). Outside a
                         // generic substitution context it returns 0 (same convention as is_pointer).
                         // Returns i1 typed "int" - use under `if const`, do not printf it directly.
-                        if (!postfixMemberCallPending && functionName == "is_unique")
+                        if (!isPostfixMemberCall && functionName == "is_unique")
                         {
                             bool isUniq = false;
                             if (argumentList.size() > 0)
@@ -11781,7 +11878,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
 
                         // Compile-time intrinsic: is_const(T) - const at T's own level, or at the pointee
                         // of a pointer T ((const int)* 1, int* 0); a substituted T has no top-level const.
-                        if (!postfixMemberCallPending && functionName == "is_const")
+                        if (!isPostfixMemberCall && functionName == "is_const")
                         {
                             bool isConst = false;
                             if (argumentList.size() > 0)
@@ -11836,7 +11933,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         // resolves to an interface VALUE (a fat pointer { vtable*, data* }), 0 otherwise.
                         // is_pointer(T) is also true for an interface value, so this is the
                         // discriminator a container needs when the two must behave differently.
-                        if (!postfixMemberCallPending && functionName == "is_interface")
+                        if (!isPostfixMemberCall && functionName == "is_interface")
                         {
                             bool isIface = false;
                             if (argumentList.size() > 0)
@@ -11867,7 +11964,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         // that transitively owns a `unique` pointer is non-copyable. Outside a generic
                         // substitution context it returns 0 (same convention as is_pointer/is_unique).
                         // Returns i1 typed "int" - use under `if const`, do not printf it directly.
-                        if (!postfixMemberCallPending && functionName == "is_copyable")
+                        if (!isPostfixMemberCall && functionName == "is_copyable")
                         {
                             bool isCopyable = false;
                             if (argumentList.size() > 0)
@@ -11906,7 +12003,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
 
                         // Compile-time intrinsic: is_movable(T) - returns 0 if T is [immovable] (or
                         // propagates it), 1 otherwise. Same substitution convention as is_copyable.
-                        if (!postfixMemberCallPending && functionName == "is_movable")
+                        if (!isPostfixMemberCall && functionName == "is_movable")
                         {
                             bool isMovable = false;
                             if (argumentList.size() > 0)
@@ -11933,7 +12030,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
 
                         // Compile-time intrinsic: is_assignable(T) - 0 when T is a native struct
                         // with a const field anywhere by value (whole assignment is refused), else 1.
-                        if (!postfixMemberCallPending && functionName == "is_assignable")
+                        if (!isPostfixMemberCall && functionName == "is_assignable")
                         {
                             bool isAssignable = true;
                             if (argumentList.size() > 0)
@@ -12105,7 +12202,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         // Compile-time intrinsic: is_cpp_class(T) - true for imported C++ records.
                         // Generic container code uses it to isolate C++ ABI restrictions from
                         // CFlat move-only structs, which remain valid value types.
-                        if (!postfixMemberCallPending && functionName == "is_cpp_class")
+                        if (!isPostfixMemberCall && functionName == "is_cpp_class")
                         {
                             bool isCppClass = false;
                             if (argumentList.size() > 0)
@@ -12133,7 +12230,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         // the given message when this branch is INSTANTIATED (live for the current
                         // monomorphization); a no-op in dead `if const` branches (never codegen'd).
                         // Used by list.cb to reject copy() of a unique-element list.
-                        if (!postfixMemberCallPending && functionName == "compile_error")
+                        if (!isPostfixMemberCall && functionName == "compile_error")
                         {
                             std::string msg = "compile_error";
                             if (argumentList.size() > 0)
@@ -12172,7 +12269,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         // Compile-time intrinsic: is_primitive(T) - returns 1 if T resolves to a primitive
                         // type (integer, float, bool, void), 0 otherwise. Use with `if const` to branch
                         // on primitive vs struct element types in generic data structures.
-                        if (!postfixMemberCallPending && functionName == "is_primitive")
+                        if (!isPostfixMemberCall && functionName == "is_primitive")
                         {
                             static const std::unordered_set<std::string> kPrimitiveTypes = {
                                 "bool", "void",
@@ -12205,7 +12302,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         }
 
                         // Compile-time intrinsic: is_enum(T) - returns 1 when T resolves to an enum.
-                        if (!postfixMemberCallPending && functionName == "is_enum")
+                        if (!isPostfixMemberCall && functionName == "is_enum")
                         {
                             bool isEnum = false;
                             if (argumentList.size() > 0)
@@ -12233,7 +12330,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         // built-in `string` value type, 0 otherwise. Use with `if const` to deep-copy
                         // string elements in generic containers (string owns a heap buffer, so a
                         // shallow element copy would alias the buffer and double-free).
-                        if (!postfixMemberCallPending && functionName == "is_string")
+                        if (!isPostfixMemberCall && functionName == "is_string")
                         {
                             bool isStr = false;
                             if (argumentList.size() > 0)
@@ -12264,7 +12361,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                          * The result shape comes from the destination type: `string` when the
                          * destination is a string, `u8[N]` (N = the file size) otherwise.
                          */
-                        if (!postfixMemberCallPending && functionName == "embed")
+                        if (!isPostfixMemberCall && functionName == "embed")
                         {
                             auto* compiler = Compiler(ctx);
                             auto namedArgCtx = argumentList.empty()
@@ -12353,7 +12450,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         // timestamp counter (RDTSCP). Returns an i64 raw cycle count. x86/Intel
                         // target only; callers should guard with `if const (__X86__)`. Wrapped
                         // by rdtscp() in time.cb for measuring loop jitter at sub-100ns resolution.
-                        if (!postfixMemberCallPending && functionName == "__rdtscp")
+                        if (!isPostfixMemberCall && functionName == "__rdtscp")
                         {
                             namedVar.Primary = Compiler(ctx)->CreateRdtscp();
                             namedVar.Storage = nullptr;
@@ -12366,7 +12463,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         // the CPU cycle counter (llvm.readcyclecounter). Returns a u64 raw cycle
                         // count; lowers to RDTSC on x86 and the platform cycle register elsewhere.
                         // Non-serializing; wrapped by cycle_count() in intrinsic.cb.
-                        if (!postfixMemberCallPending && functionName == "__readcyclecounter")
+                        if (!isPostfixMemberCall && functionName == "__readcyclecounter")
                         {
                             namedVar.Primary = Compiler(ctx)->CreateReadCycleCounter();
                             namedVar.Storage = nullptr;
@@ -12379,7 +12476,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         // fence. Returns nothing. x86/Intel target only; guard callers with
                         // `if const (__X86__)`. Wrapped by lfence() in time.cb; pair with rdtscp()
                         // to keep out-of-order execution from smearing a measured region.
-                        if (!postfixMemberCallPending && functionName == "__lfence")
+                        if (!isPostfixMemberCall && functionName == "__lfence")
                         {
                             Compiler(ctx)->CreateLfence();
                             namedVar.Reset();
@@ -12389,7 +12486,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         // Hardware intrinsic: __pause() - emit the x86 PAUSE spin-loop hint.
                         // Returns nothing. x86/Intel target only; guard callers with
                         // `if const (__X86__)`. Wrapped by pause() in mutex.cb for spinlocks.
-                        if (!postfixMemberCallPending && functionName == "__pause")
+                        if (!isPostfixMemberCall && functionName == "__pause")
                         {
                             Compiler(ctx)->CreatePause();
                             namedVar.Reset();
@@ -12400,7 +12497,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         // acquire fence (llvm.fence acquire). Returns nothing. Valid on every
                         // target: lowers to `dmb ishld` on arm64 and to no instruction on x86.
                         // Wrapped by fence_acquire() in intrinsic.cb.
-                        if (!postfixMemberCallPending && functionName == "__atomic_acquire_fence")
+                        if (!isPostfixMemberCall && functionName == "__atomic_acquire_fence")
                         {
                             Compiler(ctx)->CreateFenceAcquire();
                             namedVar.Reset();
@@ -12411,7 +12508,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         // fma, branch hints). Evaluate the argument expressions, then emit the
                         // matching LLVM intrinsic. These are wrapped by core/intrinsic.cb,
                         // core/math.cb (fma), so user code calls the friendly name.
-                        if (!postfixMemberCallPending
+                        if (!isPostfixMemberCall
                             && (functionName == "__popcount" || functionName == "__ctz" || functionName == "__clz" ||
                             functionName == "__prefetch"  || functionName == "__fma" ||
                             functionName == "__likely"    || functionName == "__unlikely"))
@@ -12461,7 +12558,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         }
 
                         // Handle va_start / va_end - pass the va_list alloca address to the LLVM intrinsic.
-                        if (!postfixMemberCallPending
+                        if (!isPostfixMemberCall
                             && (functionName == "va_start" || functionName == "va_end"))
                         {
                             if (argumentList.size() > 0)
@@ -13189,6 +13286,12 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                 && (nullArgument || (argNV.TypeAndValue.Pointer
                                                     && argDepth == refParam.CxxReferentDepth)))
                                             {
+                                                // A derived or virtual-base pointer converts to its base first (B2ADJ).
+                                                LLVMBackend::TypeAndValue slotType{ .TypeName = refParam.TypeName };
+                                                slotType.Pointer = true;
+                                                slotType.PointerDepth = 1;
+                                                slotType.IsCxxRefToPointer = true;
+                                                argValue = backend->ConvertCxxPointerRefValue(argNV, slotType, argValue);
                                                 llvm::AllocaInst* temp = backend->AllocaAtEntry(
                                                     argValue->getType(), nullptr, "cxx_ref_ptr_tmp");
                                                 backend->builder->CreateStore(argValue, temp);
@@ -13240,6 +13343,10 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         }
                                     }
                                 }
+                                // A literal argument keeps its identity, so `g(0)` ranks X(int) as a direct call does.
+                                for (size_t i = 0; i < argNVs.size() && i < argNVContexts.size(); ++i)
+                                    if (argNVContexts[i] != nullptr)
+                                        LLVMBackend::StampLiteralIdentity(argNVs[i], argNVContexts[i]->getText());
                                 ResolveFunctionPointerClassJoins(
                                     argNVs, callArgs, funcPtrTV, ctx);
                                 const size_t fixedArgCount = funcPtrTV.Rare.get().FuncPtrParams.size();
@@ -13660,6 +13767,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             if (!nullConditionalPending)
                                 CheckMovedReceiver(interfaceVar);
 
+                            Compiler(ctx)->StampCallArgument(interfaceVar);
                             // [PFX-nc-iface] '?.': test the receiver BEFORE the argument list, so a
                             // null receiver skips the arguments. Both arms share this one guard.
                             llvm::Value* ncIfacePtr = nullptr;
@@ -14022,6 +14130,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             argNV.TypeAndValue.Rare.get().ConstInnerDimensions;
                                     argVar.CallerName = argNV.CallerName;
                                     argVar.PointeeMove = argNV.IsExplicitMove && argNV.PointeeMove;
+                                    LLVMBackend::CopyConsumeFacts(argVar, argNV);
                                     // Per-field move tracking: moving `node->left` marks only that field.
                                     argVar.FieldName = argNV.FieldName;
                                     argVar.MovePathKey = argNV.MovePathKey;
@@ -14454,6 +14563,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 // The method may re-initialize any field under its receiver path.
                                 Compiler(ctx)->RecordNullEvent(nulldf::EventKind::ClearFields,
                                     structVar.FieldPathText.empty() ? structVar.CallerName : structVar.FieldPathText, 0, 0);
+                                Compiler(ctx)->StampCallArgument(structVar);
                                 // Copy, built in place: nothing below touches `arguments`.
                                 LLVMBackend::NamedVariable& argumentNamedVar = arguments.emplace_back(structVar);
                                 argumentNamedVar.TypeAndValue.VariableName = "";
@@ -14472,6 +14582,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 if (thisVar.GetValue() != nullptr)
                                 {
                                     thisVar.TypeAndValue.VariableName.clear();
+                                    Compiler(ctx)->StampCallArgument(thisVar);
                                     implicitCallReceiver = std::move(thisVar);
                                 }
                             }
@@ -18007,9 +18118,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 return compiler->GetCxxClassInfo(recv) != nullptr ? recv
                                                                                   : std::string();
                             };
-                            const bool isPostfixMemberCall = postfixMemberCallPending;
                             bool isStaticTemplateThroughObject = false;
-                            postfixMemberCallPending = false;
                             const bool callHasCxxBraceArguments = !cxxBraceArguments.empty();
                             std::string enclosingFunctionName;
                             for (antlr4::tree::ParseTree* node = ctx; node != nullptr;
@@ -21073,6 +21182,10 @@ llvm::Value* MainListener::ParseFormatString(CFlatParser::PrimaryExpressionConte
         // Collect segment data: each entry is {i8* ptr, i32 len} stored in alloca arrays
         struct Segment { llvm::Value* ptr; llvm::Value* len; };
         std::vector<Segment> segments;
+        // A `string` piece is borrowed until the join: one record per evaluated piece.
+        const size_t consumedBefore = compiler->consumeLog_.size();
+        struct Piece { std::unique_ptr<InterpolationSegmentParse> parse; uint32_t mark; bool isString; };
+        std::vector<Piece> pieces;
 
         auto* i8Ty  = compiler->builder->getInt8Ty();
         auto* i32Ty = compiler->builder->getInt32Ty();
@@ -21137,7 +21250,9 @@ llvm::Value* MainListener::ParseFormatString(CFlatParser::PrimaryExpressionConte
                 const std::string exprText = rawText.substr(part.begin + 1, part.end - part.begin - 2);
                 flushLiteral();
 
-                InterpolationSegmentParse segment(exprText, compilerLLVM);
+                // Kept until the join: its tree names what a `string` piece borrows.
+                auto parsed = std::make_unique<InterpolationSegmentParse>(exprText, compilerLLVM);
+                InterpolationSegmentParse& segment = *parsed;
                 auto* exprCtx = segment.expr;
 
                 // The braces must enclose exactly one complete expression. Leftover tokens
@@ -21249,6 +21364,8 @@ llvm::Value* MainListener::ParseFormatString(CFlatParser::PrimaryExpressionConte
                 // Preserve source order: this segment's postfix must be visible to the next one.
                 FlushCallPostfix();
                 segments.push_back({ ptr, len });
+                pieces.push_back({ std::move(parsed),
+                                   static_cast<uint32_t>(compiler->consumeLog_.size() + 1), isString });
             }
             flushLiteral();
         }
@@ -21258,6 +21375,22 @@ llvm::Value* MainListener::ParseFormatString(CFlatParser::PrimaryExpressionConte
             // Degenerate: no content at all - return empty string struct
             auto* gv = compiler->CreateGlobalString("fmtempty", "");
             return compiler->WrapStringLiteralAsString(gv);
+        }
+
+        if (compiler->consumeLog_.size() != consumedBefore)
+        {
+            std::vector<LLVMBackend::TypeAndValue> params;
+            std::vector<LLVMBackend::NamedVariable> args(pieces.size());
+            std::vector<std::vector<LLVMBackend::ArgumentPlace>> places(pieces.size());
+            for (size_t i = 0; i < pieces.size(); ++i)
+            {
+                params.push_back({ pieces[i].isString ? "string" : "int", "" });
+                args[i].ConsumeMark = pieces[i].mark;
+                args[i].ConsumeContext = ctx;
+                if (pieces[i].isString)
+                    compiler->CollectArgumentPlaces(pieces[i].parse->expr, false, false, false, places[i]);
+            }
+            compiler->CheckConsumedCallArguments(params, args, false, &places);
         }
 
         int count = (int)segments.size();
@@ -27423,6 +27556,13 @@ void MainListener::RegisterOwningTempReceiver(antlr4::ParserRuleContext* ctx,
             && (typeName == "string" || Compiler(ctx)->IsOwningValueType(typeName));
         if (producedTemp || (receiver.FromOwningTempField && receiver.OwningTempParent))
             thisArg.TempReceiverView = true;
+        // A value with an owned home (a temp's field or element, a `?:` arm slot) runs in place.
+        if (!receiver.TypeAndValue.Pointer)
+            if (llvm::Value* home = Compiler(ctx)->FindOperandHome(receiver.Primary))
+            {
+                thisArg.Storage = home;
+                return;
+            }
         if (receiver.Primary == nullptr && (!parenthesizedSpill || receiver.Storage == nullptr)) return;
         if (receiver.Storage != nullptr && !parenthesizedSpill) return;
         if (receiver.BaseType == nullptr || !receiver.BaseType->isStructTy()) return;

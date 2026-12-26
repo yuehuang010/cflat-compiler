@@ -88,6 +88,8 @@ import cpp "library/cpp_interop_sfinae.h";
 import cpp "library/cpp_interop_basic.h";
 import cpp "library/cpp_interop_basic.cpp";
 import cpp "library/cpp_interop_t520_callable.h";
+import cpp "library/cpp_interop_cxvar_fields.h";
+import cpp "library/cpp_interop_cxvar_order.h";
 // Inheritance and virtual dispatch. Definitions are out-of-line on purpose - every
 // virtual function needs a real symbol and the vtable needs a key function.
 import cpp "library/cpp_interop_poly.h";
@@ -98,6 +100,7 @@ import cpp "library/cpp_interop_override_trivial_abi.h";
 import cpp "library/cpp_interop_ctor_byvalue.h";
 import cpp "library/cpp_interop_ncdbl.h";
 import cpp "library/cpp_interop_discard_move.h";
+import cpp "library/cpp_interop_b2adj.h";
 import cpp "library/cpp_interop_byvalstr.h";
 import cpp "library/cpp_ovrmove.hpp";
 // The CFlat-defined [cpp] structs below derive from C++ class-template specializations, and
@@ -328,6 +331,8 @@ import cpp "library/cpp_cachekey_macro_bind.hpp" define "CKEYM_LIMIT=41";
 import cpp "library/cpp_cachekey_macro_refuse.hpp";
 import cpp "library/cpp_rangefor_ptr.h";
 import cpp "library/cpp_convctor_value.h";
+import cpp "library/cpp_movcall.h";
+import cpp "library/cpp_constfold.hpp";
 import "library/cpp_interop_gfield_a.cb";
 import "library/cpp_interop_gfield_b.cb";
 import "test_helper.cb";
@@ -5629,6 +5634,158 @@ int coal_shared_uses()
     std.shared_ptr<int> typed = n ?? s;
     return *r * 1000 + coal_shared_take(n ?? t) * 100 + *(s ?? t) * 10 + *typed;
 }
+// B2ADJ: a derived pointer bound to a C++ reference to a base pointer (`B2* const&`, `B2*&&`)
+// converts to the base subobject first, as a by-value base pointer does. Before the fix the
+// reference got the derived address (garbage through B2) or the base offset applied to its slot.
+// Every callee returns -7 for null, so a null that became an address shows as a wrong value.
+void b2aBaseRefLegs()
+{
+    b2a.Pair pd = default;
+    b2a.Pair* lp = &pd;
+    bridge_check("B2ADJ cref address", b2a.cref(&pd), 2);
+    bridge_check("B2ADJ cref local", b2a.cref(lp), 2);
+    bridge_check("B2ADJ ccref address", b2a.ccref(&pd), 2);
+    bridge_check("B2ADJ rref address", b2a.rref(&pd), 2);
+    bridge_check("B2ADJ rref move local", b2a.rref(move lp), 2);
+    lp = &pd;  // `move lp` nulled the source
+    b2a.Pair* nl = nullptr;
+    bridge_check("B2ADJ cref null", b2a.cref(nl), -7);
+    bool pick = true;
+    bridge_check("B2ADJ cref ternary", b2a.cref(pick ? &pd : lp), 2);
+    b2a.Holder h = default;
+    bridge_check("B2ADJ method cref", h.mcref(lp), 2);
+    b2a.Chain ch = default;
+    bridge_check("B2ADJ derived of derived cref", b2a.cref(&ch), 2);
+    b2a.Triple tr = default;
+    bridge_check("B2ADJ third base cref", b2a.cref3(&tr), 4);
+    bridge_check("B2ADJ third base rref", b2a.rref3(&tr), 4);
+    b2a.VirtualPair* vp = b2a.makeVirtualPair();
+    bridge_check("B2ADJ virtual base cref", b2a.cref(vp), 2);
+    std.vector<b2a.Base2*> v = default;
+    v.push_back(&pd);
+    bridge_check("B2ADJ vector push_back", v[0]->b, 2);
+}
+
+void b2aR2Legs()
+{
+    b2a.Pair pd = default;
+    b2a.Pair* lp = &pd;
+    // Function-pointer slots convert like direct calls (item 4) and the array decays (item 3).
+    auto fc = &b2a.cref;
+    bridge_check("B2ADJ fn pointer cref", fc(&pd), 2);
+    auto fr = &b2a.rref;
+    bridge_check("B2ADJ fn pointer rref", fr(&pd), 2);
+    // A named pointer through a function value to a first base (crashed the compiler, item 1).
+    auto f1 = &b2a.cref1;
+    bridge_check("B2ADJ fn pointer cref first base", f1(lp), 1);
+    b2a.Pair[2] arr = default;
+    bridge_check("B2ADJ array cref", b2a.cref(arr), 2);
+    bridge_check("B2ADJ array rref", b2a.rref(arr), 2);
+    // A move into the Base1* overload is refused after selection, as on master, never re-ranked (item 2).
+    expect_error("BORROWS its argument") {
+        b2a.ko5(move lp);
+    }
+    // A private base and a pointer to a derived pointer are refused, never bound (item 5).
+    b2a.PrivateBase* pv = nullptr;
+    expect_error("is not a PUBLIC base") {
+        b2a.cref(pv);
+    }
+    b2a.Pair* pp0 = &pd;
+    b2a.Pair** ppp = &pp0;
+    expect_error("does not convert to a pointer to its base pointer") {
+        b2a.ptrptr(ppp);
+    }
+    // A '??' whose left arm is null joins to the right arm, converted (item 6).
+    b2a.Pair* nul = nullptr;
+    b2a.Base2* joined = nul ?? &pd;
+    bridge_check("B2ADJ coalesce null left decl", joined->b, 2);
+    bridge_check("B2ADJ coalesce null left argument", b2a.cref(nul ?? &pd), 2);
+}
+
+void b2aR3Legs()
+{
+    // A derived LEFT arm with no destination joins as the base class (its value is the base subobject).
+    b2a.Pair pr = default;
+    b2a.Pair* lp = &pr;
+    b2a.Base2* rp = &pr;
+    auto t = lp ?? rp;
+    bridge_check("B2ADJ left derived auto join", b2a.val(t), 2);
+    bridge_check("B2ADJ left derived call argument", b2a.val(lp ?? rp), 2);
+    b2a.Chain* nc = nullptr;
+    bridge_check("B2ADJ left derived null stays null", b2a.val(nc ?? lp), 2);
+    b2a.Pair* none = nullptr;
+    b2a.Base2* nb = nullptr;
+    bridge_check("B2ADJ left null both null", b2a.val(none ?? nb), -7);
+    // A function value's T*&& slot needs a prvalue; a '??' join refuses like the '?:' join (clang binds it).
+    auto kc = &b2a.cref;
+    bridge_check("B2ADJ function value cref join", kc(nc ?? &pr), 2);
+    expect_error("no implicit address-of") {
+        auto kr2 = &b2a.rref;
+        int r = kr2(nc ?? &pr);
+    }
+    // A fixed array decays to its element class on its own edge (the left arm of a '??').
+    b2a.Pair[2] arr = default;
+    bridge_check("B2ADJ array left join argument", b2a.cref(arr ?? &pr), 2);
+    // A fixed array of pointers binds a pointer to pointer as its element address.
+    b2a.Base2*[2] pa = default;
+    pa[0] = &pr;
+    bridge_check("B2ADJ array of pointers to pointer", b2a.ptrptr(pa), 2);
+}
+
+// CONSTFOLD r2: unscoped C++ enumerators and unsigned C++ constants keep their sign in folds.
+const i64 CfWidePA = CFPA;
+const i64 CfWideBG = CFBG + 1;
+const i64 CfWideU = CfU;
+const i64 CfWideC = CfC;
+const i64 CfWideS = CfS;
+enum CfWideE : i64 { CFEPA = CFPA, CFEQ = CfPlain.CFPB, CFEBG = CFBG, CFEU = CfU, CFEC = CfC, CFEHC = CfH.C, CFEZ = CfH.Z };
+struct CfValue<i64 N> { i64 g() { return N; } };
+// CONSTFOLD r3: an unfixed C++ enum promotes to int ([conv.prom]).
+enum CfPromo : i64 { CFP0 = CFN - 8, CFP1 = -CFOA, CFP2 = CfHO.SZ - 8, CFP3 = CFTA - 8,
+    CFP4 = CfCV - 8, CFP5 = (CfOld)7 - 8, CFP6 = (-CFN > 0 ? 1 : 0), CFP7 = (CFOA > -1 ? 1 : 0),
+    CFP8 = CFW32 - 8 };
+const i64 CfPromoGlobal = CfHO.SZ - 8;
+void constfoldPromotionLegs()
+{
+    bridge_check("CONSTFOLD unnamed enum difference in enum", (int)CfPromo.CFP0, -1);
+    bridge_check("CONSTFOLD named enum negation in enum", (int)CfPromo.CFP1, -7);
+    bridge_check("CONSTFOLD nested enum difference in enum", (int)CfPromo.CFP2, -4);
+    bridge_check("CONSTFOLD typedef enum difference in enum", (int)CfPromo.CFP3, -1);
+    bridge_check("CONSTFOLD constexpr enum variable difference", (int)CfPromo.CFP4, -1);
+    bridge_check("CONSTFOLD cast to enum difference", (int)CfPromo.CFP5, -1);
+    bridge_check("CONSTFOLD negated enumerator is not positive", (int)CfPromo.CFP6, 0);
+    bridge_check("CONSTFOLD enumerator above -1", (int)CfPromo.CFP7, 1);
+    bridge_check("CONSTFOLD fixed u32 enum stays unsigned", (i64)CfPromo.CFP8 == (i64)4294967295 ? 1 : 0, 1);
+    bridge_check("CONSTFOLD nested enum difference global", (int)CfPromoGlobal, -4);
+    CfValue<(CFN - 8)> promoted = default;
+    bridge_check("CONSTFOLD unnamed enum difference as value argument", (int)promoted.g(), -1);
+    int[(CFOA - 8 < 0) ? 3 : 4] promotedArr = default;
+    bridge_check("CONSTFOLD enum difference in array extent", (int)(sizeof(promotedArr) / sizeof(int)), 3);
+}
+
+void constfoldCppLegs()
+{
+    bridge_check("CONSTFOLD unscoped enumerator widens", CfWidePA == (i64)60000 ? 1 : 0, 1);
+    bridge_check("CONSTFOLD uint enumerator widens", CfWideBG == (i64)4000000001 ? 1 : 0, 1);
+    bridge_check("CONSTFOLD constexpr unsigned widens", CfWideU == (i64)4000000000 ? 1 : 0, 1);
+    bridge_check("CONSTFOLD constexpr unsigned char widens", (int)CfWideC, 200);
+    bridge_check("CONSTFOLD static const unsigned short widens", (int)CfWideS, 60000);
+    bridge_check("CONSTFOLD enum init unscoped enumerator", (int)CfWideE.CFEPA, 60000);
+    bridge_check("CONSTFOLD enum init qualified enumerator", (int)CfWideE.CFEQ, 60001);
+    bridge_check("CONSTFOLD enum init uint enumerator", (i64)CfWideE.CFEBG == (i64)4000000000 ? 1 : 0, 1);
+    bridge_check("CONSTFOLD enum init constexpr unsigned", (i64)CfWideE.CFEU == (i64)4000000000 ? 1 : 0, 1);
+    bridge_check("CONSTFOLD enum init constexpr unsigned char", (int)CfWideE.CFEC, 200);
+    bridge_check("CONSTFOLD enum init static member", (int)CfWideE.CFEHC, 200);
+    bridge_check("CONSTFOLD enum init member enumerator", (int)CfWideE.CFEZ, 250);
+    CfValue<(CfU)> fromConst = default;
+    bridge_check("CONSTFOLD value argument constexpr unsigned", fromConst.g() == (i64)4000000000 ? 1 : 0, 1);
+    CfValue<(CfH.Z)> fromMember = default;
+    bridge_check("CONSTFOLD value argument member enumerator", (int)fromMember.g(), 250);
+}
+
+// CXVAR r4: CFlat-only uses of two shapes, compiled before any C++ slot of those shapes.
+int cxvoEarlierU8(function<int(std.complex<float>, u8)> f) { return f(std.complex<float>(1.5f, 2.5f), 7); }
+int cxvoEarlierF32(function<int(std.complex<float>, float)> f) { return f(std.complex<float>(1.5f, 2.5f), 7.0f); }
 extern int main(int argc, char** argv)
 {
     // Win64 keeps the existing SEH trampoline and does not emit the C++ guard, so the
@@ -5637,6 +5794,11 @@ extern int main(int argc, char** argv)
         return 0;
     }
 
+    b2aBaseRefLegs();
+    constfoldCppLegs();
+    constfoldPromotionLegs();
+    b2aR2Legs();
+    b2aR3Legs();
     std.optional<i64> t177Opt = t177_optional_return();
     bridge_check("T177 optional prvalue return", (int)t177Opt.value(), 5);
     t177Opt = t177_optional_local_return();
@@ -8274,6 +8436,8 @@ extern int main(int argc, char** argv)
     bridge_check("bridge STRUCTORD leg 07: a global initializer above the types it needs", sor_l07(), 321);
     bridge_check("bridge STRUCTORD leg 08: a function type global above its parameter type", sor_l08(), 321);
     bridge_check("bridge STRUCTORD leg 09: a [cpp] struct reached only through a return type", sor_l09(), 361);
+    bridge_check("bridge GENHOLD: a C++ class beside a generic member that points back", ghcx_l01(), 341);
+    bridge_check("bridge GENHOLD: a C++ template instance beside a generic member that points back", ghcx_l02(), 14);
     bridge_check("bridge T164 throwing array ctor unwinds elements last-first", bridge_t164_thr_arr(), 211);
     bridge_check("bridge T164 throwing array field ctor unwinds last-first", bridge_t164_thr_arr_field(), 211);
     bridge_check("bridge T164 throwing mixed struct unwinds last-first", bridge_t164_thr_mix(), 2511);
@@ -8316,9 +8480,9 @@ extern int main(int argc, char** argv)
     bridge_reset_cf();
     int bridgeBraceFieldCf = bridge_enclosing_brace_lvalue_cf();
     bridge_check("bridge enclosing brace lvalue CFlat value", bridgeBraceFieldCf, 4);
-    bridge_check("bridge enclosing brace lvalue CFlat ctor", bridge_cf_ctor, 2);
+    bridge_check("bridge enclosing brace lvalue CFlat ctor", bridge_cf_ctor, 1);
     bridge_check("bridge enclosing brace lvalue CFlat copy", bridge_cf_copy, 1);
-    bridge_check("bridge enclosing brace lvalue CFlat dtor", bridge_cf_dtor, 4);
+    bridge_check("bridge enclosing brace lvalue CFlat dtor", bridge_cf_dtor, 3);
     bridge_check("bridge enclosing brace lvalue CFlat live", bridge_cf_live, 0);
 
     cpptw.reset_counts();
@@ -11545,6 +11709,113 @@ extern int main(int argc, char** argv)
     }
     if (bridge_passed - thinabiStartPassed != bridge_checks - thinabiStartChecks)
         return 2150;
+    // MOVCALL: a moved-from C++ object stays valid, so these calls are accepted with clang's values.
+    bridge_check("MOVCALL const& then nested by-value move", movcallSee(), 3);
+    bridge_check("MOVCALL const& then nested rvalue-ref bind", movcallSeeRef(), 33);
+    bridge_check("MOVCALL receiver then nested move", movcallReceiver(), 3);
+    bridge_check("MOVCALL constructor then nested move", movcallCtor(), 3);
+    bridge_check("MOVCALL CFlat pointer parameter then nested move", movcallPointer(), 3);
+    bridge_check("MOVCALL by-value copy then nested move", movcallCopy(), 33);
+    bridge_check("MOVCALL std.string then nested move", movcallString(), 5);
+    bridge_check("TMPCALL index on a temporary holding a std.string", tmpcallcxx_leg1(), 30);
+    bridge_check("TMPCALL index on a parenthesised temporary", tmpcallcxx_leg2(), 30);
+    bridge_check("TMPCALL index on a ?: of temporaries", tmpcallcxx_leg3(), 30);
+    bridge_check("TMPCALL operator on a temporary's std.string holder field", tmpcallcxx_leg4(), 30);
+    bridge_check("TMPCALL free operator on a parenthesised temporary", tmpcallcxx_leg5(), 20);
+    bridge_check("TMPCALL compound on a parenthesised temporary", tmpcallcxx_leg6(), 0);
+    // ---- CXVAR r2: a CFlat callback stored into a C++ field, array element, static member or
+    // global whose fn-pointer shape takes std.complex by value. Each store must reach the C++ ABI.
+    int cxvarStartChecks = bridge_checks;
+    int cxvarStartPassed = bridge_passed;
+    {
+        cxvf.Holder2 cxvH2 = default;
+        cxvH2.g = cxvarCd;
+        bridge_check("CXVAR r2 bare function to fn-pointer field", cxvH2.go(), 177);
+        function<int(std.complex<double>, int)> cxvFv = cxvarCd;
+        cxvf.Holder2 cxvH2v = default;
+        cxvH2v.g = cxvFv;
+        bridge_check("CXVAR r2 function<> variable to fn-pointer field", cxvH2v.go(), 177);
+        cxvf.Holder2 cxvH2b = { .g = cxvarCd };
+        bridge_check("CXVAR r2 brace initializer fn-pointer field", cxvH2b.go(), 177);
+        cxvf.Holder3 cxvH3 = default;
+        cxvH3.g = cxvarCd;
+        bridge_check("CXVAR r2 std::function field", cxvH3.go(), 177);
+        cxvf.WrapFn cxvW = default;
+        cxvW.f = cxvarCd;
+        bridge_check("CXVAR r2 class template instance field", cxvW.go(), 177);
+        cxvf.Pair cxvP = default;
+        cxvP.g[1] = cxvarCd;
+        bridge_check("CXVAR r2 fn-pointer array element", cxvP.go(), 177);
+        cxvf.Reg.sfn = cxvarCd;
+        bridge_check("CXVAR r2 static data member", cxvf.Reg.call(), 177);
+        cxvf.gfn = cxvarCd;
+        bridge_check("CXVAR r2 global fn-pointer", cxvf.gcall(), 177);
+        cxvf.Inst<float> cxvI = default;
+        cxvI.g = cxvarCl;
+        bridge_check("CXVAR r3 template instance field", cxvI.go(), 177);
+        cxvf.InstF cxvIa = default;
+        cxvIa.g = cxvarCl;
+        bridge_check("CXVAR r3 aliased template instance field", cxvIa.go(), 177);
+        cxvf.AnyFn cxvA = default;
+        cxvA.f = cxvarC3;
+        bridge_check("CXVAR r3 dependent member of an instance", cxvf.runAny(cxvA), 177);
+        cxvf.Vec cxvV = default;
+        cxvV.v.push_back(cxvarCs);
+        bridge_check("CXVAR r3 bare function through a C++ reference parameter", cxvV.go(), 177);
+        cxvf.Ctor cxvC = cxvf.Ctor(cxvarCu);
+        bridge_check("CXVAR r3 bare function to a constructor", cxvC.go(), 177);
+        list<function<int(int, double)>> cxvL = default;
+        cxvL.add(cxvarId);
+        bridge_check("CXVAR r3 container element into a C++ template", cxvf.call(cxvL[0]), 34);
+    }
+    if (bridge_passed - cxvarStartPassed != bridge_checks - cxvarStartChecks)
+        return 2160;
+    // ---- CXVAR r4: a callback's C ABI entry does not depend on what the file used before, nor on
+    // whether the slot is reached by name, through a pointer or through an alias.
+    int cxvoStartChecks = bridge_checks;
+    int cxvoStartPassed = bridge_passed;
+    {
+        // cxvoEarlierU8 and cxvoEarlierF32, above main, use these two shapes before any C++ slot does.
+        cxvo.Field<float> cxoF = default;
+        cxoF.g = cxvoU8;
+        bridge_check("CXVAR r4 instance field after an earlier use", cxoF.go(), 177);
+        cxvo.Field<float> cxoFc = default;
+        cxoFc.g = cxoFc.d;
+        bridge_check("CXVAR r4 C++ value copied between instance fields", cxoFc.go(), 177);
+        function<int(std.complex<float>, i8)> cxoI8 = cxvoI8;
+        cxvo.Made<float> cxoM = cxvo.Made<float>(cxoI8);
+        bridge_check("CXVAR r4 instance constructor after an earlier use", cxoM.go(), 177);
+        function<int(std.complex<float>, u16)> cxoU16 = cxvoU16;
+        cxvo.Taker<float> cxoT = default;
+        bridge_check("CXVAR r4 instance method after an earlier use", cxoT.take(cxoU16), 177);
+        cxvo.Stat<float>.g = cxvoU64;
+        bridge_check("CXVAR r4 static member of an instance", cxvo.Stat<float>.go(), 177);
+        cxvo.Late<float> cxoP = default;
+        cxvoStorePtr(&cxoP.g);
+        bridge_check("CXVAR r4 slot written through a pointer", cxoP.go(), 177);
+        cxvo.Late<float> cxoA = default;
+        cxvoStoreAlias(cxoA.g);
+        bridge_check("CXVAR r4 slot written through an alias", cxoA.go(), 177);
+        cxvo.Given<float> cxoG = default;
+        bridge_check("CXVAR r4 value loaded from a C++ slot", cxvo.callFloat(cxoG.g), 177);
+        function<int(std.complex<float>, i64, i64)> cxoN = nullptr;
+        bridge_check("CXVAR r4 null function<> variable", cxvo.isNull(cxoN), 1);
+        function<int(std.complex<float>, bool)> cxoS1 = cxvoB1;
+        function<int(std.complex<float>, bool)> cxoS2 = cxvoB2;
+        std.swap(cxoS1, cxoS2);
+        bridge_check("CXVAR r4 std.swap of two variables", cxoS1(cxvoValue(), true) * 10 + cxoS2(cxvoValue(), true), 21);
+        bridge_check("CXVAR r4 function reference parameter", cxvo.callRef(cxvoRef), 177);
+        function<std.complex<float>(int)> cxoR = cxvoMake;
+        bridge_check("CXVAR r4 class returned by a callback", cxvo.callMade(cxoR), 177);
+        cxvo.Mid<cxvo.HoleU> cxoH = default;
+        cxoH.g = cxvoHole;
+        bridge_check("CXVAR r5 union arm with padding stays in integer registers", cxoH.go(cxvo.makeHole()), 226);
+        cxvo.Mid<cxvo.ZeroTail> cxoZ = default;
+        cxoZ.g = cxvoTail;
+        bridge_check("CXVAR r5 zero-length array stays in integer registers", cxoZ.go(cxvo.makeTail()), 186);
+    }
+    if (bridge_passed - cxvoStartPassed != bridge_checks - cxvoStartChecks)
+        return 2161;
     if (bridge_passed != bridge_checks) return 2001;
     return 0;
 }
@@ -11837,6 +12108,37 @@ struct SorCaller { int go() { return sorMkR().g(); } };
 SorR sorMkR() { SorR r; r.k = 6; return r; }
 int sor_l09() { int r = 0; { SorCaller c; r = c.go(); } return r * 10 + cppbvs.balanced(); }
 
+// CXVAR r2: the callee of the fields legs (std.complex<double> by value, declared only by the header).
+int cxvarCd(std.complex<double> p, int k) { return (int)(p.real() * 10 + p.imag()) * 10 + k; }
+// CXVAR r3 callees (std.complex<float> by value).
+int cxvarCl(std.complex<float> p, long k) { return (int)(p.real() * 10 + p.imag()) * 10 + (int)k; }
+int cxvarC3(std.complex<float> p, int k, int j, int i) { return (int)(p.real() * 10 + p.imag()) * 10 + k + j + i; }
+int cxvarCs(std.complex<float> p, short k) { return (int)(p.real() * 10 + p.imag()) * 10 + k; }
+int cxvarCu(std.complex<float> p, uint k) { return (int)(p.real() * 10 + p.imag()) * 10 + (int)k; }
+int cxvarId(int a, double b) { return a * 10 + (int)b; }
+// CXVAR r4 callees: one shape per slot of cpp_interop_cxvar_order.h.
+std.complex<float> cxvoValue() { return std.complex<float>(1.5f, 2.5f); }
+int cxvoU8(std.complex<float> p, u8 k) { return (int)(p.real() * 10 + p.imag()) * 10 + (int)k; }
+int cxvoI8(std.complex<float> p, i8 k) { return (int)(p.real() * 10 + p.imag()) * 10 + (int)k; }
+int cxvoU16(std.complex<float> p, u16 k) { return (int)(p.real() * 10 + p.imag()) * 10 + (int)k; }
+int cxvoU64(std.complex<float> p, u64 k) { return (int)(p.real() * 10 + p.imag()) * 10 + (int)k; }
+int cxvoLate(std.complex<float> p, bool b, int k) { return (int)(p.real() * 10 + p.imag()) * 10 + k + (b ? 1 : 0); }
+int cxvoRef(std.complex<float> p, int k, bool b) { return b ? (int)(p.real() * 10 + p.imag()) * 10 + k : 0; }
+int cxvoB1(std.complex<float> p, bool b) { return p.real() == 1.5f && p.imag() == 2.5f && b ? 1 : 9; }
+int cxvoB2(std.complex<float> p, bool b) { return p.real() == 1.5f && p.imag() == 2.5f && b ? 2 : 9; }
+int cxvoHole(int j, cxvo.HoleU u, int k) { return cxvo.sumHole(u) * 10 + j + k; }
+int cxvoTail(int j, cxvo.ZeroTail z, int k) { return cxvo.sumTail(z) * 10 + j + k; }
+std.complex<float> cxvoMake(int k) { return std.complex<float>(1.5f, (float)k - 4.5f); }
+void cxvoStorePtr(function<int(std.complex<float>, bool, int)>* slot) { *slot = cxvoLate; }
+void cxvoStoreAlias(alias function<int(std.complex<float>, bool, int)> slot) { slot = cxvoLate; }
+// GENHOLD: the C++ alignment of a generic struct needs its by-value members laid out, whatever they point to.
+struct GhCxBack<T> { T v = 1; GhCxBox<T>* owner = nullptr; GhCxVec<T>* other = nullptr; };
+struct GhCxOwn<T> { T v = 1; };
+struct GhCxBox<T> { unique GhCxOwn<T>* p = nullptr; cppbvs.S c = cppbvs.S(3); GhCxBack<T> o = default; T z = 4; };
+struct GhCxVec<T> { unique GhCxOwn<T>* p = nullptr; std.vector<int> c = default; GhCxBack<T> o = default; T z = 4; };
+int ghcx_l01() { int r = 0; { GhCxBox<int> b = default; r = b.c.g() * 10 + b.z; } return r * 10 + cppbvs.balanced(); }
+int ghcx_l02() { GhCxVec<int> b = default; return (int)b.c.size() + b.o.v * 10 + b.z; }
+
 // THINABI r1: the named callee of the empty-class legs above (kept at file scope for the fn-pointer form).
 int thinabiEmCb(thinabi.Em e, int k) { return k * 3 + 1; }
 int thinabiEm3Cb(thinabi.Em e, int a, int b) { return a * 10 + b; }
@@ -11845,3 +12147,37 @@ int thinabiNtViewCb(thinabi.NT n, thinabi.View2<char> c, int k) { return n.get()
 int thinabiStrCb(std.string p, thinabi.S8 q, int k) { return (int)p.size() * 1000 + q.a * 100 + q.b * 10 + k; }
 int thinabiUpCb(std.unique_ptr<int> p, thinabi.S8 q, int k) { return *p * 1000 + q.a * 100 + q.b * 10 + k; }
 int thinabiStrCfCb(std.string p, std.complex<float> c, int k) { return (int)p.size() * 1000 + (int)(c.real() * 10 + c.imag()) * 10 + k; }
+
+// MOVCALL: the borrowing argument comes first, a nested call of a later argument moves the object.
+int movcallPtr(mvcl.Buf* b, int n) { return b.get() * 10 + n; }
+int movcallSee() { mvcl.Buf a = mvcl.Buf(3); return mvcl.see(a, mvcl.eat(move a)); }
+int movcallSeeRef() { mvcl.Buf a = mvcl.Buf(3); return mvcl.see(a, mvcl.eatr(move a)); }
+int movcallReceiver() { mvcl.Buf a = mvcl.Buf(3); return a.add(mvcl.eat(move a)); }
+int movcallCtor() { mvcl.Buf a = mvcl.Buf(3); mvcl.Holder h = mvcl.Holder(a, mvcl.eat(move a)); return h.v; }
+int movcallPointer() { mvcl.Buf a = mvcl.Buf(3); return movcallPtr(&a, mvcl.eat(move a)); }
+int movcallCopy() { mvcl.Buf a = mvcl.Buf(3); return mvcl.val(a, mvcl.eat(move a)); }
+int movcallString() { std.string a = "hello"; return mvcl.sv(a, mvcl.se(move a)); }
+
+// TMPCALL: a temporary of a struct with a C++ std.string field is one object, destroyed once.
+int tmpcallCxxLive = 0;
+int tmpcallCxxSel = 1;
+class TmpcallCxxN { int id = 0; TmpcallCxxN() { tmpcallCxxLive++; } ~TmpcallCxxN() { tmpcallCxxLive--; } };
+struct TmpcallCxxO
+{
+    std.string s = "a long enough string for the heap to be used";
+    unique TmpcallCxxN* p = nullptr;
+    int operator[](int i) { return i; }
+    int operator-(int k) { this.p = new TmpcallCxxN(); return k; }
+};
+int operator/(alias TmpcallCxxO x, int k) { x.p = new TmpcallCxxN(); return k; }
+void operator+=(alias TmpcallCxxO x, int k) { x.p = new TmpcallCxxN(); }
+struct TmpcallCxxQ { TmpcallCxxO f = default; };
+TmpcallCxxO tmpcallCxxMk() { TmpcallCxxO x = default; x.p = new TmpcallCxxN(); return x; }
+TmpcallCxxQ tmpcallCxxMq() { TmpcallCxxQ q = default; q.f = tmpcallCxxMk(); return q; }
+// Result * 10 plus the objects still alive after the full expression.
+int tmpcallcxx_leg1() { int r = tmpcallCxxMk()[3]; return r * 10 + tmpcallCxxLive; }
+int tmpcallcxx_leg2() { int r = (tmpcallCxxMk())[3]; return r * 10 + tmpcallCxxLive; }
+int tmpcallcxx_leg3() { int r = (tmpcallCxxSel > 0 ? tmpcallCxxMk() : tmpcallCxxMk())[3]; return r * 10 + tmpcallCxxLive; }
+int tmpcallcxx_leg4() { int r = tmpcallCxxMq().f - 3; return r * 10 + tmpcallCxxLive; }
+int tmpcallcxx_leg5() { int r = (tmpcallCxxMk()) / 2; return r * 10 + tmpcallCxxLive; }
+int tmpcallcxx_leg6() { (tmpcallCxxMk()) += 2; return tmpcallCxxLive; }

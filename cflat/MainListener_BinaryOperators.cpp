@@ -1597,26 +1597,10 @@ llvm::Value* MainListener::GenerateIsCheck(llvm::Value* interfaceValue, const st
         }
 
         // Interface target: true when the runtime type is any implementor of that interface.
-        // An OR-chain of typedesc compares - the same enumeration `switch` on an interface uses.
         if (compiler->HasInterface(targetTypeName))
-        {
             // A null interface value is an empty answer, not a vtable load (`is` on null is false).
-            auto loadedDesc = LoadTypeDescFromInterface(interfaceValue, ctx, true);
-            llvm::Value* result = compiler->builder->getInt1(false);
-            for (auto& [sName, sd] : compiler->dataStructures)
-            {
-                if (!sd.typeDescriptor || !compiler->StructImplementsInterface(sName, targetTypeName)) continue;
-                auto* cmp = compiler->builder->CreateICmpEQ(loadedDesc, sd.typeDescriptor);
-                result = compiler->builder->CreateOr(result, cmp);
-            }
-            for (auto& [pName, pd] : compiler->programTable)
-            {
-                if (!pd.typeDescriptor || !compiler->StructImplementsInterface(pName, targetTypeName)) continue;
-                auto* cmp = compiler->builder->CreateICmpEQ(loadedDesc, pd.typeDescriptor);
-                result = compiler->builder->CreateOr(result, cmp);
-            }
-            return result;
-        }
+            return compiler->TypeDescImplementsInterface(
+                LoadTypeDescFromInterface(interfaceValue, ctx, true), targetTypeName);
 
         auto targetIt = compiler->dataStructures.find(targetTypeName);
         if (targetIt == compiler->dataStructures.end())
@@ -1765,37 +1749,18 @@ llvm::Value* MainListener::GenerateSafeCast(llvm::Value* interfaceValue, const s
             auto* resultAlloca = compiler->CreateAlloca(fatTy);
             compiler->builder->CreateStore(llvm::ConstantAggregateZero::get(fatTy), resultAlloca);
 
+            // No class provides the target: the result is null, and carries nothing of the source.
+            if (!compiler->InterfaceImplementorSetIsUncertain(targetTypeName)
+                && !compiler->AnyTypeMayProvideInterface(targetTypeName))
+                return compiler->builder->CreateLoad(fatTy, resultAlloca);
+
+            // Ownership analyses follow the object from the source into this slot.
+            auto* vtable = compiler->InterfaceVTableOfTypeDesc(loadedDesc, targetTypeName);
+            auto* matchBlock = compiler->CreateBasicBlock("as_iface_match");
             auto* afterBlock = compiler->CreateBasicBlock("as_iface_after");
-
-            // For each class that implements the target interface,
-            // check if the concrete type matches and build the appropriate fat pointer.
-            // Snapshot the implementors first: GetOrCreateVTable can register further types and
-            // invalidate an iterator over dataStructures / programTable.
-            std::vector<std::pair<std::string, llvm::GlobalVariable*>> impls;
-            for (auto& [sName, sd] : compiler->dataStructures)
-                if (compiler->StructImplementsInterface(sName, targetTypeName) && sd.typeDescriptor)
-                    impls.emplace_back(sName, sd.typeDescriptor);
-            for (auto& [pName, pd] : compiler->programTable)
-                if (compiler->StructImplementsInterface(pName, targetTypeName) && pd.typeDescriptor)
-                    impls.emplace_back(pName, pd.typeDescriptor);
-            for (const auto& [implName, typeDesc] : impls)
-            {
-                auto* matchBlock = compiler->CreateBasicBlock("as_iface_match");
-                auto* nextBlock = compiler->CreateBasicBlock("as_iface_next");
-
-                auto* cmp = compiler->builder->CreateICmpEQ(loadedDesc, typeDesc);
-                compiler->builder->CreateCondBr(cmp, matchBlock, nextBlock);
-
-                compiler->SwitchToBlock(matchBlock);
-                auto* vtable = compiler->GetOrCreateVTable(implName, targetTypeName);
-                auto fatVal = compiler->BuildInterfaceFatValue(vtable, dataPtr);
-                compiler->builder->CreateStore(fatVal, resultAlloca);
-                compiler->builder->CreateBr(afterBlock);
-
-                compiler->SwitchToBlock(nextBlock);
-            }
-
-            // No match: fall through (result stays null fat ptr)
+            compiler->builder->CreateCondBr(compiler->builder->CreateIsNotNull(vtable), matchBlock, afterBlock);
+            compiler->SwitchToBlock(matchBlock);
+            compiler->builder->CreateStore(compiler->BuildInterfaceFatValue(vtable, dataPtr), resultAlloca);
             compiler->builder->CreateBr(afterBlock);
             compiler->SwitchToBlock(afterBlock);
 
@@ -5025,16 +4990,19 @@ llvm::Value* MainListener::TryUnaryOperatorOverload(
 
         // Only the BY-POINTER receiver leaks: the by-value receiver is already registered by the
         // call-argument lowering, and registering it here too would destruct the temp twice.
+        // The owned slot is the receiver: one object, mutated in place and destroyed once.
+        llvm::Value* registeredReceiverTemp = usePointer && operandStorage == nullptr
+            ? compiler->FindOperandHome(operand) : nullptr;
         bool receiverArmsAlreadyRegistered = inCallArgument_ && llvm::isa<llvm::PHINode>(operand);
-        bool receiverTempAlreadyRegistered = receiverArmsAlreadyRegistered;
-        if (usePointer && !receiverConsumes && !receiverArmsAlreadyRegistered
+        bool receiverTempAlreadyRegistered = receiverArmsAlreadyRegistered || registeredReceiverTemp != nullptr;
+        if (usePointer && !receiverConsumes && !receiverArmsAlreadyRegistered && registeredReceiverTemp == nullptr
             && !IsOperatorReceiverJoin(operandStorage))
         {
             LLVMBackend::NamedVariable receiverNV;
             receiverNV.Primary = operand;
             receiverNV.BaseType = structTy;
             receiverNV.TypeAndValue.TypeName = typeName;
-            compiler->RegisterBorrowedOwningStructTemp(receiverNV, true);
+            registeredReceiverTemp = compiler->RegisterBorrowedOwningStructTemp(receiverNV, true);
             receiverTempAlreadyRegistered = true;
         }
 
@@ -5054,6 +5022,8 @@ llvm::Value* MainListener::TryUnaryOperatorOverload(
                                    && c.Parameters[0].TypeName == typeName;
                            }))
                     operandStorage = tempAlloca = readOnlyStorage;
+            // An owning temp that was registered above is the one object: its own storage is a copy.
+            if (registeredReceiverTemp != nullptr) tempAlloca = registeredReceiverTemp;
             if (tempAlloca == nullptr)
             {
                 tempAlloca = compiler->CreateAlloca(structTy);
@@ -6976,6 +6946,14 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                 if (valuePhi->getIncomingBlock(i) != storagePhi->getIncomingBlock(i)) return false;
             return true;
         };
+        // A left operand with an owned home binds it, never a copy its owner would not see change.
+        llvm::Value* const lhsHome = compiler->FindOperandHome(lvalue);
+        if (lhsStorage == nullptr) lhsStorage = lhsHome;
+        // `(mk()) / 2` on a C++-field struct: the parentheses name the sret slot, which the bare call owns.
+        if (auto* st = llvm::dyn_cast<llvm::StructType>(lvalue->getType()); st != nullptr && st->hasName()
+            && lhsStorage != nullptr && compiler->IsLoweredCFlatOnlyStruct(st->getName().str())
+            && compiler->LoweredSretTempOf(lvalue, st) == lhsStorage)
+            lhsStorage = nullptr;
         // Only a C++ record or a receiver join keeps it: native alias joins stay on master's copy path.
         if (llvm::isa<llvm::PHINode>(lvalue)
             && !((isCxxRecordValue(lvalue) || IsOperatorReceiverJoin(lhsStorage))
@@ -11020,7 +10998,13 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
         // Beside a member or `T*` overload a consuming one decides nothing: overload selection does.
         const bool ownerDecidedByOverload = (receiverConsumes || receiverSinkConsumes)
             && usePointer && !compiler->IsCxxRecord(typeName);
-        if ((ownerDecidedByOverload || (!receiverConsumes && !receiverSinkConsumes))
+        if (lhsHome != nullptr && lhsPointerDepth == 0 && !compiler->IsCxxRecord(typeName))
+        {
+            receiverTempSlot = lhsHome;
+            receiverTempAlreadyRegistered = true;
+            compiler->NoteOperandTempRegistered(lvalue, typeName);
+        }
+        else if ((ownerDecidedByOverload || (!receiverConsumes && !receiverSinkConsumes))
             && !receiverArmsAlreadyRegistered
             && !IsOperatorReceiverJoin(lhsStorage) && !lvalueReceiver
             && (usePointer || llvm::isa<llvm::PHINode>(lvalue)))
@@ -11160,6 +11144,10 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                     operandContexts[2]->getText(), &rightNV.CFlatOperatorLiteralIdentitySuffixed);
                 if (!literalIdentity.empty() || rightNV.RareFields.engaged())
                     rightNV.RareFields.mut().CFlatOperatorLiteralIdentity = literalIdentity;
+                // On a native receiver the literal also ranks class overloads by identity, as `o + 0` does;
+                // for an imported C++ receiver clang gives the verdict.
+                if (!compiler->IsCxxRecord(lhsTypeName))
+                    LLVMBackend::StampLiteralIdentity(rightNV, operandContexts[2]->getText());
             }
             rightNV.CallerName = rhsCallerName;
             rightNV.FieldName = rhsFieldName;
@@ -11658,7 +11646,7 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                         return nullptr;
                     }
         if (!rhsConsumes && !rhsIsAlias && llvm::isa<llvm::PHINode>(rvalue)
-            && !rightNV.TernaryTempAlreadyRegistered)
+            && !rightNV.TernaryTempAlreadyRegistered && compiler->FindOperandHome(rvalue) == nullptr)
         {
             if (compiler->RegisterBorrowedOwningStructTemp(rightNV, true) != nullptr)
                 compiler->NoteOperandTempRegistered(rvalue, rightNV.TypeAndValue.TypeName);
@@ -11728,7 +11716,7 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                 tempAlloca = lhsStorage;
             else if (!lhsIsRvalue && lhsStorage != nullptr && lhsPointerDepth == 0)
                 tempAlloca = lhsStorage; // OPSELF: an lvalue receiver is the object itself, as for unary and +=
-            else if (lhsIsRvalue && !lhsExplicitMove && receiverTempSlot != nullptr
+            else if ((lhsIsRvalue || lhsStorage == nullptr) && receiverTempSlot != nullptr
                 && !compiler->IsCxxRecord(typeName) && compiler->generatedCxxRecords_.count(typeName) == 0)
                 tempAlloca = receiverTempSlot; // OPSELF: a temporary receiver is the object its owned slot destroys
             else
@@ -11804,7 +11792,7 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                 else if (!lhsIsRvalue && lhsStorage != nullptr && lhsPointerDepth == 0)
                     freeReceiverNV.Storage = lhsStorage;
             }
-            if (ownerDecidedByOverload && receiverTempSlot != nullptr)
+            if (ownerDecidedByOverload && receiverTempSlot != nullptr && receiverTempSlot != lhsHome)
                 compiler->pendingOperatorReceiver_ = { receiverTempSlot, typeName, consumingOverloads };
             auto* result = compiler->CreateOverloadedFunctionCall(opName, { thisNV, rightNV },
                 false, {}, {}, false, {}, /*allowOperatorAliasReturnStringTemp*/ true, lhsStorage,
