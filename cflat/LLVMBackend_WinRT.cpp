@@ -4547,7 +4547,7 @@ void LLVMBackend::ApplyMoveParamTransfer(const std::string& functionName,
                 // `IFace x = ptr`). Its source must be nulled, or the local is freed at scope exit
                 // while the callee (e.g. list<IFace>) still holds it - a double free.
                 bool isInterfaceBorrow = params[i].IsFatInterfaceValue()
-                    && !args[i].TypeAndValue.Pointer;
+                    && !args[i].TypeAndValue.Pointer && !IsCoreUniqueToImplementor(args[i], params[i]);
                 // When the arg expression went through a cast (or similar), args[i].Storage
                 // may be cleared even though CallerName still names the original owning variable.
                 // Look up the source by name so we still null its alloca and prevent a double-free.
@@ -4582,11 +4582,24 @@ void LLVMBackend::ApplyMoveParamTransfer(const std::string& functionName,
                     params[i].IsMove, explicitFunctionMove, beforeCall))
                     continue;
 
+                const NamedVariable* adopter = params[i].IsFatInterfaceValue() && args[i].Storage != nullptr
+                    ? FindVariableByStorage(args[i].Storage) : nullptr;
+                const bool ownsBox = args[i].IsOwning || IsVariableOwning(sourceName)
+                    || (adopter != nullptr && adopter->AdoptedInterfaceBox);
                 if (beforeCall)
                 {
                     // A unique<T> wrapper releases its pointee while lowering the raw-pointer
                     // argument. Do not clear the wrapper before that release call runs.
                     if (foreignCxxPointerSink && !args[i].TypeAndValue.Pointer)
+                        continue;
+                    // BORROWSINK: a moved non-owning local or global pointer transfers no ownership,
+                    // so its slot stays as it is. A source with no name, or an implicit-this field,
+                    // is never proven borrowed: its slot is nulled like any owner's.
+                    const bool bareImplicitField = !isFieldAccess && NamesImplicitThisField(sourceName);
+                    if (foreignCxxPointerSink && args[i].TypeAndValue.Pointer && !args[i].IsOwning
+                        && !sourceName.empty() && !IsVariableOwning(sourceName) && !isFieldAccess && !bareImplicitField
+                        && args[i].FieldName.empty() && args[i].OwningStructName.empty()
+                        && !args[i].IsElementAccess)
                         continue;
                     // A movable owning field has no standalone Storage; clear its recorded parent
                     // slot so the temporary's full-expression cleanup skips the transferred field.
@@ -4602,7 +4615,7 @@ void LLVMBackend::ApplyMoveParamTransfer(const std::string& functionName,
                     // The source slot is cleared below: that is the consume a this-field refuses.
                     const bool nullsFatData = params[i].IsFatInterfaceValue()
                         && args[i].TypeAndValue.IsFatInterfaceValue()
-                        && (args[i].IsOwning || IsVariableOwning(sourceName))
+                        && ownsBox
                         && srcStorage != nullptr;
                     const bool nullsSlot = srcStorage != nullptr && !isInterfaceBorrow
                         && (llvm::isa_and_nonnull<llvm::PointerType>(srcBaseTy)
@@ -4612,10 +4625,7 @@ void LLVMBackend::ApplyMoveParamTransfer(const std::string& functionName,
                         && reportThisFieldConsume(args[i]))
                         continue;
                     // Clear the source before the callee can observe or reseat an aliased slot.
-                    if (params[i].IsFatInterfaceValue()
-                        && args[i].TypeAndValue.IsFatInterfaceValue()
-                        && (args[i].IsOwning || IsVariableOwning(sourceName))
-                        && srcStorage != nullptr)
+                    if (nullsFatData)
                     {
                         auto* dataField = builder->CreateStructGEP(GetFatPtrType(), srcStorage, 1);
                         builder->CreateStore(
@@ -4681,7 +4691,7 @@ void LLVMBackend::ApplyMoveParamTransfer(const std::string& functionName,
                 // value reaches here; the owning check keeps a borrow source untouched.
                 if (params[i].IsFatInterfaceValue()
                     && args[i].TypeAndValue.IsFatInterfaceValue()
-                    && (args[i].IsOwning || IsVariableOwning(sourceName))
+                    && ownsBox
                     && srcStorage != nullptr)
                 {
                     if (!args[i].DeferMovedMark && !sourceName.empty() && !isFieldAccess
@@ -5049,6 +5059,13 @@ llvm::Value* LLVMBackend::LowerAliasByPointerArg(const NamedVariable& arg,
                                                  bool allowPointerRefTemporary)
 {
         RejectCxxConstLvalueReferenceBinding(param, arg);
+        // CVNULL r2: overload ranking refuses these first; a route that skips it stops here too.
+        if (IsCxxNonPointerForPointerReference(arg, param, false))
+        {
+            LogErrorMessage("the parameter '{}' is a reference to a pointer and cannot bind a value "
+                "that is not a pointer", { param.VariableName });
+            return llvm::ConstantPointerNull::get(builder->getPtrTy());
+        }
         // A bitfield has no address: a non-const lvalue reference never binds it (clang).
         if (arg.RarePtrs.get().BitfieldStorage != nullptr && param.IsAlias && !param.IsRvalueRef && !param.CxxConstRef()
             && !param.IsConstObject())
@@ -5192,8 +5209,16 @@ llvm::Value* LLVMBackend::LowerAliasByPointerArg(const NamedVariable& arg,
             value = LowerByValueArg(value, param, arg);
             if (value == nullptr)
                 return llvm::ConstantPointerNull::get(cflat_llvm::PointerTo(paramTy));
+            // Every slot a reference to a pointer receives is pointer-sized (CVNULL): refuse any other.
+            if (paramTy != nullptr && !paramTy->isPointerTy())
+            {
+                LogError(std::format("the parameter '{}' is a reference to a pointer and "
+                    "cannot bind a value that is not a pointer", param.VariableName));
+                return llvm::ConstantPointerNull::get(cflat_llvm::PointerTo(paramTy));
+            }
             auto* temp = AllocaAtEntry(paramTy, nullptr, "cxx.refptr.arg");
             CreateAssignment(value, temp, arg.TypeAndValue.IsUnsignedInteger() != -1);
+            rrefSpillValues_[temp] = value;
             return temp;
         }
         // The caller's own slot is the borrow. Only an exact type match may be handed over -
@@ -5268,21 +5293,41 @@ llvm::Value* LLVMBackend::LowerRvalueRefArg(const NamedVariable& arg, const Type
                 return temporary;
             }
         }
-        // An explicit move of a pointer names the pointer object's slot. Bind T*&& to that slot
-        // directly, including generated forwarding wrappers that record it as a C++ pointer ref.
+        // An explicit move hands the pointer VALUE to the C++ sink and leaves the source null (the
+        // move ruling): an owner, or a pointer held in a field, element or global.
         if (cxxCallee && (param.ElemPointer || param.IsCxxRefToPointer)
             && arg.TypeAndValue.Pointer && arg.IsExplicitMove)
         {
+            // No storage but a value: already moved out where written; the name's slot is null by now.
             llvm::Value* slot = arg.Storage;
-            if (slot == nullptr && !arg.CallerName.empty())
+            if (slot == nullptr && arg.Primary == nullptr && !arg.CallerName.empty())
                 slot = FindVariableStorage(arg.CallerName).Storage;
-            if (slot != nullptr && slot->getType()->isPointerTy()) return slot;
+            if (slot != nullptr && slot->getType()->isPointerTy())
+            {
+                // A borrowed local (a lambda capture or `static` too) stays readable, bound as is; so
+                // does a fixed array or view.
+                if (!arg.IsOwning && (llvm::isa<llvm::AllocaInst>(slot) || FindVariableByStorage(slot) != nullptr
+                        || arg.TypeAndValue.ConstArraySize != 0 || arg.TypeAndValue.IsArrayView))
+                    return slot;
+                auto* ptrTy = builder->getPtrTy();
+                llvm::Value* value = builder->CreateLoad(ptrTy, slot);
+                auto* temp = AllocaAtEntry(ptrTy, nullptr, "cxx.moveref.arg");
+                builder->CreateStore(value, temp);
+                // A borrowed `T *const` object is only read: C++ moves from it by copying.
+                if (arg.IsOwning || !CxxPointerObjectIsConst(arg, slot))
+                    builder->CreateStore(llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(ptrTy)), slot);
+                return temp;
+            }
         }
-        // Pointer prvalues need a T* temporary slot for T*&&, or the callee reads the value as T**.
-        // Generated wrappers can miss ElemPointer, and deferred postfix results can still have storage.
+        // Default for T*&&: the callee reads its argument as T**, so every pointer VALUE is spilled.
+        // Only a slot proven by the borrowed move above is passed as is.
+        // A null pointer constant (0, 0L, nullptr), literal or `?:` pointer (depth 0) spills too.
+        const bool depthZeroPointerValue = arg.TypeAndValue.ValuePointerDepth() == 0
+            && (IsNullPointerConstantArgument(arg, true)
+                || (arg.Primary != nullptr && arg.Primary->getType()->isPointerTy()));
         const bool pointerRvalueSink = param.IsRvalueRef && param.IsCxxRefToPointer
-            && !param.IsArrayView && arg.IsRvalue
-            && arg.TypeAndValue.ValuePointerDepth() == 1;
+            && !param.IsArrayView
+            && (arg.TypeAndValue.ValuePointerDepth() == 1 || depthZeroPointerValue);
         if (cxxCallee && (param.ElemPointer || pointerRvalueSink)
             && (arg.TypeAndValue.Pointer
                                   || IsNullPointerConstantArgument(arg, true)
@@ -5303,6 +5348,7 @@ llvm::Value* LLVMBackend::LowerRvalueRefArg(const NamedVariable& arg, const Type
                     : (arg.Primary != nullptr ? arg.Primary : LoadArgStorage(arg));
                 auto* temp = AllocaAtEntry(refTy, nullptr, "cxx.rrefarg");
                 builder->CreateStore(value, temp);
+                rrefSpillValues_[temp] = value;
                 return temp;
             }
         }
@@ -6926,7 +6972,13 @@ llvm::Value* LLVMBackend::CallInterfaceMethod(llvm::Value* ifacePtr, const std::
 
             // A blessed unique<IFace> wrapper is not an implementor: borrow the fat value it holds
             // through get(), the same lowering the direct call path applies.
-            if (param.IsInterface && !param.IsArrayView && !nv.TypeAndValue.IsInterface
+            if (!param.IsArrayView && IsCoreUniqueToImplementor(nv, param))
+            {
+                llvm::Value* boxed = BoxCoreUniqueImplementor(nv, param);
+                if (boxed == nullptr) return nullptr;
+                callArgs.push_back(boxed);
+            }
+            else if (param.IsInterface && !param.IsArrayView && !nv.TypeAndValue.IsInterface
                 && IsCoreUniqueToRawPointer(nv, param))
             {
                 callArgs.push_back(CreateCoreUniqueRawPointerCall(nv, param));
@@ -7156,6 +7208,7 @@ llvm::Value* LLVMBackend::CallInterfaceMethod(llvm::Value* ifacePtr, const std::
             for (size_t i = 0; i < paramCallArgIndexes.size(); ++i)
                 paramOperands.push_back(paramCallArgIndexes[i] < callArgs.size()
                     ? callArgs[paramCallArgIndexes[i]] : nullptr);
+            NoteTakenBoxes(callArgNVs, paramOperands);
             OwnMoveTupleArguments(transferParams, callArgNVs, paramOperands);
             NullAliasedUniqueByValueArgs(transferParams, callArgNVs, paramOperands);
             for (size_t i = 0; i < paramCallArgIndexes.size(); ++i)

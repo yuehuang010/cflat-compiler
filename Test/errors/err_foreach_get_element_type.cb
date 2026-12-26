@@ -1,0 +1,86 @@
+// A for-in over a get()-based collection (list, array<T>, a user count()/get() type) binds the
+// element as `T x = l.get(i);` converts it. A pointer loop variable over a struct element is
+// refused at the loop header with the same message as a fixed-array element (FORPTR); legal
+// conversions (raw pointer over unique, void*, bool test, interface box) stay accepted in
+// testForElementConversions in Test/test_list_ownership.cb. The refusal is scoped.
+
+struct FpErrS { int n = 3; };
+
+// An IEnumerable element is the value itself: a pointer loop variable over it is refused at the header.
+int fpErrIface(IEnumerable<FpErrS> e)
+{
+    expect_error("loop variable 'x' of type 'FpErrS*' does not match the element type 'FpErrS' - declare it as 'FpErrS x'") {
+        for (FpErrS* x in e) { printf("%d", x->n); }
+    }
+    return 0;
+}
+
+// `move` on a parameter is part of the function type: the loop refuses it, as `= l[0]` does.
+class FpErrA { int a = 1; };
+int fpErrTake(move FpErrA* p) { return p->a; }
+
+// An alias loop variable cannot convert.
+int fpErrAliasIface(IEnumerable<int> e)
+{
+    expect_error("an alias loop variable must spell the element type ('alias int x')") {
+        for (alias double x in e) { printf("%g", x); }
+    }
+    return 0;
+}
+
+interface FpErrIV { int v(); };
+class FpErrOwned : FpErrIV { int n = 1; int v() { return n; } };
+struct FpErrGiver { int count() { return 1; } move FpErrOwned* get(int i) { return new FpErrOwned(); } };
+
+// An interface loop variable only borrows: it cannot take an object that get() gives away.
+int fpErrHandedOver(FpErrGiver g)
+{
+    expect_error("loop variable 'x' of type 'FpErrIV' does not match the element type 'FpErrOwned*'") {
+        for (FpErrIV x in g) { printf("%d", x.v()); }
+    }
+    return 0;
+}
+
+// A get() that returns nothing names no element, whatever the loop variable spells.
+struct FpErrNoValue { int count() { return 2; } void get(int i) { } };
+struct FpErrInts { int count() { return 2; } int get(int i) { return i; } };
+int fpErrVoidGet()
+{
+    FpErrNoValue nv = default;
+    expect_error("call to 'nv.get' returns 'void', so it produces no value to consume") {
+        for (auto x in nv) { }
+    }
+    expect_error("call to 'nv.get' returns 'void', so it produces no value to consume") {
+        for (int x in nv) { }
+    }
+    FpErrInts ints = default;
+    expect_error("unknown type 'FpErrMissing'") {
+        for (FpErrMissing* x in ints) { }
+    }
+    return 0;
+}
+
+extern int main()
+{
+    fpErrVoidGet();
+    list<FpErrS> l = default;
+    FpErrS a = default;
+    l.add(a);
+    expect_error("loop variable 'x' of type 'FpErrS*' does not match the element type 'FpErrS' - declare it as 'FpErrS x'") {
+        for (FpErrS* x in l) { printf("%d", x->n); }
+    }
+    fpErrIface(l);
+    list<function<int(move FpErrA*)>> fns = default;
+    expect_error("loop variable 'x' of type 'function<int(FpErrA*)>' does not match the element type 'function<int(move FpErrA*)>'") {
+        for (function<int(FpErrA*)> x in fns) { }
+    }
+    function<int(move FpErrA*)>[1] fnArray = {fpErrTake};
+    expect_error("loop variable 'x' of type 'function<int(FpErrA*)>' does not match the element type 'function<int(move FpErrA*)>'") {
+        for (function<int(FpErrA*)> x in fnArray) { }
+    }
+    list<int> ints = default;
+    fpErrAliasIface(ints);
+    FpErrGiver giver = default;
+    fpErrHandedOver(giver);
+    return 0;
+}

@@ -105,6 +105,20 @@ bool LLVMBackend::RequestGeneratedCxxWrapper(const CxxRequestGroup& group,
             if (requestedSource.find("__cflat_string_arg") != std::string::npos
                 || requestedSource.find("__cflat_move_string_arg") != std::string::npos)
                 withClosurePreamble += CxxClosureStringWrapperPreamble();
+            // Declare the closure ABI entries the wrapper's closure types name (redeclarable).
+            std::set<std::string> entries;
+            const std::string prefix = "__cflat_closure_abi_";
+            for (size_t at = requestedSource.find(prefix); at != std::string::npos;
+                 at = requestedSource.find(prefix, at + 1))
+            {
+                size_t end = at + prefix.size();
+                while (end < requestedSource.size()
+                       && (std::isalnum((unsigned char)requestedSource[end]) || requestedSource[end] == '_'))
+                    ++end;
+                entries.insert(requestedSource.substr(at, end - at));
+            }
+            for (const std::string& entry : entries)
+                withClosurePreamble += "extern \"C\" void " + entry + "();\n";
             withClosurePreamble += guardedSource;
         }
         // NOINC2: a one-shot TU holds no earlier chunk, so it carries the [cpp] structs it names.
@@ -3585,6 +3599,7 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                 == cflat_cinterop::RawFunctionTemplate::InstanceMember ? 1u : 0u);
             bool anyLvalueReference = false, allLvalueReference = true, anyReference = false;
             bool anyPointerConstRef = false, allPointerConstRef = true;
+            bool anyRvalueReference = false;
             size_t fittingCount = 0;
             bool boundCxxSibling = false;
             if (auto bound = functionTable.find(functionName); bound != functionTable.end())
@@ -3602,6 +3617,7 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                 anyLvalueReference = anyLvalueReference || lvalueReference;
                 allLvalueReference = allLvalueReference && lvalueReference;
                 anyReference = anyReference || (type != nullptr && isReference(*type));
+                anyRvalueReference = anyRvalueReference || (type != nullptr && type->ends_with("&&"));
                 const bool pointerConstRef = type != nullptr && IsCxxConstRefToPointerSpelling(*type);
                 anyPointerConstRef = anyPointerConstRef || pointerConstRef;
                 allPointerConstRef = allPointerConstRef && pointerConstRef;
@@ -3670,8 +3686,12 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                     arguments[i].RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::CxxMovedPointerObject, arg.Storage);
                 arguments[i].IsRvalue = true;
                 arguments[i].IsBitfieldLvalue = false; // a copied bit-field is a prvalue
-                arguments[i].Storage = nullptr;
-                arguments[i].CallerName.clear();
+                // `move p` into `&&` keeps its object: the T*&& lowering takes the value and retires an owner.
+                if (!arg.IsExplicitMove || !arg.TypeAndValue.Pointer || !(forwardingPosition || anyRvalueReference))
+                {
+                    arguments[i].Storage = nullptr;
+                    arguments[i].CallerName.clear();
+                }
             }
             /*
              * A scalar lvalue whose C++ identity lowers to its own machine type (`auto a =
@@ -7680,8 +7700,12 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
                 {
                     spelling += " &&";
                     arguments[i].IsRvalue = true;
-                    arguments[i].Storage = nullptr;
-                    arguments[i].CallerName.clear();
+                    // `move p` keeps its object, as in RequestCxxFunctionTemplate.
+                    if (!arguments[i].IsExplicitMove || !arguments[i].TypeAndValue.Pointer)
+                    {
+                        arguments[i].Storage = nullptr;
+                        arguments[i].CallerName.clear();
+                    }
                 }
                 parameterSpellings.push_back(std::move(spelling));
             }

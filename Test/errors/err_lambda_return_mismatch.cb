@@ -3,6 +3,19 @@
 
 import "list.cb";
 
+void lamretNop() { }
+
+// A '??' whose right '?:' gives a new object in one arm and a borrow in the other is refused at the
+// lambda with the block-body reason, not a crash.
+expect_error("one branch of this value gives a new object and another a borrowed pointer") {
+    int lamretCoalNewArm(int d) { int b = 3; int* p = &b; int* z = nullptr; auto f = () => z ?? (d > 0 ? new int(3) : p); int* r = f(); return *r; }
+}
+
+// A void right operand of '??' names no value to join.
+expect_error("gives no value, so there is nothing to join") {
+    int lamretCoalVoid(int d) { int b = 3; int* z = nullptr; Lambda<int*()> f = () => z ?? lamretNop(); return 0; }
+}
+
 expect_error("this return gives 'long' but an earlier return gives 'int'") {
     int lamretMixLong(int n) { auto f = (int x) => { if (x > 0) return 1; return 2L; }; return f(n); }
 }

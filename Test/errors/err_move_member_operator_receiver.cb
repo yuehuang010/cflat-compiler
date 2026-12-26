@@ -1,0 +1,12 @@
+// A member operator borrows its receiver, so `move` into it is refused as a method call's is.
+class OpmvN { int id = 0; ~OpmvN() { } };
+struct OpmvT { int a = 1; unique OpmvN* p = nullptr; int operator-() { return -this.a; } };
+
+extern int main()
+{
+    OpmvT t = default;
+    expect_error("transfers nothing") {
+        int r = -(move t);
+    }
+    return 0;
+}

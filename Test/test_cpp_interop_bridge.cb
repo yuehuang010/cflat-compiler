@@ -5615,6 +5615,20 @@ int fb_tern_cpp()
     { FbTernCpp c; r = c.s.ok() * 10 + c.k; }
     return r * 100 + (fldbytes.live() - before);
 }
+int coal_shared_take(std.shared_ptr<int> p)
+{
+    return *p;
+}
+// '??' on two std::shared_ptr locals copies the chosen arm (no bitwise alias of its control block).
+int coal_shared_uses()
+{
+    std.shared_ptr<int> s = std.make_shared<int>(5);
+    std.shared_ptr<int> t = std.make_shared<int>(9);
+    std.shared_ptr<int> n = default;
+    auto r = s ?? t;
+    std.shared_ptr<int> typed = n ?? s;
+    return *r * 1000 + coal_shared_take(n ?? t) * 100 + *(s ?? t) * 10 + *typed;
+}
 extern int main(int argc, char** argv)
 {
     // Win64 keeps the existing SEH trampoline and does not emit the C++ guard, so the
@@ -8251,6 +8265,15 @@ extern int main(int argc, char** argv)
     bridge_check("bridge BYVALSTR leg 21: by-value struct with a written ctor/dtor and a C++ field", bvs_l21(), 371);
     bridge_check("bridge BYVALSTR leg 22: by-value struct with a written ctor/dtor and a C++ field", bvs_l22(), 321);
     bridge_check("bridge BYVALSTR leg 23: by-value struct with a written ctor/dtor and a C++ field", bvs_l23(), 321);
+    bridge_check("bridge STRUCTORD leg 01: a holder above the struct with a C++ field", sor_l01(), 371);
+    bridge_check("bridge STRUCTORD leg 02: that holder passed and returned by value", sor_l02(), 391);
+    bridge_check("bridge STRUCTORD leg 03: a holder above its array element", sor_l03(), 321);
+    bridge_check("bridge STRUCTORD leg 04: a holder above a generic struct and its argument", sor_l04(), 321);
+    bridge_check("bridge STRUCTORD leg 05: a temporary passed by value above its struct", sor_l05(), 351);
+    bridge_check("bridge STRUCTORD leg 06: a field initializer calling above the struct", sor_l06(), 321);
+    bridge_check("bridge STRUCTORD leg 07: a global initializer above the types it needs", sor_l07(), 321);
+    bridge_check("bridge STRUCTORD leg 08: a function type global above its parameter type", sor_l08(), 321);
+    bridge_check("bridge STRUCTORD leg 09: a [cpp] struct reached only through a return type", sor_l09(), 361);
     bridge_check("bridge T164 throwing array ctor unwinds elements last-first", bridge_t164_thr_arr(), 211);
     bridge_check("bridge T164 throwing array field ctor unwinds last-first", bridge_t164_thr_arr_field(), 211);
     bridge_check("bridge T164 throwing mixed struct unwinds last-first", bridge_t164_thr_mix(), 2511);
@@ -11466,6 +11489,7 @@ extern int main(int argc, char** argv)
         bridge_check("FLDBYTES ?: field default built in the explicit ctor slot", fb_tern_field(), 4300);
         bridge_check("FLDBYTES ?: field default built in the synthesized ctor slot", fb_tern_synth(), 400);
         bridge_check("FLDBYTES ?: field default built in a [cpp] struct slot", fb_tern_cpp(), 4300);
+        bridge_check("'??' on shared_ptr locals copies each chosen arm", coal_shared_uses(), 5955);
         bridge_check("FLDBYTES r3 explicit ctor: member read ending a call chain", fb_counted(fb_read_digits, 0), 300);
         bridge_check("FLDBYTES r3 explicit ctor: cast, operator, index and member built in the slot", fb_counted(fb_ops_digits, 0), 944600);
         bridge_check("FLDBYTES r3 explicit ctor: class-holding struct field built, moved, never bit-copied", fb_counted(fb_holder_digits, 0), 267200);
@@ -11483,6 +11507,44 @@ extern int main(int argc, char** argv)
         bridge_check("FLDBYTES r3 synthesized ctor: a ?: of text literals", fb_text_digits(1), 23);
         bridge_check("FLDBYTES r3 [cpp] ctor: a ?: of text literals", fb_text_digits(2), 23);
         bridge_check("FLDBYTES r3 local declaration: a ?: of text literals", fb_text_digits(3), 23);
+    // ---- THINABI r1: CFlat callback as a C++ fn pointer taking an empty, indirect, HFA or
+    // std.complex class by value (2150). clang++ -std=c++20 on the same helpers (-O0 and -O2 agree).
+    int thinabiStartChecks = bridge_checks;
+    int thinabiStartPassed = bridge_passed;
+    {
+        thinabi.EmHolder thinabiH = default;
+        thinabiH.f = thinabiEmCb;
+        function<int(thinabi.Em, int)> thinabiFv = thinabiEmCb;
+        bridge_check("THINABI r1 empty class lambda", thinabi.em_call((thinabi.Em e, int k) => { return k * 3 + 1; }, 7), 22);
+        bridge_check("THINABI r1 empty class lambda second value", thinabi.em_call((thinabi.Em e, int k) => { return k * 3 + 1; }, 2), 7);
+        bridge_check("THINABI r1 empty class named function", thinabi.em_call(thinabiEmCb, 7), 22);
+        bridge_check("THINABI r1 empty class function<> variable", thinabi.em_call(thinabiFv, 7), 22);
+        bridge_check("THINABI r1 empty class fn-pointer field", thinabi.em_field(thinabiH, 7), 22);
+        bridge_check("THINABI r1 indirect class beside trivial class", thinabi.two_call((thinabi.S24 a, thinabi.S8 b) => { return (int)(a.a * 100 + a.c * 10 + b.a + b.b); }, 5), 139);
+        bridge_check("THINABI r1 HFA class lambda", thinabi.h2_call((thinabi.H2 p, int k) => { return (int)(p.x * 10 + p.y) * 10 + k; }, 7), 177);
+        bridge_check("THINABI r1 std.complex<float> lambda", thinabi.cf_call((std.complex<float> p, int k) => { return (int)(p.real() * 10 + p.imag()) * 10 + k; }, 7), 177);
+        bridge_check("THINABI r1 std.complex<double> lambda", thinabi.cd_call((std.complex<double> p, int k) => { return (int)(p.real() * 10 + p.imag()) * 10 + k; }, 7), 177);
+        // r3: no plan at import (std::string has no CFlat name yet); wrong registers when passed bare.
+        function<int(std.string, thinabi.S8, int)> thinabiStrFv = (std.string p, thinabi.S8 q, int k) => { return (int)p.size() * 1000 + q.a * 100 + q.b * 10 + k; };
+        bridge_check("THINABI r3 std.string beside trivial class, named function", thinabi.str_s8_call(thinabiStrCb, 7), 46567);
+        bridge_check("THINABI r3 std.string beside trivial class, function<> variable", thinabi.str_s8_call(thinabiStrFv, 3), 46563);
+        bridge_check("THINABI r3 std.unique_ptr beside trivial class, std.function", thinabi.up_s8_call(thinabiUpCb, 7), 4567);
+        bridge_check("THINABI r3 std.string beside std.complex<float>, lambda", thinabi.str_cf_call((std.string p, std.complex<float> c, int k) => { return (int)p.size() * 1000 + (int)(c.real() * 10 + c.imag()) * 10 + k; }, 7), 46177);
+        bridge_check("THINABI r3 std.string beside std.complex<float>, named function", thinabi.str_cf_call(thinabiStrCfCb, 7), 46177);
+        bridge_check("THINABI r3 empty class named function to a template, no clang plan", thinabi.em_tpl(thinabiEm3Cb), 37);
+        auto thinabiAlFv = thinabiAlCb;
+        thinabi.S24 thinabiS = default;
+        thinabiS.a = 1;
+        thinabiS.c = 3;
+        thinabi.NT thinabiN = thinabi.NT(4);
+        bridge_check("THINABI r4 alias parameter beside a header by-value shape", thinabiAlFv(thinabiS, thinabiN), 34);
+        bridge_check("THINABI r4 alias parameter writes through", (int)thinabiS.a, 5);
+        bridge_check("THINABI r4 std.function of unique_ptr beside a unique_ptr& callback", thinabi.up_val_call((std.unique_ptr<int> p) => *p), 9);
+        bridge_check("THINABI r5 class of three _Complex double, lambda to a template", thinabi.cx3_tpl((thinabi.Cx3 p, int k) => (int)p.last() * 10 + k), 57);
+        bridge_check("THINABI r4 view class beside a nontrivial class, named function", thinabi.nt_view_call(thinabiNtViewCb, 3), 423);
+    }
+    if (bridge_passed - thinabiStartPassed != bridge_checks - thinabiStartChecks)
+        return 2150;
     if (bridge_passed != bridge_checks) return 2001;
     return 0;
 }
@@ -11742,3 +11804,44 @@ int bvs_l20() { int r = 0; { BvsW v = BvsW(); r = bvsCall(bvsTk, v); } return r 
 int bvs_l21() { int r = 0; { BvsW v = BvsW(); r = v.bvsAddw(BvsW(5)); } return r * 10 + cppbvs.balanced(); }
 int bvs_l22() { int r = 0; { BvsW v = BvsW(); BvsCM m = default; r = m.t(v); } return r * 10 + cppbvs.balanced(); }
 int bvs_l23() { int r = 0; { BvsWD v = BvsWD(); r = bvsTkd(v); } return r * 10 + (cppbvs.balanced() == 1 && cppbvs.bonus == 20 ? 1 : 0); }
+
+// STRUCTORD legs: a holder, a function or a field initializer declared above the struct with a
+// C++ field it needs by value. Master refused or crashed on each. Values are clang++.
+struct SorOut { SorIn i = default; int z = 5; int get() { return i.s.g() * 10 + i.k + z; } };
+struct SorArr { SorIn[2] a = default; int get() { return a[1].s.g() * 10 + a[1].k; } };
+struct SorGen { SorBox<SorIn> b = default; int get() { return b.v.s.g() * 10 + b.v.k; } };
+int sorTake(SorOut o) { return o.get(); }
+SorOut sorMake() { SorOut o; o.i.k = 4; return o; }
+int sorTemp() { return sorTk(SorIn(5)); }
+struct SorHeld { int n = sorTk(SorIn()); int get() { return n; } };
+struct SorBox<T> { T v = default; };
+struct SorIn { cppbvs.S s = cppbvs.S(3); int k = 1; SorIn() { k = 2; } SorIn(int a) { k = a; } };
+int sorTk(SorIn w) { return w.s.g() * 10 + w.k; }
+int sor_l01() { int r = 0; { SorOut o; r = o.get(); } return r * 10 + cppbvs.balanced(); }
+int sor_l02() { int r = 0; { r = sorTake(sorMake()); } return r * 10 + cppbvs.balanced(); }
+int sor_l03() { int r = 0; { SorArr a; r = a.get(); } return r * 10 + cppbvs.balanced(); }
+int sor_l04() { int r = 0; { SorGen g; r = g.get(); } return r * 10 + cppbvs.balanced(); }
+int sor_l05() { int r = 0; { r = sorTemp(); } return r * 10 + cppbvs.balanced(); }
+int sor_l06() { int r = 0; { SorHeld d; r = d.get(); } return r * 10 + cppbvs.balanced(); }
+// Globals initialize in source order; the types and functions they call may sit further down.
+int sorGlobal = sorTkG(SorG());
+function<int(SorF)> sorFn = sorTkF;
+int sor_l07() { return sorGlobal * 10 + cppbvs.balanced(); }
+int sor_l08() { int r = 0; { r = sorFn(SorF()); } return r * 10 + cppbvs.balanced(); }
+struct SorG { cppbvs.S s = cppbvs.S(3); int k = 1; SorG() { k = 2; } };
+struct SorF { cppbvs.S s = cppbvs.S(3); int k = 1; SorF() { k = 2; } };
+int sorTkG(SorG w) { return w.s.g() * 10 + w.k; }
+int sorTkF(SorF w) { return w.s.g() * 10 + w.k; }
+struct SorCaller { int go() { return sorMkR().g(); } };
+[cpp] struct SorR { cppbvs.S s = cppbvs.S(3); int k = 1; int g() { return s.g() * 10 + k; } };
+SorR sorMkR() { SorR r; r.k = 6; return r; }
+int sor_l09() { int r = 0; { SorCaller c; r = c.go(); } return r * 10 + cppbvs.balanced(); }
+
+// THINABI r1: the named callee of the empty-class legs above (kept at file scope for the fn-pointer form).
+int thinabiEmCb(thinabi.Em e, int k) { return k * 3 + 1; }
+int thinabiEm3Cb(thinabi.Em e, int a, int b) { return a * 10 + b; }
+int thinabiAlCb(alias thinabi.S24 a, thinabi.NT b) { a.a = 5; return (int)a.c * 10 + b.get(); }
+int thinabiNtViewCb(thinabi.NT n, thinabi.View2<char> c, int k) { return n.get() * 100 + (int)c.n * 10 + k; }
+int thinabiStrCb(std.string p, thinabi.S8 q, int k) { return (int)p.size() * 1000 + q.a * 100 + q.b * 10 + k; }
+int thinabiUpCb(std.unique_ptr<int> p, thinabi.S8 q, int k) { return *p * 1000 + q.a * 100 + q.b * 10 + k; }
+int thinabiStrCfCb(std.string p, std.complex<float> c, int k) { return (int)p.size() * 1000 + (int)(c.real() * 10 + c.imag()) * 10 + k; }

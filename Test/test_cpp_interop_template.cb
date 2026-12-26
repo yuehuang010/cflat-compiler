@@ -187,10 +187,12 @@ extern int cvt_vararg_c_int(int n, ...);
 extern int cvt_vararg_c_double(int n, ...);
 extern int cvt_vararg_c_ptr(int n, ...);
 import cpp "library/cpp_t55_ternary.hpp";
+import cpp "library/cpp_forptr_get.hpp";
 import cpp "library/cpp_interop_basic.cpp";
 import cpp "library/cpp_interop_opaque_late_fwd.hpp";
 import cpp "library/cpp_interop_freeoptpl.h";
 import cpp "library/cpp_interop_deleted.h";
+import cpp "library/cpp_copycount.hpp";
 
 cppfop.FoldRef d5_return_fold_ref(cppfop.FoldRef* a, cppfop.FoldRef* b,
                                  cppfop.FoldRef* c)
@@ -215,6 +217,7 @@ import cpp "library/cpp_interop_fnptr.h";
 import cpp "library/t373_generic_fnptr.hpp";
 import cpp "library/cpp_t37_member_types.hpp";
 import cpp "library/lamgen_pick.hpp";
+import cpp "library/cpp_closure_byval.hpp";
 // IFC64 r2: file-scope `if const` on an unsigned static over -1 (C++ gives 0, so the else arm).
 if const (t37ifc.unsig5.v / -1) { int ifcFilePick() { return 1; } } else { int ifcFilePick() { return 2; } }
 // IFC64 r3: a parenthesized group, and `!` over one, keep the same arm as C++.
@@ -225,6 +228,12 @@ import cpp "library/cpp_t76_ladder.hpp";
 import cpp "library/cpp_interop_proxy.h";
 import cpp "library/cpp_interop_define_primary.h";
 import cpp "library/cpp_interop_define_special.h" define "CFLAT_DEFINE_SPECIAL";
+import cpp "library/cpp_interop_pushnew.hpp";
+import cpp "library/cpp_interop_ctormove.hpp";
+import cpp "list";
+import cpp "set";
+import cpp "stack";
+import cpp "queue";
 import cpp "library/cpp_t358_gate_default_arg.hpp";
 import cpp "vector";
 import cpp "tuple";
@@ -717,12 +726,943 @@ int lamgenTwoClosures()
     return 0;
 }
 
+// PUSHNEW: a `new`, ternary, cast, or `move`d owner pointer reaching a `T*&&` / `T* const&` sink
+// (vector push_back, other containers, own class templates, operators, statics, free overload sets)
+// reaches the callee as the pointer VALUE, and an explicit `move` leaves its source null.
+int* pnGk = nullptr;
+int* pnMk() { pnGk = new int(6); return pnGk; }
+
+// MOVEFWD: `move` of an owner into a C++ forwarding `U&&`. Before the fix the source was not
+// nulled, so the scope exit freed what the callee owned (double free, live count below base).
+void movefwdGive(std.vector<PnCK*>* v, move PnCK* p) { v->emplace_back(move p); }
+int movefwdTakeBorrowed(PnFwd* s, PnCK* b)
+{
+    s->take(move b);
+    return b == nullptr ? 1 : 0;
+}
+void movefwdLendOp(PnFwd* s, PnCK* b) { *s << move b; }
+
+int movefwdContainerLegs()
+{
+    int base = PnCK.live;
+    {
+        PnCK* a = new PnCK(1);
+        std.vector<PnCK*> v;
+        v.emplace_back(move a);
+        PnCK* b = new PnCK(2);
+        std.list<PnCK*> l;
+        l.emplace_back(move b);
+        PnCK* c = new PnCK(3);
+        std.map<int, PnCK*> m;
+        m.insert_or_assign(1, move c);
+        if (v[0]->k + l.front()->k * 10 + m[1]->k * 100 != 321) return 95001;
+        pnDel(v[0]); pnDel(l.front()); pnDel(m[1]);
+    }
+    if (PnCK.live != base) return 95002;
+    {
+        PnCK* a = new PnCK(1);
+        PnCK* b = new PnCK(2);
+        auto p = std.make_pair(move a, move b);
+        PnCK* c = new PnCK(3);
+        auto t = std.make_tuple(move c, 2);
+        if (p.first->k + p.second->k * 10 + std.get<0>(t)->k * 100 != 321) return 95003;
+        pnDel(p.first); pnDel(p.second); pnDel(std.get<0>(t));
+    }
+    if (PnCK.live != base) return 95004;
+    {
+        std.vector<PnCK*> v;
+        for (int i = 0; i < 3; i++)
+        {
+            PnCK* a = new PnCK(i);
+            v.emplace_back(move a);
+        }
+        PnCK* g = new PnCK(3);
+        movefwdGive(&v, move g);
+        std.vector<PnCK*>* pv = &v;
+        Lambda<void()> f = () => { PnCK* q = new PnCK(4); pv->emplace_back(move q); };
+        f();
+        for (int i = 0; i < 5; i++)
+        {
+            if (v[i]->k != i) return 95005;
+            pnDel(v[i]);
+        }
+    }
+    if (PnCK.live != base) return 95006;
+    return 0;
+}
+
+int movefwdTemplateLegs()
+{
+    int base = PnCK.live;
+    {
+        PnFwd s;
+        PnCK* a = new PnCK(1);
+        s.fwd(move a);
+        if (s.kept->k != 1) return 95010;
+        pnDel(s.kept);
+        PnCK* b = new PnCK(2);
+        s.outer(move b);
+        if (s.kept->k != 2) return 95011;
+        pnDel(s.kept);
+        PnCK* c = new PnCK(3);
+        s << move c;
+        if (s.kept->k != 3) return 95012;
+        pnDel(s.kept);
+        PnCK* d = new PnCK(4);
+        s += move d;
+        if (s.kept->k != 4) return 95013;
+        pnDel(s.kept);
+        PnCK* e = new PnCK(5);
+        s(move e);
+        if (s.kept->k != 5) return 95014;
+        pnDel(s.kept);
+        PnCK* f = new PnCK(6);
+        PnCK* r = pnFree(move f);
+        if (r->k != 6) return 95015;
+        pnDel(r);
+        PnCK* g = new PnCK(7);
+        PnFwCtor w = PnFwCtor(move g);
+        if (w.m->k != 7) return 95016;
+        pnDel(w.m);
+    }
+    if (PnCK.live != base) return 95017;
+    {
+        PnCK*[3] out = default;
+        PnCK* o = new PnCK(2);
+        PnCK* a = new PnCK(1);
+        PnCK* b = new PnCK(3);
+        pnPack(&out[0], move a, 5, o, move b);
+        if (out[0]->k + out[1]->k * 10 + out[2]->k * 100 != 321) return 95018;
+        pnDel(out[0]); pnDel(out[2]);
+    }
+    if (PnCK.live != base) return 95019;
+    return 0;
+}
+
+int movefwdOperatorLegs()
+{
+    int base = PnCK.live;
+    {
+        PnOp s;
+        PnCK* a = new PnCK(1);
+        s << move a;
+        if (s.kept == nullptr || s.kept->k != 1) return 95020;
+        pnDel(s.kept);
+        PnCK* b = new PnCK(2);
+        s + move b;
+        if (s.kept == nullptr || s.kept->k != 2) return 95021;
+        pnDel(s.kept);
+        PnCK* c = new PnCK(3);
+        s << (move c);
+        if (s.kept == nullptr || s.kept->k != 3) return 95022;
+        pnDel(s.kept);
+        PnFwd t;
+        PnCK* o = new PnCK(4);
+        movefwdLendOp(&t, o);
+        if (t.kept == nullptr || t.kept->k != 4) return 95023;
+    }
+    if (PnCK.live != base) return 95024;
+    return 0;
+}
+
+// A borrowed pointer binds its slot as at a direct sink, and a `T* const&` callee only reads:
+// the owner stays an owner and is freed exactly once.
+int movefwdBorrowLegs()
+{
+    int base = PnCK.live;
+    {
+        PnFwd s;
+        PnCK* o = new PnCK(1);
+        if (movefwdTakeBorrowed(&s, o) != 1 || s.kept->k != 1) return 95030;
+    }
+    if (PnCK.live != base) return 95031;
+    {
+        std.vector<PnCK*> v;
+        PnCK* a = new PnCK(1);
+        if (std.count(v.begin(), v.end(), move a) != 0) return 95032;
+        PnCK* b = new PnCK(2);
+        PnCK* c = new PnCK(3);
+        if (std.max(move b, move c) == nullptr) return 95033;
+    }
+    if (PnCK.live != base) return 95034;
+    return 0;
+}
+
+// MOVEFWD: the selected callee is `const U&` (a sibling takes `&&`): the source stays an owner.
+int movefwdReadOnlyLegs()
+{
+    int base = PnCK.live;
+    {
+        PnRead s;
+        PnCK* a = new PnCK(1);
+        s.sr(move a);
+        if (s.seen != 1) return 95040;
+        PnCK* b = new PnCK(2);
+        if (pnRead(move b) != 2) return 95041;
+        PnCK* c = new PnCK(3);
+        PnReadCtor w = PnReadCtor(move c);
+        if (w.seen != 3) return 95042;
+    }
+    if (PnCK.live != base) return 95043;
+    return 0;
+}
+
+// An explicit `move` of a pointer field or element nulls it, so the holder frees nothing.
+struct MovefwdHolder
+{
+    PnCK* p = nullptr;
+    ~MovefwdHolder() { if (p != nullptr) pnDel(p); }
+};
+
+int movefwdFieldLegs()
+{
+    int base = PnCK.live;
+    {
+        std.vector<PnCK*> v;
+        MovefwdHolder x = default;
+        x.p = new PnCK(1);
+        v.push_back(move x.p);
+        MovefwdHolder y = default;
+        y.p = new PnCK(2);
+        v.emplace_back(move y.p);
+        MovefwdHolder z = default;
+        z.p = new PnCK(3);
+        PnFwd s;
+        s.fwd(move z.p);
+        PnCK*[1] arr = default;
+        arr[0] = new PnCK(4);
+        v.push_back(move arr[0]);
+        if (arr[0] != nullptr) return 95050;
+        if (v[0]->k + v[1]->k * 10 + s.kept->k * 100 + v[2]->k * 1000 != 4321) return 95051;
+        pnDel(v[0]); pnDel(v[1]); pnDel(v[2]); pnDel(s.kept);
+    }
+    if (PnCK.live != base) return 95052;
+    {
+        // A borrowed pointer captured by a lambda stays readable for the next call.
+        std.vector<PnCK*> v;
+        std.vector<PnCK*>* pv = &v;
+        PnCK o = PnCK(2);
+        PnCK* p = &o;
+        Lambda<void()> f = () => { pv->push_back(move p); pv->emplace_back(move p); };
+        f();
+        f();
+        for (int i = 0; i < 4; i++) { if (v[i] != &o) return 95053; }
+        // A `T* const` field is only read.
+        PnConstPtr k = PnConstPtr(&o);
+        v.emplace_back(move k.p);
+        if (v[4] != &o || k.get() != &o) return 95054;
+    }
+    if (PnCK.live != base) return 95055;
+    return 0;
+}
+
+int pushnewPointerSinkLegs(bool c)
+{
+    int want = c ? 4 : 5;
+    int base = PnCK.live;
+    std.vector<int*> vi;
+    vi.push_back(new int(4));
+    if (*vi[0] != 4) return 94001;
+    delete vi[0];
+    std.vector<PnCK*> vk;
+    vk.push_back(new PnCK(4));
+    if (PnCK.live - base != 1 || vk[0]->k != 4) return 94002;
+    delete vk[0];
+    if (PnCK.live != base) return 94003;
+    std.vector<double*> vd;
+    vd.push_back(new double(4.0));
+    if ((int)*vd[0] != 4) return 94004;
+    delete vd[0];
+    std.vector<char*> vc;
+    vc.push_back(new char(65));
+    if ((int)*vc[0] != 65) return 94005;
+    delete vc[0];
+    std.vector<int*> va;
+    va.push_back(new int[2]);
+    va[0][1] = 5;
+    if (va[0][1] != 5) return 94006;
+    std.vector<int*> vcast;
+    vcast.push_back((int*)new int(4));
+    if (*vcast[0] != 4) return 94007;
+    delete vcast[0];
+    std.vector<int*> vt;
+    vt.push_back(c ? new int(4) : new int(5));
+    if (*vt[0] != want) return 94008;
+    delete vt[0];
+    std.vector<PnCK*> vtk;
+    vtk.push_back(c ? new PnCK(4) : new PnCK(5));
+    if (PnCK.live - base != 1 || vtk[0]->k != want) return 94009;
+    delete vtk[0];
+    if (PnCK.live != base) return 94010;
+    std.vector<int*> vn;
+    vn.push_back(nullptr);
+    if (vn[0] != nullptr) return 94011;
+    int kk = 4;
+    std.vector<int*> vaddr;
+    vaddr.push_back(&kk);
+    if (*vaddr[0] != 4) return 94012;
+    std.vector<int*> vcall;
+    vcall.push_back(pnMk());
+    if (*vcall[0] != 6) return 94013;
+    std.vector<int*> vnp;
+    vnp.push_back(new int);
+    *vnp[0] = 7;
+    if (*vnp[0] != 7) return 94014;
+    // Owner moved into the container: the container owns the object, nothing frees it at scope exit.
+    std.vector<int*> vm;
+    int* mq = new int(4);
+    vm.push_back(move mq);
+    if (*vm[0] != 4) return 94016;
+    delete vm[0];
+    std.vector<PnCK*> vmk;
+    {
+        PnCK* mkq = new PnCK(4);
+        vmk.push_back(move mkq);
+    }
+    if (PnCK.live - base != 1 || vmk[0]->k != 4) return 94017;
+    delete vmk[0];
+    if (PnCK.live != base) return 94018;
+    // A free `T*&&` sink takes the moved owner too: nothing frees it at scope exit (clang leaks it as well).
+    {
+        PnCK* fq = new PnCK(6);
+        if (pnRk(move fq) != 6) return 94019;
+    }
+    if (PnCK.live - base != 1) return 94021;
+    // Other containers take the same route.
+    std.list<int*> vl;
+    vl.push_back(new int(4));
+    if (*vl.front() != 4) return 94022;
+    std.deque<int*> vdq;
+    vdq.push_back(new int(4));
+    if (*vdq[0] != 4) return 94023;
+    std.set<int*> vs;
+    vs.insert(new int(4));
+    int* sf = *vs.begin();
+    if (*sf != 4) return 94024;
+    std.stack<int*> vsk;
+    vsk.push(new int(4));
+    if (*vsk.top() != 4) return 94025;
+    std.queue<int*> vq;
+    vq.push(new int(4));
+    if (*vq.front() != 4) return 94026;
+    // Own class templates with push(const T&) / push(T&&) overloads.
+    PnBag<int*> bi;
+    bi.push(new int(4));
+    if (*bi.get(0) != 4) return 94027;
+    PnBag<PnCK*> bk;
+    bk.push(new PnCK(4));
+    if (bk.get(0)->k != 4) return 94028;
+    PnBag<int**> bpp;
+    bpp.push(new int*(new int(3)));
+    if (**bpp.get(0) != 3) return 94029;
+    PnBag<void*> bv;
+    bv.push(new int(4));
+    if (*(int*)bv.get(0) != 4) return 94030;
+    PnBag<int*> bt;
+    bt.push(c ? new int(4) : new int(5));
+    if (*bt.get(0) != want) return 94031;
+    PnBag<int*> bm;
+    int* bq = new int(4);
+    bm.push(move bq);
+    if (*bm.get(0) != 4) return 94032;
+    // Operators, statics, and a free overload set.
+    PnAcc acc;
+    acc += new int(4);
+    if (*acc.last != 4) return 94033;
+    PnSt.put(new int(4));
+    if (*PnSt.g != 4) return 94034;
+    pnFo(new int(4));
+    if (*pnGv != 4) return 94035;
+    pnFo(c ? new int(4) : new int(5));
+    if (*pnGv != want) return 94036;
+    // Live counts from here on are relative to base2: the bag above still holds its element.
+    int base2 = PnCK.live;
+    // `??` joins and nullptr arms reach the same sinks: a fresh `??` fallback is a prvalue (T*&&),
+    // and its new object is owned by the sink, so no scope exit frees it.
+    int* pz_r2 = nullptr;
+    std.vector<int*> vq_r2;
+    vq_r2.push_back(pz_r2 ?? new int(4));
+    if (*vq_r2[0] != 4) return 94037;
+    delete vq_r2[0];
+    int x_r2 = 4;
+    int* px_r2 = c ? nullptr : &x_r2;
+    std.vector<int*> vj_r2;
+    vj_r2.push_back(px_r2 ?? &x_r2);
+    if (*vj_r2[0] != 4) return 94038;
+    PnCK* pk_r2 = nullptr;
+    std.vector<PnCK*> vk2_r2;
+    vk2_r2.push_back(pk_r2 ?? new PnCK(5));
+    if (PnCK.live - base2 != 1 || vk2_r2[0]->k != 5) return 94039;
+    delete vk2_r2[0];
+    if (PnCK.live != base2) return 94040;
+    PnBag<PnCK*> bk2_r2;
+    PnCK* pk2_r2 = nullptr;
+    bk2_r2.push(pk2_r2 ?? new PnCK(6));
+    if (bk2_r2.get(0)->k != 6) return 94041;
+    delete bk2_r2.get(0);
+    if (PnCK.live != base2) return 94042;
+    PnBag<int*> bi2_r2;
+    int* pi_r2 = nullptr;
+    bi2_r2.push(pi_r2 ?? new int(4));
+    if (*bi2_r2.get(0) != 4) return 94043;
+    delete bi2_r2.get(0);
+    int* pz2_r2 = nullptr;
+    PnSt.rv = 0;
+    PnSt.cv = 0;
+    PnSt.put(pz2_r2 ?? new int(4));
+    if (*PnSt.g != 4 || PnSt.rv != 1 || PnSt.cv != 0) return 94044;
+    delete PnSt.g;
+    int* pz3_r2 = nullptr;
+    pnFo(pz3_r2 ?? new int(4));
+    if (*pnGv != 4) return 94045;
+    delete pnGv;
+    int* pz4_r2 = nullptr;
+    PnAcc ac_r2;
+    ac_r2 += (pz4_r2 ?? new int(4));
+    int* al = ac_r2.last;
+    if (*al != 4) return 94046;
+    delete al;
+    std.vector<int*> vn_r2;
+    vn_r2.push_back(c ? nullptr : &x_r2);
+    if (vn_r2[0] == nullptr) { if (!c) return 94047; }
+    else if (c || *vn_r2[0] != 4) return 94047;
+    int* pq1_r2 = nullptr;
+    int* pq2_r2 = nullptr;
+    std.vector<int*> vnn_r2;
+    vnn_r2.push_back(pq1_r2 ?? (pq2_r2 ?? new int(7)));
+    if (*vnn_r2[0] != 7) return 94048;
+    delete vnn_r2[0];
+    int* pmk_r2 = nullptr;
+    std.vector<int*> vmk_r2;
+    vmk_r2.push_back(pmk_r2 ?? pnMk());
+    if (*vmk_r2[0] != 6) return 94049;
+    delete vmk_r2[0];
+    if (PnCK.live != base2) return 94050;
+    int movefwd = movefwdContainerLegs();
+    if (movefwd == 0) movefwd = movefwdTemplateLegs();
+    if (movefwd == 0) movefwd = movefwdOperatorLegs();
+    if (movefwd == 0) movefwd = movefwdBorrowLegs();
+    if (movefwd == 0) movefwd = movefwdReadOnlyLegs();
+    if (movefwd == 0) movefwd = movefwdFieldLegs();
+    if (movefwd == 0) movefwd = uptrCtorLegs();
+    if (movefwd == 0) movefwd = uptrBorrowLegs();
+    if (movefwd == 0) movefwd = uptrFieldMoveLegs();
+    if (movefwd != 0) return movefwd;
+    return 0;
+}
+
+// UPTRCTOR: `move p` into a constructor's C++ `T*` parameter consumes p, as a method call does. Before the
+// fix the source stayed an owner: the scope exit freed what the constructed object owned (double free).
+int uptrCtorTake(std.unique_ptr<PnCK> x) { return x->k; }
+int uptrCtorLegs()
+{
+    int base = PnCK.live;
+    int aliveBase = CmA0.alive;
+    {
+        PnCK* a = new PnCK(1);
+        std.unique_ptr<PnCK> u = std.unique_ptr<PnCK>(move a);
+        if (u->k != 1) return 95060;
+    }
+    if (PnCK.live != base) return 95061;
+    {
+        PnCK* b = new PnCK(2);
+        if (uptrCtorTake(std.unique_ptr<PnCK>(move b)) != 2) return 95062;
+    }
+    if (PnCK.live != base) return 95063;
+    {
+        PnCK* c = new PnCK(3);
+        std.unique_ptr<PnCK> w = std.unique_ptr<PnCK>(new PnCK(8));
+        w = std.unique_ptr<PnCK>(move c);
+        if (w->k != 3) return 95064;
+    }
+    if (PnCK.live != base) return 95065;
+    {
+        PnCK* d = new PnCK(4);
+        CmOwn* q = new CmOwn(move d);
+        if (q->p->k != 4) return 95066;
+        delete q;
+    }
+    if (PnCK.live != base) return 95067;
+    {
+        PnCK* e = new PnCK(5);
+        std.unique_ptr<PnCK> t = (PnCK.live > 0) ? std.unique_ptr<PnCK>(move e) : std.unique_ptr<PnCK>();
+        if (t->k != 5) return 95068;
+    }
+    if (PnCK.live != base) return 95069;
+    {
+        PnCK* f = new PnCK(6);
+        CmOwn o = CmOwn(move f);
+        if (o.p->k != 6) return 95070;
+    }
+    if (PnCK.live != base) return 95071;
+    {
+        PnCK* g = new PnCK(7);
+        CmPk pk = CmPk(1, move g);
+        if (pk.p->k != 7 || pk.tag != 1) return 95072;
+    }
+    if (PnCK.live != base) return 95073;
+    {
+        PnCK* h = new PnCK(9);
+        CmDef dd = CmDef(move h);
+        if (dd.p->k != 9 || dd.add != 0) return 95074;
+    }
+    if (PnCK.live != base) return 95075;
+    {
+        CmB0* bd = new CmB0(5);
+        CmOwnA oa = CmOwnA(move bd);
+        if (oa.p->id != 5) return 95076;
+    }
+    if (CmA0.alive != aliveBase) return 95077;
+    {
+        PnCK* r = new PnCK(1);
+        CmRead rd = CmRead(move r);
+        if (rd.v != 1) return 95078;
+        pnDel(cmKept);
+    }
+    if (PnCK.live != base) return 95079;
+    {
+        PnCK* x = new PnCK(3);
+        CmRR rr = CmRR(move x);
+        PnCK* y = new PnCK(4);
+        CmCst cs = CmCst(move y);
+        PnCK* z = new PnCK(2);
+        CmEx ex = CmEx(move z);
+        if (rr.p->k + cs.p->k * 10 + ex.p->k * 100 != 243) return 95080;
+    }
+    if (PnCK.live != base) return 95081;
+    {
+        PnCK* m = new PnCK(3);
+        CmDer dv = CmDer(move m);
+        if (dv.p->k != 3) return 95082;
+    }
+    if (PnCK.live != base) return 95083;
+    return 0;
+}
+
+// BORROWSINK: a moved non-owning pointer into a T* constructor parameter is neither nulled nor
+// consumed, as at a method call: a later read is refused, a loop re-seats it. A field is never
+// proven borrowed: `move p` nulls it, so the later read sees null (as the native twin does).
+struct CmFld { PnCK* p = nullptr; int go() { CmRd w = CmRd(move p); return w.v + (p == nullptr ? 100 : p->k); } };
+int uptrBorrowLegs()
+{
+    int base = PnCK.live;
+    {
+        PnCK s = PnCK(5);
+        PnCK* a = &s;
+        CmRRd r = CmRRd(move a);
+        if (r.v != 5 || a->k != 5) return 95090;
+    }
+    {
+        PnCK es = PnCK(6);
+        expect_error("use of moved variable 'a'") {
+            PnCK* a = &es;
+            CmRd r = CmRd(move a);
+            int rr = a->k + r.v;
+        }
+    }
+    {
+        PnCK s = PnCK(7);
+        PnCK t = PnCK(8);
+        PnCK* a = &s;
+        int sum = 0;
+        for (int i = 0; i < 2; i++)
+        {
+            CmRd r = CmRd(move a);
+            sum += r.v;
+            a = &t;
+        }
+        if (sum != 15) return 95091;
+    }
+    {
+        PnCK s = PnCK(9);
+        CmFld h = default;
+        h.p = &s;
+        if (h.go() != 109) return 95092;
+    }
+    if (PnCK.live != base) return 95093;
+    return 0;
+}
+
+// FIELDMOVE: a pointer FIELD moved inside its own class's methods is nulled, as a local is
+// (native twin `eat(move this.p)`): assignment, declaration, and unique_ptr::reset forms.
+struct FmAsg { PnCK* p = nullptr; std.unique_ptr<PnCK> u; int go() { u = std.unique_ptr<PnCK>(move p); return p == nullptr ? 0 : 1; } };
+struct FmDecl { PnCK* p = nullptr; int go() { std.unique_ptr<PnCK> w = std.unique_ptr<PnCK>(move p); return w->k + (p == nullptr ? 100 : 0); } };
+struct FmReset { PnCK* p = nullptr; std.unique_ptr<PnCK> u; int go() { u.reset(move p); return p == nullptr ? 0 : 1; } };
+struct FmArm { PnCK* p = nullptr; int go(bool c) { std.unique_ptr<PnCK> w = std.unique_ptr<PnCK>(c ? move p : nullptr); return w->k + (p == nullptr ? 100 : 0); } };
+struct FmArmReset { PnCK* p = nullptr; std.unique_ptr<PnCK> u; int go(bool c) { u.reset(c ? move p : nullptr); return p == nullptr ? 0 : 1; } };
+struct FmCoal { PnCK* p = nullptr; int go() { std.unique_ptr<PnCK> w = std.unique_ptr<PnCK>(move p ?? nullptr); return w->k + (p == nullptr ? 100 : 0); } };
+int uptrFieldMoveLegs()
+{
+    int base = PnCK.live;
+    {
+        FmArm h = default;
+        h.p = new PnCK(4);
+        if (h.go(base >= 0) != 104) return 95110;
+        FmArmReset g = default;
+        g.p = new PnCK(5);
+        if (g.go(base >= 0) != 0 || g.u->k != 5) return 95111;
+        FmCoal q = default;
+        q.p = new PnCK(6);
+        if (q.go() != 106) return 95112;
+    }
+    if (PnCK.live != base) return 95113;
+    {
+        FmAsg h = default;
+        h.p = new PnCK(4);
+        if (h.go() != 0) return 95100;
+        if (h.u->k != 4) return 95101;
+    }
+    if (PnCK.live != base) return 95102;
+    {
+        FmDecl h = default;
+        h.p = new PnCK(5);
+        if (h.go() != 105) return 95103;
+    }
+    if (PnCK.live != base) return 95104;
+    {
+        FmReset h = default;
+        h.p = new PnCK(6);
+        if (h.go() != 0) return 95105;
+        if (h.u->k != 6) return 95106;
+    }
+    if (PnCK.live != base) return 95107;
+    return 0;
+}
+
+// FORPTR: the same element through an `alias` get().
+int fpCxxOwnedThroughGet(IEnumerable<std.unique_ptr<cppi.Tracked>> e)
+{
+    int sum = 0;
+    for (cppi.Tracked* x in e) sum += x->value();
+    for (bool b in e) { if (!b) return -1; }
+    return sum;
+}
+
+// FOREACHPAIR: a closure taking a C++ class by value is called by C++ with the C++ ABI, which packs
+// the class differently from the CFlat body (pair<int,int> is one register). Every shape crashed
+// or read garbage; the std.string and float-pair cells kept working and stay as controls.
+int closureByValueSeen = 0;
+void closureByValueNamed(cbv.S8 p) { closureByValueSeen = p.a * 10 + p.b; }
+
+int closureByValuePairLegs()
+{
+    int total = 0;
+    int* sum = &total;
+    std.vector<std.pair<int, int>> ii = default;
+    ii.push_back(std.pair<int, int>(1, 4));
+    ii.push_back(std.pair<int, int>(2, 3));
+    std.for_each(ii.begin(), ii.end(), (std.pair<int, int> p) => { *sum = *sum * 100 + p.first * 10 + p.second; });
+    if (total != 1423) return 95801;
+    std.vector<std.pair<int, double>> id = default;
+    id.push_back(std.pair<int, double>(3, 2.5));
+    total = 0;
+    std.for_each(id.begin(), id.end(), (std.pair<int, double> p) => { *sum += p.first * 100 + (int)(p.second * 10.0); });
+    if (total != 325) return 95802;
+    std.vector<std.pair<char, char>> cc = default;
+    cc.push_back(std.pair<char, char>('a', 'b'));
+    total = 0;
+    std.for_each(cc.begin(), cc.end(), (std.pair<char, char> p) => { *sum += (int)p.first * 1000 + (int)p.second; });
+    if (total != 97098) return 95803;
+    std.vector<std.pair<short, short>> ss = default;
+    ss.push_back(std.pair<short, short>((short)5, (short)6));
+    total = 0;
+    std.for_each(ss.begin(), ss.end(), (std.pair<short, short> p) => { *sum += (int)p.first * 10 + (int)p.second; });
+    if (total != 56) return 95804;
+
+    int bias = 1000;
+    total = 0;
+    std.for_each(ii.begin(), ii.end(), (std.pair<int, int> p) => { *sum += p.second + bias; });
+    if (total != 2007) return 95805;
+    Lambda<void(std.pair<int, int>)> named = (std.pair<int, int> p) => { *sum += p.first; };
+    total = 0;
+    std.for_each(ii.begin(), ii.end(), named);
+    named(std.pair<int, int>(40, 0));
+    if (total != 43) return 95806;
+    auto again = std.for_each(ii.begin(), ii.end(), (std.pair<int, int> p) => { *sum += p.second; });
+    total = 0;
+    again(std.pair<int, int>(0, 9));
+    if (total != 9) return 95807;
+
+    std.transform(ii.begin(), ii.end(), ii.begin(),
+        (std.pair<int, int> p) => std.pair<int, int>(p.second, p.first));
+    if (ii[0].first != 4 || ii[0].second != 1 || ii[1].first != 3 || ii[1].second != 2) return 95808;
+    int acc = std.accumulate(ii.begin(), ii.end(), 0, (int s, std.pair<int, int> p) => s * 100 + p.first * 10 + p.second);
+    if (acc != 4132) return 95809;
+    std.sort(ii.begin(), ii.end(), (std.pair<int, int> a, std.pair<int, int> b) => a.first < b.first);
+    if (ii[0].first != 3 || ii[0].second != 2 || ii[1].first != 4 || ii[1].second != 1) return 95810;
+    return 0;
+}
+
+int closureByValueShapeLegs()
+{
+    int got = 0;
+    int* out = &got;
+    cbv.S8 s8 = default; s8.a = 3; s8.b = 4;
+    cbv.C3 c3 = default; c3.a = 'x'; c3.c = 'z';
+    cbv.twice((cbv.C3 p) => { *out = *out * 1000 + (int)p.a + (int)p.c; }, c3);
+    if (got != 242242) return 95821;
+    cbv.S16 s16 = default; s16.a = 5; s16.b = 6;
+    cbv.twice((cbv.S16 p) => { *out = (int)(p.a * 10 + p.b); }, s16);
+    if (got != 56) return 95822;
+    cbv.S24 s24 = default; s24.a = 1; s24.b = 2; s24.c = 3;
+    if (cbv.after_write((cbv.S24 p) => { *out = (int)(p.a * 100 + p.b * 10 + p.c); p.a = 99; }, s24) != 1) return 95823;
+    if (got != 123) return 95824;
+    cbv.S40 s40 = default; s40.a = 7; s40.e = 8;
+    cbv.twice((cbv.S40 p) => { *out = (int)(p.a * 10 + p.e); p.a = 99; }, s40);
+    if (got != 78) return 95825;
+    cbv.F2 f2 = default; f2.x = 1.5f; f2.y = 2.5f;
+    cbv.twice((cbv.F2 p) => { *out = (int)(p.x * 100.0f + p.y * 10.0f); }, f2);
+    if (got != 175) return 95826;
+    cbv.Mix mix = default; mix.i = 6; mix.f = 2.5f;
+    cbv.twice((cbv.Mix p) => { *out = p.i * 100 + (int)(p.f * 10.0f); }, mix);
+    if (got != 625) return 95827;
+    cbv.Empty empty = default;
+    cbv.one((cbv.Empty p, int k) => { *out = k; }, empty, 42);
+    if (got != 42) return 95828;
+    cbv.two((cbv.S8 x, cbv.S16 y, int k) => { *out = x.a * 1000 + x.b * 100 + (int)y.a * 10 + (int)y.b + k * 10000; }, s8, s16, 9);
+    if (got != 93456) return 95829;
+    int tail = 77;
+    cbv.two((cbv.S8 x, int* p, int k) => { *out = x.a * 1000 + x.b * 100 + *p + k * 10000; }, s8, &tail, 2);
+    if (got != 23477) return 95830;
+    std.string text = std.string("zz");
+    cbv.two((string x, cbv.S8 y, int k) => { *out = (int)x.length() * 1000 + y.a * 100 + y.b * 10 + k; }, text, s8, 9);
+    if (got != 2349) return 95831;
+    cbv.two((cbv.S8 y, string x, int k) => { *out = (int)x.length() * 1000 + y.a * 100 + y.b * 10 + k; }, s8, text, 8);
+    if (got != 2348) return 95832;
+
+    Lambda<cbv.S8(cbv.S8)> bump = (cbv.S8 p) => { cbv.S8 r = p; r.a = r.a + 10; return r; };
+    cbv.S8 r8 = cbv.result(bump, s8);
+    if (r8.a != 13 || r8.b != 4) return 95833;
+    Lambda<cbv.S24(cbv.S24)> bump24 = (cbv.S24 p) => { cbv.S24 r = p; r.a = r.a + 10; return r; };
+    cbv.S24 r24 = cbv.result(bump24, s24);
+    if (r24.a != 11 || r24.c != 3) return 95834;
+    Lambda<cbv.S8(int)> build = (int k) => { cbv.S8 r = default; r.a = k; r.b = k + 1; return r; };
+    cbv.S8 built = cbv.result(build, 5);
+    if (built.a != 5 || built.b != 6) return 95835;
+    Lambda<bool(cbv.S8)> less = (cbv.S8 p) => { return p.a < p.b; };
+    if (!cbv.result(less, s8)) return 95836;
+
+    Lambda<void(cbv.S8)> seen = (cbv.S8 p) => { *out = p.a * 10 + p.b; };
+    got = 0;
+    cbv.by_ref_callee(seen, s8);
+    seen(s8);
+    if (got != 34) return 95837;
+    auto copy = cbv.copied(seen);
+    got = 0;
+    copy(s8);
+    if (got != 34) return 95838;
+    got = 0;
+    cbv.through_function(seen, s8);
+    if (got != 34) return 95839;
+    Lambda<void(cbv.S8)> fromFunction = closureByValueNamed;
+    cbv.twice(fromFunction, s8);
+    if (closureByValueSeen != 34) return 95840;
+    return 0;
+}
+
+// A non-trivial result beside a by-pointer class argument failed module verification; a small or
+// 16-byte aligned class on the stack was read at the wrong offset.
+int closureByValueStackLegs()
+{
+    int got = 0;
+    int* out = &got;
+    cbv.S24 s24 = default; s24.a = 1; s24.b = 2; s24.c = 3;
+    if (cbv.pointed_result((cbv.S24 p) => std.make_shared<int>((int)(p.a * 100 + p.b * 10 + p.c)), s24) != 123) return 95861;
+    if (cbv.text_result((cbv.S24 p) => std.string("four"), s24) != 4) return 95862;
+    cbv.late_chars((int a, int b, int c, int d, int e, int f, int g, int h, std.pair<char, char> p, int k) =>
+        { *out = h * 1000 + (int)p.first * 100 + (int)p.second * 10 + k; });
+    if (got != 8349) return 95863;
+    cbv.late_wide((int a, int b, int c, int d, int e, int f, int g, int h, int i, cbv.Wide p, int k) =>
+        { *out = i * 1000 + (int)p.a * 100 + (int)p.b * 10 + k; });
+    if (got != 9348) return 95864;
+    cbv.late_wide_floats((int a, int b, int c, int d, int e, int f, int g, int h, int i, cbv.WideFloats p, int k) =>
+        { *out = (int)(p.a + p.b + p.c + p.d) * 100 + i * 10 + k; });
+    if (got != 1298) return 95865;
+    return 0;
+}
+
+int closureByValueOwnerLegs()
+{
+    int got = 0;
+    int* out = &got;
+    cbv.S8 s8 = default; s8.a = 3; s8.b = 4;
+    int made = cbv.tracked_made();
+    {
+        cbv.Tracked t = cbv.Tracked(5, 6);
+        cbv.two((cbv.Tracked p, cbv.S8 y, int k) => { *out = p.a * 1000 + p.b * 100 + y.a * 10 + y.b + k; }, t, s8, 0);
+        if (got != 5634) return 95851;
+        // t, the callee's parameter and the closure's parameter, as clang counts them.
+        if (cbv.tracked_made() - made != 3) return 95852;
+        Lambda<cbv.S8(cbv.Tracked, cbv.S8)> mix = (cbv.Tracked p, cbv.S8 y) => { cbv.S8 r = y; r.a = p.a + y.a; return r; };
+        cbv.S8 r = cbv.result2(mix, t, s8);
+        if (r.a != 8 || r.b != 4) return 95853;
+    }
+    if (cbv.tracked_live() != 0) return 95854;
+    {
+        Lambda<cbv.Tracked(cbv.S8)> make = (cbv.S8 p) => { return cbv.Tracked(p.a, p.b); };
+        cbv.Tracked r = cbv.result(make, s8);
+        if (r.a != 3 || r.b != 4) return 95855;
+    }
+    if (cbv.tracked_live() != 0) return 95856;
+    std.shared_ptr<int> shared = std.make_shared<int>(7);
+    cbv.two((std.shared_ptr<int> p, cbv.S8 y, int k) => { *out = *p * 100 + (int)p.use_count() * 10 + y.a + k; }, shared, s8, 0);
+    if (got != 733) return 95857;
+    if (shared.use_count() != 1) return 95858;
+    return 0;
+}
+
+// FORMOVE: a for-in over an owning get() result binds the element as `T x = u.get(i);` does. Each leg
+// checks what it read, that every fpown.Live is gone, and (made) that none was built twice.
+struct FpownZ { int count() { return 3; } unique fpown.Live* get(int i) { return new fpown.Live(i + 1); } };
+struct FpownMove { int count() { return 3; } move fpown.Live* get(int i) { return new fpown.Live(i + 1); } };
+struct FpownUp { int count() { return 3; } std.unique_ptr<fpown.Live> get(int i) { return std.make_unique<fpown.Live>(i + 1); } };
+int fpownForInLegs()
+{
+    int sum = 0;
+    {
+        fpown.UBag u = default;
+        for (std.unique_ptr<fpown.Live> x in u) { sum += x->id; }
+    }
+    if (sum != 3) return 5901;
+    if (fpown.Live.live != 0) return 5902;
+    sum = 0;
+    {
+        fpown.UBag u = default;
+        for (std.unique_ptr<fpown.Live> x in u) { int id = x->id; if (id == 1) continue; sum += id; }
+    }
+    if (sum != 2 || fpown.Live.live != 0) return 5903;
+    int strLen = 0;
+    {
+        fpown.SBag s = default;
+        for (std.string x in s) { strLen += (int)x.size(); }
+        for (auto x in s) { strLen += (int)x.size(); }
+    }
+    if (strLen != 240) return 5904;
+    // Read twice: the element was destroyed right after it was bound.
+    sum = 0;
+    fpown.Live.made = 0;
+    {
+        FpownUp u = default;
+        for (std.unique_ptr<fpown.Live> x in u) { sum += x->id; sum += x->id; }
+        for (auto x in u) { if (x->id == 2) break; sum += x->id; sum += x->id; }
+    }
+    if (sum != 14 || fpown.Live.live != 0 || fpown.Live.made != 5) return 5905;
+    // `move x` transfers the element: no double free, and no extra object.
+    fpown.Live.made = 0;
+    {
+        std.vector<std.unique_ptr<fpown.Live>> keep;
+        FpownUp u = default;
+        for (std.unique_ptr<fpown.Live> x in u) { keep.push_back(move x); }
+        if (fpown.Live.live != 3 || keep[2]->id != 3) return 5906;
+    }
+    if (fpown.Live.live != 0 || fpown.Live.made != 3) return 5907;
+    int strKept = 0;
+    {
+        std.vector<std.string> keep;
+        fpown.SBag s = default;
+        for (std.string x in s) { keep.push_back(move x); }
+        strKept = (int)keep.size() * 100 + (int)keep[2].size();
+    }
+    if (strKept != 340) return 5908;
+    // A `T*` of a C++ class from a move get() is a pointer the loop owns.
+    sum = 0;
+    fpown.Live.made = 0;
+    {
+        FpownMove u = default;
+        for (fpown.Live* x in u) { sum += x->id; }
+        for (auto x in u) { if (x->id == 2) continue; sum += x->id; }
+    }
+    if (sum != 10 || fpown.Live.live != 0 || fpown.Live.made != 6) return 5909;
+    // `unique T*` over a C++ T is std::unique_ptr<T>, by value.
+    sum = 0;
+    {
+        FpownZ z = default;
+        for (unique fpown.Live* x in z) { sum += x->id; sum += x->id; }
+    }
+    if (sum != 12 || fpown.Live.live != 0) return 5910;
+    // C++ has no `bool b = owner;`: the loop's bool test reads the owner and still destroys it.
+    sum = 0;
+    {
+        fpown.UBag u = default;
+        for (bool b in u) { if (b) sum++; }
+    }
+    if (sum != 3 || fpown.Live.live != 0) return 5911;
+    // count() returning size_t counts; the header's C++ temporaries are freed once, on every exit.
+    sum = 0;
+    {
+        fpown.ZBag u = default;
+        for (std.string x in u) { sum += (int)x.size(); }
+    }
+    if (sum != 80) return 5912;
+    sum = 0;
+    for (std.string x in fpown.mkz(fpown.Live(1))) { sum += fpown.Live.live; }
+    if (sum != 2 || fpown.Live.live != 0) return 5913;
+    for (std.string x in fpown.mkz(fpown.Live(2))) { }
+    for (std.string x in fpown.mkz(fpown.Live(3))) { break; }
+    if (fpown.Live.live != 0) return 5914;
+    return 0;
+}
+
+// CVNULL: `push_back(nullptr)` into vector<char*> binds the `char*&&` overload. Before the fix the
+// argument slot was one byte: elements read garbage, and ASan reports a stack-buffer-overflow.
+// Null constants, a literal 0 and `?:` of nulls must all reach the pointer-sized sink.
+int cvnullPushNullLegs()
+{
+    char marker = 66;
+    std.vector<char*> v;
+    v.push_back(nullptr);
+    v.push_back(&marker);
+    v.push_back(nullptr);
+    if (v[0] != nullptr || v[2] != nullptr) return 96101;
+    if (v[1][0] != 66) return 96102;
+    bool filled = !v.empty();
+    v.push_back(filled ? nullptr : nullptr);
+    v.push_back(filled ? &marker : nullptr);
+    v.push_back(0);
+    if (v[3] != nullptr || v[4][0] != 66 || v[5] != nullptr) return 96103;
+    for (int i = 0; i < 4; i++) v.push_back(nullptr);
+    if (v[0] != nullptr || v[1][0] != 66 || v[2] != nullptr || v[3] != nullptr) return 96104;
+    if (v[4][0] != 66 || v[5] != nullptr || v[9] != nullptr) return 96105;
+    // CVNULL r2: a 64-bit zero is a null pointer constant for every pointer element type.
+    std.vector<long*> lv;
+    lv.push_back(0L);
+    if ((int)lv.size() != 1 || lv[0] != nullptr) return 96106;
+    // CVNULL r3: an int constructor is not a route to a T* element; 0 and nullptr stay null, uncounted.
+    copycount.St.reset();
+    std.vector<copycount.C*> cv;
+    copycount.C* nilC = nullptr;
+    cv.push_back(0);
+    cv.push_back(nilC);
+    if ((int)cv.size() != 2 || cv[0] != nullptr || cv[1] != nullptr || copycount.St.ctor != 0) return 96107;
+    expect_error("no overload of 'push_back' matches the given arguments") {
+        std.vector<copycount.C*> refused;
+        refused.push_back(3);
+    }
+    return 0;
+}
+
 extern int main()
 {
     int lamgenCode = lamgenStdAlgorithms();
     if (lamgenCode != 0) return lamgenCode;
+    int fpownCode = fpownForInLegs();
+    if (fpownCode != 0) return fpownCode;
     int lamgenTwoCode = lamgenTwoClosures();
     if (lamgenTwoCode != 0) return lamgenTwoCode;
+    int pushnewCode = pushnewPointerSinkLegs(true);
+    if (pushnewCode != 0) return pushnewCode;
+    pushnewCode = pushnewPointerSinkLegs(false);
+    if (pushnewCode != 0) return pushnewCode;
+    int cvnullCode = cvnullPushNullLegs();
+    if (cvnullCode != 0) return cvnullCode;
+    int byValueCode = closureByValuePairLegs();
+    if (byValueCode != 0) return byValueCode;
+    byValueCode = closureByValueShapeLegs();
+    if (byValueCode != 0) return byValueCode;
+    byValueCode = closureByValueStackLegs();
+    if (byValueCode != 0) return byValueCode;
+    byValueCode = closureByValueOwnerLegs();
+    if (byValueCode != 0) return byValueCode;
     CxxIncNoSig* noSig = nullptr;
     if (noSig != nullptr) return 298315;
     // T358: clang treats T358Gate<> and T358Gate<int> as the same specialization for overload selection.
@@ -1185,6 +2125,31 @@ extern int main()
     }
     if (cppi.dtor_count() != 2)                       return 585;
 
+    // FORPTR: a default-deleter std::unique_ptr element binds as its raw pointee, void*, and bool test.
+    {
+        list<std.unique_ptr<cppi.Tracked>> fpuL = default;
+        fpuL.add(cppi.make_tracked_ptr(5301));
+        int fpuSum = 0;
+        for (cppi.Tracked* x in fpuL) fpuSum += x->value();
+        if (fpuSum != 5301) return 9601;
+        for (void* x in fpuL) { if (x == nullptr) return 9602; }
+        for (bool b in fpuL) { if (!b) return 9603; }
+        if (fpCxxOwnedThroughGet(fpuL) != 5301)       return 9604;
+    }
+    // FORPTR: `const T&` and `T*&` get() results convert from, and read through, the referenced element.
+    {
+        fpref.Const fprC;
+        double fprSum = 0;
+        for (double x in fprC) fprSum += x;
+        if (fprSum != 302.0)                          return 9605;
+        int fprTrue = 0;
+        for (bool b in fprC) fprTrue += (int)b;
+        if (fprTrue != 2)                             return 9606;
+        fpref.Slot fprS;
+        int fprRead = 0;
+        for (int* p in fprS) fprRead += *p;
+        if (fprRead != 9)                             return 9607;
+    }
     // ---- std::unique_ptr specialization named only by signatures --------------------------------
     cppi.reset_counts();
     {

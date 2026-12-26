@@ -114,6 +114,15 @@ inline Holder mko(long x) { return Holder{ C((int)x + 1) }; }
 inline char tbuf[4] = {'A', 0, 0, 0};
 inline C mkcs(const char* s) { return C(s[0]); }
 struct FacR { static C make(int x) { return C(x); } static C& cr(C& c) { return c; } };
+// `??` legs: copying v == 13 throws; `live` counts built objects, so a join must free only what it built.
+struct ThrowCopy { int v; static inline int live = 0;
+  ThrowCopy(int a) : v(a) { ++live; }
+  ThrowCopy(const ThrowCopy& o) : v(o.v) { if (o.v == 13) throw 1; ++live; }
+  ~ThrowCopy() { --live; }
+  explicit operator bool() const { return v != 0; } };
+inline ThrowCopy mkThrowCopy(int a) { return ThrowCopy(a); }
+inline ThrowCopy mkThrowOr(int a, int t) { if (t) throw 1; return ThrowCopy(a); }
+inline int throwCopyLive() { return ThrowCopy::live; }
 }
 
 namespace copycount2 {

@@ -5,6 +5,7 @@
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/IR/Dominators.h>
+#include <llvm/Support/xxhash.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/Linker/Linker.h>
@@ -1712,6 +1713,8 @@ llvm::Function* LLVMBackend::GetOrCreateReverseAbiFunctionThunk(
                                                            : llvm::Function::InternalLinkage,
                                            key, *module);
         }
+        if (const std::string slot = CxxSlotMisreadWithoutPlan(plan.ret, plan.params); !slot.empty())
+            cxxUnplannedCallbackThunks_[thunk] = slot;
         // A C++ exception thrown by the CFlat body must unwind through the thunk to a C++ catch.
         thunk->setUWTableKind(llvm::UWTableKind::Default);
         ApplyAbiAttributes(thunk, plan.recipe);
@@ -1778,7 +1781,9 @@ llvm::Function* LLVMBackend::GetOrCreateReverseAbiFunctionThunk(
         {
             if (cxxSretReturn && i == 1 && SRetArgIndex(plan.recipe) == 1) ++loweredIndex;
             const AbiSlot& slot = plan.recipe.paramSlots[i];
-            if (slot.kind == AbiSlot::Ignore && !IsEmptyRegisterPassedCxxClass(plan.params[i].TypeName))
+            const CxxClassInfo* slotClass = slot.kind == AbiSlot::Ignore
+                ? GetCxxClassInfo(plan.params[i].TypeName) : nullptr;
+            if (slot.kind == AbiSlot::Ignore && (slotClass == nullptr || !slotClass->isEmptyRecord))
             {
                 LogError("callback parameter has an ABI slot omitted by the natural C++ "
                          "signature; this callback shape is not supported");
@@ -1894,7 +1899,10 @@ llvm::Function* LLVMBackend::GetOrCreateReverseAbiFunctionThunk(
         {
             naturalArgs.insert(naturalArgs.begin() + SRetArgIndex(plan.recipe), sret);
             auto* call = b.CreateCall(original->getFunctionType(), original, naturalArgs);
-            ApplyAbiCallAttributes(call, plan.recipe);
+            // The natural body's params are not the lowered slots: only the result part applies.
+            AbiRecipe resultOnly = plan.recipe;
+            resultOnly.paramSlots.clear();
+            ApplyAbiCallAttributes(call, resultOnly);
             b.CreateRetVoid();
         }
         else
@@ -1997,6 +2005,97 @@ llvm::Value* LLVMBackend::WrapCFuncPtrAsFatStruct(llvm::Value* cFnPtrValue, cons
         return fat;
     }
 
+const LLVMBackend::AbiRecipe* LLVMBackend::CxxSignaturePlanRecipe(
+    const TypeAndValue& ret, const std::vector<TypeAndValue>& params)
+{
+    auto byValueClass = [this](const TypeAndValue& tv) {
+        return !tv.Pointer && !tv.IsAlias && !tv.IsArrayView && IsCxxRecord(tv.TypeName);
+    };
+    if (!byValueClass(ret) && !std::any_of(params.begin(), params.end(), byValueClass))
+        return nullptr;
+    // An alias slot is a pointer here, but the key spells it like the by-value one the header declares.
+    auto aliasSlot = [](const TypeAndValue& tv) { return !tv.Pointer && tv.IsAlias; };
+    if (aliasSlot(ret) || std::any_of(params.begin(), params.end(), aliasSlot))
+        return nullptr;
+    const std::string key = FunctionPointerAbiKey(ret, params);
+    if (auto it = cxxFunctionPointerAbiPlans_.find(key); it != cxxFunctionPointerAbiPlans_.end())
+        return &it->second.recipe;
+    // The classes this signature names are mapped now: complete the plans import had to leave.
+    // Projection can import more (and re-enter here), so the list is detached while it is walked.
+    std::vector<cflat_cinterop::RawFunctionPointerAbi> pending;
+    pending.swap(cxxPendingFunctionPointerAbis_);
+    for (auto& raw : pending)
+    {
+        CxxFunctionPointerAbiPlan plan;
+        std::string mismatch;
+        if (raw.paramTypes.size() != params.size() || !MapCxxFunctionPointerAbi(raw, plan)
+            || FunctionPointerAbiKey(plan.ret, plan.params) != key)
+        {
+            cxxPendingFunctionPointerAbis_.push_back(std::move(raw));
+            continue;
+        }
+        if (BuildCxxFunctionPointerAbi(raw, plan, mismatch))
+            cxxLazyFunctionPointerRecipes_.emplace(key, std::move(plan.recipe));
+        else   // refused like at import
+            cxxFunctionPointerAbiRefusals_.emplace(key, mismatch.empty() ? raw.signature : mismatch);
+    }
+    auto lazy = cxxLazyFunctionPointerRecipes_.find(key);
+    return lazy == cxxLazyFunctionPointerRecipes_.end() ? nullptr : &lazy->second;
+}
+
+std::string LLVMBackend::CxxSlotMisreadWithoutPlan(const TypeAndValue& ret,
+                                                   const std::vector<TypeAndValue>& params)
+{
+    if (CxxSignaturePlanRecipe(ret, params) != nullptr) return {};
+    auto misread = [this](const TypeAndValue& tv) {
+        if (tv.Pointer || tv.IsAlias || tv.IsArrayView || !IsCxxRecord(tv.TypeName)
+            || IsForeignNontrivialCxxClass(tv.TypeName))
+            return false;
+        const CxxClassInfo* info = GetCxxClassInfo(tv.TypeName);
+        return info != nullptr && info->passedInFpRegisters && CxxRecordHidesAbiFields(tv.TypeName);
+    };
+    if (misread(ret)) return ret.TypeName;
+    for (const auto& p : params)
+        if (misread(p)) return p.TypeName;
+    return {};
+}
+
+void LLVMBackend::RefuseUnplannedCxxCallback(const std::string& typeName)
+{
+    LogError(std::format("callback passing C++ class type '{}' by value is not supported here: the header "
+                         "declares no function pointer type with this signature; take a pointer or reference",
+                         typeName));
+}
+
+void LLVMBackend::RefuseUnplannedCallbackArguments(const std::vector<llvm::Value*>& args)
+{
+    if (cxxUnplannedCallbackThunks_.empty()) return;
+    for (llvm::Value* arg : args)
+        if (auto* fn = llvm::dyn_cast_or_null<llvm::Function>(arg != nullptr ? arg->stripPointerCasts() : nullptr))
+            if (auto it = cxxUnplannedCallbackThunks_.find(fn); it != cxxUnplannedCallbackThunks_.end())
+                RefuseUnplannedCxxCallback(it->second);
+}
+
+bool LLVMBackend::CxxRecordHidesAbiFields(const std::string& typeName) const
+{
+    auto it = dataStructures.find(typeName);
+    if (it == dataStructures.end()) return false;
+    // A union is laid out as storage for its largest member, so its register class is not visible.
+    if (it->second.IsUnion || cxxOpaqueFieldOwners_.count(it->second.StructType) != 0) return true;
+    for (const auto& field : it->second.StructFields)
+        if (field.VariableName == "__cxx_storage"
+            || (!field.Pointer && field.TypeName != typeName && CxxRecordHidesAbiFields(field.TypeName)))
+            return true;
+    return false;
+}
+
+bool LLVMBackend::IsEmptyCxxValueOmittedOnItanium(const TypeAndValue& tv)
+{
+    if (tv.Pointer || tv.IsAlias || tv.IsArrayView || targetWindows_) return false;
+    const CxxClassInfo* info = GetCxxClassInfo(tv.TypeName);
+    return info != nullptr && info->isEmptyRecord;
+}
+
 bool LLVMBackend::ThinFnPtrUsesCAbi(const TypeAndValue& ret, const std::vector<TypeAndValue>& params,
                                     AbiRecipe& outRecipe)
 {
@@ -2016,7 +2115,27 @@ bool LLVMBackend::ThinFnPtrUsesCAbi(const TypeAndValue& ret, const std::vector<T
                 hasAliasByPointerParam = true;
             }
         }
-        const AbiRecipe cRecipe = ComputeAbiRecipe(ret, pointerParams);
+        // One classification for every thin function<> and C++ closure call: clang's plan when the
+        // header registered the function type (it knows HFAs and empty classes), else the C rules.
+        if (!hasInPlaceParam)
+            if (const AbiRecipe* planned = CxxSignaturePlanRecipe(ret, params))
+            {
+                outRecipe = *planned;
+                for (size_t i = 0; i < params.size() && i < outRecipe.paramSlots.size(); ++i)
+                    if (ParameterCarriesRawArrayCount(params[i]))
+                        outRecipe.paramSlots[i].countAfter = true;
+                outRecipe.retCountParam = ReturnCarriesRawArrayCount(ret);
+                return outRecipe.hasLowering;
+            }
+        AbiRecipe cRecipe = ComputeAbiRecipe(ret, pointerParams);
+        // An empty C++ class has no register slot on Itanium; the C rules would pass an i8 or i64.
+        for (size_t i = 0; i < params.size() && i < cRecipe.paramSlots.size(); ++i)
+            if (IsEmptyCxxValueOmittedOnItanium(params[i]))
+            {
+                cRecipe.paramSlots[i] = AbiSlot{};
+                cRecipe.paramSlots[i].kind = AbiSlot::Ignore;
+                cRecipe.hasLowering = true;
+            }
         const NarrowIntExtPolicy extPolicy = GetNarrowIntExtPolicy();
         TypeAndValue returnShape = ret;
         if (returnShape.Rare.get().EnumBacking.empty() && !returnShape.TypeName.empty())
@@ -2042,9 +2161,17 @@ bool LLVMBackend::ThinFnPtrUsesCAbi(const TypeAndValue& ret, const std::vector<T
         if (!cRecipe.hasLowering && !narrowReturnNeedsExt && !hasInPlaceParam && !anyRegisterPassed)
             return false;
         const AbiRecipe cxxRecipe = ComputeCxxReturnAbiRecipe(ret, params);
-        if (!anyRegisterPassed)
+        // A nontrivial class slot is natural, but its neighbours still take the C rules: with no
+        // clang plan, `(std::string, S8)` passed bare would hand S8 to the body in the wrong registers.
+        auto nontrivialClassValue = [&](const TypeAndValue& tv) {
+            return !tv.Pointer && !tv.IsAlias && !tv.IsArrayView && IsForeignNontrivialCxxClass(tv.TypeName);
+        };
+        // An owning CFlat struct beside it stays natural: its body borrows the caller's slot.
+        const bool mergeSlots = anyRegisterPassed || (cxxRecipe.hasLowering && !hasInPlaceParam
+            && (nontrivialClassValue(ret) || std::any_of(params.begin(), params.end(), nontrivialClassValue)));
+        if (!mergeSlots)
         {
-            // Only ordinary C++ classes: the natural body already matches clang's convention.
+            // Only natural slots: the natural body already matches clang's convention.
             if (cxxRecipe.hasLowering) return false;
         }
         else
@@ -2093,7 +2220,7 @@ bool LLVMBackend::ThinFnPtrUsesCAbi(const TypeAndValue& ret, const std::vector<T
             outRecipe.retCountParam = ReturnCarriesRawArrayCount(ret);
             return true;
         }
-        outRecipe = ComputeAbiRecipe(ret, pointerParams);
+        outRecipe = cRecipe;
         // Raw-array counts are part of this signature: an explicit i64 after each counted
         // parameter, and a trailing pointer for a counted return (caller and thunk both read it).
         for (size_t i = 0; i < params.size() && i < outRecipe.paramSlots.size(); ++i)
@@ -2155,6 +2282,15 @@ bool LLVMBackend::CxxCallableNeedsRawArrayCountAdapter(
 llvm::Value* LLVMBackend::MakeThinFnPtrValue(llvm::Value* fn, const TypeAndValue& fpTV,
                                              bool cxxCallable)
 {
+        // A reverse thunk is already the thin C-ABI entry of its signature (a template argument or
+        // a converted callee bound it earlier): wrapping it again would pass the lowered slots twice.
+        if (auto* lowered = llvm::dyn_cast_or_null<llvm::Function>(fn);
+            lowered != nullptr && lowered->getName().starts_with("__cflat_reverse_abi_"))
+        {
+            if (auto it = cxxUnplannedCallbackThunks_.find(lowered); it != cxxUnplannedCallbackThunks_.end())
+                RefuseUnplannedCxxCallback(it->second);
+            return fn;
+        }
         if (auto* function = llvm::dyn_cast_or_null<llvm::Function>(fn))
             RecordAliasReturnAddressUse(function);
         if (auto* original = llvm::dyn_cast<llvm::Function>(fn))
@@ -2205,6 +2341,8 @@ llvm::Value* LLVMBackend::MakeThinFnPtrValue(llvm::Value* fn, const TypeAndValue
                              "supported; take a pointer or reference");
                     return llvm::UndefValue::get(BuildThinFnPtrType(fpTV));
                 }
+                // A nontrivial class by value stays refused on a named callback: the
+                // existing err_cpp_callback_nontrivial_by_value pins it.
                 for (const auto& p : plan.params)
                     if (!p.Pointer && IsForeignNontrivialCxxClass(p.TypeName))
                     {
@@ -2212,8 +2350,9 @@ llvm::Value* LLVMBackend::MakeThinFnPtrValue(llvm::Value* fn, const TypeAndValue
                                  "not supported; take a pointer or reference");
                         return llvm::UndefValue::get(BuildThinFnPtrType(fpTV));
                     }
-                for (const auto& slot : plan.recipe.paramSlots)
-                    if (slot.kind == AbiSlot::Ignore)
+                for (size_t i = 0; i < plan.recipe.paramSlots.size() && i < plan.params.size(); ++i)
+                    if (plan.recipe.paramSlots[i].kind == AbiSlot::Ignore
+                        && !IsEmptyCxxValueOmittedOnItanium(plan.params[i]))
                     {
                         LogError("callback parameter has an ABI slot omitted by the natural "
                                  "C++ signature; this callback shape is not supported");
@@ -2260,6 +2399,7 @@ llvm::Value* LLVMBackend::MakeThinFnPtrValue(llvm::Value* fn, const TypeAndValue
                 // lowering it with the C heuristic and hoping the ABI agrees. Only shapes that
                 // name an imported C++ record can collide with a refusal, so a purely native
                 // function pointer is unaffected.
+                CxxSignaturePlanRecipe(ret, params);   // completes a pending plan, or refuses it
                 if (!cxxFunctionPointerAbiRefusals_.empty())
                 {
                     bool namesCxxRecord = IsCxxRecord(ret.TypeName);
@@ -2724,6 +2864,173 @@ std::string LLVMBackend::CAbiSignatureKey(const TypeAndValue& ret,
         return key;
     }
 
+// The type a fat closure's code field is called with: the natural ABI with env after the params
+// (before a hidden return count). A C++ class goes by address and returns through a leading sret.
+llvm::FunctionType* LLVMBackend::GetClosureCodeType(const TypeAndValue& ret,
+    const std::vector<TypeAndValue>& params, std::vector<bool>& classByAddress, bool& classSret)
+{
+        auto* natural = GetFunctionType(ret, params, false, false);
+        const bool retCount = ReturnCarriesRawArrayCount(ret);
+        std::vector<llvm::Type*> codeParams;
+        const unsigned naturalCount = natural->getNumParams();
+        for (unsigned i = 0; i < naturalCount; ++i)
+        {
+            if (retCount && i + 1 == naturalCount) break;
+            codeParams.push_back(natural->getParamType(i));
+        }
+        codeParams.push_back(cflat_llvm::PointerTo(builder->getInt8Ty()));   // env
+        if (retCount)
+            codeParams.push_back(natural->getParamType(naturalCount - 1));
+        classByAddress.assign(params.size(), false);
+        for (size_t i = 0, at = 0; i < params.size(); ++i)
+        {
+            const TypeAndValue& p = params[i];
+            if (!p.Pointer && !p.IsAlias
+                && (IsForeignNontrivialCxxClass(p.TypeName) || HasForeignNontrivialCxxField(p.TypeName)))
+            {
+                classByAddress[i] = true;
+                codeParams[at] = cflat_llvm::PointerTo(GetType(p));
+            }
+            at += ParameterCarriesRawArrayCount(p) ? 2 : 1;
+        }
+        classSret = !ret.Pointer && !ret.IsAlias && ReturnsViaSretAbi(ret.TypeName);
+        llvm::Type* codeRetTy = natural->getReturnType();
+        if (classSret)
+        {
+            codeParams.insert(codeParams.begin(), cflat_llvm::PointerTo(GetType(ret)));
+            codeRetTy = builder->getVoidTy();
+        }
+        return llvm::FunctionType::get(codeRetTy, codeParams, false);
+}
+
+/*
+ * The C++ __cflat_closure<> object calls its code_ by the C++ ABI, but a CFlat closure body takes
+ * a by-value class as a first-class value. Where the two differ, emit `entry(cxxArgs..., env, code)`
+ * (the reverse ABI thunk over a trampoline that calls code) and return its symbol. "" = direct call.
+ */
+std::string LLVMBackend::GetOrCreateCxxClosureAbiEntry(const std::string& signature,
+    const TypeAndValue& ret, const std::vector<TypeAndValue>& params)
+{
+        TypeAndValue voidPointer;
+        voidPointer.TypeName = "void";
+        voidPointer.Pointer = true;
+        // A reference is a pointer on both sides.
+        auto shape = [&](const TypeAndValue& tv) {
+            if (ParameterIsAliasByPointer(tv) || tv.IsAlias || tv.IsRvalueRef) return voidPointer;
+            return tv;
+        };
+        CxxFunctionPointerAbiPlan plan;
+        plan.ret = shape(ret);
+        for (const auto& p : params) plan.params.push_back(shape(p));
+        const AbiRecipe cxxRecipe = ComputeCxxReturnAbiRecipe(plan.ret, plan.params);
+        auto classValue = [&](const TypeAndValue& tv) {
+            return !tv.Pointer && !tv.IsArrayView && IsCxxRecord(tv.TypeName);
+        };
+        auto nontrivial = [&](const TypeAndValue& tv) {
+            return IsForeignNontrivialCxxClass(tv.TypeName) || HasForeignNontrivialCxxField(tv.TypeName);
+        };
+        // A trivially copyable class takes the C classification, except: Itanium passes an empty class
+        // in no register, and MS x64 returns a class that is no C++03 aggregate through sret.
+        auto trivialSlot = [&](const TypeAndValue& tv, bool isReturn) {
+            AbiSlot slot = isReturn ? ClassifyAbiReturn(tv) : ClassifyAbiParam(tv);
+            const CxxClassInfo* info = GetCxxClassInfo(tv.TypeName);
+            if (info == nullptr) return slot;
+            if (!targetWindows_ && info->isEmptyRecord)
+            {
+                slot = AbiSlot{};
+                slot.kind = AbiSlot::Ignore;
+            }
+            else if (targetWindows_ && isReturn && slot.kind == AbiSlot::CoerceToInt
+                     && (!info->isAggregate || info->hasBases || !info->hasTrivialCopyAssign))
+                slot.kind = AbiSlot::SRetReturn;
+            return slot;
+        };
+        bool differs = false;
+        if (const AbiRecipe* planned = CxxSignaturePlanRecipe(ret, params))
+        {
+            // clang's arrangement of this function type (the thin function<> one, too).
+            plan.recipe = *planned;
+            differs = plan.recipe.hasLowering;
+        }
+        else
+        {
+            if (const std::string slot = CxxSlotMisreadWithoutPlan(plan.ret, plan.params); !slot.empty())
+            {
+                RefuseUnplannedCxxCallback(slot);
+                return {};
+            }
+            if (classValue(plan.ret))
+            {
+                if (nontrivial(plan.ret)) plan.recipe.retSlot = cxxRecipe.retSlot;
+                else
+                {
+                    plan.recipe.retSlot = trivialSlot(plan.ret, true);
+                    differs = plan.recipe.retSlot.kind != AbiSlot::Direct;
+                }
+            }
+            plan.recipe.paramSlots.resize(plan.params.size());
+            for (size_t i = 0; i < plan.params.size(); ++i)
+            {
+                if (!classValue(plan.params[i])) continue;
+                if (nontrivial(plan.params[i]))
+                {
+                    if (i < cxxRecipe.paramSlots.size()) plan.recipe.paramSlots[i] = cxxRecipe.paramSlots[i];
+                    continue;
+                }
+                plan.recipe.paramSlots[i] = trivialSlot(plan.params[i], false);
+                differs = differs || plan.recipe.paramSlots[i].kind != AbiSlot::Direct;
+            }
+        }
+        if (!differs) return {};
+
+        // Keyed on the C++ signature (one closure class per C++ type) plus the hidden counts.
+        std::string signatureKey = signature + (ReturnCarriesRawArrayCount(ret) ? "c" : "-");
+        for (const auto& p : params) signatureKey += ParameterCarriesRawArrayCount(p) ? "c" : "-";
+        const std::string name = "__cflat_closure_abi_"
+            + std::to_string(llvm::xxh3_64bits(llvm::StringRef(signatureKey)));
+        if (module->getFunction(name) != nullptr) return name;
+
+        std::vector<bool> classByAddress;
+        bool classSret = false;
+        auto* codeTy = GetClosureCodeType(ret, params, classByAddress, classSret);
+        // The trampoline takes the code pointer right after env.
+        std::vector<llvm::Type*> trampParams(codeTy->param_begin(), codeTy->param_end());
+        const unsigned codeIndex = codeTy->getNumParams() - (ReturnCarriesRawArrayCount(ret) ? 1u : 0u);
+        trampParams.insert(trampParams.begin() + codeIndex, cflat_llvm::PointerTo(builder->getInt8Ty()));
+        auto* tramp = llvm::Function::Create(
+            llvm::FunctionType::get(codeTy->getReturnType(), trampParams, false),
+            llvm::Function::InternalLinkage, name + "_tramp", *module);
+        tramp->setUWTableKind(llvm::UWTableKind::Default);
+        AbiRecipe resultOnly;
+        if (classSret)
+        {
+            resultOnly = ComputeCxxReturnAbiRecipe(ret, {});
+            ApplyAbiAttributes(tramp, resultOnly);
+        }
+        auto savedIP = builder->saveIP();
+        builder->SetInsertPoint(llvm::BasicBlock::Create(*context, "entry", tramp));
+        std::vector<llvm::Value*> callArgs;
+        for (unsigned i = 0; i < tramp->arg_size(); ++i)
+            if (i != codeIndex) callArgs.push_back(tramp->getArg(i));
+        auto* code = builder->CreateBitCast(tramp->getArg(codeIndex), cflat_llvm::PointerTo(codeTy), "closure_code");
+        auto* call = builder->CreateCall(codeTy, code, callArgs);
+        if (classSret) ApplyAbiCallAttributes(call, resultOnly);
+        if (codeTy->getReturnType()->isVoidTy()) builder->CreateRetVoid();
+        else builder->CreateRet(call);
+        builder->restoreIP(savedIP);
+
+        plan.params.push_back(voidPointer);   // env
+        plan.params.push_back(voidPointer);   // code
+        // C++ passes no raw-array counts: the thunk hands the body the unknown-count sentinel.
+        plan.recipe.paramSlots.resize(plan.params.size());
+        plan.recipe.hasLowering = true;
+        auto* entry = GetOrCreateReverseAbiFunctionThunk(tramp, plan, name, true);
+        if (entry == nullptr) return {};
+        // weak_odr: one definition survives however many CFlat modules emitted it.
+        entry->setLinkage(llvm::Function::WeakODRLinkage);
+        return name;
+}
+
 // Natural-ABI entry for a thin C-ABI pointer of signature (ret, params). A fat closure calls its
 // code with the natural ABI and its env last, so this forwarder takes the C pointer from the env
 // slot and calls it with the lowered recipe. One forwarder per signature, shared by every widen.
@@ -2736,38 +3043,9 @@ llvm::Function* LLVMBackend::GetOrCreateThinToFatForwarder(const TypeAndValue& r
 
         auto* natural = GetFunctionType(ret, params, false, false);
         const bool retCount = ReturnCarriesRawArrayCount(ret);
-        auto* i8PtrTy = cflat_llvm::PointerTo(builder->getInt8Ty());
-        std::vector<llvm::Type*> fwdParams;
-        const unsigned naturalCount = natural->getNumParams();
-        for (unsigned i = 0; i < naturalCount; ++i)
-        {
-            if (retCount && i + 1 == naturalCount) break;
-            fwdParams.push_back(natural->getParamType(i));
-        }
-        fwdParams.push_back(i8PtrTy);   // env: the C pointer
-        if (retCount)
-            fwdParams.push_back(natural->getParamType(naturalCount - 1));
-        // The fat convention takes a C++ class by address and returns it through a leading sret.
-        std::vector<bool> classByAddress(params.size(), false);
-        for (size_t i = 0, at = 0; i < params.size(); ++i)
-        {
-            const TypeAndValue& p = params[i];
-            if (!p.Pointer && !p.IsAlias
-                && (IsForeignNontrivialCxxClass(p.TypeName) || HasForeignNontrivialCxxField(p.TypeName)))
-            {
-                classByAddress[i] = true;
-                fwdParams[at] = cflat_llvm::PointerTo(GetType(p));
-            }
-            at += ParameterCarriesRawArrayCount(p) ? 2 : 1;
-        }
-        const bool classSret = !ret.Pointer && !ret.IsAlias && ReturnsViaSretAbi(ret.TypeName);
-        llvm::Type* fwdRetTy = natural->getReturnType();
-        if (classSret)
-        {
-            fwdParams.insert(fwdParams.begin(), cflat_llvm::PointerTo(GetType(ret)));
-            fwdRetTy = builder->getVoidTy();
-        }
-        auto* fwdTy = llvm::FunctionType::get(fwdRetTy, fwdParams, false);
+        std::vector<bool> classByAddress;
+        bool classSret = false;
+        auto* fwdTy = GetClosureCodeType(ret, params, classByAddress, classSret);
         // Reuse only an entry of the SAME type: a key collision must never hand back a forwarder
         // whose hidden counts differ from the caller's.
         if (llvm::Function* existing = module->getFunction(key))

@@ -208,7 +208,13 @@ void MainListener::InstantiateGenericInterface(const std::string& baseName, cons
         for (const auto& [k, v] : valueSubstitutions)
         {
             activeValueSubstitutions[k] = v;
-            valueMacros.Bind(k, ParseValueArg(v));
+            // The declared type of the template's value parameter named k ("" when k is a type parameter).
+            std::string declared;
+            const auto& ifaceNames = genericInterfaceTypeParams[baseName];
+            const auto& ifaceTypes = genericInterfaceValueParams[baseName];
+            for (size_t i = 0; i < ifaceNames.size() && i < ifaceTypes.size() && declared.empty(); ++i)
+                if (ifaceNames[i] == k) declared = ifaceTypes[i];
+            valueMacros.Bind(k, ParseValueArg(v), declared);
         }
 
         // Resolve and materialize generic parents after the child substitutions are active.
@@ -411,7 +417,7 @@ void MainListener::BindGenericOwnerSubstitutions(
                 if (i < ownerValueParams.size() && !ownerValueParams[i].empty())
                 {
                     activeValueSubstitutions[param] = binding->second[i];
-                    valueMacros.Bind(param, ParseValueArg(binding->second[i]));
+                    valueMacros.Bind(param, ParseValueArg(binding->second[i]), ownerValueParams[i]);
                 }
                 else activeTypeSubstitutions.Bind(param, binding->second[i]);
             }
@@ -625,7 +631,7 @@ std::string MainListener::InstantiateGenericFunction(const std::string& baseName
                 if (i < valueParams.size() && !valueParams[i].empty())
                 {
                     activeValueSubstitutions[typeParams[i]] = typeArgs[i];
-                    valueMacros.Bind(typeParams[i], ParseValueArg(typeArgs[i]));
+                    valueMacros.Bind(typeParams[i], ParseValueArg(typeArgs[i]), valueParams[i]);
                 }
                 else activeTypeSubstitutions.Bind(typeParams[i], typeArgs[i]);
             }
@@ -3548,6 +3554,7 @@ void MainListener::QueueInstantiateGenericType(CFlatParser::DeclarationSpecifier
             }
             else if (!pointerOnly)
                 PromotePointerOnlyInstantiation(mangledName);
+            NoteInstanceRequest(baseName, typeArgs, mangledName, genParams, pointerOnly);
             break;
         }
     }
@@ -3780,6 +3787,7 @@ void MainListener::DropPendingInstantiationsSince(const std::unordered_map<std::
 }
 
 void MainListener::ProcessPendingInstantiations() {
+        NoteAheadDrain();
         // Inside an instance body a pointer needs no layout: its record waits for the outer drain loop,
         // so a chain of pointer fields (R<K-1>* inside R<K>) does not nest one drain per level.
         const bool inInstanceBody = runningInstanceDrains_ > 0 && InDeepInstanceRecursion();
@@ -3810,6 +3818,11 @@ void MainListener::ProcessPendingInstantiations() {
                 }
             auto pending = pendingInstantiations[pick];
             pendingInstantiations.erase(pendingInstantiations.begin() + pick);
+            if (pending.staticsOnly)
+            {
+                CreateAheadStatics(pending.mangledName);
+                continue;
+            }
             // Nested drains run under the enclosing body's alias frames; this record gets none of them.
             LLVMBackend::AliasStackParkGuard parkedAliases(compilerLLVM);
             struct LexicalAliasScopePopGuard
@@ -3998,7 +4011,7 @@ void MainListener::ProcessPendingInstantiations() {
                     if (i < valueParams.size() && !valueParams[i].empty())
                     {
                         activeValueSubstitutions[typeParams[i]] = pending.typeArgs[i];
-                        valueMacros.Bind(typeParams[i], ParseValueArg(pending.typeArgs[i]));
+                        valueMacros.Bind(typeParams[i], ParseValueArg(pending.typeArgs[i]), valueParams[i]);
                     }
                     else activeTypeSubstitutions.Bind(typeParams[i], pending.typeArgs[i]);
                 }

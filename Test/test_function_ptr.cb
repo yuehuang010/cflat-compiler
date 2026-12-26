@@ -10027,6 +10027,7 @@ extern int main(int argc, char** argv)
 
     total++; passed += testT414MoveSourcesNull() ? 1 : 0;
     total++; passed += testStaticClosureArrayCaptures() ? 1 : 0;
+    total++; passed += testLamcoalCoalesceDiscardedTernary() ? 1 : 0;
 
     // Function pointer tests
     total++; passed += Test("global address picks int pointer", i1_pick_pointer(&i1_global), 11) ? 1 : 0;
@@ -10670,6 +10671,38 @@ struct StaticClosureHost
         return f[1]();
     }
 };
+
+// LAMCOAL: a '??' whose right operand is a '?:' and whose value is discarded (a void lambda body,
+// an expression statement) used to read a missing value and crash the compiler.
+int lamcoalBumps = 0;
+int* lamcoalBump(int* q) { lamcoalBumps++; return q; }
+void lamcoalDiscardStatement(int* z, int* p, int d) { z ?? (d > 0 ? p : lamcoalBump(p)); }
+bool testLamcoalCoalesceDiscardedTernary()
+{
+    int x = 4;
+    int* p = &x;
+    int* z = nullptr;
+    int d = 0;
+    bool passed = true;
+    lamcoalBumps = 0;
+    Lambda<void()> blockBody = () => { z ?? (d > 0 ? p : lamcoalBump(p)); };
+    blockBody();
+    passed &= Test("discarded ?? ternary rhs in a block lambda runs its arm", lamcoalBumps, 1);
+    lamcoalBumps = 0;
+    Lambda<void()> exprBody = () => z ?? (d > 0 ? p : lamcoalBump(p));
+    exprBody();
+    passed &= Test("discarded ?? ternary rhs in an expression lambda runs its arm", lamcoalBumps, 1);
+    lamcoalBumps = 0;
+    lamcoalDiscardStatement(z, p, d);
+    passed &= Test("discarded ?? ternary rhs as a statement runs its arm", lamcoalBumps, 1);
+    lamcoalBumps = 0;
+    lamcoalDiscardStatement(p, p, d);
+    passed &= Test("discarded ?? ternary rhs is skipped when the left operand is set", lamcoalBumps, 0);
+    auto inferred = () => z ?? (d > 0 ? p : p);
+    int* kept = inferred();
+    passed &= Test("inferred ?? ternary join keeps the borrowed value", *kept, 4);
+    return passed;
+}
 
 bool testStaticClosureArrayCaptures()
 {

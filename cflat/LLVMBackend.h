@@ -122,6 +122,7 @@ inline const char* CxxCompactIntegerSpellingToCflat(std::string_view compact)
 #include <llvm/IR/Dominators.h>   // llvm::DominatorTree (dominance-aware owned-temp flush)
 #include <llvm/IR/Operator.h>     // llvm::GEPOperator (constant-expr GEPs off a global)
 #include <llvm/IR/ValueHandle.h>  // llvm::WeakVH (records that outlive their function)
+#include <llvm/IR/ValueMap.h>     // operandSources_ (entries drop with their value)
 #include <llvm/IR/DIBuilder.h>
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
@@ -334,6 +335,8 @@ struct GenericTemplateState
         // Queued only through a pointer use (`Wrap<S>* p`). Its body waits until every struct
         // argument is defined, since a pointer needs the name, never the layout or methods.
         bool pointerOnly = false;
+        // The instance is built already: the walk creates its statics where it first asks for it.
+        bool staticsOnly = false;
         // This record as a level below the bodies that queued it.
         Chain chain;
     };
@@ -1729,6 +1732,14 @@ public:
             return Pointer ? 1 : 0;
         }
 
+        // Depth of the pointer an array, view or 2-D row decays to; 0 for anything else.
+        // A view's PointerDepth is already its element depth; a row keeps only its inner dimensions.
+        int DecayedPointerDepth() const
+        {
+            if (ConstArraySize == 0 && !IsArrayView && Rare.get().ConstInnerDimensions.empty()) return 0;
+            return (IsArrayView ? ElementPointerDepth() : ValuePointerDepth()) + 1;
+        }
+
         int ElementPointerDepth() const
         {
             if (PointerDepth > 0) return PointerDepth;
@@ -2482,6 +2493,10 @@ public:
         std::string AddressedUniqueTypeName;
         // Compound operator literal identity used only when CFlat global and namespace sets join.
         std::string CFlatOperatorLiteralIdentity;
+        // An operator operand proven to point at non-char data: never read as text.
+        TypeAndValue OperatorOperandData;
+        // That operand is a `void*` with no string beside it: it binds `char*` as a plain call does.
+        bool OperatorOperandVoidBinds = false;
         // Transient: an imported enumerator / integer macro's value as a brace-list literal, set before
         // the element loses its storage. Empty when the element is not such a constant.
         std::string CxxImportedLiteral;
@@ -2569,7 +2584,7 @@ public:
                 && CxxClosureLentTo.empty() && ChainedAssignName.empty() && ChainedAssignThisPath.empty()
                 && BorrowedUniqueField.empty() && OwnedElementContainer.empty() && OwningLocalOrigin.empty()
                 && MovePathDynamicPrefix.empty() && MovePathDynamicSuffix.empty() && GuardLockKey.empty()
-                && OwnFlagMayBeFalseControlPath.empty();
+                && OwnFlagMayBeFalseControlPath.empty() && OperatorOperandData.TypeName.empty();
         }
     };
 
@@ -2707,6 +2722,8 @@ public:
         // The owned box is a heap copy of a produced class temp: no caller frees it, so a
         // non-'move' return of this local is refused (as the stack box was).
         bool OwnsProducedInterfaceBox : 1 = false;
+        // An interface local that adopted its object from a `new` or an owner: a sink consumes the name.
+        bool AdoptedInterfaceBox : 1 = false;
         bool IsAdoptable : 1 = false;        // compiler-generated node already owned by its parent tree
         bool IsNewAllocated : 1 = false;     // true only for 'new'-allocated locals - enables refcount on field escape (cleared on null-source transfer)
         // The alignment above is DETERMINATE (a tracked `new`, a declared slot/parameter type),
@@ -3308,6 +3325,9 @@ public:
     template <class Value>
     using FrameNameMap = EmptyFastMap<std::string, Value>;
 
+private:
+    struct ScopeHeldTemps;
+public:
     class StackState
     {
     public:
@@ -3331,6 +3351,8 @@ public:
             llvm::Value*    MutexPtr = nullptr; // pointer to the mutex struct
         };
         std::vector<LockCleanup> lockCleanups;
+        // Owned temps destroyed when this scope is left (a for-in header's).
+        std::shared_ptr<ScopeHeldTemps> heldTemps;
         // A local's pre-store borrow state, saved by an owning store that stands at this block's top
         // level behind another block's borrow: the store owns it for the rest of this block only.
         struct ScopedOwnedRebind
@@ -3900,6 +3922,9 @@ public:
     EmptyFastMap<const llvm::Value*, std::vector<std::string>> bondedValues_;
 
     std::vector<NullCoalesceJoin> nullCoalesceJoins_;
+    // Spill temp -> spilled value (LowerRvalueRefArg); the ownership walk follows it.
+    // Parked and cleared with nullCoalesceJoins_ (per function, per reanalysis).
+    std::unordered_map<const llvm::Value*, llvm::Value*> rrefSpillValues_;
 
     void RegisterNullCoalesceJoin(llvm::Value* joined, std::vector<NullCoalesceJoinArm> arms);
     // Attach the fallback owner of a registered '??' join (no-op for an unregistered value).
@@ -4677,6 +4702,15 @@ private:
         uint64_t ArrayCount = 0;
     };
     std::vector<PendingOwnedStructTemp> pendingOwnedStructTemps;
+    // Loaded struct operand -> the expression result it came from (NoteOperandSource).
+    // Held by pointer so BuilderState can park it (ValueMap cannot move). One function body's worth.
+    using OperandSourceMap = llvm::ValueMap<llvm::Value*, NamedVariable>;
+    std::shared_ptr<OperandSourceMap> operandSources_;
+    OperandSourceMap& OperandSources()
+    {
+        if (!operandSources_) operandSources_ = std::make_shared<OperandSourceMap>();
+        return *operandSources_;
+    }
     std::vector<llvm::Value*> cxxDefaultTernaryStorageJoins_;
     // Receiver temps of the alias declarator in progress (see MarkAliasDeclTemps). They stay on the
     // ledger until settled, so an initializer call that throws still unwinds them.
@@ -4700,6 +4734,15 @@ private:
         llvm::Value* ConditionalSlot = nullptr;
     };
     std::vector<PendingOwnedPtrTemp> pendingOwnedPtrTemps;
+    // Temps moved off the statement ledgers onto a scope (see HoldOwnedTempsSince).
+    struct ScopeHeldTemps
+    {
+        std::vector<std::pair<llvm::Value*, llvm::BasicBlock*>> Strings;
+        std::vector<std::pair<llvm::Value*, llvm::BasicBlock*>> Closures;
+        std::vector<PendingOwnedStructTemp> Structs;
+        std::vector<PendingOwnedPtrTemp> Ptrs;
+    };
+    void EmitScopeHeldTemps(const ScopeHeldTemps& held);
     // Temps kept alive by ClaimOwnedPtrTempsUnder; cleared with the statement's ledgers.
     std::vector<llvm::Value*> addrClaimedPtrTemps_;
     std::vector<llvm::Value*> addrIntoTempValues_;
@@ -5575,6 +5618,14 @@ private:
     // Callback shapes whose clang ABI plan could not be rebuilt, keyed the same way as the
     // plans above. Consulted where the heuristic lowering would otherwise be used silently.
     EmptyFastMap<std::string, std::string> cxxFunctionPointerAbiRefusals_;
+    // Raw plans whose spellings had no CFlat name at import (std::string), completed at first use.
+    // Lazy ones only classify slots; they are not the registry the callback refusals read.
+    std::vector<cflat_cinterop::RawFunctionPointerAbi> cxxPendingFunctionPointerAbis_;
+    EmptyFastMap<std::string, AbiRecipe> cxxLazyFunctionPointerRecipes_;
+    // Reverse thunks built with no plan over a slot the C rules misread; fine to call from CFlat only.
+    std::map<const llvm::Function*, std::string> cxxUnplannedCallbackThunks_;
+    // Spellings only a callback plan's own request could map; import had them unmapped before it.
+    std::set<std::string> cxxCallbackRequestedSpellings_;
     EmptyFastMap<std::string, std::vector<FunctionSymbol>> functionTable;
 
     /*
@@ -6067,7 +6118,7 @@ private:
     bool IsCxxScalarTypeUnnamedOk(const NamedVariable& arg) const;
     bool IsCxxMovedConstScalarObject(const NamedVariable& arg) const;
     bool IsCxxMovedScalarBraceObject(const NamedVariable& arg) const;
-    bool IsCxxMovedBorrowedPointerObject(const NamedVariable& arg) const;
+    bool IsCxxMovedBorrowedPointerObject(const NamedVariable& arg);
     bool IsCxxFoldedConstObject(const NamedVariable& arg) const;
     std::string CxxFoldedConstLvalueText(const NamedVariable& arg, const std::string& spelling,
                                          std::string constant) const;
@@ -6694,6 +6745,7 @@ private:
         bool paramDestroyedInCallee = false;   // MS ABI: the callee destroys a by-value param
         bool canPassInRegisters = false;       // trivial_abi: clang passes and returns it in registers
         bool isEmptyRecord = false;            // clang isEmpty(): no register slot at all
+        bool passedInFpRegisters = false;      // HFA / SSE class: integer storage cannot mimic it
         bool hasDeletedDefaultCtor = false;
         bool hasDeletedCopyCtor = false;
         bool hasDefaultCtor = false;
@@ -7332,6 +7384,7 @@ private:
     // The same from a `?:` / `??` join's interned borrowed-field arm (InternViewFieldBorrow id).
     void SetVariableJoinFieldProvenance(const std::string& varName, uint32_t joinFieldBorrow);
     void SetVariableOwnsInterfaceBox(const std::string& varName, bool value);
+    void SetVariableAdoptedInterfaceBox(const std::string& varName, bool value);
     // Flags the live local of this name (never creates one, unlike GetOrCreateStackVariable).
     void SetVariableOwnsProducedInterfaceBox(const std::string& varName, bool value);
     void SetVariableRawNewArray(const std::string& varName, bool value,
@@ -7681,6 +7734,27 @@ private:
     // chain or ternary whose arm was one. The temp-registration sites test this, never
     // isa<CallInst> directly, or a merged result silently stops being registered and leaks.
     bool IsProducedTempValue(llvm::Value* value) const;
+
+    // A CFlat struct whose operator operands carry call-argument ownership facts (not string / C++).
+    bool IsNativeOperandStruct(const std::string& typeName);
+    // Operator operands bind like call arguments: remember what each loaded struct operand named,
+    // and give the operator call's argument the same facts a function-call argument would carry.
+    void ForgetOperandSource(llvm::Value* value) { if (operandSources_) operandSources_->erase(value); }
+    void NoteOperandSource(llvm::Value* value, const NamedVariable& source);
+    void ApplyOperandSource(NamedVariable& argument);
+    // The operator lowering already owns this `?:` operand's temporary.
+    void NoteOperandTempRegistered(llvm::Value* value, const std::string& typeName);
+    llvm::Value* OperatorReceiverTempSlot(const NamedVariable& arg);
+    void OwnOperatorReceiverTemp(llvm::Value* slot, const std::string& typeName);
+    // A temporary left operand beside a consuming free overload: owned only if a borrower is chosen.
+    struct PendingOperatorReceiver
+    {
+        llvm::Value* Slot = nullptr;
+        std::string TypeName;
+        std::vector<std::string> Consumers;    // UniqueNames of the overloads that take ownership
+    };
+    PendingOperatorReceiver pendingOperatorReceiver_;
+    static void CopyArgumentOwnershipFacts(NamedVariable& argument, const NamedVariable& source);
     // A call result, direct or reloaded from the slot of an ABI-lowered call (`function<string()>`).
     bool IsProducedStringCallResult(llvm::Value* value) const;
     // A string value with no storage and no known owner: a call result, or a field read off a temporary.
@@ -7884,6 +7958,11 @@ private:
     // Symbol prefix of the deferred interface -> interface rebox thunks. The destination
     // interface name follows verbatim, so the pair round-trips through a bitcode module.
     static constexpr std::string_view kInterfaceReboxPrefix = "__iface_rebox.";
+    // A pointer load out of a place a hand-over empties; the slot a `?:` move records its source in.
+    static constexpr const char* kTakenPointerMD = "cflat.taken-pointer";
+    static constexpr const char* kMoveSourceSlotMD = "cflat.move-source-slot";
+    // A closure env slot holding a by-value capture: a copy, the outer binding still owns.
+    static constexpr const char* kCaptureSlotMD = "cflat.capture-slot";
 
     // Stand-in file name for a rebox site recovered from the core bitcode cache, whose real
     // location died with the compile that built the cache.
@@ -8679,7 +8758,8 @@ private:
     // distinction is essential because an operator operand reaches here with Storage cleared, so
     // Storage alone cannot tell a named operand from a temp. Alias/pointer/string/closure values and
     // fields of an already-registered owning temp (FromOwningTempField) run their own paths.
-    void RegisterBorrowedOwningStructTemp(const NamedVariable& arg, bool fromTernaryArm = false);
+    // Returns the slot it registered (nullptr when nothing was registered).
+    llvm::Value* RegisterBorrowedOwningStructTemp(const NamedVariable& arg, bool fromTernaryArm = false);
 
     // The by-value BORROW argument site shared by the direct call and virtual dispatch
     // (CallInterfaceMethod): registers an owning rvalue temp unless a lowered sret source owns it.
@@ -8815,6 +8895,10 @@ private:
     void RestoreDetectionLedgers(DetectionLedgerSnapshot snapshot);
 
     void FlushOwnedTemps();
+    // The temps registered since `mark` now live until scope frame `frame` is left, on every exit.
+    void HoldOwnedTempsSince(const OwnedTempMark& mark, size_t frame);
+    // Set while a synthesized local is declared: no debug info, no IDE symbol.
+    bool declaringHiddenLocal_ = false;
 
     // Release the resource a single named local owns, exactly as scope-exit cleanup does. Borrows,
     // primitives, and moved/aliased locals are no-ops. Shared by EmitDestructorsForScope and the
@@ -10635,6 +10719,12 @@ private:
                                              const std::vector<TypeAndValue>& params);
     void RegisterCxxFunctionPointerAbis(
         const std::vector<cflat_cinterop::RawFunctionPointerAbi>& plans);
+    // Maps one raw callback plan's spellings (false while one names no CFlat type yet), then
+    // projects its by-value records and rebuilds clang's recipe.
+    bool MapCxxFunctionPointerAbi(const cflat_cinterop::RawFunctionPointerAbi& raw,
+                                  CxxFunctionPointerAbiPlan& plan);
+    bool BuildCxxFunctionPointerAbi(const cflat_cinterop::RawFunctionPointerAbi& raw,
+                                    CxxFunctionPointerAbiPlan& plan, std::string& mismatch);
 
     bool MapRawGlobal(const cflat_cinterop::RawGlobalVar& r, CGlobalEntry& e, bool cxxBoundary);
 
@@ -11015,6 +11105,8 @@ public:
         std::vector<std::pair<llvm::Value*, llvm::BasicBlock*>> pendingStringTemps;
         std::vector<std::pair<llvm::Value*, llvm::BasicBlock*>> pendingClosureTemps;
         std::vector<PendingOwnedStructTemp> pendingStructTemps;
+        // The enclosing body's operand sources; a nested body starts with none.
+        std::shared_ptr<OperandSourceMap> operandSources;
         std::vector<PendingOwnedPtrTemp> pendingPtrTemps;
         std::vector<OwnedReturnTemp> ownedReturnTemps;
         std::vector<OwnedReturnReleaseTemp> ownedReturnReleaseTemps;
@@ -11025,6 +11117,7 @@ public:
         std::vector<std::pair<llvm::Value*, TypeAndValue>> viewJoinTypes;
         std::vector<InterfaceBoxRecord> interfaceBoxRecords;
         std::vector<NullCoalesceJoin> nullCoalesceJoins;
+        std::unordered_map<const llvm::Value*, llvm::Value*> rrefSpillValues;
         std::vector<JoinArmOccurrence> joinArmOccurrences;
         std::vector<llvm::Value*> codeValues;
         std::vector<llvm::Value*> dataValues;
@@ -11198,8 +11291,11 @@ public:
     // A proven data pointer other than `char*` / `const char*` into a `string` value.
     bool IsNonCharPointerIntoString(const TypeAndValue& from, const TypeAndValue& to) const;
     // The same on a value (a string literal is exempt); `shown` gets the proven source type.
+    // char and byte elements are text: char, u8/i8/c8 (signed/unsigned char, char8_t).
+    bool IsTextElementName(const std::string& name) const;
     bool IsNonCharPointerValueIntoString(const NamedVariable& from, const TypeAndValue& to,
-                                         TypeAndValue* shown = nullptr) const;
+                                         TypeAndValue* shown = nullptr,
+                                         bool bytePointersAreText = false) const;
     std::string NonCharPointerIntoStringText(const TypeAndValue& from) const;
     static TypeAndValue DecayedPointeeSource(const TypeAndValue& from, const TypeAndValue& to);
     // A one-dimensional fixed array as the pointer it decays to (`D*[2]` -> `D**`, `D[2]` ->
@@ -11596,6 +11692,10 @@ public:
     std::string CAbiSignatureKey(const TypeAndValue& ret, const std::vector<TypeAndValue>& params) const;
     llvm::Function* GetOrCreateThinToFatForwarder(const TypeAndValue& ret,
         const std::vector<TypeAndValue>& params, const AbiRecipe& cAbi);
+    llvm::FunctionType* GetClosureCodeType(const TypeAndValue& ret,
+        const std::vector<TypeAndValue>& params, std::vector<bool>& classByAddress, bool& classSret);
+    std::string GetOrCreateCxxClosureAbiEntry(const std::string& signature, const TypeAndValue& ret,
+        const std::vector<TypeAndValue>& params);
     // SINKOWN A2: a thin move-return signature (hidden count last) widened to a closure: the fat
     // convention passes env where that count sits, so this moves the count behind env.
     llvm::Function* GetOrCreateThinRawCountForwarder(const TypeAndValue& ret,
@@ -11843,6 +11943,14 @@ public:
     bool InterfaceParamConsumesByType(const TypeAndValue& t) const;
     bool IsRawPointerToCoreUnique(const NamedVariable& arg, const TypeAndValue& param) const;
     bool IsCoreUniqueToRawPointer(const NamedVariable& arg, const TypeAndValue& param) const;
+    // A by-value interface parameter fed a unique<C> value whose C implements it: the box holds the owned C.
+    bool IsCoreUniqueToImplementor(const NamedVariable& arg, const TypeAndValue& param) const;
+    // Releases that C and boxes it, for an interface or `unique <interface>` sink.
+    llvm::Value* BoxCoreUniqueImplementor(const NamedVariable& arg, const TypeAndValue& param);
+    // Call just before `place` is emptied: its loads in this block carry the object out.
+    void NoteTakenPointer(const llvm::Value* place, llvm::Value* taken);
+    void NoteTakenBoxes(const std::vector<NamedVariable>& args,
+                        const std::vector<llvm::Value*>& operands);
     // A STACK implementor value bound to a blessed unique<IFace> parameter: it resolves so the
     // owning-source rule can reject it by name instead of a no-overload report.
     bool IsStackValueToCoreUniqueInterface(const NamedVariable& arg, const TypeAndValue& param) const;
@@ -13371,10 +13479,11 @@ public:
     // mixed int/float aggregates go entirely in general registers.
     std::vector<llvm::Type*> ClassifyAArch64Struct(llvm::StructType* st) const;
 
-    // AArch64 params keep a two-GPR composite in one [2 x i64] LLVM argument so it cannot split
-    // between X registers and the stack; HFA arrays are already single arguments.
+    // AArch64 params follow clang: <= 8-byte composites widen to i64, two-GPR composites stay one
+    // [2 x i64] (or i128 when 16-byte aligned on Darwin/Windows) so they cannot split between X
+    // registers and the stack. effAlign is the effective (alignas-aware) alignment. HFAs unchanged.
     // MEMORY -> ByVal.
-    AbiSlot ClassifyAArch64Param(llvm::StructType* st, uint64_t align);
+    AbiSlot ClassifyAArch64Param(llvm::StructType* st, uint64_t align, uint64_t effAlign);
 
     // AArch64 return classification: 1 coerce -> CoerceToInt; 2 -> CoercePair; MEMORY -> SRet.
     AbiSlot ClassifyAArch64Return(llvm::StructType* st, uint64_t align);
@@ -13587,6 +13696,7 @@ public:
         bool paramDestroyedInCallee = false;   // MS ABI: the callee destroys a by-value param
         bool canPassInRegisters = false;       // trivial_abi: clang passes and returns it in registers
         bool isEmptyRecord = false;            // clang isEmpty(): no register slot at all
+        bool passedInFpRegisters = false;      // HFA / SSE class: integer storage cannot mimic it
         bool hasDeletedDefaultCtor = false;
         bool hasDeletedCopyCtor = false;
         bool hasDefaultCtor = false;
@@ -15110,12 +15220,16 @@ public:
         bool discarded = false;
         bool bare = false;
         bool fixupFailed = false;
+        // Passed to a by-value borrow parameter: nothing here can destroy it afterwards.
+        bool borrowed = false;
         // Call position: a bare-discard error is raised at fixup but reported here.
         std::string file;
         size_t line = 0;
         size_t column = 0;
     };
     std::vector<OpaqueReturnDiscardSite> opaqueReturnDiscardSites_;
+    // Set at module end. Before it a completed type may still gain its destructor.
+    bool opaqueReturnsFinal_ = false;
     // Accesses of a struct whose by-value members were still shells, emitted at alignment 1
     // (asking the layout then caches it stale); raised to the ABI alignment once it is sized.
     std::vector<std::pair<llvm::WeakVH, llvm::Type*>> unsizedAlignFixups_;
@@ -15127,6 +15241,7 @@ public:
     void RecordOpaqueReturnCall(llvm::Value* call, const std::string& typeName,
                                 const std::string& functionName);
     void MarkOpaqueReturnDiscard(llvm::Value* value, const std::string& functionName, bool bare);
+    void MarkOpaqueReturnBorrow(llvm::Value* value);
     void RepairOpaqueReturnDiscardSites();
     llvm::CallBase* RewriteCallToSret(llvm::CallBase* call, llvm::FunctionType* newType,
                                       llvm::Value* callee, unsigned sretIndex,
@@ -15800,7 +15915,7 @@ public:
     bool NamedFunctionArgMismatches(const NamedVariable& arg, const TypeAndValue& param) const;
 
     // Source-shaped rendering of a function-pointer signature, for diagnostics: `double(double)`.
-    std::string FuncPtrSpellingOf(const LLVMBackend::TypeAndValue& tv) const;
+    std::string FuncPtrSpellingOf(const LLVMBackend::TypeAndValue& tv, bool showParamMove = false) const;
 
     /*
      * Function types carry pointee const with exact-match identity (ruled 2026-10-19): true when
@@ -16108,6 +16223,9 @@ public:
     bool CxxFunctionSymbolSpellings(const FunctionSymbol& symbol, std::string& result,
         std::vector<std::string>& parameters, bool& isNoexcept) const;
     bool IsCxxRawPointerToClassReference(const NamedVariable& arg, const TypeAndValue& param) const;
+    bool CxxParamDeclaredPointerReference(const FunctionSymbol& candidate, size_t index) const;
+    bool IsCxxNonPointerForPointerReference(const NamedVariable& arg, const TypeAndValue& param,
+                                            bool referenceToPointer) const;
     std::vector<CxxConversionRank> RankCxxConversionSequences(
         const std::vector<NamedVariable>& arguments, const FunctionSymbol& candidate,
         bool allowTemplateClassConversion = false);
@@ -16310,6 +16428,8 @@ public:
     bool HasMemberVariable(const std::string& name, const std::string& lexicalOwner = {});
     // Field-only half, for callers that go on to address the object's own storage.
     bool HasImplicitThisField(const std::string& name);
+    // `name` spells a field of the implicit `this`, not a local or parameter hiding it.
+    bool NamesImplicitThisField(const std::string& name);
 
     /// Returns the implicit 'this' NamedVariable when calling a bare member function
     /// from within a member function body of the same struct. Returns a default
@@ -17104,6 +17224,19 @@ public:
     // C++ class ones, which keep the cxx indirect recipe) whose ABI recipe has lowering.
     bool ThinFnPtrUsesCAbi(const TypeAndValue& ret, const std::vector<TypeAndValue>& params,
                            AbiRecipe& outRecipe);
+    // clang's arrangement of a signature that names an imported C++ class by value, or null when
+    // the header holds no plan for that exact function type.
+    const AbiRecipe* CxxSignaturePlanRecipe(const TypeAndValue& ret,
+                                            const std::vector<TypeAndValue>& params);
+    // Itanium passes an empty C++ class by value in no register at all (clang's rule).
+    bool IsEmptyCxxValueOmittedOnItanium(const TypeAndValue& tv);
+    // A record CFlat lays out as opaque integer storage (std::complex).
+    bool CxxRecordHidesAbiFields(const std::string& typeName) const;
+    // The class of a by-value slot the C rules misread with no plan (hidden storage in FP registers).
+    std::string CxxSlotMisreadWithoutPlan(const TypeAndValue& ret, const std::vector<TypeAndValue>& params);
+    void RefuseUnplannedCxxCallback(const std::string& typeName);
+    // Refuses a C++ call that receives a reverse thunk recorded in cxxUnplannedCallbackThunks_.
+    void RefuseUnplannedCallbackArguments(const std::vector<llvm::Value*>& args);
     llvm::Value* EmitAbiLoweredCall(const FunctionSymbol& candidate, std::vector<llvm::Value*>& argList,
                                     llvm::Value* sretDest = nullptr,
                                     const std::vector<llvm::Value*>* indirectArgAddrs = nullptr,
@@ -17345,6 +17478,9 @@ public:
         std::vector<Return> Returns;
     };
     void RecordReceiverScanFacts(const std::string& uniqueName, ReceiverScanFacts facts);
+    // Per function: the read-only answers computed from it, dropped when its facts change.
+    std::unordered_map<std::string, std::vector<std::string>> readOnlyDependents_;
+    void ForgetReadOnlyMethod(const std::string& uniqueName);
     bool HasReceiverScanFacts(const std::string& uniqueName) const
     {
         return receiverScanFacts_.count(uniqueName) != 0;
@@ -17393,8 +17529,8 @@ public:
     {
         if (receiverBodyStack_.empty()) return;
         receiverBodiesEmitted_.insert(receiverBodyStack_.back());
+        ForgetReadOnlyMethod(receiverBodyStack_.back());
         receiverBodyStack_.pop_back();
-        readOnlyMethodMemo_.clear();
     }
     // First choice wins: a chained binary operator lowers its leftmost operator first.
     void RecordReceiverCallResolution(const void* site, const std::string& key, const std::string& unique)
@@ -17823,6 +17959,9 @@ public:
     // that the dead exit of an infinite loop (e.g. `while (true)` with no break)
     // is not mistaken for a live path that must end in a return.
     bool IsCurrentBlockUnreachable();
+
+    // Live, reachable and not ended by a noreturn call: control runs on to what comes next.
+    bool CurrentBlockCanFallThrough();
 
     // True when the innermost break (loop or switch) / continue (loop) target lies in the
     // current function. A function frame is a boundary: lambdas do not reach outer loops.

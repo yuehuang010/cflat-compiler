@@ -2344,6 +2344,8 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
             value.OwningStructName.clear();
             value.FieldPathText.clear();
             value.ConditionalMoveSources.clear();
+            // The result of `-pq?.o` is not the guarded field read.
+            value.IsNullConditionalOwningValue = false;
             value.TypeAndValue.VariableName.clear();
             if (value.TypeAndValue.Rare.engaged()) value.TypeAndValue.Rare.mut().ParentVariableName.clear();
             // An operator result is a new value, never the macro itself (only parens pass through).
@@ -2447,7 +2449,10 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
         }
         else if (auto* newCtx = ctx->newExpression())
         {
-            return ParseNewExpression(newCtx);
+            // A `new` result is a prvalue: a C++ `T*&&` sink needs a temporary slot for it.
+            LLVMBackend::NamedVariable fresh = ParseNewExpression(newCtx);
+            fresh.IsRvalue = true;
+            return fresh;
         }
         else if (auto* delCtx = ctx->deleteExpression())
         {
@@ -3325,6 +3330,8 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                 // `w[i]` identifies a pointer slot in an array view; after `*w[i]`, the result
                 // is the pointed-to lvalue and no longer belongs to the view's element storage.
                 namedVar.IsViewElement = false;
+                // A `?:` over pointer variables moves an arm's pointer; its pointee is another object.
+                namedVar.ConditionalMoveSources.clear();
             }
             else if (opText == "!")
             {

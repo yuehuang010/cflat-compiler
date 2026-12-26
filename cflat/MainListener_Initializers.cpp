@@ -5253,6 +5253,15 @@ void MainListener::CoerceElementToString(
         antlr4::ParserRuleContext* ctx) {
         if (!val || val->getType() != cflat_llvm::PointerTo(compiler->builder->getInt8Ty()))
             return;
+        // Every brace element into a string (list, dictionary, array, view) lands here: a proven
+        // non-char pointer is refused before operator string(char*) reads it as text.
+        LLVMBackend::TypeAndValue stringTV;
+        stringTV.TypeName = "string";
+        if (LLVMBackend::TypeAndValue shown; compiler->IsNonCharPointerValueIntoString(nv, stringTV, &shown, true))
+        {
+            LogErrorContext(ctx, compiler->NonCharPointerIntoStringText(shown));
+            return;
+        }
 
         llvm::Value* strVal = nullptr;
         auto* c = llvm::dyn_cast<llvm::Constant>(val);

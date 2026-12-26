@@ -6180,6 +6180,7 @@ void LLVMBackend::ResetForReanalysis()
     returnBorrowIterations_ = 0;
     fatCallBorrowKinds_.clear();
     readOnlyMethodMemo_.clear();
+    readOnlyDependents_.clear();
     readOnlyCauseMemo_.clear();
     receiverCallResolution_.clear();
     receiverBodiesEmitted_.clear();
@@ -6312,6 +6313,10 @@ void LLVMBackend::ResetForReanalysis()
     cxxForeignTypeSpellings_.clear();
     cxxFunctionPointerAbiPlans_.clear();
     cxxFunctionPointerAbiRefusals_.clear();
+    cxxPendingFunctionPointerAbis_.clear();
+    cxxLazyFunctionPointerRecipes_.clear();
+    cxxCallbackRequestedSpellings_.clear();
+    cxxUnplannedCallbackThunks_.clear();
     cxxCompanionInternalized_ = false;
     // Holds llvm::Function* into the module this reset is about to replace.
     cflatGlobalCxxInitFns_.clear();
@@ -6558,6 +6563,7 @@ void LLVMBackend::ResetForReanalysis()
     ctorThisClosure_ = nullptr;
     opaqueReturnIndirectCalls_.clear();
     opaqueReturnDiscardSites_.clear();
+    opaqueReturnsFinal_ = false;
     unsizedAlignFixups_.clear();
     unsizedStructBodies_.clear();
     // RegisterEncodedClosureType memoizes on this map but writes the encoded closure's backing
@@ -6742,6 +6748,7 @@ void LLVMBackend::ResetForReanalysis()
     currentFunctionAbiRecipe = AbiRecipe{};
     pendingOwnedStringTemps.clear();
     pendingOwnedStructTemps.clear();
+    operandSources_.reset();
     cxxDefaultTernaryStorageJoins_.clear();
     emittingUnwindCleanup_ = false;
     unwindChains_.clear();
@@ -6764,6 +6771,7 @@ void LLVMBackend::ResetForReanalysis()
     viewJoinTypes_.clear();
     interfaceBoxRecords_.clear();
     nullCoalesceJoins_.clear();
+    rrefSpillValues_.clear();
     joinArmOccurrences_.clear();
     codeValues_.clear();
     dataValues_.clear();

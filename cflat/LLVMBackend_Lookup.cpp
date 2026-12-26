@@ -1551,7 +1551,7 @@ std::string LLVMBackend::FuncPtrAliasComponentSpelling(const std::string& spelli
         return SpellType(*this, type);
 }
 
-std::string LLVMBackend::FuncPtrSpellingOf(const LLVMBackend::TypeAndValue& tv) const
+std::string LLVMBackend::FuncPtrSpellingOf(const LLVMBackend::TypeAndValue& tv, bool showParamMove) const
 {
         TypeAndValue signature = tv;
         if (signature.Rare.get().FuncPtrReturnTypeName.empty() && !signature.Pointer)
@@ -1603,6 +1603,7 @@ std::string LLVMBackend::FuncPtrSpellingOf(const LLVMBackend::TypeAndValue& tv) 
         {
             if (i > 0) s += ", ";
             const auto& p = signature.Rare.get().FuncPtrParams[i];
+            if (showParamMove && p.IsMove) s += "move ";
             if (!p.AliasSpelling.empty())
                 s += FuncPtrAliasParamSpelling(p);
             else if (p.FunctionTypeSignature && !p.Pointer)

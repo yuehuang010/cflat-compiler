@@ -1437,7 +1437,7 @@ MainListener::RangeForContext* MainListener::FindActiveRangeForVariable(
         std::string name = nv.CallerName.get().empty() ? nv.TypeAndValue.VariableName : nv.CallerName.get();
         for (auto it = rangeForStack_.rbegin(); it != rangeForStack_.rend(); ++it)
             if (it->variableName == name)
-                return &*it;
+                return it->localElement ? nullptr : &*it;
         return nullptr;
     }
 
@@ -1463,6 +1463,62 @@ bool MainListener::IsActiveRangeCollectionElement(
                 return true;
         }
         return false;
+    }
+
+/*
+ * FORMOVE: run `code` through the declaration path, as written at `loop`. `declSpec` is the loop's own
+ * type for a `name = init` declarator (`name` is the loop identifier); without it `code` is a whole
+ * declaration.
+ */
+void MainListener::DeclareForInElement(antlr4::ParserRuleContext* loop, antlr4::Token* name,
+        CFlatParser::DeclarationSpecifiersContext* declSpec, const std::string& code)
+{
+        auto parse = std::make_unique<ForInDeclParse>();
+        parse->input = std::make_unique<antlr4::ANTLRInputStream>(code);
+        parse->lexer = std::make_unique<CFlatLexer>(parse->input.get());
+        parse->tokens = std::make_unique<antlr4::CommonTokenStream>(parse->lexer.get());
+        parse->parser = std::make_unique<CFlatParser>(parse->tokens.get());
+        MemoizedParserATNSimulator::Install(*parse->parser);
+        parse->tokens->fill();
+        CFlatParser::InitDeclaratorListContext* initDecl = nullptr;
+        CFlatParser::DeclarationContext* declaration = nullptr;
+        if (declSpec != nullptr)
+            initDecl = parse->parser->initDeclaratorList();
+        else
+            declaration = parse->parser->declaration();
+        // Diagnostics, debug lines and token-index analyses all belong to the loop header.
+        auto* at = loop->getStart();
+        for (auto* token : parse->tokens->getTokens())
+            if (auto* common = dynamic_cast<antlr4::CommonToken*>(token))
+            {
+                common->setLine(at->getLine());
+                common->setCharPositionInLine(at->getCharPositionInLine());
+                common->setTokenIndex(at->getTokenIndex());
+            }
+        if (initDecl != nullptr)
+            if (auto* declared = dynamic_cast<antlr4::CommonToken*>(initDecl->getStart()))
+            {
+                declared->setLine(name->getLine());
+                declared->setCharPositionInLine(name->getCharPositionInLine());
+                declared->setTokenIndex(name->getTokenIndex());
+            }
+        auto* compiler = Compiler(loop);
+        compiler->SetCurrentDebugLocation(at->getLine());
+        if (declaration != nullptr)
+        {
+            declaration->parent = loop;
+            ParseDeclaration(declaration);
+        }
+        else
+        {
+            initDecl->parent = loop;
+            ParseDeclaration(declSpec, initDecl, "");
+        }
+        forInDeclParses_.push_back(std::move(parse));
+        // End of a full expression, as after any block item.
+        ProcessPlusPlus();
+        compiler->FlushOwnedTemps();
+        compiler->FlushIndirectNullSets();
     }
 
 void MainListener::ParseBlockItemList(CFlatParser::BlockItemListContext* ctx) {
@@ -1629,6 +1685,54 @@ void MainListener::EnsureTupleInstantiated(const std::string& mangledName) {
         ProcessPendingInstantiations();
     }
 
+// True when `node` is a select (`c ? a : b` or `a ?? b`), through any parentheses.
+static bool IsSelectExpression(antlr4::tree::ParseTree* node)
+{
+    while (auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(node))
+    {
+        if (dynamic_cast<CFlatParser::ConditionalExpressionContext*>(rule) != nullptr
+            && rule->children.size() > 1)
+            return true;
+        if (rule->children.size() == 1) node = rule->children[0];
+        else if (dynamic_cast<CFlatParser::PrimaryExpressionContext*>(rule) != nullptr
+            && rule->children.size() == 3 && rule->children[0]->getText() == "(") node = rule->children[1];
+        else return false;
+    }
+    return false;
+}
+
+// True when the value of `node` still belongs to a named place: a name, a field or element, `*p`,
+// or a select with such an arm (through parentheses). Calls, literals, `move` and other computed
+// values are temporaries. A select is borrowed when any arm names a place.
+static bool NamesBorrowedPlace(antlr4::tree::ParseTree* node)
+{
+    if (auto* terminal = dynamic_cast<antlr4::tree::TerminalNode*>(node))
+        return terminal->getSymbol()->getType() == CFlatParser::Identifier;
+    auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(node);
+    if (rule == nullptr) return false;
+    const auto& kids = rule->children;
+    if (dynamic_cast<CFlatParser::ConditionalExpressionContext*>(rule) != nullptr)
+    {
+        if (kids.size() == 5) return NamesBorrowedPlace(kids[2]) || NamesBorrowedPlace(kids[4]);
+        if (kids.size() == 3) return NamesBorrowedPlace(kids[0]) || NamesBorrowedPlace(kids[2]);
+    }
+    if (kids.size() == 1) return NamesBorrowedPlace(kids[0]);
+    if (dynamic_cast<CFlatParser::PostfixExpressionContext*>(rule) != nullptr && kids.size() >= 2)
+    {
+        // The last suffix decides: `a[i]`, `s.f`, `f().g` are places; a call, `++` or `--` is a value.
+        const std::string last = kids.back()->getText();
+        return last != ")" && last != "++" && last != "--";
+    }
+    if (dynamic_cast<CFlatParser::UnaryExpressionContext*>(rule) != nullptr && kids.size() == 2)
+        return kids[0]->getText() == "*";
+    if (dynamic_cast<CFlatParser::PrimaryExpressionContext*>(rule) != nullptr && kids.size() == 3)
+    {
+        if (kids[0]->getText() == "(") return NamesBorrowedPlace(kids[1]);
+        return kids[1]->getText() == "::"; // `global::name`
+    }
+    return false;
+}
+
 void MainListener::ParseDestructuringDeclaration(CFlatParser::DestructuringDeclarationContext* ctx) {
         auto* compiler = Compiler(ctx);
 
@@ -1673,10 +1777,14 @@ void MainListener::ParseDestructuringDeclaration(CFlatParser::DestructuringDecla
 
         const auto& structData = compiler->GetDataStructure(rhsType);
         const bool tupleSourceIsOwnedTemp = compiler->IsOwnedTempValue(rhsNV);
-        const bool tupleSourceIsTemporary = rhsNV.IsRvalue
+        // `c ? t : u` over two names borrows the arm taken: its fields are not temporaries.
+        const bool sourceIsNamedSelect = IsSelectExpression(ctx->assignmentExpression())
+            && NamesBorrowedPlace(ctx->assignmentExpression());
+        const bool tupleSourceIsTemporary = (rhsNV.IsRvalue
             || tupleSourceIsOwnedTemp
             || rhsNV.Storage == nullptr
-            || (rhsNV.IsTupleLiteral && rhsNV.TupleStagePrepared);
+            || (rhsNV.IsTupleLiteral && rhsNV.TupleStagePrepared))
+            && !sourceIsNamedSelect;
         auto entries = ctx->destructuringEntry();
 
         if (entries.size() != structData.StructFields.size())
@@ -1723,14 +1831,73 @@ void MainListener::ParseDestructuringDeclaration(CFlatParser::DestructuringDecla
 
             // Two entry forms: `T name` (explicit type) or a bare `name` whose type is inferred
             // from the corresponding tuple field. A bare identifier other than `_` always infers.
-            LLVMBackend::TypeAndValue declType = entry->declarationSpecifiers() != nullptr
-                ? static_cast<LLVMBackend::TypeAndValue>(ParseDeclarationSpecifiers(entry->declarationSpecifiers()))
-                : static_cast<LLVMBackend::TypeAndValue>(structData.StructFields[fieldIdx]);
+            LLVMBackend::TypeAndValue declType = static_cast<LLVMBackend::TypeAndValue>(structData.StructFields[fieldIdx]);
+            if (entry->declarationSpecifiers() != nullptr)
+            {
+                // A spelled `unique T*` binder takes the core unique<T> wrapper its field holds.
+                const bool spelledUnique = entry->declarationSpecifiers()->getText().find("unique") != std::string::npos;
+                LocalDeclGuard localDecl(inLocalDecl_,
+                    spelledUnique || compiler->HasTypeAnnotation(fieldType.TypeName, "unique"));
+                declType = static_cast<LLVMBackend::TypeAndValue>(
+                    ParseDeclarationSpecifiers(entry->declarationSpecifiers()));
+                // A spelled unique binder queues its wrapper instance: it must exist before the binding uses it.
+                if (spelledUnique)
+                {
+                    LLVMBackend::BuilderStateGuard savedState(Compiler());
+                    ProcessPendingInstantiations();
+                }
+            }
             if ((declType.TypeName == "var" || declType.TypeName == "auto")
                 && !compiler->IsDataStructure(declType.TypeName))
                 declType = fieldType;
+            // A named tuple keeps the owner of a resource field: taking it needs `move`. A copyable owner
+            // is copied below; a field with no destructor is a plain copy of its bits.
+            if (!tupleSourceIsTemporary && !rhsNV.TypeAndValue.IsMove && !fieldType.Pointer && !declType.Pointer
+                && compiler->IsOwningValueType(fieldType.TypeName) && !compiler->IsCopyableType(fieldType.TypeName)
+                && compiler->HasNonTrivialDestructor(fieldType.TypeName))
+            {
+                if (sourceIsNamedSelect)
+                    LogErrorContext(ctx, compiler->LocalizeMessage(
+                        "cannot initialize {} '{}' from a borrowed value - the source still owns it; "
+                        "use 'new', a 'move' expression, or a move-returning call",
+                        { SpellType(*compiler, fieldType), varName }));
+                else
+                    LogErrorContext(ctx, compiler->LocalizeMessage(
+                        "cannot initialize {} '{}' from borrowed value '{}' - the source still owns it; "
+                        "use 'new', a 'move' expression, or a move-returning call",
+                        { SpellType(*compiler, fieldType), varName, rhsNV.TypeAndValue.VariableName }));
+                return;
+            }
 
             llvm::Value* fieldVal = compiler->builder->CreateLoad(fieldLLVMType, gep);
+            // A raw pointer binder over a unique field borrows the pointer the wrapper holds; a unique
+            // binder over a raw field adopts it, as a plain `unique N* p = t.item_1;` does.
+            if (fieldType.Pointer == false && compiler->IsCoreUniqueType(fieldType.TypeName) && declType.Pointer)
+            {
+                if (tupleSourceIsTemporary)
+                {
+                    LogErrorContext(ctx, "cannot bind a field taken from a temporary to a local; its buffer is "
+                        "owned elsewhere and would be freed out from under the local. Bind the whole call "
+                        "result first (e.g. `auto t = ...;`) or use '.copy()' for an independent copy.");
+                    return;
+                }
+                auto* wrapperPtr = compiler->builder->CreateStructGEP(fieldLLVMType, gep, 0);
+                fieldVal = compiler->builder->CreateLoad(compiler->builder->getPtrTy(), wrapperPtr);
+                fieldLLVMType = compiler->builder->getPtrTy();
+            }
+            else if (!declType.Pointer && compiler->IsCoreUniqueType(declType.TypeName) && fieldType.Pointer)
+            {
+                // A raw field of a named tuple is borrowed: its owner may be a local that still frees it.
+                if (!tupleSourceIsTemporary && !rhsNV.TypeAndValue.IsMove)
+                {
+                    LogErrorContext(ctx, compiler->LocalizeMessage(
+                        "cannot initialize {} '{}' from a borrowed value - the source still owns it; "
+                        "use 'new', a 'move' expression, or a move-returning call",
+                        { SpellType(*compiler, declType), varName }));
+                    return;
+                }
+                fieldLLVMType = compiler->GetType(declType);
+            }
 
             // A named tuple keeps ownership of its fields, so copy copyable owners into locals.
             // Temporary tuples transfer bound fields and clear their source slots.
@@ -2873,6 +3040,8 @@ bool MainListener::PointerLeafOffsets(llvm::Type* type, const llvm::DataLayout& 
         std::vector<int64_t>& offsets, int depth)
 {
         if (type == nullptr || depth > 8 || offsets.size() > 64) return false;
+        // An opaque type, or one holding it, has no layout to read.
+        if ((type->isStructTy() || type->isArrayTy()) && !type->isSized()) return false;
         if (type->isPointerTy())
         {
             offsets.push_back(base);
@@ -8430,8 +8599,11 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
 
         if (labeledStatement != nullptr && !switchStack.empty())
         {
-            // Dispatch may reach this label directly, skipping earlier cases: merge the pre-switch state.
-            compiler->MergeMovedStateInto(switchStack.back().preSwitchMoved);
+            // Dispatch may reach this label directly. An arm that cannot fall into it hands nothing on.
+            if (compiler->CurrentBlockCanFallThrough())
+                compiler->MergeMovedStateInto(switchStack.back().preSwitchMoved);
+            else
+                compiler->RestoreMovedState(switchStack.back().preSwitchMoved);
             // An owning store above this label no longer dominates what follows it (any frame,
             // since a label may sit in a nested block).
             for (auto& frame : compiler->stackNamedVariable)
@@ -8500,7 +8672,8 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                 }
 
                 ParseStatement(labeledStatement->statement());
-                switchStack.back().exitMoved.push_back(compiler->SaveMovedState());
+                if (compiler->CurrentBlockCanFallThrough())
+                    switchStack.back().exitMoved.push_back(compiler->SaveMovedState());
                 if (compiler->IsInsertBlockLive() && !compiler->IsCurrentBlockUnreachable())
                     switchStack.back().exitOwnFlag.push_back(compiler->SaveOwnFlagJoinState());
                 compiler->CreateBlockBreak(ctx.resumeBlock, true);
@@ -8988,9 +9161,25 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                     // later range-for operand look like the outermost temporary.
                     compiler->lastCxxRetTemp_ = nullptr;
                     compiler->lastCxxRetValue_ = nullptr;
+                    // The header's temporaries live until the loop is left, like a local declared before it.
+                    const auto headerTempMark = compiler->MarkOwnedTemps();
+                    const size_t headerFrame = compiler->stackNamedVariable.size() - 1;
+                    auto holdHeaderTemps = [&] {
+                        ProcessPlusPlus();
+                        compiler->FlushIndirectNullSets();
+                        compiler->HoldOwnedTempsSince(headerTempMark, headerFrame);
+                    };
                     auto collNV = ParseAssignmentExpressionNamed(collExprCtx->assignmentExpression());
                     auto* collectionRetTemp = compiler->lastCxxRetTemp_;
                     auto* collectionRetValue = compiler->lastCxxRetValue_;
+                    // An owned `new` / `move` result that IS the collection is a header temporary too, unless
+                    // the header already stored it (`(p = mk())`: that variable owns it).
+                    if (collNV.Primary != nullptr
+                        && std::none_of(collNV.Primary->user_begin(), collNV.Primary->user_end(), [&](llvm::User* user) {
+                            auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
+                            return store != nullptr && store->getValueOperand() == collNV.Primary;
+                        }))
+                        compiler->RegisterOwnedPtrTemp(collNV.Primary);
 
                     // Spill into alloca if the collection was returned by value (no storage)
                     bool collectionBound = false;
@@ -9101,32 +9290,7 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                         }
                     }
 
-                    // A by-value loop var bit-copies the element; an owning raw pointer has no
-                    // owned bit to clear, so the once-only dtor at forRangeResume double-frees.
-                    const bool elemIsCoreUnique = compiler->IsCoreUniqueType(elemType.TypeName);
-                    const bool elemIsUniqueAttribute =
-                        compiler->HasTypeAnnotation(elemType.TypeName, "unique");
                     const std::string shownElemType = SpellType(*compiler, elemType);
-                    std::string ownedFieldPath;
-                    if (!elemType.Pointer && !elemType.IsArrayView && !elemType.IsInterface
-                        && !compiler->IsInterfaceType(elemType.TypeName)
-                        && compiler->TypeOwnsUniquePointer(elemType.TypeName, &ownedFieldPath))
-                    {
-                        if (elemIsCoreUnique || elemIsUniqueAttribute)
-                        {
-                            compiler->LogUniqueCopyError(elemType.TypeName);
-                            return;
-                        }
-                        LogErrorContext(iterationStatement, std::format(
-                            "cannot bind loop variable '{}' of '{}' by value in a range 'for': field "
-                            "'{}.{}' is 'unique', so '{}' owns a raw pointer that a by-value copy would "
-                            "share. The loop variable is destructed once when the loop exits and would "
-                            "free the pointee the collection still owns. Iterate by index and read the "
-                            "element in place instead (for (int i = 0; i < N; i++) ... coll[i]).",
-                            varName, shownElemType, shownElemType, ownedFieldPath,
-                            shownElemType));
-                        return;
-                    }
 
                     // Imported winmd interface receiver -> iterate through the WinRT IIterable<T> /
                     // IIterator<T> COM protocol instead of the count()/get() index path below.
@@ -9165,6 +9329,8 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                         compiler->builder->CreateStore(nullPtr, iteratorAlloca);
 
                         auto elemAlloca = compiler->CreateLocalVariable(elemType);
+                        holdHeaderTemps();
+                        compiler->InitializeBlock(nullptr, true, blockIncrement, blockResume, blockResume);
 
                         // QueryInterface the receiver for IIterable<T> (IVector<T> only *requires*
                         // it; an object that already is IIterable answers with itself + AddRef).
@@ -9218,6 +9384,7 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
 
                         // Resume: null-safe Release of the iterator and the QI'd iterable.
                         compiler->InitializeBlock(blockResume, false);
+                        compiler->CreateBlockBreak(nullptr, true);
                         auto releaseIfNonNull = [&](llvm::AllocaInst* slotAlloca, const std::string& thinNm) {
                             auto* p = compiler->builder->CreateLoad(i8PtrTy, slotAlloca);
                             auto* nn = compiler->builder->CreateICmpNE(p, nullPtr);
@@ -9730,6 +9897,7 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
 
                             compiler->lastCxxRetTemp_ = nullptr;
                             compiler->lastCxxRetValue_ = nullptr;
+                            const auto iterationTempMark = compiler->MarkOwnedTemps();
                             if (beginNV.TypeAndValue.Pointer)
                             {
                                 sourceType = iteratorPointeeType(beginNV.TypeAndValue);
@@ -9859,6 +10027,7 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                                     compiler->CreateAssignment(elementValue, elementAlloca);
                             }
 
+                            compiler->HoldOwnedTempsSince(iterationTempMark, compiler->stackNamedVariable.size() - 1);
                             RangeForContext rangeCtx;
                             rangeCtx.variableName = varName;
                             rangeCtx.collection = collNV;
@@ -9880,6 +10049,7 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                             return compiler->CreateLoad(iterator.BaseType, iterator.Storage);
                         };
 
+                        holdHeaderTemps();
                         compiler->CreateBlockBreak(blockCond, false);
                         compiler->InitializeBlock(blockCond, false);
                         compiler->MarkLoopHeader(blockCond);
@@ -9895,6 +10065,7 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                         if (rangeCondition == nullptr && beginValue != nullptr && endValue != nullptr
                             && beginValue->getType()->isPointerTy() && endValue->getType()->isPointerTy())
                             rangeCondition = compiler->builder->CreateICmpNE(beginValue, endValue, "range.ne");
+                        compiler->FlushOwnedTemps();
                         compiler->CreateConditionJump(rangeCondition, blockInner, blockResume);
                         blockInnerElement();
 
@@ -9919,6 +10090,7 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                                 "operator++", { iteratorArg }, false, {},
                                 beginNV.TypeAndValue.TypeName);
                         }
+                        compiler->FlushOwnedTemps();
                         compiler->CreateBlockBreak(blockCond, false);
 
                         compiler->InitializeBlock(blockResume, false);
@@ -9984,24 +10156,146 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                         const std::string name = compiler->ResolveTypeAlias(tv.TypeName);
                         std::string backing = compiler->GetEnumBackingType(name);
                         if (backing.empty()) backing = tv.Rare.get().EnumBacking;
-                        return backing.empty() ? name : compiler->ResolveTypeAlias(backing);
+                        // Canonical primitive words (i32 = int) so a loop name and a slot name compare equal.
+                        return CanonicalPrimitiveTypeName(
+                            backing.empty() ? name : compiler->ResolveTypeAlias(backing));
                     };
-                    // The primitive a container slot stores: a fixed array's or view's element, or a list's
-                    // first generic argument. A primitive loop variable of another primitive type reads
-                    // the slot at that type and converts by assignment (the copy path below).
+                    // One descriptor of a for-in element, built from whatever the loop reads it from (FORPTR).
+                    struct ForInElement
+                    {
+                        LLVMBackend::TypeAndValue type;   // the slot's own type: what a load reads
+                        std::string name;                 // value name; an owning slot names its pointee
+                        std::string pointee;              // T of a unique<T> / std::unique_ptr<T> slot
+                        std::optional<LLVMBackend::TypeAndValue> signature; // function value elements
+                        int depth = 0;                    // pointer levels of the value
+                        bool handedOver = false;          // get() gives the owner away: the loop variable must own
+                    };
+                    enum class ForInBind { Same, Numeric, BoolTest, IfaceBox, Refuse };
+                    auto signatureOf = [&](const LLVMBackend::TypeAndValue& tv) -> const LLVMBackend::TypeAndValue* {
+                        if (!tv.Rare.get().FuncPtrReturnTypeName.empty()) return &tv;
+                        return compiler->GetEncodedClosureType(tv.TypeName);
+                    };
+                    auto setPointerLevels = [](LLVMBackend::TypeAndValue& tv, int depth) {
+                        tv.Pointer = depth > 0;
+                        tv.ElemPointer = depth >= 2;
+                        tv.PointerDepth = depth >= 3 ? depth : 0;
+                    };
+                    // A mangled generic argument carries each pointer level as a ".p$" prefix.
+                    auto stripPointers = [](std::string& name) {
+                        constexpr std::string_view ptrPrefix = ".p$";
+                        int depth = 0;
+                        for (; name.starts_with(ptrPrefix); ++depth) name.erase(0, ptrPrefix.size());
+                        return depth;
+                    };
+                    // `drop` is 1 when `slot` is the data pointer the element is read through.
+                    auto describeElement = [&](LLVMBackend::TypeAndValue slot, int drop) {
+                        ForInElement element;
+                        const int levels = slot.IsCxxRef() ? slot.CxxReferentLevel() : slot.ValuePointerDepth();
+                        element.depth = std::max(0, stripPointers(slot.TypeName) + levels - drop);
+                        setPointerLevels(slot, element.depth);
+                        slot.IsAlias = false;
+                        if (element.depth == 0) slot.IsInterfacePointer = false;
+                        if (const auto* signature = signatureOf(slot)) element.signature = *signature;
+                        element.type = slot;
+                        element.name = valueName(slot);
+                        if (element.depth > 0 || element.signature) return element;
+                        // A default-deleter std::unique_ptr<T> owns its pointee as unique<T> does.
+                        std::string pointee = compiler->IsCoreUniqueType(slot.TypeName)
+                            ? MangledGenericArgument(*compiler, slot.TypeName, 0)
+                            : compiler->CxxUniquePtrPointee(slot.TypeName);
+                        TypeSpelling spelled;
+                        // std::unique_ptr<T[]> holds no T*, so it stays spelled whole.
+                        if (pointee.empty() || (DemangleType(*compiler, pointee, spelled) && spelled.view))
+                            return element;
+                        element.depth = stripPointers(pointee);
+                        element.pointee = pointee;
+                        LLVMBackend::TypeAndValue pointeeTV;
+                        pointeeTV.TypeName = pointee;
+                        element.name = valueName(pointeeTV);
+                        // An owned interface element is the interface value itself, not a pointer to it.
+                        if (compiler->FindInterface(pointee) == nullptr) ++element.depth;
+                        return element;
+                    };
+                    // The one rule: same type, or a conversion the binding performs; anything else is refused.
+                    auto judgeElement = [&](const ForInElement& element) {
+                        if (elemType.TypeName == "auto") return ForInBind::Same;
+                        const auto* loopSignature = signatureOf(elemType);
+                        const int loopDepth = elemType.ValuePointerDepth();
+                        // A pointer to a function value is still a pointer: void* and bool take it below.
+                        if (loopSignature != nullptr || (element.signature && element.depth == 0))
+                        {
+                            // A function value binds in place: same kind, and the declaration's signature rule.
+                            if (loopSignature == nullptr || !element.signature || loopDepth != element.depth)
+                                return ForInBind::Refuse;
+                            LLVMBackend::TypeAndValue loopTV = *loopSignature;
+                            LLVMBackend::NamedVariable slotNV;
+                            slotNV.TypeAndValue = *element.signature;
+                            setPointerLevels(loopTV, 0);
+                            setPointerLevels(slotNV.TypeAndValue, 0);
+                            const bool same = loopTV.IsThinFnPtr() == slotNV.TypeAndValue.IsThinFnPtr()
+                                && compiler->DescribeFuncPtrValueMismatch(loopTV, slotNV.TypeAndValue).empty()
+                                && compiler->FuncPtrValueOwnershipReason(slotNV.TypeAndValue, loopTV).empty()
+                                && compiler->DescribeFuncPtrConstMismatch(loopTV, slotNV).empty();
+                            return same ? ForInBind::Same : ForInBind::Refuse;
+                        }
+                        const std::string loopName = valueName(elemType);
+                        if (loopDepth == element.depth && loopName == element.name) return ForInBind::Same;
+                        // The owning type itself, spelled whole (`std.unique_ptr<T>`, `unique T*` on a C++ T).
+                        if (!element.pointee.empty() && loopDepth == 0 && loopName == valueName(element.type))
+                            return ForInBind::Same;
+                        if (loopName == "void" && loopDepth == 1 && element.depth >= 1) return ForInBind::Same;
+                        if (loopDepth != 0) return ForInBind::Refuse;
+                        if (loopName == "bool" && element.depth >= 1) return ForInBind::BoolTest;
+                        // A box only borrows, so an element handed over would leak.
+                        if (elemType.IsInterface && element.depth == 1 && !element.handedOver
+                            && compiler->StructImplementsInterface(element.name, loopName))
+                            return ForInBind::IfaceBox;
+                        if (element.depth == 0 && element.pointee.empty() && !elemType.IsArrayView
+                            && LLVMBackend::IsPrimitiveTypeName(element.name)
+                            && LLVMBackend::IsPrimitiveTypeName(loopName))
+                            return ForInBind::Numeric;
+                        return ForInBind::Refuse;
+                    };
+                    // A function type as written, 'move' parameters included: they can be the whole difference.
+                    auto spellCallable = [&](const LLVMBackend::TypeAndValue& signature, int depth) {
+                        return std::format("{}<{}>{}", signature.IsThinFnPtr() ? "function" : "Lambda",
+                            compiler->FuncPtrSpellingOf(signature, true), std::string(depth, '*'));
+                    };
+                    const std::string loopShown = signatureOf(elemType) != nullptr
+                        ? spellCallable(*signatureOf(elemType), elemType.ValuePointerDepth()) : shownElemType;
+                    auto reportElement = [&](const ForInElement& element) {
+                        const ForInBind bind = judgeElement(element);
+                        if (bind == ForInBind::Numeric && elemType.IsAlias)
+                            LogErrorContext(iterationStatement, std::format(
+                                "loop variable '{0}' of type '{1}' does not match the element type '{2}' "
+                                "- an alias loop variable must spell the element type ('alias {2} {0}')",
+                                varName, loopShown, element.name));
+                        if (bind != ForInBind::Refuse) return bind;
+                        LLVMBackend::TypeAndValue shown = element.type;
+                        if (!element.pointee.empty())
+                        {
+                            // An owned element is declared as the raw pointer (an interface as the value).
+                            shown = {};
+                            shown.TypeName = element.pointee;
+                            stripPointers(shown.TypeName);
+                            setPointerLevels(shown, element.depth);
+                        }
+                        const std::string elementShown = element.signature
+                            ? spellCallable(*element.signature, element.depth) : SpellType(*compiler, shown);
+                        LogErrorContext(iterationStatement, std::format(
+                            "loop variable '{0}' of type '{1}' does not match the element type '{2}' "
+                            "- declare it as '{2} {0}'", varName, loopShown, elementShown));
+                        return bind;
+                    };
+
+                    // A fixed array or view reads its own element; a primitive of another type converts by
+                    // assignment (the copy path below).
                     LLVMBackend::TypeAndValue slotTV;
                     if (isFixedArray || isArrayView)
                         slotTV.TypeName = valueName(collNV.TypeAndValue);
-                    else if (dataFieldIndex >= 0)
-                    {
-                        LLVMBackend::TypeAndValue slotArg;
-                        slotArg.TypeName = MangledGenericArgument(*compiler, collNV.TypeAndValue.TypeName, 0);
-                        slotTV.TypeName = valueName(slotArg);
-                    }
-                    const bool slotIsPlain = !(isFixedArray || isArrayView)
-                        || collNV.TypeAndValue.ElementPointerDepth() == 0;
                     const std::string loopName = valueName(elemType);
-                    const bool primitiveMismatch = slotIsPlain && !elemType.IsArrayView
+                    const bool primitiveMismatch = (isFixedArray || isArrayView)
+                        && collNV.TypeAndValue.ElementPointerDepth() == 0 && !elemType.IsArrayView
                         && elemType.ValuePointerDepth() == 0 && LLVMBackend::IsPrimitiveTypeName(slotTV.TypeName)
                         && LLVMBackend::IsPrimitiveTypeName(loopName) && slotTV.TypeName != loopName;
                     if (primitiveMismatch && elemType.IsAlias)
@@ -10057,9 +10351,17 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                                 && collElemDepth >= 1;
                             const bool bothPrimitive = LLVMBackend::IsPrimitiveTypeName(collElemName)
                                 && LLVMBackend::IsPrimitiveTypeName(loopName);
-                            const bool depthMismatch = elemType.TypeName != "auto" && !voidPointer
+                            // Function value elements all share one name: compare their signatures too.
+                            ForInElement arrayElement;
+                            arrayElement.type = baseTV;
+                            arrayElement.name = collElemName;
+                            if (const auto* signature = signatureOf(baseTV)) arrayElement.signature = *signature;
+                            arrayElement.depth = collElemDepth;
+                            const bool callableMismatch = arrayElement.signature.has_value()
+                                && judgeElement(arrayElement) == ForInBind::Refuse;
+                            const bool depthMismatch = callableMismatch || (elemType.TypeName != "auto" && !voidPointer
                                 && (elemType.ValuePointerDepth() != collElemDepth
-                                    || (loopName != collElemName && (collElemDepth > 0 || !bothPrimitive)));
+                                    || (loopName != collElemName && (collElemDepth > 0 || !bothPrimitive))));
                             if (depthMismatch && (collTV.IsUnique || compiler->IsCoreUniqueType(collTV.TypeName))
                                 && collElemDepth == 0 && elemType.ValuePointerDepth() >= 1)
                             {
@@ -10073,11 +10375,23 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                                     "array instead ('{3}* {0} = a[i];')", varName, shownElemType,
                                     baseSpelled, SpellType(*compiler, pointeeTV)));
                             }
+                            else if (callableMismatch)
+                                reportElement(arrayElement);
                             else if (depthMismatch)
                                 LogErrorContext(iterationStatement, std::format(
                                     "loop variable '{0}' of type '{1}' does not match the element type '{2}' "
                                     "- declare it as '{2} {0}'", varName, shownElemType, baseSpelled));
                         }
+                    }
+
+                    // A loop that reads the data pointer knows its element here; get() tells it at the call.
+                    ForInElement element;
+                    ForInBind bind = ForInBind::Same;
+                    if (dataFieldIndex >= 0 && !isFixedArray && !isArrayView)
+                    {
+                        const auto data = compiler->GetDataStructure(collNV.TypeAndValue.TypeName);
+                        element = describeElement(data.StructFields[(size_t)dataFieldIndex], 1);
+                        bind = reportElement(element);
                     }
 
                     // Call count() once and cache it
@@ -10130,19 +10444,134 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
 
                     auto* i32Ty = compiler->builder->getInt32Ty();
 
+                    // `i < (int)u.count()`: a wider or narrower count() (size_t) is converted to the index type.
+                    if (countVal != nullptr && countVal->getType() != i32Ty)
+                    {
+                        const LLVMBackend::TypeAndValue countType = compiler->lastCallReturnType;
+                        if (countVal->getType()->isIntegerTy())
+                            countVal = compiler->builder->CreateIntCast(countVal, i32Ty,
+                                !countVal->getType()->isIntegerTy(1) && countType.IsUnsignedInteger() == -1, "count");
+                        else
+                        {
+                            const std::string subject = std::format("'{}.count'", collExprCtx->getText());
+                            if (countVal->getType()->isVoidTy())
+                                ReportVoidResultConsumed(iterationStatement, subject);
+                            else
+                                LogErrorContext(iterationStatement, std::format(
+                                    "call to {} does not return an integer, so it cannot count a range 'for'", subject));
+                            return;
+                        }
+                    }
+
                     auto countAlloca = compiler->CreateAlloca(i32Ty);
                     compiler->builder->CreateStore(countVal, countAlloca);
 
                     auto indexAlloca = compiler->CreateAlloca(i32Ty);
                     compiler->builder->CreateStore(compiler->builder->getInt32(0), indexAlloca);
 
-                    // `break` frees frames down to the first resume frame: this one keeps the bound
-                    // collection out of that walk, so only the loop exit (or a return) destroys it.
-                    if (collectionBound)
-                        compiler->InitializeBlock(nullptr, true, blockIncrement, blockResume, blockResume);
+                    // `break` frees frames down to the first resume frame: this one keeps the bound collection
+                    // and the header's temporaries out of that walk, so only the loop exit (or a return) frees them.
+                    holdHeaderTemps();
+                    compiler->InitializeBlock(nullptr, true, blockIncrement, blockResume, blockResume);
+                    const bool userGet = !isFixedArray && !isArrayView && dataFieldIndex < 0;
+                    auto emitUserGet = [&](const LLVMBackend::NamedVariable& index) -> llvm::Value* {
+                        if (isFaceType)
+                            return compiler->CallInterfaceMethod(ifacePtr, collNV.TypeAndValue.TypeName, "get",
+                                { index }, nullptr, &collNV);
+                        LLVMBackend::NamedVariable selfArg = collNV;
+                        selfArg.TypeAndValue.VariableName = "";
+                        return compiler->CreateOverloadedFunctionCall("get", { selfArg, index });
+                    };
+                    auto loadIndex = [&]() {
+                        LLVMBackend::NamedVariable index;
+                        index.Primary = compiler->CreateLoad(indexAlloca);
+                        index.BaseType = i32Ty;
+                        index.TypeAndValue.TypeName = "int";
+                        return index;
+                    };
+                    // FORMOVE: an owned or class-value get() result is bound by `T x = src.get(i);` itself.
+                    bool declaredElement = false;
+                    bool boolTestsOwner = false;
+                    if (userGet)
+                    {
+                        // A get() whose result type nothing has named yet is requested as `r.get(i)` requests it.
+                        if (!isFaceType && compiler->IsCxxRecord(collNV.TypeAndValue.TypeName))
+                            compiler->TryBindRefusedCxxMember(collNV.TypeAndValue.TypeName, "get");
+                        LLVMBackend::TypeAndValue getRet;
+                        EvaluateOperandTypeOnly([&] {
+                            if (emitUserGet(loadIndex()) != nullptr) getRet = compiler->lastCallReturnType;
+                            return LLVMBackend::NamedVariable{};
+                        });
+                        if (!getRet.Pointer && !getRet.TypeName.empty()
+                            && compiler->ResolveTypeAlias(getRet.TypeName) == "void")
+                        {
+                            const std::string callee = collExprCtx->getText() + ".get";
+                            ReportVoidResultConsumed(iterationStatement,
+                                callee.size() > 40 ? std::string("the call") : std::format("'{}'", callee));
+                            return;
+                        }
+                        if (!getRet.TypeName.empty())
+                        {
+                            // An unknown written type is reported as itself, before the element is judged.
+                            if (elemType.TypeName != "auto") compiler->GetType(elemType);
+                            element = describeElement(getRet, 0);
+                            element.handedOver = getRet.IsMove || (!getRet.IsAlias && !element.pointee.empty());
+                            bind = reportElement(element);
+                            const bool borrowed = getRet.IsAlias || getRet.IsCxxRefToPointer;
+                            const bool classValue = getRet.ValuePointerDepth() == 0 && !getRet.IsArrayView
+                                && !getRet.IsFunctionPointer && !compiler->IsInterfaceType(getRet.TypeName)
+                                && (compiler->IsCxxRecord(getRet.TypeName)
+                                    || compiler->GetDataStructure(getRet.TypeName).StructType != nullptr);
+                            // C++ has no `bool b = owner;`, so a bool test of a C++ owner stays a borrowed null test.
+                            const bool cxxOwnerTest = bind == ForInBind::BoolTest && !element.pointee.empty()
+                                && (compiler->IsCxxRecord(element.type.TypeName)
+                                    || !compiler->CxxUniquePtrPointee(element.type.TypeName).empty());
+                            declaredElement = !borrowed && !cxxOwnerTest
+                                && (getRet.IsMove || getRet.IsUnique || !element.pointee.empty() || classValue);
+                            boolTestsOwner = declaredElement && bind == ForInBind::BoolTest;
+                            if (elemType.TypeName == "auto")
+                            {
+                                static_cast<LLVMBackend::TypeAndValue&>(elemType) = getRet;
+                                elemType.IsMove = false;
+                                elemType.IsAlias = false;
+                                elemType.VariableName = varName;
+                            }
+                        }
+                    }
+
+                    // A borrowing loop var bit-copies the element; an owning raw pointer has no
+                    // owned bit to clear, so the once-only dtor at forRangeResume double-frees.
+                    const bool elemIsCoreUnique = compiler->IsCoreUniqueType(elemType.TypeName);
+                    const bool elemIsUniqueAttribute =
+                        compiler->HasTypeAnnotation(elemType.TypeName, "unique");
+                    std::string ownedFieldPath;
+                    if (!declaredElement && !elemType.Pointer && !elemType.IsArrayView && !elemType.IsInterface
+                        && !compiler->IsInterfaceType(elemType.TypeName)
+                        && compiler->TypeOwnsUniquePointer(elemType.TypeName, &ownedFieldPath))
+                    {
+                        if (elemIsCoreUnique || elemIsUniqueAttribute)
+                        {
+                            compiler->LogUniqueCopyError(elemType.TypeName);
+                            return;
+                        }
+                        const std::string boundType = SpellType(*compiler, elemType);
+                        LogErrorContext(iterationStatement, std::format(
+                            "cannot bind loop variable '{}' of '{}' by value in a range 'for': field "
+                            "'{}.{}' is 'unique', so '{}' owns a raw pointer that a by-value copy would "
+                            "share. The loop variable is destructed once when the loop exits and would "
+                            "free the pointee the collection still owns. Iterate by index and read the "
+                            "element in place instead (for (int i = 0; i < N; i++) ... coll[i]).",
+                            varName, boundType, boundType, ownedFieldPath, boundType));
+                        return;
+                    }
+
                     // Keep the element binding in the range scope, which the collection temp adds.
-                    auto elemAlloca = compiler->CreateLocalVariable(elemType);
-                    compiler->GetOrCreateStackVariable(varName).IsRangeForBorrow = true;
+                    llvm::Value* elemAlloca = nullptr;
+                    if (!declaredElement)
+                    {
+                        elemAlloca = compiler->CreateLocalVariable(elemType);
+                        compiler->GetOrCreateStackVariable(varName).IsRangeForBorrow = true;
+                    }
 
                     compiler->CreateBlockBreak(blockCond, false);
 
@@ -10166,23 +10595,121 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                     llvm::Value* elemStorage = nullptr;
                     llvm::Value* rangeCollectionValue = nullptr;
                     llvm::Value* rangeHeaderStorage = nullptr;
-                    auto bindRangeAliasResult = [&]() {
-                        if (!compiler->lastCallReturnType.IsAlias
-                            || compiler->lastCallReturnType.Pointer || elemVal == nullptr)
-                            return;
-                        // Same 1-index element GEP as the list slot, so stores take the element arm.
-                        elemStorage = compiler->builder->CreateGEP(compiler->GetType(readTV), elemVal,
-                            compiler->builder->getInt64(0), "rangealiasslot");
-                        if (elemType.IsAlias)
+                    bool sourceUnsigned = primitiveMismatch && slotTV.IsUnsignedInteger() != -1;
+                    bool convertedCopy = primitiveMismatch;
+                    // The element lives at `address`, or get() handed it out as `value`.
+                    auto bindElement = [&](llvm::Value* address, llvm::Value* value) {
+                        if (bind == ForInBind::Same)
                         {
-                            elemVal = nullptr;
+                            elemVal = value;
+                            if (address == nullptr) return;
+                            // A 1-index GEP typed as the loop variable: reads and stores take the element arm.
+                            elemStorage = compiler->builder->CreateGEP(compiler->GetType(elemType), address,
+                                compiler->builder->getInt64(0), "rangeelemptr");
+                            elemVal = compiler->builder->CreateLoad(
+                                compiler->GetType(elemType), elemStorage, "rangeelem");
+                            elemVal = compiler->ClearStringOwnedBit(elemVal);
+                            elemVal = compiler->ClearStructOwnedBits(elemVal, elemType.TypeName);
                             return;
                         }
-                        elemVal = compiler->builder->CreateLoad(
-                            compiler->GetType(readTV), elemStorage, "rangealiasvalue");
-                        elemVal = compiler->ClearStringOwnedBit(elemVal);
-                        elemVal = compiler->ClearStructOwnedBits(elemVal, elemType.TypeName);
+                        // A converting bind is a copy: the loop variable has no live slot.
+                        convertedCopy = true;
+                        if (bind == ForInBind::Numeric)
+                        {
+                            LLVMBackend::TypeAndValue source;
+                            source.TypeName = element.name;
+                            sourceUnsigned = source.IsUnsignedInteger() != -1;
+                            elemVal = address == nullptr ? value : compiler->builder->CreateLoad(
+                                compiler->GetType(element.type), address, "rangeelemraw");
+                            return;
+                        }
+                        // A pointer (or owning) slot, read as its raw pointer.
+                        auto* slotPtrTy = compiler->builder->getPtrTy();
+                        if (address == nullptr && value != nullptr && value->getType()->isStructTy())
+                        {
+                            address = compiler->CreateAlloca(value->getType());
+                            compiler->builder->CreateStore(value, address);
+                        }
+                        llvm::Value* rawPtr = address == nullptr ? value
+                            : compiler->builder->CreateLoad(slotPtrTy, address, "rangeelemptr");
+                        if (rawPtr == nullptr) { elemVal = nullptr; return; }
+                        if (bind == ForInBind::BoolTest)
+                        {
+                            elemVal = compiler->builder->CreateIsNotNull(rawPtr, "rangeelemnn");
+                            return;
+                        }
+                        LLVMBackend::NamedVariable boxArg;
+                        boxArg.TypeAndValue.TypeName = element.pointee.empty() ? element.type.TypeName : element.pointee;
+                        boxArg.TypeAndValue.Pointer = true;
+                        boxArg.Primary = rawPtr;
+                        elemVal = compiler->CoerceArgToInterface(boxArg, rawPtr, loopName, "a for-in element");
                     };
+                    // `src` and `idx` name the collection and the counter only while the element is declared.
+                    auto declareElement = [&]() {
+                        compiler->InitializeBlock(nullptr, true);  // the iteration's frame
+                        LLVMBackend::NamedVariable source = collNV;
+                        if (isFaceType)
+                        {
+                            source.Storage = ifacePtr;
+                            source.Primary = nullptr;
+                        }
+                        else if (source.Storage == nullptr && source.Primary != nullptr)
+                        {
+                            source.Storage = compiler->CreateAlloca(source.Primary->getType());
+                            compiler->builder->CreateStore(source.Primary, source.Storage);
+                        }
+                        source.TypeAndValue.VariableName = "__forin_src";
+                        source.CallerName.clear();
+                        source.FieldName.clear();
+                        source.IsOwning = source.IsOwningStruct = source.OwnsInterfaceBox = false;
+                        compiler->SetStackVariable("__forin_src", std::move(source));
+                        LLVMBackend::NamedVariable index;
+                        index.TypeAndValue.TypeName = "int";
+                        index.TypeAndValue.VariableName = "__forin_idx";
+                        index.BaseType = i32Ty;
+                        index.Storage = indexAlloca;
+                        compiler->SetStackVariable("__forin_idx", std::move(index));
+
+                        // A unique<T> has a get() of its own: name the held collection's.
+                        const bool heldByUnique = !isFaceType && !collNV.TypeAndValue.Pointer
+                            && compiler->IsCoreUniqueType(collNV.TypeAndValue.TypeName);
+                        const std::string getCall = std::string(" = ")
+                            + (heldByUnique ? "(*__forin_src)" : "__forin_src") + ".get(__forin_idx)";
+                        auto* nameToken = varNameTok->getSymbol();
+                        if (boolTestsOwner)
+                        {
+                            // `bool x = get(i);` would drop the owner: hold it in an `auto` local first.
+                            {
+                                struct Hidden
+                                {
+                                    bool& flag;
+                                    ~Hidden() { flag = false; }
+                                } hidden{ compiler->declaringHiddenLocal_ };
+                                hidden.flag = true;
+                                DeclareForInElement(iterationStatement, nameToken, nullptr,
+                                    "auto __forin_own" + getCall + ";");
+                            }
+                            DeclareForInElement(iterationStatement, nameToken, declSpecCtx, varName + " = __forin_own");
+                        }
+                        else
+                            DeclareForInElement(iterationStatement, nameToken, declSpecCtx, varName + getCall);
+                        compiler->stackNamedVariable.back().namedVariable.erase("__forin_src");
+                        compiler->stackNamedVariable.back().namedVariable.erase("__forin_idx");
+                    };
+                    // get()'s return names the element (checked once, at the header). An `alias` result that
+                    // is not itself the pointer is the address of the live element.
+                    auto bindCallResult = [&]() {
+                        const auto getRet = compiler->lastCallReturnType;
+                        llvm::Value* result = elemVal;
+                        if (result == nullptr) return;
+                        // So is a C++ `T*&` result: it hands out the pointer's own slot.
+                        if ((getRet.IsAlias && !getRet.Pointer) || getRet.IsCxxRefToPointer)
+                            bindElement(result, nullptr);
+                        else
+                            bindElement(nullptr, result);
+                        compiler->lastCallReturnType = getRet;
+                    };
+                    const auto iterationTempMark = compiler->MarkOwnedTemps();
                     // A 2-D row loop variable (`int[] r in m`) is a view of the row: its own slot
                     // takes the row's first element and the row's extent as its count.
                     const bool rowViewLoop = isFixedArray && elemType.IsArrayView
@@ -10252,35 +10779,25 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                             headerStructType, rangeHeaderStorage, (uint32_t)dataFieldIndex);
                         auto* dataPtr = compiler->builder->CreateLoad(
                             compiler->GetType(dataField), dataSlot, "rangeptr");
-                        auto* elemLLVMType = compiler->GetType(readTV);
                         auto* idxI64 = compiler->builder->CreateZExt(
                             compiler->CreateLoad(indexAlloca), compiler->builder->getInt64Ty(), "idxi64");
-                        elemStorage = compiler->builder->CreateGEP(
-                            elemLLVMType, dataPtr, idxI64, "rangeelemptr");
-                        elemVal = compiler->builder->CreateLoad(
-                            elemLLVMType, elemStorage, "rangeelem");
-                        elemVal = compiler->ClearStringOwnedBit(elemVal);
-                        elemVal = compiler->ClearStructOwnedBits(elemVal, elemType.TypeName);
+                        bindElement(compiler->builder->CreateGEP(
+                            compiler->GetType(element.type), dataPtr, idxI64, "rangeelemslot"), nullptr);
                     }
-                    else if (isFaceType)
-                    {
-                        elemVal = compiler->CallInterfaceMethod(ifacePtr, collNV.TypeAndValue.TypeName, "get", { indexNV },
-                            nullptr, &collNV);
-                        bindRangeAliasResult();
-                    }
+                    else if (declaredElement)
+                        declareElement();
                     else
                     {
-                        LLVMBackend::NamedVariable selfArg = collNV;
-                        selfArg.TypeAndValue.VariableName = "";
-                        elemVal = compiler->CreateOverloadedFunctionCall("get", { selfArg, indexNV });
-                        bindRangeAliasResult();
+                        elemVal = emitUserGet(indexNV);
+                        bindCallResult();
                     }
 
                     // A converting copy has no live slot: the else branch assigns it to the loop variable.
-                    if (primitiveMismatch)
+                    if (convertedCopy)
                         elemStorage = nullptr;
                     auto& rangeVariable = compiler->GetOrCreateStackVariable(varName);
-                    if (elemStorage != nullptr)
+                    if (declaredElement) {}
+                    else if (elemStorage != nullptr)
                     {
                         // Keep reads and writes of the loop variable on the live element slot. The
                         // fallback alloca is only needed for accessor legs that return a value.
@@ -10296,13 +10813,16 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                     else if (elemVal)
                     {
                         // A converting copy reads the slot's signedness, as `T v = elem;` does.
-                        compiler->CreateAssignment(elemVal, elemAlloca,
-                            primitiveMismatch && slotTV.IsUnsignedInteger() != -1, nullptr,
+                        compiler->CreateAssignment(elemVal, elemAlloca, sourceUnsigned, nullptr,
                             elemType.IsUnsignedInteger() != -1);
                     }
 
                     RangeForContext rangeCtx;
                     rangeCtx.variableName = varName;
+                    // A declared element is an ordinary local, unless set() takes its assignments as before.
+                    rangeCtx.localElement = declaredElement && !(isFaceType
+                        ? compiler->HasInterfaceMethod(collNV.TypeAndValue.TypeName, "set")
+                        : compiler->TypeHasMember(collNV.TypeAndValue.TypeName, "set"));
                     rangeCtx.collection = collNV;
                     rangeCtx.indexStorage = indexAlloca;
                     rangeCtx.collectionStorage = collNV.Storage;
@@ -10340,9 +10860,17 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                     }
                     rangeForStack_.push_back(std::move(rangeCtx));
                     compiler->RecordMoveGenBind(varName); // element is a fresh binding each iteration
+                    // The iteration's frame: a declared element made its own; else the binding's temps (a
+                    // closure the element reads) live in one until the iteration is left.
+                    if (!declaredElement)
+                    {
+                        compiler->InitializeBlock(nullptr, true);
+                        compiler->HoldOwnedTempsSince(iterationTempMark, compiler->stackNamedVariable.size() - 1);
+                    }
                     PrepareLoopConditionalDropFlags(bodyStmt);
                     ParseControlledBody(bodyStmt);
                     rangeForStack_.pop_back();
+                    compiler->CreateBlockBreak(nullptr, true);
                     compiler->CreateContinueCall();
 
                     // Increment block: i++
@@ -10352,7 +10880,7 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
 
                     // Resume
                     compiler->InitializeBlock(blockResume, false);
-                    if (collectionBound) compiler->CreateBlockBreak(nullptr, true);
+                    compiler->CreateBlockBreak(nullptr, true);
                     compiler->CreateBlockBreak(nullptr, true);
 
                     return;
@@ -10555,6 +11083,9 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                 // Conservatively treat a switch as falling through (a return in one case must not
                 // mark the enclosing straight-line as returned); restore the flag after the body.
                 ReturnFlagGuard returnFlagGuard(&straightLineReturned_);
+                // An arm's own `break` ends the arm, not the branch the switch sits in.
+                ReturnFlagGuard jumpFlagGuard(&straightLineJumped_);
+                ReturnFlagGuard continueFlagGuard(&straightLineContinued_);
                 auto expression = selectionStatement->expression();
                 auto body = selectionStatement->statement(0)->compoundStatement();
 
@@ -10627,6 +11158,12 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                 {
                     condVal = ParseExpression(expression);
                 }
+                // An interface held behind a pointer (`IV[2] z`, `&x`, an `IV[]` view) is loaded once here,
+                // so the subject is the fat value the dispatch and the arms read.
+                if (switchCtx.isTypeSwitch && condVal != nullptr && condVal->getType()->isPointerTy()
+                    && switchCtx.hasCondType
+                    && (switchCtx.condType.IsInterface || switchCtx.condType.IsInterfacePointer))
+                    condVal = compiler->builder->CreateLoad(compiler->GetFatPtrType(), condVal);
                 switchCtx.condValue = condVal;
 
                 std::vector<llvm::Value*> scrutineeTemps;
@@ -10695,23 +11232,14 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                 {
                     // Type switch: dispatch on the concrete type behind an interface fat pointer
                     auto fatTy = compiler->GetFatPtrType();
-                    auto ptrTy = cflat_llvm::PointerTo(compiler->builder->getInt8Ty());
 
                     // Validate: switch expression must be an interface-typed value (fat pointer)
-                    if (condVal->getType() != fatTy && condVal->getType() != cflat_llvm::PointerTo(fatTy))
+                    // A raw or C++ pointer (or a ternary of pointers) is not an interface: refused here.
+                    if (condVal->getType() != fatTy)
                         LogErrorContext(expression, "type switch expression must be interface-typed (fat pointer)");
 
                     // Extract dataPtr (field 1 of fat pointer)
-                    llvm::Value* dataPtr;
-                    if (condVal->getType()->isStructTy())
-                    {
-                        dataPtr = compiler->builder->CreateExtractValue(condVal, {1u});
-                    }
-                    else
-                    {
-                        auto dpField = compiler->builder->CreateStructGEP(fatTy, condVal, 1);
-                        dataPtr = compiler->builder->CreateLoad(ptrTy, dpField);
-                    }
+                    llvm::Value* dataPtr = compiler->builder->CreateExtractValue(condVal, {1u});
 
                     // Load type descriptor from vtable[0]; a null interface matches no case (default arm).
                     llvm::Value* loadedDesc = LoadTypeDescFromInterface(condVal, expression, true);
@@ -10985,6 +11513,7 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                         local.conditionalDropFlag);
 
                 // Fallthrough at end of switch body -> resume
+                const bool bodyFallsThrough = compiler->CurrentBlockCanFallThrough();
                 if (compiler->IsInsertBlockLive() && !compiler->IsCurrentBlockUnreachable())
                     switchStack.back().exitOwnFlag.push_back(compiler->SaveOwnFlagJoinState());
                 compiler->CreateBlockBreak(switchCtx.resumeBlock, true);
@@ -10995,6 +11524,9 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                 auto exitOwnFlag = std::move(switchStack.back().exitOwnFlag);
                 auto scrutineeArmBinds = std::move(switchStack.back().scrutineeArmBinds);
                 switchStack.pop_back();
+                // Only paths that reach the end count: drop what a last arm that cannot left behind.
+                if (!bodyFallsThrough)
+                    compiler->RestoreMovedState(exitMoved.empty() ? switchCtx.preSwitchMoved : exitMoved.front());
                 for (const auto& snap : exitMoved)
                     compiler->MergeMovedStateInto(snap);
                 if (switchCtx.defaultBlock == nullptr)
@@ -11891,6 +12423,11 @@ void MainListener::GenerateDefaultParamOverloads(
                 } restoreActiveDefaultEvaluation{
                     compiler->activeCFlatDefaultArgumentEvaluations, activeKey, insertedActiveKey };
                 auto* initCtx = params[i].DefaultValue;
+                // The nullptr lowers as a pointer, not as an empty interface value: refuse it here.
+                if (params[i].IsMove && params[i].IsFatInterfaceValue() && initCtx != nullptr
+                    && IsNullptrLiteralExpressionTree(initCtx))
+                    LogErrorContext(initCtx,
+                        "a 'move' interface parameter cannot default to 'nullptr'; write 'default'");
                 llvm::Value* defaultVal = nullptr;
                 LLVMBackend::NamedVariable defaultArg;
                 bool defaultIsUnsigned = false;

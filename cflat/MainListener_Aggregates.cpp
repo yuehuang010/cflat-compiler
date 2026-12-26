@@ -128,6 +128,7 @@ void MainListener::PrepareLaterCppStructDefinitions(
         if (!tentativeNames->contains(futureName))
             continue;
         preparsedCppStructDefinitions_.insert(future);
+        llvm::SaveAndRestore<bool> notAhead(completingAhead_, false);
         ParseStructDefinition(future, {}, namespaceName);
         tentativeNames.reset();
     }
@@ -1474,8 +1475,14 @@ MainListener::DeferredGenericMemberBody MainListener::CaptureMemberContext(
             ? compiler->GetCurrentNamespace() : DeclaringNamespaceOf(compiler, templateName);
         context.typeSubstitutions = activeTypeSubstitutions;
         context.valueSubstitutions = activeValueSubstitutions;
+        for (const auto& [name, value] : activeValueSubstitutions)
+            if (const auto macro = compiler->GetCompileTimeMacro(name); macro.type.starts_with("value:"))
+                context.valueTypes[name] = macro.type.substr(6);
         context.packSubstitutions = activePackSubstitutions;
         context.typeChain = activeTypeChain_;
+        context.origin = compiler->gts.activeInstantiationOrigin;
+        context.sourceFile = compiler->sourceFileName;
+        context.enumSpecialization = compiler->activeGenericEnumSpecialization_;
         // A nested body can name statics of any enclosing instance ("O.G<int>.z" from G's own In).
         // One entry per definition: a recursive instance stacks the same definition once per level.
         for (antlr4::tree::ParseTree* up = aggregate; up != nullptr; up = up->parent)
@@ -1490,6 +1497,13 @@ void MainListener::RunInMemberContext(const DeferredGenericMemberBody& context,
 {
         llvm::SaveAndRestore chainScope(activeTypeChain_,
             context.typeChain != nullptr ? context.typeChain : activeTypeChain_);
+        // What else ProcessPendingInstantiations sets up for a body compiled at once.
+        auto* compiler = Compiler();
+        llvm::SaveAndRestore originScope(compiler->gts.activeInstantiationOrigin, context.origin);
+        llvm::SaveAndRestore fileScope(compiler->sourceFileName, context.sourceFile);
+        llvm::SaveAndRestore enumScope(compiler->activeGenericEnumSpecialization_, context.enumSpecialization);
+        llvm::SaveAndRestore localEnums(compiler->activeLocalEnumScopes_, {});
+        llvm::SaveAndRestore deadArm(inUntakenArm_, false);
         auto savedTypes = activeTypeSubstitutions;
         auto savedValues = activeValueSubstitutions;
         auto savedPacks = activePackSubstitutions;
@@ -1514,8 +1528,13 @@ void MainListener::RunInMemberContext(const DeferredGenericMemberBody& context,
         activePackSubstitutions = context.packSubstitutions;
 
         GenericValueMacroScope valueMacros(compilerLLVM);
+        valueMacros.Park(restore.savedValues);
         for (const auto& [name, value] : activeValueSubstitutions)
-            valueMacros.Bind(name, ParseValueArg(value));
+        {
+            const auto declared = context.valueTypes.find(name);
+            valueMacros.Bind(name, ParseValueArg(value),
+                declared != context.valueTypes.end() ? declared->second : std::string{});
+        }
         LLVMBackend::NamespaceScope namespaceScope(compilerLLVM, context.declaringNamespace);
         LLVMBackend::AliasScopeGuard aliasScope(compilerLLVM, context.ownerName);
         struct RestoreMemberContext
@@ -1553,11 +1572,11 @@ void MainListener::CompileWaitingNestMembers(size_t first)
         std::vector<PendingInstantiation> held = std::move(pendingInstantiations);
         pendingInstantiations.clear();
         for (const auto& pending : held)
-            instantiatedGenerics.erase(pending.mangledName);
+            if (!pending.staticsOnly) instantiatedGenerics.erase(pending.mangledName);
         auto restore = llvm::make_scope_exit([&]
         {
             for (auto& pending : held)
-                if (instantiatedGenerics.insert(pending.mangledName).second)
+                if (instantiatedGenerics.insert(pending.mangledName).second || pending.staticsOnly)
                     pendingInstantiations.push_back(std::move(pending));
             structScopeStack.push_back(root);
         });
@@ -1575,13 +1594,14 @@ void MainListener::ProcessDeferredGenericMemberBodies(size_t first, bool enclosi
     const std::string& ownerPrefix, bool nestStaticsOnly, bool depthOnly)
 {
         std::vector<DeferredGenericMemberBody> pending;
+        const std::string nestedPrefix = ownerPrefix + ".";
         auto extractPending = [&]()
         {
             for (size_t i = first; i < deferredGenericMemberBodies_.size();)
             {
                 if (!ownerPrefix.empty()
                     && deferredGenericMemberBodies_[i].ownerName != ownerPrefix
-                    && !deferredGenericMemberBodies_[i].ownerName.starts_with(ownerPrefix + "."))
+                    && !deferredGenericMemberBodies_[i].ownerName.starts_with(nestedPrefix))
                 {
                     ++i;
                     continue;
@@ -1629,6 +1649,9 @@ void MainListener::ProcessDeferredGenericMemberBodies(size_t first, bool enclosi
 
 void MainListener::exitTranslationUnit(CFlatParser::TranslationUnitContext*)
 {
+        // Normally none left: the walk asked for every instance a layout done ahead built.
+        while (!pendingInstanceStatics_.empty())
+            CreateAheadStatics(std::string(pendingInstanceStatics_.front().first));
         ProcessDeferredGenericMemberBodies();
         compilerLLVM->ResolveProvenBorrowSinks();   // sinks no later block item decided
         compilerLLVM->ResolveUniqueAdoptionFacts();
@@ -2073,11 +2096,1777 @@ void MainListener::ParseInlineAggregateBody(
         compiler->NoteStructDefinitionWalked(typeName, hasExplicitNoArgCtor);
 }
 
+static bool IsUnderIfConst(const antlr4::tree::ParseTree* node)
+{
+    for (auto* up = node->parent; up != nullptr; up = up->parent)
+        if (RuleAs<CFlatParser::IfConstBlockContext>(up) != nullptr)
+            return true;
+    return false;
+}
+
+bool MainListener::IsByValueTypeSpecifier(CFlatParser::DeclarationSpecifierContext* spec)
+{
+    if (spec == nullptr || spec->pointer() != nullptr || spec->Question() != nullptr
+        || ArrayPtrOf(spec) != nullptr)
+        return false;
+    return !IsArrayViewArg(spec);
+}
+
+// The file aggregate (still without a layout) or generic template a type specifier names, else "".
+std::string MainListener::NominalAggregateName(CFlatParser::TypeSpecifierContext* type,
+                                               const std::string& namespaceName)
+{
+    if (type == nullptr) return {};
+    std::string name;
+    bool genericTemplate = false;
+    if (auto* qualified = type->qualifiedGenericIdentifier())
+    {
+        genericTemplate = qualified->genericTypeParameters() != nullptr;
+        if (qualified->Identifier() != nullptr) name = qualified->Identifier()->getText();
+        for (auto* member : qualified->memberNameToken())
+            name += "." + member->getText();
+        if (!name.empty())
+            name = compilerLLVM->ResolveTypeAlias(name);
+    }
+    else if (auto* root = type->rootQualifiedTypeName())
+    {
+        for (auto* id : root->Identifier())
+            name += (name.empty() ? "" : ".") + id->getText();
+    }
+    else if (auto* generic = type->genericIdentifier())
+    {
+        genericTemplate = generic->genericTypeParameters() != nullptr;
+        if (generic->Identifier() == nullptr) return {};
+        const std::string bare = generic->Identifier()->getText();
+        for (std::string scope = namespaceName; ;)
+        {
+            const std::string candidate = scope.empty() ? bare : scope + "." + bare;
+            if (compilerLLVM->dataStructures.count(candidate) != 0
+                || (genericTemplate && compilerLLVM->AnyGenericTypeTemplateNamed(candidate)))
+            {
+                name = candidate;
+                break;
+            }
+            const auto dot = scope.rfind('.');
+            if (dot == std::string::npos)
+            {
+                name = bare;
+                break;
+            }
+            else scope.resize(dot);
+        }
+    }
+    if (name.empty()) return {};
+    if (genericTemplate)
+        return compilerLLVM->AnyGenericTypeTemplateNamed(name) ? name : std::string();
+    // Nested siblings being ordered have no shell yet.
+    if (nestedSiblings_ != nullptr && nestedSiblings_->count(name) != 0) return name;
+    name = compilerLLVM->ResolveTypeAlias(name);
+    auto found = compilerLLVM->dataStructures.find(name);
+    return found != compilerLLVM->dataStructures.end() && found->second.StructType != nullptr
+        && found->second.StructType->isOpaque() ? name : std::string();
+}
+
+// True when generic template `templateName` stores its type argument `index` inside itself, as
+// opposed to only pointing at it (`list<T>`, `unique<T>`).
+bool MainListener::TemplateHoldsArgument(const std::string& templateName, size_t index,
+                                         std::set<std::pair<std::string, size_t>>& visited)
+{
+    if (!visited.insert({ templateName, index }).second) return false;
+    antlr4::ParserRuleContext* definition = nullptr;
+    CFlatParser::GenericTypeParametersContext* parameters = nullptr;
+    if (auto file = fileAggregates_.find(templateName); file != fileAggregates_.end())
+    {
+        definition = file->second.Context();
+        parameters = file->second.Struct != nullptr ? file->second.Struct->genericTypeParameters()
+                                                    : file->second.Class->genericTypeParameters();
+    }
+    else
+    {
+        // A cached core template is parsed on first use: its table entry is null until then.
+        definition = compilerLLVM->MaterializeGenericAggregate(templateName);
+        if (auto* str = definition != nullptr ? RuleAs<CFlatParser::StructDefinitionContext>(definition) : nullptr)
+            parameters = str->genericTypeParameters();
+        else if (auto* cls = definition != nullptr ? RuleAs<CFlatParser::ClassDefinitionContext>(definition) : nullptr)
+            parameters = cls->genericTypeParameters();
+    }
+    if (parameters == nullptr || parameters->typeParameterList() == nullptr) return false;
+    const auto entries = parameters->typeParameterList()->typeParameterEntry();
+    if (index >= entries.size() || entries[index]->typeSpecifier() == nullptr) return false;
+    const std::string parameter = entries[index]->typeSpecifier()->getText();
+
+    std::function<bool(CFlatParser::TypeSpecifierContext*)> spells =
+        [&](CFlatParser::TypeSpecifierContext* type)
+    {
+        if (type == nullptr) return false;
+        if (type->getText() == parameter) return true;
+        if (auto* tuple = type->tupleTypeSpecifier())
+        {
+            for (auto* entry : tuple->tupleTypeEntry())
+                if (entry->pointer() == nullptr && entry->arrayTypeSuffix() == nullptr
+                    && spells(entry->typeSpecifier()))
+                    return true;
+            return false;
+        }
+        auto* generic = type->genericIdentifier();
+        if (generic == nullptr || generic->Identifier() == nullptr
+            || generic->genericTypeParameters() == nullptr
+            || generic->genericTypeParameters()->typeParameterList() == nullptr)
+            return false;
+        const auto arguments =
+            generic->genericTypeParameters()->typeParameterList()->typeParameterEntry();
+        for (size_t i = 0; i < arguments.size(); ++i)
+            if (arguments[i]->pointer() == nullptr && arguments[i]->arrayTypeSuffix() == nullptr
+                && spells(arguments[i]->typeSpecifier())
+                && TemplateHoldsArgument(generic->Identifier()->getText(), i, visited))
+                return true;
+        return false;
+    };
+
+    std::vector<antlr4::tree::ParseTree*> pending{ definition };
+    while (!pending.empty())
+    {
+        auto* node = pending.back();
+        pending.pop_back();
+        if (!antlr4::RuleContext::is(*node)
+            || RuleAs<CFlatParser::FunctionDefinitionContext>(node) != nullptr)
+            continue;
+        if (auto* spec = RuleAs<CFlatParser::DeclarationSpecifierContext>(node))
+            if (IsByValueTypeSpecifier(spec) && spells(spec->typeSpecifier()))
+                return true;
+        pending.insert(pending.end(), node->children.begin(), node->children.end());
+    }
+    return false;
+}
+
+// The type itself, plus by-value generic arguments and tuple elements. With `heldOnly`, an
+// argument the template only points at is left out.
+void MainListener::AddAggregateTypeNames(CFlatParser::TypeSpecifierContext* type,
+    const std::string& namespaceName, std::vector<std::string>& names, bool heldOnly)
+{
+    if (type == nullptr) return;
+    RequireStackHeadroom(type);
+    if (auto* tuple = type->tupleTypeSpecifier())
+    {
+        for (auto* entry : tuple->tupleTypeEntry())
+            if (entry->pointer() == nullptr && entry->arrayTypeSuffix() == nullptr)
+                AddAggregateTypeNames(entry->typeSpecifier(), namespaceName, names, heldOnly);
+        return;
+    }
+    const std::string name = NominalAggregateName(type, namespaceName);
+    if (!name.empty())
+        names.push_back(name);
+    CFlatParser::GenericTypeParametersContext* parameters = nullptr;
+    if (auto* generic = type->genericIdentifier())
+        parameters = generic->genericTypeParameters();
+    else if (auto* qualified = type->qualifiedGenericIdentifier())
+        parameters = qualified->genericTypeParameters();
+    if (parameters == nullptr || parameters->typeParameterList() == nullptr) return;
+    const auto entries = parameters->typeParameterList()->typeParameterEntry();
+    for (size_t i = 0; i < entries.size(); ++i)
+    {
+        auto* entry = entries[i];
+        if (entry->typeSpecifier() == nullptr || entry->pointer() != nullptr
+            || entry->arrayTypeSuffix() != nullptr || entry->Identifier() != nullptr)
+            continue;
+        std::set<std::pair<std::string, size_t>> visited;
+        if (heldOnly && (name.empty() || !TemplateHoldsArgument(name, i, visited)))
+            continue;
+        AddAggregateTypeNames(entry->typeSpecifier(), namespaceName, names, heldOnly);
+    }
+}
+
+// By-value field types of an aggregate, nested aggregates and `if const` members included.
+// Bodies, statics and default values are compiled at their own position and are not read.
+std::vector<std::string> MainListener::CollectHeldAggregates(
+    antlr4::ParserRuleContext* root, const std::string& namespaceName)
+{
+    // Sibling names change the answer, so only the ordinary question is remembered.
+    const bool remember = nestedSiblings_ == nullptr;
+    if (remember)
+        if (auto found = heldAggregates_.find(root); found != heldAggregates_.end())
+            return found->second;
+    std::vector<std::string> held;
+    std::vector<antlr4::tree::ParseTree*> pending{ root };
+    while (!pending.empty())
+    {
+        auto* node = pending.back();
+        pending.pop_back();
+        if (!antlr4::RuleContext::is(*node)
+            || RuleAs<CFlatParser::FunctionDefinitionContext>(node) != nullptr
+            || RuleAs<CFlatParser::DestructorDefinitionContext>(node) != nullptr
+            || RuleAs<CFlatParser::InitializerContext>(node) != nullptr
+            || RuleAs<CFlatParser::InitializerListContext>(node) != nullptr)
+            continue;
+        if (auto* declaration = RuleAs<CFlatParser::DeclarationContext>(node))
+        {
+            auto* specs = declaration->declarationSpecifiers();
+            bool isStatic = false;
+            if (specs != nullptr)
+                for (auto* spec : specs->declarationSpecifier())
+                    if (auto* storage = spec->storageClassSpecifier())
+                        isStatic = isStatic || storage->getText() == "static";
+            if (isStatic) continue;
+        }
+        else if (auto* spec = RuleAs<CFlatParser::DeclarationSpecifierContext>(node))
+        {
+            // The children are walked too: an array size may hold a `sizeof`.
+            if (spec->typeSpecifier() != nullptr && IsByValueTypeSpecifier(spec))
+                AddAggregateTypeNames(spec->typeSpecifier(), namespaceName, held, true);
+        }
+        else if (auto* typeName = RuleAs<CFlatParser::TypeNameContext>(node))
+        {
+            if (typeName->abstractDeclarator() == nullptr && typeName->specifierQualifierList() != nullptr)
+                for (auto* type : typeName->specifierQualifierList()->typeSpecifier())
+                    AddAggregateTypeNames(type, namespaceName, held);
+        }
+        for (auto it = node->children.rbegin(); it != node->children.rend(); ++it)
+            pending.push_back(*it);
+    }
+    if (remember) heldAggregates_.emplace(root, held);
+    return held;
+}
+
+// Registers a generic template, and the file templates it holds (the walk has registered the
+// ones declared above the definition it is at, completingHolderStart_).
+void MainListener::RegisterFileTemplate(const std::string& typeName)
+{
+    std::vector<std::string> pending{ typeName };
+    std::unordered_set<std::string> seen;
+    while (!pending.empty())
+    {
+        const std::string name = std::move(pending.back());
+        pending.pop_back();
+        auto definition = fileAggregates_.find(name);
+        if (definition == fileAggregates_.end() || !definition->second.IsGeneric()
+            || !seen.insert(name).second)
+            continue;
+        const auto held = CollectHeldAggregates(definition->second.Context(), definition->second.Namespace);
+        pending.insert(pending.end(), held.begin(), held.end());
+        if (definition->second.SourceIndex < completingHolderStart_
+            || !registeredFileTemplates_.insert(name).second)
+            continue;
+        if (auto* cls = definition->second.Class)
+            for (auto* base : cls->baseSpecifier())
+                PreparseFileInterface(compilerLLVM->ResolveInterfaceName(BaseSpecifierName(base)));
+        LLVMBackend::NamespaceScope scope(Compiler(definition->second.Context()),
+                                          definition->second.Namespace);
+        if (auto* str = definition->second.Struct)
+        {
+            if (preparsedAggregateDefinitions_.insert(str).second)
+                ParseStructDefinition(str, {}, definition->second.Namespace);
+        }
+        else if (auto* cls = definition->second.Class)
+        {
+            if (preparsedAggregateClassDefinitions_.insert(cls).second)
+                ParseClassDefinition(cls, {}, definition->second.Namespace);
+        }
+    }
+}
+
+void MainListener::PreparseFileInterface(const std::string& interfaceName)
+{
+    auto definition = fileInterfaces_.find(interfaceName);
+    if (definition == fileInterfaces_.end()
+        || preparsedInterfaceDefinitions_.count(definition->second.first) != 0
+        || !completingInterfaces_.insert(interfaceName).second)
+        return;
+    auto* iface = definition->second.first;
+    LLVMBackend::NamespaceScope scope(Compiler(iface), definition->second.second);
+    for (auto* base : iface->baseSpecifier())
+        PreparseFileInterface(compilerLLVM->ResolveInterfaceName(BaseSpecifierName(base)));
+    ParseInterfaceDefinition(iface, definition->second.second);
+    preparsedInterfaceDefinitions_.insert(iface);
+    completingInterfaces_.erase(interfaceName);
+}
+
+// Asking whether a condition folds reports nothing: its own turn does.
+bool MainListener::FoldsSilently(CFlatParser::ExpressionContext* condition)
+{
+    llvm::SaveAndRestore<bool> silent(compilerLLVM->suppressErrors_, true);
+    try { return FoldCompileTimeIntWide(compilerLLVM, condition).has_value(); }
+    catch (const SpeculativeEvalAbort&) { return false; }
+}
+
+bool MainListener::MemberIfConstsDecidable(antlr4::ParserRuleContext* definition)
+{
+    std::vector<antlr4::tree::ParseTree*> pending{ definition };
+    while (!pending.empty())
+    {
+        auto* node = pending.back();
+        pending.pop_back();
+        if (!antlr4::RuleContext::is(*node)
+            || RuleAs<CFlatParser::FunctionDefinitionContext>(node) != nullptr)
+            continue;
+        CFlatParser::ExpressionContext* condition = nullptr;
+        if (auto* ifConst = RuleAs<CFlatParser::IfConstMemberContext>(node))
+            condition = ifConst->expression();
+        else if (auto* ifConst = RuleAs<CFlatParser::IfConstInterfaceMemberContext>(node))
+            condition = ifConst->expression();
+        if (condition != nullptr && !FoldsSilently(condition) && EvaluateIfConstForSink(condition) < 0)
+            return false;
+        pending.insert(pending.end(), node->children.begin(), node->children.end());
+    }
+    return true;
+}
+
+// Source order, except that a nested type with bodies comes after the siblings it needs. Left
+// alone when two siblings have statics, so their initialization order never moves.
+std::vector<antlr4::ParserRuleContext*> MainListener::OrderNestedDefinitions(
+    const std::vector<antlr4::ParserRuleContext*>& definitions, const std::string& ownerName,
+    const std::string& namespaceName)
+{
+    const size_t count = definitions.size();
+    if (count < 2) return definitions;
+    std::vector<std::string> names;
+    std::unordered_map<std::string, size_t> indices;
+    for (auto* definition : definitions)
+    {
+        auto* nestedStruct = RuleAs<CFlatParser::StructDefinitionContext>(definition);
+        const std::string name = nestedStruct != nullptr
+            ? nestedStruct->directDeclarator()->getText()
+            : RuleAs<CFlatParser::ClassDefinitionContext>(definition)->directDeclarator()->getText();
+        indices[name] = indices[ownerName + "." + name] = names.size();
+        names.push_back(name);
+    }
+
+    llvm::SaveAndRestore<const std::unordered_map<std::string, size_t>*> siblings(nestedSiblings_, &indices);
+    auto contains = [](antlr4::tree::ParseTree* root, auto&& match)
+    {
+        std::vector<antlr4::tree::ParseTree*> pending{ root };
+        while (!pending.empty())
+        {
+            auto* node = pending.back();
+            pending.pop_back();
+            if (!antlr4::RuleContext::is(*node)) continue;
+            if (match(node)) return true;
+            pending.insert(pending.end(), node->children.begin(), node->children.end());
+        }
+        return false;
+    };
+
+    std::vector<std::vector<size_t>> held(count);
+    size_t withStatics = 0;
+    for (size_t i = 0; i < count; ++i)
+    {
+        if (contains(definitions[i], [](antlr4::tree::ParseTree* node)
+            {
+                auto* storage = RuleAs<CFlatParser::StorageClassSpecifierContext>(node);
+                return storage != nullptr && storage->getText() == "static";
+            }))
+            ++withStatics;
+        for (const auto& name : CollectHeldAggregates(definitions[i], namespaceName))
+            if (auto it = indices.find(name); it != indices.end() && it->second != i)
+                held[i].push_back(it->second);
+    }
+    if (withStatics > 1) return definitions;
+
+    std::function<bool(size_t, size_t, std::vector<bool>&)> holds =
+        [&](size_t from, size_t to, std::vector<bool>& seen)
+    {
+        if (from == to) return true;
+        if (seen[from]) return false;
+        seen[from] = true;
+        for (size_t next : held[from])
+            if (holds(next, to, seen)) return true;
+        return false;
+    };
+    std::vector<antlr4::ParserRuleContext*> ordered;
+    std::vector<int> state(count, 0);
+    std::function<void(size_t)> visit = [&](size_t index)
+    {
+        if (state[index] != 0) return;
+        state[index] = 1;
+        for (size_t next : held[index])
+            visit(next);
+        state[index] = 2;
+        ordered.push_back(definitions[index]);
+    };
+    for (size_t i = 0; i < count; ++i)
+        visit(i);
+    // A body naming a sibling parsed after its own type waits, with the rest of the nest.
+    std::unordered_set<std::string> later;
+    for (size_t i = count; i-- > 0; )
+    {
+        std::vector<std::pair<antlr4::tree::ParseTree*, bool>> pending{ { ordered[i], false } };
+        while (!later.empty() && !pending.empty())
+        {
+            auto [node, inBody] = pending.back();
+            pending.pop_back();
+            if (auto* terminal = TreeAs<antlr4::tree::TerminalNode>(node))
+            {
+                if (inBody && later.count(terminal->getText()) != 0)
+                {
+                    mutualNests_.insert(OutermostAggregateOf(ordered[i]));
+                    return ordered;
+                }
+                continue;
+            }
+            inBody = inBody || RuleAs<CFlatParser::FunctionDefinitionContext>(node) != nullptr
+                || RuleAs<CFlatParser::DestructorDefinitionContext>(node) != nullptr;
+            for (auto* child : node->children)
+                pending.push_back({ child, inBody });
+        }
+        auto* nestedStruct = RuleAs<CFlatParser::StructDefinitionContext>(ordered[i]);
+        later.insert(nestedStruct != nullptr
+            ? nestedStruct->directDeclarator()->getText()
+            : RuleAs<CFlatParser::ClassDefinitionContext>(ordered[i])->directDeclarator()->getText());
+    }
+    return ordered;
+}
+
+// Lays out one file aggregate ahead of the walk, everything it holds by value first.
+// Lays out what an aggregate holds. True when a generic instance named through an alias was queued.
+bool MainListener::CompleteHeldAggregates(std::vector<std::string> names)
+{
+    bool aliasedInstance = false;
+    std::erase_if(names, [&](const std::string& name)
+        { return HasLayout(name) && !compilerLLVM->AnyGenericTypeTemplateNamed(name); });
+    for (const auto& name : names)
+    {
+        // An alias of a generic instance resolves to the instance name: take template and arguments.
+        TypeSpelling spelling;
+        if (fileAggregates_.count(name) == 0 && DemangleType(*compilerLLVM, name, spelling)
+            && fileAggregates_.count(spelling.base) != 0 && !spelling.args.empty())
+        {
+            aliasedInstance = true;
+            std::vector<std::string> parts{ spelling.base };
+            std::vector<std::string> arguments;
+            for (const auto& arg : spelling.args)
+            {
+                arguments.push_back(MangleType(*compilerLLVM, arg));
+                if (arg.pointerDepth == 0 && !arg.view)
+                    parts.push_back(arguments.back());
+            }
+            CompleteHeldAggregates(std::move(parts));
+            QueueGenericInstantiation(spelling.base, arguments, name);
+            continue;
+        }
+        RegisterFileTemplate(name);
+        CompleteAggregateLayout(name);
+    }
+    return aliasedInstance;
+}
+
+void MainListener::CompleteAggregateLayout(const std::string& typeName)
+{
+    auto found = fileAggregates_.find(typeName);
+    if (found == fileAggregates_.end()) return;
+    const FileAggregate definition = found->second;
+    // The walk completes a nested aggregate through its root, which parses it in place.
+    if (completingAhead_ && definition.Root != typeName)
+    {
+        CompleteAggregateLayout(definition.Root);
+        return;
+    }
+    if (!definition.IsGeneric())
+    {
+        auto existing = compilerLLVM->dataStructures.find(typeName);
+        if (existing != compilerLLVM->dataStructures.end()
+            && existing->second.StructType != nullptr && !existing->second.StructType->isOpaque())
+            return;
+    }
+    if (!completingAggregates_.insert(typeName).second)
+        return;
+    auto release = llvm::make_scope_exit([&] { completingAggregates_.erase(typeName); });
+    RequireStackHeadroom(definition.Context());
+    LLVMBackend::NamespaceScope namespaceScope(Compiler(definition.Context()), definition.Namespace);
+    bool aliasedInstance = false;
+    // Ahead of the walk (a use above the definition): the direct fields, statics included, first.
+    if (!completingAhead_ && !definition.IsGeneric())
+    {
+        std::vector<std::string> direct;
+        const auto members = definition.Struct != nullptr ? definition.Struct->aggregateMember()
+                                                          : definition.Class->aggregateMember();
+        for (auto* member : members)
+            if (auto* field = member->declaration(); field != nullptr
+                && field->declarationSpecifiers() != nullptr)
+                for (auto* spec : field->declarationSpecifiers()->declarationSpecifier())
+                    if (spec->typeSpecifier() != nullptr && IsByValueTypeSpecifier(spec))
+                        AddAggregateTypeNames(spec->typeSpecifier(), definition.Namespace, direct);
+        aliasedInstance = CompleteHeldAggregates(std::move(direct));
+    }
+    {
+        // What else it holds (nested aggregates, templates) is completed as the walk would.
+        llvm::SaveAndRestore<bool> ahead(completingAhead_, true);
+        llvm::SaveAndRestore<bool> preparsing(preparsingAggregateLayouts_, true);
+        aliasedInstance = CompleteHeldAggregates(
+            CollectHeldAggregates(definition.Context(), definition.Namespace)) || aliasedInstance;
+    }
+    if (definition.IsGeneric()) return;
+    // Its `using` is not walked yet, so nothing else would instantiate it before the layout.
+    if (aliasedInstance)
+    {
+        auto savedSubstitutions = activeTypeSubstitutions;
+        ProcessPendingInstantiations();
+        activeTypeSubstitutions = savedSubstitutions;
+    }
+    // A member `if const` naming something declared further down cannot be decided here yet.
+    if (completingAhead_ && !MemberIfConstsDecidable(definition.Context()))
+        return;
+    // The file scan declares nothing under `if const`: scan it here, as the walk will.
+    if (IsUnderIfConst(definition.Context()))
+        for (auto* parent = definition.Context()->parent; parent != nullptr; parent = parent->parent)
+            if (auto* declaration = RuleAs<CFlatParser::ExternalDeclarationContext>(parent))
+            {
+                ForwardRefScanner scanner(Compiler(declaration));
+                scanner.SetTokens(GetTokens());
+                scanner.PreRegisterAggregateTypeShells(declaration, definition.Namespace);
+                scanner.ScanExternalDeclaration(declaration, definition.Namespace);
+                break;
+            }
+    if (auto* str = definition.Struct)
+    {
+        if (preparsedAggregateDefinitions_.insert(str).second)
+            ParseStructDefinition(str, {}, definition.Namespace);
+    }
+    else if (auto* cls = definition.Class)
+    {
+        for (auto* base : cls->baseSpecifier())
+            PreparseFileInterface(compilerLLVM->ResolveInterfaceName(BaseSpecifierName(base)));
+        if (preparsedAggregateClassDefinitions_.insert(cls).second)
+            ParseClassDefinition(cls, {}, definition.Namespace);
+    }
+}
+
+bool MainListener::HasLayout(const std::string& typeName)
+{
+    auto data = compilerLLVM->dataStructures.find(typeName);
+    return data != compilerLLVM->dataStructures.end() && data->second.StructType != nullptr
+        && !data->second.StructType->isOpaque();
+}
+
+// True when `typeName` can be laid out now: no by-value cycle, every member `if const` decidable,
+// and the same for all it holds. `waiting` is the definition the walk is at.
+bool MainListener::LayoutReady(const std::string& typeName, size_t position, const std::string& waiting,
+                               std::unordered_map<std::string, int>& state)
+{
+    auto found = fileAggregates_.find(typeName);
+    if (found == fileAggregates_.end())
+    {
+        // An alias of a generic instance: its template and by-value arguments.
+        TypeSpelling spelling;
+        if (!DemangleType(*compilerLLVM, typeName, spelling) || fileAggregates_.count(spelling.base) == 0)
+            return true;
+        if (!LayoutReady(spelling.base, position, waiting, state)) return false;
+        for (const auto& arg : spelling.args)
+            if (arg.pointerDepth == 0 && !arg.view
+                && !LayoutReady(MangleType(*compilerLLVM, arg), position, waiting, state))
+                return false;
+        return true;
+    }
+    const std::string root = found->second.IsGeneric() ? typeName : found->second.Root;
+    if (auto known = state.find(root); known != state.end()) return known->second == 1;
+    // A laid-out one may still hold `waiting` by value, through a field left opaque.
+    const bool laidOut = !found->second.IsGeneric() && HasLayout(typeName);
+    if (root == waiting) return false;
+    auto definition = fileAggregates_.find(root);
+    if (definition == fileAggregates_.end()) return true;
+    auto* context = definition->second.Context();
+    state[root] = 0;
+    RequireStackHeadroom(context);
+    LLVMBackend::NamespaceScope scope(Compiler(context), definition->second.Namespace);
+    // A [cpp] struct compiles its constructor with the layout, defaults included.
+    const bool cppStruct = definition->second.Struct != nullptr && IsGeneratedCppStruct(definition->second.Struct);
+    if (!laidOut) FoldLaterSizeofConsts(context, position, waiting, state);
+    // Names first: a condition naming something declared further down is never evaluated.
+    // A generic instance laid out ahead compiles its member defaults with it: a name declared below waits.
+    bool ready = laidOut
+        || (!NamesLaterDeclaration(context, position, cppStruct || definition->second.IsGeneric(),
+                                   definition->second.IsGeneric())
+            && (definition->second.IsGeneric() || MemberIfConstsDecidable(context)));
+    // A class takes its interfaces' members with it.
+    if (ready && !laidOut && definition->second.Class != nullptr)
+    {
+        std::unordered_set<std::string> seen;
+        for (auto* base : definition->second.Class->baseSpecifier())
+            ready = ready && FileInterfaceReady(
+                compilerLLVM->ResolveInterfaceName(BaseSpecifierName(base)), position, seen);
+    }
+    if (ready)
+        for (const auto& held : CollectHeldAggregates(context, definition->second.Namespace))
+        {
+            auto other = fileAggregates_.find(held);
+            if (held != root && other != fileAggregates_.end() && !other->second.IsGeneric()
+                && other->second.Root == root)
+                continue;
+            if (!(ready = LayoutReady(held, position, waiting, state))) break;
+        }
+    state[root] = ready ? 1 : 2;
+    return ready;
+}
+
+void MainListener::RecordSizeofConst(CFlatParser::DeclarationContext* declaration,
+    CFlatParser::InitDeclaratorContext* init, const std::string& name, const std::string& namespaceName)
+{
+    auto* specs = declaration->declarationSpecifiers();
+    auto* value = init->initializer() != nullptr ? init->initializer()->assignmentExpression() : nullptr;
+    if (specs == nullptr || value == nullptr) return;
+    bool isConst = false;
+    std::string type;
+    for (auto* spec : specs->declarationSpecifier())
+    {
+        if (spec->typeQualifier() != nullptr && spec->typeQualifier()->getText() == "const")
+            isConst = true;
+        if (spec->typeSpecifier() != nullptr && spec->pointer() == nullptr
+            && spec->arrayTypeSuffix() == nullptr && type.empty())
+            type = CanonicalPrimitiveTypeName(compilerLLVM->ResolveTypeAlias(spec->typeSpecifier()->getText()));
+    }
+    if (!isConst || type.empty()) return;
+    std::vector<antlr4::tree::ParseTree*> pending{ value };
+    while (!pending.empty())
+    {
+        auto* node = pending.back();
+        pending.pop_back();
+        // `sizeof(T)` / `alignof(T)`: an operand named as a type. Or a constant already recorded.
+        auto* unary = RuleAs<CFlatParser::UnaryExpressionContext>(node);
+        auto* terminal = TreeAs<antlr4::tree::TerminalNode>(node);
+        if ((unary != nullptr && unary->typeName() != nullptr)
+            || (terminal != nullptr && sizeofConstNames_.contains(terminal->getText())))
+        {
+            sizeofConsts_.emplace(name, SizeofConst{ value, type, namespaceName });
+            sizeofConstNames_.insert(name.substr(name.rfind('.') + 1));
+            return;
+        }
+        pending.insert(pending.end(), node->children.begin(), node->children.end());
+    }
+}
+
+// True when `definition` cannot be read out of order: it names a declaration only the walk makes
+// known, or tests an error of its own.
+bool MainListener::NamesLaterDeclaration(antlr4::ParserRuleContext* definition, size_t position,
+                                         bool defaultsToo, bool signaturesToo)
+{
+    // Only a name in a type or a constant is looked up here: a member's own name is not.
+    enum class Use { None, Folded, Emitted };
+    std::vector<std::pair<antlr4::tree::ParseTree*, Use>> pending{ { definition, Use::None } };
+    while (!pending.empty())
+    {
+        auto [node, use] = pending.back();
+        pending.pop_back();
+        if (auto* terminal = TreeAs<antlr4::tree::TerminalNode>(node))
+        {
+            if (use == Use::None) continue;
+            const std::string name = LaterWalkName(terminal, position);
+            // A constant integer is already known to the folder; code, a bitfield width and `alignas` are emitted.
+            int64_t folded = 0;
+            if (!name.empty()
+                && (use == Use::Emitted || !compilerLLVM->TryGetConstGlobalInt(name, folded)))
+                return true;
+            continue;
+        }
+        auto* function = RuleAs<CFlatParser::FunctionDefinitionContext>(node);
+        if (function != nullptr && signaturesToo)
+        {
+            if (function->declarationSpecifiers() != nullptr)
+                pending.push_back({ function->declarationSpecifiers(), use });
+            if (function->parameterTypeList() != nullptr)
+                pending.push_back({ function->parameterTypeList(), use });
+            continue;
+        }
+        if (function != nullptr || RuleAs<CFlatParser::DestructorDefinitionContext>(node) != nullptr
+            || (!defaultsToo && RuleAs<CFlatParser::InitializerContext>(node) != nullptr))
+            continue;
+        if (RuleAs<CFlatParser::ExpectErrorStatementContext>(node) != nullptr)
+            return true;
+        // A member default is emitted code: a constant it names is read at its own position, not folded.
+        if (RuleAs<CFlatParser::InitializerContext>(node) != nullptr) use = Use::Emitted;
+        if (use == Use::None && (RuleAs<CFlatParser::TypeSpecifierContext>(node) != nullptr
+                || RuleAs<CFlatParser::AssignmentExpressionContext>(node) != nullptr
+                || RuleAs<CFlatParser::ConditionalExpressionContext>(node) != nullptr
+                || RuleAs<CFlatParser::ConstantExpressionContext>(node) != nullptr))
+            use = Use::Folded;
+        auto* item = RuleAs<CFlatParser::InitDeclaratorContext>(node);
+        const bool alignment = RuleAs<CFlatParser::AlignmentSpecifierContext>(node) != nullptr;
+        for (auto* child : node->children)
+            pending.push_back({ child, alignment || (item != nullptr && child == item->constantExpression())
+                ? Use::Emitted : use });
+    }
+    return false;
+}
+
+// `ns.Name` for a name with its qualifier written before it.
+std::string MainListener::QualifiedNameAt(antlr4::tree::TerminalNode* terminal)
+{
+    std::string name = terminal->getText();
+    for (size_t i = terminal->getSymbol()->getTokenIndex(); GetTokens() != nullptr && i >= 2; i -= 2)
+    {
+        if (GetTokens()->get(i - 1)->getType() != CFlatParser::Dot
+            || GetTokens()->get(i - 2)->getType() != CFlatParser::Identifier)
+            break;
+        name = GetTokens()->get(i - 2)->getText() + "." + name;
+    }
+    return name;
+}
+
+// The walk-only declaration `terminal` names from `position` or further down; empty when none.
+std::string MainListener::LaterWalkName(antlr4::tree::TerminalNode* terminal, size_t position)
+{
+    if (terminal->getSymbol()->getType() != CFlatParser::Identifier
+        || fileNamesByLast_.count(terminal->getText()) == 0)
+        return {};
+    const std::string name = QualifiedNameAt(terminal);
+    std::string scope = compilerLLVM->GetCurrentNamespace();
+    while (true)
+    {
+        const std::string key = scope.empty() ? name : scope + "." + name;
+        if (auto found = fileNamesByPath_.find(key); found != fileNamesByPath_.end()
+            && std::ranges::any_of(found->second, [&](size_t index)
+                { return fileNames_[index].Start >= position && fileNames_[index].WalkOnly(); })
+            && compilerLLVM->ResolveTypeAlias(key) == key && compilerLLVM->FindFunctionTypeAlias(key) == nullptr)
+            return key;
+        if (scope.empty()) return {};
+        const size_t dot = scope.rfind('.');
+        scope.erase(dot == std::string::npos ? 0 : dot);
+    }
+}
+
+bool MainListener::FileInterfaceReady(const std::string& interfaceName, size_t position,
+                                      std::unordered_set<std::string>& seen)
+{
+    auto found = fileInterfaces_.find(interfaceName);
+    if (found == fileInterfaces_.end() || !seen.insert(interfaceName).second) return true;
+    auto* iface = found->second.first;
+    LLVMBackend::NamespaceScope scope(Compiler(iface), found->second.second);
+    if (NamesLaterDeclaration(iface, position) || !MemberIfConstsDecidable(iface)) return false;
+    for (auto* base : iface->baseSpecifier())
+        if (!FileInterfaceReady(compilerLLVM->ResolveInterfaceName(BaseSpecifierName(base)), position, seen))
+            return false;
+    return true;
+}
+
+/*
+ * A `const` integer declared further down and initialized from `sizeof` is a constant as soon as
+ * the measured types have a layout: lay them out and record the value the walk will compute.
+ */
+void MainListener::FoldLaterSizeofConsts(antlr4::ParserRuleContext* definition, size_t position,
+                                         const std::string& waiting, std::unordered_map<std::string, int>& state)
+{
+    if (sizeofConsts_.empty()) return;
+    std::vector<antlr4::tree::ParseTree*> pending{ definition };
+    while (!pending.empty())
+    {
+        auto* node = pending.back();
+        pending.pop_back();
+        if (RuleAs<CFlatParser::FunctionDefinitionContext>(node) != nullptr) continue;
+        auto* terminal = TreeAs<antlr4::tree::TerminalNode>(node);
+        if (terminal == nullptr)
+        {
+            pending.insert(pending.end(), node->children.begin(), node->children.end());
+            continue;
+        }
+        const std::string name = LaterWalkName(terminal, position);
+        auto found = sizeofConsts_.find(name);
+        int64_t folded = 0;
+        if (name.empty() || found == sizeofConsts_.end() || compilerLLVM->TryGetConstGlobalInt(name, folded))
+            continue;
+        const SizeofConst constant = found->second;
+        // Taken out while it is measured, so that a cycle of sizes ends here.
+        sizeofConsts_.erase(found);
+        auto restore = llvm::make_scope_exit([&] { sizeofConsts_.emplace(name, constant); });
+        LLVMBackend::NamespaceScope scope(Compiler(constant.Value), constant.Namespace);
+        FoldLaterSizeofConsts(constant.Value, position, waiting, state);
+        if (NamesLaterDeclaration(constant.Value, position)) continue;
+        bool measured = true;
+        for (const auto& held : CollectHeldAggregates(constant.Value, constant.Namespace))
+        {
+            if (fileAggregates_.count(held) == 0 || HasLayout(held)) continue;
+            if (!(measured = LayoutReady(held, position, waiting, state))) break;
+            CompleteHeldAggregates({ held });
+            if (!(measured = HasLayout(held))) break;
+        }
+        if (!measured) continue;
+        llvm::SaveAndRestore<bool> folding(foldingLaterConst_, true);
+        auto value = EvalIfConstConstant(constant.Value, /*forceScratch*/ true, /*suppress*/ true);
+        int64_t converted = 0;
+        if (value && compilerLLVM->TryGetScanTimeIntegerCast(constant.Type, *value, converted))
+            compilerLLVM->SetConstGlobalInt(name, converted, constant.Type);
+    }
+}
+
+/*
+ * What the code of a definition can reach by name in this file: the type, function signature,
+ * global or template a name stands for, then what those lead to. A member counts once some code
+ * names it; operators and constructors always do. Reads parse trees only, changes nothing.
+ */
+struct MainListener::FileNameScan
+{
+    MainListener& listener;
+    bool direct = false;   // for FileNameClosed: only what the tree names itself, by any member
+    std::vector<size_t> found;
+    std::vector<std::pair<CFlatParser::FunctionDefinitionContext*, std::string>> signatures;
+
+    struct Member { antlr4::tree::ParseTree* Tree; std::string Scope; };
+    std::unordered_set<size_t> seen;
+    std::unordered_set<std::string> names, resolved;
+    std::unordered_map<std::string, std::vector<Member>> waiting;
+    std::unordered_set<std::string> typeParameters;   // of the template being read: they hide file names
+    bool allMembers = false, testsTypeParameter = false;
+
+    explicit FileNameScan(MainListener& owner, bool directOnly = false)
+        : listener(owner), direct(directOnly), allMembers(directOnly) {}
+
+    template <class Visit> static void Walk(antlr4::tree::ParseTree* root, Visit&& visit)
+    {
+        std::vector<antlr4::tree::ParseTree*> pending;
+        if (root != nullptr) pending.push_back(root);
+        while (!pending.empty())
+        {
+            auto* node = pending.back();
+            pending.pop_back();
+            if (visit(node))
+                pending.insert(pending.end(), node->children.rbegin(), node->children.rend());
+        }
+    }
+
+    void Reach(size_t index)
+    {
+        if (!seen.insert(index).second) return;
+        const bool closed = !direct && listener.FileNameClosed(index);
+        if (!closed) found.push_back(index);
+        // The code of a closed template still names members of its arguments.
+        auto* function = RuleAs<CFlatParser::FunctionDefinitionContext>(listener.fileNames_[index].Tree);
+        if (!direct && (!closed || listener.fileNames_[index].Generic() || (function != nullptr
+                && (function->genericTypeParameters() != nullptr || IsReturnBlockFunction(function)))))
+            Expand(index);
+    }
+
+    void ReachImplementers(const std::string& name)
+    {
+        auto classes = listener.fileImplementers_.find(name);
+        if (classes == listener.fileImplementers_.end()) return;
+        for (size_t index : classes->second)
+        {
+            Reach(index);
+            // An instance of a template implements it too: whoever names the template has one.
+            if (!direct && listener.fileNames_[index].Generic())
+                for (size_t user = 0; user < listener.fileNames_.size(); ++user)
+                    if (listener.fileNames_[user].IsAggregate())
+                        if (const auto& edges = listener.FileNameEdges(user);
+                            std::find(edges.begin(), edges.end(), index) != edges.end())
+                            Reach(user);
+        }
+    }
+
+    enum class Only { Any, Functions, Templates };
+    bool ReachPath(const std::string& path, std::string scope, Only only = Only::Any)
+    {
+        while (true)
+        {
+            auto entry = listener.fileNamesByPath_.find(scope.empty() ? path : scope + "." + path);
+            if (entry != listener.fileNamesByPath_.end())
+            {
+                for (size_t index : entry->second)
+                    if (const FileName& name = listener.fileNames_[index]; only == Only::Any
+                        || (only == Only::Functions && RuleAs<CFlatParser::FunctionDefinitionContext>(name.Tree))
+                        || (only == Only::Templates && name.Generic()))
+                        Reach(index);
+                return true;
+            }
+            if (scope.empty()) return false;
+            const size_t dot = scope.rfind('.');
+            scope.erase(dot == std::string::npos ? 0 : dot);
+        }
+    }
+
+    // A name, with the qualifier written before it. `tested`: the operand of `is` / `as` / `case`.
+    // False when this file does not declare it.
+    bool Resolve(antlr4::tree::TerminalNode* terminal, const std::string& scope, bool tested = false)
+    {
+        const std::string last = terminal->getText(), path = listener.QualifiedNameAt(terminal);
+        const bool parameter = path == last && typeParameters.count(last) != 0;
+        if (parameter && !tested) return true;
+        const bool member = RuleAs<CFlatParser::MemberNameTokenContext>(terminal->parent) != nullptr;
+        const bool file = !parameter && (!member || path != last) && ReachPath(path, scope);
+        // The member of a value: a function when it is called that way.
+        if (member && !file) ReachPath(last, scope, Only::Functions);
+        if (tested && !testsTypeParameter
+            && (parameter || (!file && listener.fileImplementers_.count(last) == 0)))
+        {
+            testsTypeParameter = true;   // `p as T`: any interface named may be the one
+            for (const auto& name : std::vector<std::string>(resolved.begin(), resolved.end()))
+                ReachImplementers(name);
+        }
+        if (parameter) return true;
+        resolved.insert(last);
+        if (tested || testsTypeParameter) ReachImplementers(last);
+        return file;
+    }
+
+    void AddName(const std::string& name)
+    {
+        if (allMembers || !names.insert(name).second) return;
+        auto entry = waiting.find(name);
+        if (entry == waiting.end()) return;
+        const std::vector<Member> members = std::move(entry->second);
+        waiting.erase(entry);
+        for (const auto& member : members) Signature(member);
+    }
+
+    void NameAllMembers()
+    {
+        if (std::exchange(allMembers, true)) return;
+        auto members = std::move(waiting);
+        waiting.clear();
+        for (const auto& [name, list] : members)
+            for (const auto& member : list) Signature(member);
+    }
+
+    void Code(antlr4::tree::ParseTree* root, const std::string& scope)
+    {
+        Walk(root, [&](antlr4::tree::ParseTree* node)
+        {
+            if (auto* terminal = TreeAs<antlr4::tree::TerminalNode>(node))
+            {
+                const auto type = terminal->getSymbol()->getType();
+                if (type == CFlatParser::In) NameAllMembers();
+                else if (type == CFlatParser::Identifier)
+                {
+                    AddName(terminal->getText());
+                    // The code of an imported template may name any member of its arguments.
+                    if (!Resolve(terminal, scope) && !direct)
+                        if (const std::string path = listener.QualifiedNameAt(terminal);
+                            listener.genericFunctionTemplates.count(path) != 0
+                            || listener.genericStructTemplates.count(path) != 0
+                            || listener.genericClassTemplates.count(path) != 0)
+                            NameAllMembers();
+                }
+                else if (RuleAs<CFlatParser::MemberNameTokenContext>(node->parent) != nullptr)
+                    AddName(terminal->getText());
+                else if (type == CFlatParser::StringLiteral)
+                    for (const auto& word : InterpolatedNames(terminal->getText()))
+                    {
+                        AddName(word);
+                        ReachPath(word, scope);
+                    }
+                return false;
+            }
+            // A name declared here is not a use.
+            if (auto* declarator = RuleAs<CFlatParser::DirectDeclaratorContext>(node);
+                declarator != nullptr && declarator->declarator() == nullptr)
+            {
+                Code(declarator->assignmentExpression(), scope);
+                return false;
+            }
+            // Whatever such a block needs is what it tests.
+            if (auto* expected = RuleAs<CFlatParser::ExpectErrorStatementContext>(node))
+                return expected->compoundStatement() == nullptr;
+            if (auto* test = RuleAs<CFlatParser::TypeCheckExpressionContext>(node))
+                for (auto* type : test->typeSpecifier()) Types(type, scope, true);
+            if (auto* label = RuleAs<CFlatParser::LabeledStatementContext>(node))
+            {
+                Types(label->typeSpecifier(), scope, true);
+                if (label->FatArrow() != nullptr) Types(label->constantExpression(), scope, true);
+            }
+            return true;
+        });
+    }
+
+    static std::vector<std::string> InterpolatedNames(const std::string& text)
+    {
+        std::vector<std::string> result;
+        if (text.find('{') == std::string::npos) return result;
+        std::string word, qualified;
+        for (char c : text)
+        {
+            if (std::isalnum(static_cast<unsigned char>(c)) || c == '_') { word += c; continue; }
+            if (!word.empty()) result.push_back(word);
+            if (!word.empty() && !qualified.empty()) result.push_back(qualified + word);
+            qualified = c == '.' && !word.empty() ? qualified + word + "." : std::string();
+            word.clear();
+        }
+        return result;
+    }
+
+    // The names a declaration's types use; a default value is code.
+    void Types(antlr4::tree::ParseTree* root, const std::string& scope, bool tested = false)
+    {
+        Walk(root, [&](antlr4::tree::ParseTree* node)
+        {
+            const bool value = RuleAs<CFlatParser::InitializerContext>(node) != nullptr
+                || RuleAs<CFlatParser::AssignmentExpressionContext>(node) != nullptr;
+            if (value && !tested)
+            {
+                Code(node, scope);
+                return false;
+            }
+            if (auto* terminal = TreeAs<antlr4::tree::TerminalNode>(node);
+                terminal != nullptr && terminal->getSymbol()->getType() == CFlatParser::Identifier
+                && (tested || RuleAs<CFlatParser::DirectDeclaratorContext>(node->parent) == nullptr))
+                Resolve(terminal, scope, tested);
+            return true;
+        });
+    }
+
+    // As Types, without what an imported template (`list<B>`) only points at.
+    void HeldTypes(antlr4::tree::ParseTree* root, const std::string& scope)
+    {
+        Walk(root, [&](antlr4::tree::ParseTree* node)
+        {
+            if (auto* parameters = RuleAs<CFlatParser::GenericTypeParametersContext>(node))
+            {
+                auto* name = parameters->getStart()->getTokenIndex() > 0
+                    ? listener.GetTokens()->get(parameters->getStart()->getTokenIndex() - 1) : nullptr;
+                return name != nullptr && listener.fileNamesByLast_.count(name->getText()) != 0;
+            }
+            if (auto* terminal = TreeAs<antlr4::tree::TerminalNode>(node);
+                terminal != nullptr && terminal->getSymbol()->getType() == CFlatParser::Identifier)
+                Resolve(terminal, scope);
+            return true;
+        });
+    }
+
+    void Signature(const Member& member)
+    {
+        auto* function = RuleAs<CFlatParser::FunctionDefinitionContext>(member.Tree);
+        if (function == nullptr)
+        {
+            Types(member.Tree, member.Scope);
+            return;
+        }
+        // Compiled, or inlined, where it is called: its body counts.
+        if (function->genericTypeParameters() != nullptr || IsReturnBlockFunction(function))
+        {
+            Template(function, member.Scope);
+            return;
+        }
+        signatures.emplace_back(function, member.Scope);
+        Types(function->declarationSpecifiers(), member.Scope);
+        Types(function->parameterTypeList(), member.Scope);
+    }
+
+    void Template(antlr4::ParserRuleContext* tree, const std::string& scope)
+    {
+        std::unordered_set<std::string> own;
+        Walk(tree, [&](antlr4::tree::ParseTree* node)
+        {
+            auto* function = RuleAs<CFlatParser::FunctionDefinitionContext>(node);
+            auto* str = RuleAs<CFlatParser::StructDefinitionContext>(node);
+            auto* cls = RuleAs<CFlatParser::ClassDefinitionContext>(node);
+            auto* iface = RuleAs<CFlatParser::InterfaceDefinitionContext>(node);
+            auto* parameters = function != nullptr ? function->genericTypeParameters()
+                : str != nullptr ? str->genericTypeParameters() : cls != nullptr ? cls->genericTypeParameters()
+                : iface != nullptr ? iface->genericIdentifier()->genericTypeParameters() : nullptr;
+            if (parameters != nullptr && parameters->typeParameterList() != nullptr)
+                for (auto* entry : parameters->typeParameterList()->typeParameterEntry())
+                    if (entry->typeSpecifier() != nullptr) own.insert(entry->typeSpecifier()->getText());
+            return function == nullptr;
+        });
+        llvm::SaveAndRestore<std::unordered_set<std::string>> hidden(typeParameters, std::move(own));
+        Code(tree, scope);
+    }
+
+    void AddMember(antlr4::tree::ParseTree* tree, CFlatParser::DirectDeclaratorContext* declarator,
+                   const std::string& scope)
+    {
+        const std::string name = declarator != nullptr && declarator->Identifier() != nullptr
+            ? declarator->Identifier()->getText() : std::string();
+        // No plain name: an operator. The type's own name: a constructor.
+        if (allMembers || name.empty() || names.count(name) != 0
+            || name == scope.substr(scope.rfind('.') + 1))
+            Signature({ tree, scope });
+        else
+            waiting[name].push_back({ tree, scope });
+    }
+
+    void Members(antlr4::ParserRuleContext* definition, const std::string& scope)
+    {
+        Walk(definition, [&](antlr4::tree::ParseTree* node)
+        {
+            if (auto* function = RuleAs<CFlatParser::FunctionDefinitionContext>(node))
+                AddMember(function, function->directDeclarator(), scope);
+            else if (auto* method = RuleAs<CFlatParser::InterfaceMethodContext>(node))
+                AddMember(method, method->directDeclarator(), scope);
+            else if (auto* field = RuleAs<CFlatParser::InterfaceFieldContext>(node))
+                AddMember(field, field->directDeclarator(), scope);
+            else if (auto* declaration = RuleAs<CFlatParser::DeclarationContext>(node))
+            {
+                // Building the holder takes the type of a field held by value and its default.
+                for (auto* spec : declaration->declarationSpecifiers()->declarationSpecifier())
+                    if (IsByValueTypeSpecifier(spec)) HeldTypes(spec->typeSpecifier(), scope);
+                auto* list = declaration->initDeclaratorList();
+                if (list != nullptr)
+                    for (auto* item : list->initDeclarator()) Code(item->initializer(), scope);
+                if (list == nullptr) AddMember(declaration->declarationSpecifiers(), nullptr, scope);
+                else for (auto* item : list->initDeclarator())
+                    AddMember(declaration->declarationSpecifiers(),
+                        item->declarator() != nullptr ? item->declarator()->directDeclarator() : nullptr, scope);
+            }
+            else if (auto* base = RuleAs<CFlatParser::BaseSpecifierContext>(node))
+                Types(base, scope);
+            else
+                return node == definition
+                    || (RuleAs<CFlatParser::StructDefinitionContext>(node) == nullptr
+                        && RuleAs<CFlatParser::ClassDefinitionContext>(node) == nullptr
+                        && RuleAs<CFlatParser::DestructorDefinitionContext>(node) == nullptr);
+            return false;
+        });
+    }
+
+    void Expand(size_t index)
+    {
+        const FileName declared = listener.fileNames_[index];
+        if (auto* function = RuleAs<CFlatParser::FunctionDefinitionContext>(declared.Tree))
+            Signature({ function, declared.Scope });
+        else if (auto* global = RuleAs<CFlatParser::DeclarationContext>(declared.Tree))
+        {
+            Types(global->declarationSpecifiers(), declared.Scope);
+            for (auto* item : global->initDeclaratorList()->initDeclarator())
+                Types(item->declarator(), declared.Scope);   // a prototype's parameters
+        }
+        else if (auto* alias = RuleAs<CFlatParser::UsingDeclarationContext>(declared.Tree))
+            Types(alias->typeSpecifier(), declared.Scope);
+        else if (declared.Generic())
+            Template(declared.Tree, declared.Path);
+        else
+            Members(declared.Tree, declared.Path);
+        if (direct && RuleAs<CFlatParser::InterfaceDefinitionContext>(declared.Tree) != nullptr)
+            ReachImplementers(declared.Path.substr(declared.Path.rfind('.') + 1));
+    }
+
+    static bool IsMemberCode(antlr4::tree::ParseTree* node)
+    {
+        return RuleAs<CFlatParser::FunctionDefinitionContext>(node) != nullptr
+            || RuleAs<CFlatParser::DestructorDefinitionContext>(node) != nullptr
+            || RuleAs<CFlatParser::InitializerContext>(node) != nullptr;
+    }
+
+    // A definition the walk compiles now: its bodies and field defaults are code, and the
+    // templates its members name get an instance, behind a pointer too.
+    void Definition(antlr4::ParserRuleContext* definition, const std::string& path)
+    {
+        if (auto entry = listener.fileNamesByPath_.find(path); entry != listener.fileNamesByPath_.end())
+            seen.insert(entry->second.begin(), entry->second.end());
+        Members(definition, path);
+        Walk(definition, [&](antlr4::tree::ParseTree* node)
+        {
+            if (IsMemberCode(node))
+            {
+                Code(node, path);
+                return false;
+            }
+            if (auto* terminal = TreeAs<antlr4::tree::TerminalNode>(node);
+                terminal != nullptr && terminal->getSymbol()->getType() == CFlatParser::Identifier)
+                ReachPath(listener.QualifiedNameAt(terminal), path, Only::Templates);
+            auto* str = RuleAs<CFlatParser::StructDefinitionContext>(node);
+            auto* cls = RuleAs<CFlatParser::ClassDefinitionContext>(node);
+            if (node == definition || (str == nullptr && cls == nullptr)) return true;
+            // A nested template compiles nothing here.
+            if ((str != nullptr ? str->genericTypeParameters() : cls->genericTypeParameters()) == nullptr)
+                Definition(str != nullptr ? static_cast<antlr4::ParserRuleContext*>(str) : cls,
+                    path + "." + (str != nullptr ? str->directDeclarator() : cls->directDeclarator())->getText());
+            return false;
+        });
+    }
+};
+
+bool MainListener::FileName::IsAggregate() const
+{
+    return RuleAs<CFlatParser::StructDefinitionContext>(Tree) != nullptr
+        || RuleAs<CFlatParser::ClassDefinitionContext>(Tree) != nullptr;
+}
+
+// A global, constant or alias: only the walk makes it known.
+bool MainListener::FileName::WalkOnly() const
+{
+    return RuleAs<CFlatParser::DeclarationContext>(Tree) != nullptr
+        || RuleAs<CFlatParser::UsingDeclarationContext>(Tree) != nullptr;
+}
+
+bool MainListener::FileName::Generic() const
+{
+    if (auto* str = RuleAs<CFlatParser::StructDefinitionContext>(Tree)) return str->genericTypeParameters() != nullptr;
+    if (auto* cls = RuleAs<CFlatParser::ClassDefinitionContext>(Tree)) return cls->genericTypeParameters() != nullptr;
+    if (auto* iface = RuleAs<CFlatParser::InterfaceDefinitionContext>(Tree))
+        return iface->genericIdentifier()->genericTypeParameters() != nullptr;
+    return false;
+}
+
+void MainListener::AddFileName(antlr4::ParserRuleContext* tree, const std::string& name, const std::string& scope)
+{
+    const std::string path = scope.empty() ? name : scope + "." + name;
+    fileNamesByPath_[path].push_back(fileNames_.size());
+    fileNamesByLast_[name.substr(name.rfind('.') + 1)].push_back(fileNames_.size());
+    FileName entry;
+    entry.Tree = tree;
+    entry.Path = path;
+    entry.Scope = scope;
+    entry.Start = tree->getStart()->getStartIndex();
+    fileNames_.push_back(std::move(entry));
+}
+
+// By interface or base name, the aggregates of the file that implement it, through other bases too.
+void MainListener::CollectFileImplementers()
+{
+    for (size_t index = 0; index < fileNames_.size(); ++index)
+    {
+        if (!fileNames_[index].IsAggregate()) continue;
+        std::vector<size_t> pending{ index };
+        std::unordered_set<std::string> seen;
+        while (!pending.empty())
+        {
+            auto* tree = fileNames_[pending.back()].Tree;
+            pending.pop_back();
+            for (auto* child : tree->children)
+            {
+                auto* base = RuleAs<CFlatParser::BaseSpecifierContext>(child);
+                if (base == nullptr) continue;
+                const std::string name = base->Identifier().back()->getText();
+                if (!seen.insert(name).second) continue;
+                fileImplementers_[name].push_back(index);
+                if (auto bases = fileNamesByLast_.find(name); bases != fileNamesByLast_.end())
+                    pending.insert(pending.end(), bases->second.begin(), bases->second.end());
+            }
+        }
+    }
+}
+
+const std::vector<size_t>& MainListener::FileNameEdges(size_t index)
+{
+    if (!fileNames_[index].Edges)
+    {
+        FileNameScan scan(*this, true);
+        scan.Expand(index);
+        fileNames_[index].Edges = std::move(scan.found);
+        fileNames_[index].TestsTypeParameter = scan.testsTypeParameter;
+    }
+    return *fileNames_[index].Edges;
+}
+
+// Nothing is left to do for this declaration before code that names it compiles.
+bool MainListener::FileNameDone(const FileName& name)
+{
+    // A global or alias is declared once the walk is past it: at its own position it is not yet known.
+    if (name.WalkOnly() ? name.Start < walkPosition_ : name.Start <= walkPosition_) return true;
+    if (name.IsAggregate())
+        return name.Generic() ? registeredFileTemplates_.count(name.Path) != 0
+                              : HasLayout(name.Path) && aheadComplete_.count(name.Path) != 0;
+    if (auto* iface = RuleAs<CFlatParser::InterfaceDefinitionContext>(name.Tree))
+        return !name.Generic() || preparsedInterfaceDefinitions_.count(iface) != 0;
+    if (auto* function = RuleAs<CFlatParser::FunctionDefinitionContext>(name.Tree))
+        return function->genericTypeParameters() != nullptr || aheadSignatures_.count(function) != 0
+            || !NamesAheadSignature(function);
+    return false;
+}
+
+// True when all this declaration leads to, by any path, is done. Once true it stays true.
+bool MainListener::FileNameClosed(size_t index)
+{
+    std::vector<std::pair<size_t, size_t>> path{ { index, 0 } };   // name, next edge
+    std::unordered_set<size_t> visited{ index };
+    size_t blocked = SIZE_MAX;
+    while (!path.empty() && blocked == SIZE_MAX)
+    {
+        auto [current, next] = path.back();
+        FileName& name = fileNames_[current];
+        if (next == 0 && !name.Closed)
+        {
+            // The answer of last time holds until the name that blocked it is done.
+            if (name.BlockedBy != SIZE_MAX && (!FileNameDone(fileNames_[name.BlockedBy])
+                    || fileNames_[name.BlockedBy].TestsTypeParameter)) blocked = name.BlockedBy;
+            else if (!FileNameDone(name)) blocked = current;
+            if (blocked != SIZE_MAX) break;
+        }
+        if (name.Closed || (next >= FileNameEdges(current).size() && !name.TestsTypeParameter))
+        {
+            path.pop_back();
+            continue;
+        }
+        // `p is T`: what counts is what the caller names, so it is read each time.
+        if (name.TestsTypeParameter)
+        {
+            blocked = current;
+            break;
+        }
+        ++path.back().second;
+        if (const size_t edge = (*fileNames_[current].Edges)[next]; visited.insert(edge).second)
+            path.emplace_back(edge, 0);
+    }
+    if (blocked == SIZE_MAX)
+        for (size_t name : visited) fileNames_[name].Closed = true;
+    else
+        for (const auto& entry : path) fileNames_[entry.first].BlockedBy = blocked;
+    return blocked == SIZE_MAX;
+}
+
+// Whether a definition names anything that leads to a declaration further down. In a file that
+// declares its types before their use the answer is no for each, and the walk does nothing more.
+bool MainListener::NamesLeadFurtherDown(antlr4::ParserRuleContext* definition)
+{
+    auto leads = [&](const std::string& name)
+    {
+        if (closedLastNames_.count(name) != 0) return false;
+        for (const auto* index : { &fileNamesByLast_, &fileImplementers_ })
+            if (auto entry = index->find(name); entry != index->end()
+                && std::ranges::any_of(entry->second, [&](size_t used) { return !FileNameClosed(used); }))
+                return true;
+        closedLastNames_.insert(name);   // closed stays closed
+        return false;
+    };
+    for (size_t i = definition->getStart()->getTokenIndex(); i <= definition->getStop()->getTokenIndex(); ++i)
+    {
+        auto* token = GetTokens()->get(i);
+        if (token->getType() == CFlatParser::Identifier && leads(token->getText())) return true;
+        if (token->getType() == CFlatParser::StringLiteral
+            && std::ranges::any_of(FileNameScan::InterpolatedNames(token->getText()), leads))
+            return true;
+    }
+    return false;
+}
+
+/*
+ * An aggregate whose own members compile before it has a layout: an instance its fields build has
+ * a body that names it, or a nested type names a later sibling or a field of what encloses it.
+ * It is laid out ahead of them.
+ */
+bool MainListener::NestNeededFirst(antlr4::ParserRuleContext* definition, const std::string& rootName)
+{
+    const auto& nest = fileNests_[rootName];
+    std::unordered_map<size_t, size_t> own;   // name, position
+    for (const auto& path : nest)
+        if (auto entry = fileNamesByPath_.find(path); entry != fileNamesByPath_.end())
+            for (size_t index : entry->second)
+                if (!fileNames_[index].Generic()) own.emplace(index, fileNames_[index].Start);
+    auto namesField = [](const FileName& owner, const std::unordered_set<std::string>& names)
+    {
+        bool found = false;
+        FileNameScan::Walk(owner.Tree, [&](antlr4::tree::ParseTree* node)
+        {
+            if (auto* list = RuleAs<CFlatParser::InitDeclaratorListContext>(node))
+                for (auto* item : list->initDeclarator())
+                    found = found || (item->declarator() != nullptr && names.count(
+                        getDirectDeclName(item->declarator()->directDeclarator())) != 0);
+            return node == owner.Tree || (!found && !FileNameScan::IsMemberCode(node)
+                && RuleAs<CFlatParser::StructDefinitionContext>(node) == nullptr
+                && RuleAs<CFlatParser::ClassDefinitionContext>(node) == nullptr);
+        });
+        return found;
+    };
+    std::vector<size_t> templates;
+    std::unordered_set<size_t> seen;
+    std::function<bool(antlr4::ParserRuleContext*, const std::string&)> visit =
+        [&](antlr4::ParserRuleContext* aggregate, const std::string& path)
+    {
+        const size_t start = aggregate->getStart()->getStartIndex();
+        const bool nested = aggregate != definition;
+        FileNameScan named(*this, true), code(*this, true);
+        code.allMembers = false;
+        if (nested) code.Members(aggregate, path);
+        bool needed = false;
+        FileNameScan::Walk(aggregate, [&](antlr4::tree::ParseTree* node)
+        {
+            if (FileNameScan::IsMemberCode(node))
+            {
+                if (nested) code.Code(node, path);
+                return false;
+            }
+            if (auto* terminal = TreeAs<antlr4::tree::TerminalNode>(node);
+                terminal != nullptr && terminal->getSymbol()->getType() == CFlatParser::Identifier)
+                named.ReachPath(QualifiedNameAt(terminal), path, FileNameScan::Only::Templates);
+            auto* str = RuleAs<CFlatParser::StructDefinitionContext>(node);
+            auto* cls = RuleAs<CFlatParser::ClassDefinitionContext>(node);
+            if (node == aggregate || (str == nullptr && cls == nullptr)) return !needed;
+            if ((str != nullptr ? str->genericTypeParameters() : cls->genericTypeParameters()) == nullptr)
+                needed = needed || visit(str != nullptr ? static_cast<antlr4::ParserRuleContext*>(str) : cls,
+                    path + "." + (str != nullptr ? str->directDeclarator() : cls->directDeclarator())->getText());
+            return false;
+        });
+        templates.insert(templates.end(), named.found.begin(), named.found.end());
+        return needed || std::ranges::any_of(code.found, [&](size_t index)
+        {
+            auto other = own.find(index);
+            if (other == own.end()) return false;
+            return other->second > start || (other->second < start
+                && path.starts_with(fileNames_[index].Path + ".") && namesField(fileNames_[index], code.names));
+        });
+    };
+    if (visit(definition, rootName)) return true;
+    // What a template instance compiles: its own code and that of the templates it names.
+    while (!templates.empty())
+    {
+        const size_t index = templates.back();
+        templates.pop_back();
+        if (!seen.insert(index).second) continue;
+        for (size_t edge : FileNameEdges(index))
+        {
+            if (own.count(edge) != 0) return true;
+            if (fileNames_[edge].Generic()) templates.push_back(edge);
+        }
+    }
+    return false;
+}
+
+// Creates the storage of a later type's shared statics. False when one still waits for a layout.
+bool MainListener::DeclareLaterStatics(const std::string& owner)
+{
+    auto* compiler = compilerLLVM;
+    auto scanned = compiler->scannedAggregates_.find(owner);
+    if (scanned == compiler->scannedAggregates_.end()) return true;
+    bool complete = true;
+    for (auto type : scanned->second.Statics)
+    {
+        const std::string name = owner + "." + type.VariableName;
+        // A const static stays undeclared: a folder would read the early zero as its value.
+        if (type.IsArrayView || type.ConstMask != 0 || compiler->GlobalVariableStorage(name) != nullptr)
+            continue;
+        const std::string typeName = compiler->ResolveTypeAlias(type.TypeName);
+        if (auto held = fileAggregates_.find(typeName); !type.Pointer && held != fileAggregates_.end()
+            && !held->second.IsGeneric() && !HasLayout(typeName))
+        {
+            complete = false;
+            continue;
+        }
+        llvm::Type* storage = compiler->GetType(type);
+        if (storage == nullptr || !storage->isSized()) continue;
+        type.VariableName = name;
+        auto* global = compiler->CreateGlobalVariable(type, nullptr, false, type.UserAlignValue);
+        for (const char* mark : { "cflat.forward_definition", "cflat.early_static" })
+            global->setMetadata(mark, llvm::MDNode::get(*compiler->context, {}));
+        compiler->globalVariableTypes[name] = type;
+    }
+    return complete;
+}
+
+// Lays out what `definition` reaches further down (`needed`, in source order), and makes its
+// templates, static members and `unique` signatures known.
+void MainListener::LayOutLaterAggregates(antlr4::ParserRuleContext* definition, const std::string& rootName,
+    bool rootFirst, const std::vector<size_t>& needed,
+    const std::vector<std::pair<CFlatParser::FunctionDefinitionContext*, std::string>>& signatures)
+{
+    const size_t start = definition->getStart()->getStartIndex();
+    std::vector<std::string> roots;
+    llvm::SaveAndRestore<size_t> holder(completingHolderStart_, start);
+    llvm::SaveAndRestore<bool> ahead(completingAhead_, true);
+    llvm::SaveAndRestore<bool> layingOut(layingOutAhead_, true);
+    llvm::SaveAndRestore<bool> preparsing(preparsingAggregateLayouts_, true);
+    llvm::SaveAndRestore<bool> fileScope(global_scope, true);
+    // Records still queued from before are the walk's next drain: their statics belong to it.
+    std::vector<PendingInstantiation> queuedBefore = pendingInstantiations;
+    auto owedStatics = llvm::make_scope_exit([&]
+    {
+        for (auto& record : queuedBefore)
+            if (HasPendingInstanceStatics(record.mangledName))
+            {
+                record.staticsOnly = true;
+                pendingInstantiations.insert(pendingInstantiations.begin(), std::move(record));
+            }
+    });
+    for (size_t index : needed)
+    {
+        const std::string path = fileNames_[index].Path;
+        if (fileInterfaces_.count(path) != 0) PreparseFileInterface(path);
+        else if (fileNames_[index].Generic()) RegisterFileTemplate(path);
+        else if (auto found = fileAggregates_.find(path); found != fileAggregates_.end()
+                 && found->second.Root != rootName
+                 && std::find(roots.begin(), roots.end(), found->second.Root) == roots.end())
+            roots.push_back(found->second.Root);
+    }
+    auto declareStatics = [&]
+    {
+        for (const auto& root : roots)
+            for (const auto& name : fileNests_[root])
+                if (DeclareLaterStatics(name) && HasLayout(name)) aheadComplete_.insert(name);
+    };
+    declareStatics();
+    std::unordered_map<std::string, int> state;
+    auto layOut = [&](const std::string& name, const std::string& waiting)
+    {
+        const size_t deferred = deferredGenericMemberBodies_.size();
+        if (LayoutReady(name, start, waiting, state))
+            CompleteAggregateLayout(name);
+        QueueWaitingInstances(deferred, fileAggregates_.at(name).SourceIndex);
+    };
+    // The definition the walk is at keeps its ordinary parse, unless a later aggregate holds it:
+    // its bodies may need that one.
+    std::string waiting = rootName;
+    std::vector<std::string> holders = roots;
+    std::unordered_set<std::string> seen;
+    while (!rootName.empty() && !rootFirst && !holders.empty())
+    {
+        auto holder = fileAggregates_.find(holders.back());
+        holders.pop_back();
+        if (holder == fileAggregates_.end() || !seen.insert(holder->first).second) continue;
+        for (const auto& held : CollectHeldAggregates(holder->second.Context(), holder->second.Namespace))
+        {
+            rootFirst = rootFirst || held == rootName;
+            holders.push_back(held);
+        }
+    }
+    if (rootFirst)
+    {
+        layOut(rootName, {});
+        state.clear();
+        waiting.clear();
+    }
+    for (const auto& name : roots)
+        if (!HasLayout(name)) layOut(name, waiting);
+    // What the walked aggregate holds through an instance or a template is built before it too.
+    size_t deferred = deferredGenericMemberBodies_.size();
+    if (!rootName.empty() && !HasLayout(rootName))
+    {
+        const FileAggregate& root = fileAggregates_.at(rootName);
+        std::unordered_map<std::string, int> held;
+        std::vector<std::string> ready;
+        for (const auto& name : CollectHeldAggregates(root.Context(), root.Namespace))
+            if (name != rootName && LayoutReady(name, start, rootName, held))
+                ready.push_back(name);
+        if (CompleteHeldAggregates(std::move(ready)))
+        {
+            auto savedSubstitutions = activeTypeSubstitutions;
+            ProcessPendingInstantiations();
+            activeTypeSubstitutions = savedSubstitutions;
+        }
+    }
+    QueueWaitingInstances(deferred, start);
+    declareStatics();   // those of a type that waited for a layout above
+    deferred = deferredGenericMemberBodies_.size();
+    InstantiateLaterSignatures(signatures, start, state);
+    QueueWaitingInstances(deferred, SIZE_MAX);
+}
+
+// Queues the member bodies of the instances a layout done ahead made. `due` is where the walk
+// would have made them.
+void MainListener::QueueWaitingInstances(size_t from, size_t due)
+{
+    for (size_t i = from; i < deferredGenericMemberBodies_.size(); ++i)
+    {
+        const std::string& owner = deferredGenericMemberBodies_[i].ownerName;
+        if (owner.find('$') == std::string::npos) continue;
+        auto queued = std::find_if(waitingInstances_.begin(), waitingInstances_.end(),
+            [&](const auto& entry) { return entry.first == owner; });
+        if (queued == waitingInstances_.end())
+            waitingInstances_.emplace_back(owner, due);
+        else
+            queued->second = std::min(queued->second, due);
+    }
+}
+
+// `unique` is a soft keyword, matched by text as ParseDeclarationSpecifiers does.
+bool MainListener::NamesUnique(CFlatParser::FunctionDefinitionContext* function)
+{
+    bool unique = false;
+    for (antlr4::tree::ParseTree* part : { static_cast<antlr4::tree::ParseTree*>(function->declarationSpecifiers()),
+                                           static_cast<antlr4::tree::ParseTree*>(function->parameterTypeList()) })
+        FileNameScan::Walk(part, [&](antlr4::tree::ParseTree* node)
+        {
+            unique = unique || (TreeAs<antlr4::tree::TerminalNode>(node) != nullptr && node->getText() == "unique");
+            return !unique;
+        });
+    return unique;
+}
+
+// A signature that names a tuple or a generic instance is built ahead too: a call above it
+// reaches that instance before its own parse. Same path as `unique`.
+bool MainListener::NamesAheadSignature(CFlatParser::FunctionDefinitionContext* function)
+{
+    if (NamesUnique(function)) return true;
+    bool instance = false;
+    for (antlr4::tree::ParseTree* part : { static_cast<antlr4::tree::ParseTree*>(function->declarationSpecifiers()),
+                                           static_cast<antlr4::tree::ParseTree*>(function->parameterTypeList()) })
+        FileNameScan::Walk(part, [&](antlr4::tree::ParseTree* node)
+        {
+            instance = instance || RuleAs<CFlatParser::TupleTypeSpecifierContext>(node) != nullptr
+                || RuleAs<CFlatParser::GenericTypeParametersContext>(node) != nullptr;
+            return !instance;
+        });
+    return instance;
+}
+
+// A call above a function returning or taking `unique T*`, a tuple or a generic instance needs that
+// instance built, or the value is refused (or never freed) there. A generic `unique` signature waits.
+void MainListener::InstantiateLaterSignatures(
+    const std::vector<std::pair<CFlatParser::FunctionDefinitionContext*, std::string>>& signatures,
+    size_t position, std::unordered_map<std::string, int>& state)
+{
+    const size_t queued = pendingInstantiations.size();
+    for (const auto& [func, scopeName] : signatures)
+    {
+        if (func->getStart()->getStartIndex() < position || aheadSignatures_.count(func) != 0
+            || !NamesAheadSignature(func))
+            continue;
+        LLVMBackend::NamespaceScope scope(Compiler(func), scopeName);
+        std::vector<std::string> names;
+        std::vector<antlr4::ParserRuleContext*> parts;
+        if (func->declarationSpecifiers() != nullptr) parts.push_back(func->declarationSpecifiers());
+        if (func->parameterTypeList() != nullptr) parts.push_back(func->parameterTypeList());
+        bool ready = true;
+        for (auto* part : parts)
+        {
+            ready = ready && !NamesLaterDeclaration(part, position);
+            FileNameScan::Walk(part, [&](antlr4::tree::ParseTree* node)
+            {
+                if (auto* type = RuleAs<CFlatParser::TypeSpecifierContext>(node))
+                    AddAggregateTypeNames(type, scopeName, names);
+                return true;
+            });
+        }
+        for (const auto& name : names)
+            ready = ready && LayoutReady(name, position, {}, state);
+        if (!ready) continue;
+        for (auto* part : parts)
+            ScanAndQueueGenericTypeUses(part);
+        if (FunctionDeclaresReturnType(func)) getFunctionReturnType(func);
+        ParseParameterTypeList(func->parameterTypeList());
+        aheadSignatures_.insert(func);
+    }
+    if (pendingInstantiations.size() == queued) return;
+    auto savedSubstitutions = activeTypeSubstitutions;
+    ProcessPendingInstantiations();
+    activeTypeSubstitutions = savedSubstitutions;
+}
+
+/*
+ * Members of an instance made by a layout done ahead have no walk position: a body below may need
+ * them compiled. Those that lead to something declared further down wait for it.
+ */
+void MainListener::CompileWaitingInstances(size_t position)
+{
+    if (waitingInstances_.empty()) return;
+    std::vector<std::pair<std::string, size_t>> waiting;
+    waiting.swap(waitingInstances_);
+    for (const auto& [owner, due] : waiting)
+    {
+        const std::string templateName = owner.substr(0, owner.find('$'));
+        auto later = fileAggregates_.find(templateName);
+        // A template nested in a type, or one with a nest of its own, keeps the walk's order.
+        const bool nest = (later != fileAggregates_.end() && later->second.Root != later->first)
+            || std::any_of(deferredGenericMemberBodies_.begin(), deferredGenericMemberBodies_.end(),
+                   [&](const DeferredGenericMemberBody& body)
+                   {
+                       return (body.waitForNestStatics || body.waitForEnclosingLayout)
+                           && (body.ownerName == owner || body.ownerName.starts_with(owner + "."));
+                   });
+        if (nest) continue;
+        // Before `due`, only a body with nothing still to come is compiled; none before its statics.
+        std::function<bool(const TypeSpelling&)> closed = [&](const TypeSpelling& type)
+        {
+            if (auto entry = fileNamesByPath_.find(type.base); entry != fileNamesByPath_.end())
+                for (size_t index : entry->second)
+                    if (!FileNameClosed(index)
+                        || (!fileNames_[index].Generic() && fileNames_[index].Start >= position))
+                        return false;
+            return std::ranges::all_of(type.args, closed);
+        };
+        // A by-value type argument is laid out first, also after `due`.
+        std::function<bool(const TypeSpelling&)> laidOut = [&](const TypeSpelling& type)
+        {
+            return std::ranges::all_of(type.args, [&](const TypeSpelling& arg)
+                { return arg.pointerDepth != 0 || arg.view
+                    || ((fileAggregates_.count(arg.base) == 0 || !arg.args.empty() || HasLayout(arg.base))
+                        && laidOut(arg)); });
+        };
+        TypeSpelling spelling;
+        const bool known = DemangleType(*compilerLLVM, owner, spelling);
+        if (HasPendingInstanceStatics(owner) || (known && !laidOut(spelling))
+            || (position < due && (!pendingInstanceStatics_.empty() || !known || !closed(spelling))))
+            waitingInstances_.emplace_back(owner, due);
+        else
+            ProcessDeferredGenericMemberBodies(0, false, owner);
+    }
+}
+
+void MainListener::CompleteBeforeDefinition(CFlatParser::ExternalDeclarationContext* ctx,
+                                            const std::string& namespaceName)
+{
+    const size_t start = ctx->getStart()->getStartIndex();
+    walkPosition_ = start;
+    std::string rootName;
+    auto layOut = [&]
+    {
+        // Files that declare their aggregates first pay nothing.
+        if (start > lastLaterNeedStart_) return;
+        // The file scan does not look inside `expect_error` blocks, so nothing there completes ahead.
+        for (auto* parent = ctx->parent; parent != nullptr; parent = parent->parent)
+            if (RuleAs<CFlatParser::ExpectErrorDeclarationContext>(parent) != nullptr) return;
+        antlr4::ParserRuleContext* definition = nullptr;
+        auto qualified = [&](const std::string& name)
+        { return namespaceName.empty() ? name : namespaceName + "." + name; };
+        // A template compiles nothing where it is written.
+        if (auto* str = ctx->structDefinition(); str != nullptr && str->genericTypeParameters() == nullptr)
+        {
+            definition = str;
+            rootName = qualified(str->directDeclarator()->getText());
+        }
+        else if (auto* cls = ctx->classDefinition(); cls != nullptr && cls->genericTypeParameters() == nullptr)
+        {
+            definition = cls;
+            rootName = qualified(cls->directDeclarator()->getText());
+        }
+        else if (auto* func = ctx->functionDefinition(); func != nullptr && func->genericTypeParameters() == nullptr)
+            definition = func;
+        else if (auto* program = ctx->programDefinition())
+            definition = program;
+        else if (auto* declaration = ctx->declaration())
+        {
+            // A list of prototypes needs no layout.
+            auto* list = declaration->initDeclaratorList();
+            if (list != nullptr && !std::ranges::all_of(list->initDeclarator(), [](auto* init)
+                    { return init->declarator() != nullptr && init->declarator()->children.size() > 1; }))
+                definition = declaration;
+        }
+        if (definition == nullptr) return;
+        if (!rootName.empty())
+        {
+            auto found = fileAggregates_.find(rootName);
+            if (found == fileAggregates_.end() || found->second.Context() != definition
+                || found->second.IsGeneric())
+                rootName.clear();
+        }
+        if (std::unordered_map<std::string, int> state; !rootName.empty())
+            FoldLaterSizeofConsts(definition, start, rootName, state);
+        const bool rootFirst = !rootName.empty() && NestNeededFirst(definition, rootName);
+        if (!rootFirst && !NamesLeadFurtherDown(definition)) return;
+        FileNameScan scan(*this);
+        if (!rootName.empty())
+        {
+            scan.Definition(definition, rootName);
+            for (const auto& name : CollectHeldAggregates(definition, namespaceName))
+                scan.ReachPath(name, {});
+        }
+        else if (auto* global = ctx->declaration())
+        {
+            // A pointer needs no layout, only what its value names.
+            for (auto* spec : global->declarationSpecifiers()->declarationSpecifier())
+                if (IsByValueTypeSpecifier(spec)) scan.Types(spec, namespaceName);
+            scan.Code(global->initDeclaratorList(), namespaceName);
+        }
+        else
+            scan.Code(definition, namespaceName);
+        // An operator names no declaration at its use, so every operator below this point whose result or
+        // parameters name a tuple or instance is taken as reached: its layout and signature come ahead.
+        for (const auto& [op, opScope] : aheadOperators_)
+            if (op->getStart()->getStartIndex() > start && aheadSignatures_.count(op) == 0)
+            {
+                scan.signatures.emplace_back(op, opScope);
+                scan.Types(op->declarationSpecifiers(), opScope);
+                scan.Types(op->parameterTypeList(), opScope);
+            }
+        std::vector<size_t> needed;
+        for (size_t index : scan.found)
+        {
+            const FileName& name = fileNames_[index];
+            auto own = fileAggregates_.find(name.Path);
+            if (!name.WalkOnly() && !FileNameDone(name)
+                && (rootName.empty() || own == fileAggregates_.end() || own->second.Root != rootName))
+                needed.push_back(index);
+        }
+        if (needed.empty() && !rootFirst) return;
+        std::ranges::sort(needed);
+        LayOutLaterAggregates(definition, rootName, rootFirst, needed, scan.signatures);
+    };
+    layOut();
+    // A definition not laid out yet may be a type argument: its own parse comes first.
+    if (rootName.empty() || HasLayout(rootName))
+        CompileWaitingInstances(start);
+}
+
 void MainListener::PreparseAggregateDefinitions(
     CFlatParser::TranslationUnitContext* ctx,
     const std::vector<CFlatParser::FunctionDefinitionContext*>& deferredFunctions)
 {
         if (ctx == nullptr) return;
+        undeclaredMethods_.insert(deferredFunctions.begin(), deferredFunctions.end());
+        auto declared = llvm::make_scope_exit([&] { undeclaredMethods_.clear(); });
         std::unordered_map<std::string, std::vector<size_t>> earlierAggregateUses;
         std::unordered_set<std::string> genericTemplateUses;
         struct PointerAccessMember
@@ -2094,59 +3883,10 @@ void MainListener::PreparseAggregateDefinitions(
         std::vector<PointerFieldAccessPath> pointerFieldAccessPaths;
         auto nominalTypeName = [&](CFlatParser::TypeSpecifierContext* type,
                                    const std::string& namespaceName) -> std::string {
-            if (type == nullptr) return {};
-            std::string name;
-            bool genericTemplate = false;
-            if (auto* qualified = type->qualifiedGenericIdentifier())
-            {
-                genericTemplate = qualified->genericTypeParameters() != nullptr;
-                if (qualified->Identifier() != nullptr) name = qualified->Identifier()->getText();
-                for (auto* member : qualified->memberNameToken())
-                    name += "." + member->getText();
-                if (!name.empty())
-                    name = compilerLLVM->ResolveTypeAlias(name);
-            }
-            else if (auto* root = type->rootQualifiedTypeName())
-            {
-                for (auto* id : root->Identifier())
-                    name += (name.empty() ? "" : ".") + id->getText();
-            }
-            else if (auto* generic = type->genericIdentifier())
-            {
-                genericTemplate = generic->genericTypeParameters() != nullptr;
-                if (generic->Identifier() == nullptr) return {};
-                const std::string bare = generic->Identifier()->getText();
-                for (std::string scope = namespaceName; ;)
-                {
-                    const std::string candidate = scope.empty() ? bare : scope + "." + bare;
-                    if (compilerLLVM->dataStructures.count(candidate) != 0
-                        || (genericTemplate && compilerLLVM->AnyGenericTypeTemplateNamed(candidate)))
-                    {
-                        name = candidate;
-                        break;
-                    }
-                    const auto dot = scope.rfind('.');
-                    if (dot == std::string::npos)
-                    {
-                        name = bare;
-                        break;
-                    }
-                    else scope.resize(dot);
-                }
-            }
-            if (name.empty()) return {};
-            if (genericTemplate)
-                return compilerLLVM->AnyGenericTypeTemplateNamed(name) ? name : std::string();
-            name = compilerLLVM->ResolveTypeAlias(name);
-            auto found = compilerLLVM->dataStructures.find(name);
-            return found != compilerLLVM->dataStructures.end() && found->second.StructType != nullptr
-                && found->second.StructType->isOpaque() ? name : std::string();
+            return NominalAggregateName(type, namespaceName);
         };
         auto isByValueTypeSpecifier = [](CFlatParser::DeclarationSpecifierContext* spec) {
-            if (spec == nullptr || spec->pointer() != nullptr || spec->Question() != nullptr
-                || ArrayPtrOf(spec) != nullptr)
-                return false;
-            return !IsArrayViewArg(spec);
+            return IsByValueTypeSpecifier(spec);
         };
         auto genericTemplateName = [&](CFlatParser::TypeSpecifierContext* type,
                                        const std::string& namespaceName) -> std::string {
@@ -2441,16 +4181,17 @@ void MainListener::PreparseAggregateDefinitions(
             }
             ~PreparingAggregateLayoutsScope() { flag = previous; }
         } preparingScope(preparsingAggregateLayouts_);
-        struct AggregateDefinition
-        {
-            CFlatParser::StructDefinitionContext* Struct = nullptr;
-            CFlatParser::ClassDefinitionContext* Class = nullptr;
-            std::string Namespace;
-            size_t SourceIndex = 0;
+        auto recordAggregate = [&](const std::string& typeName, CFlatParser::StructDefinitionContext* str,
+                                   CFlatParser::ClassDefinitionContext* cls,
+                                   const std::string& namespaceName, antlr4::ParserRuleContext* node) {
+            auto outer = fileAggregates_.find(namespaceName);
+            const std::string root = outer == fileAggregates_.end() ? typeName : outer->second.Root;
+            const size_t start = node->getStart()->getStartIndex();
+            if (fileAggregates_.count(typeName) == 0) fileNests_[root].push_back(typeName);
+            AddFileName(node, typeName.substr(namespaceName.empty() ? 0 : namespaceName.size() + 1), namespaceName);
+            fileAggregates_[typeName] = { str, cls, namespaceName, start, root };
+            lastLaterNeedStart_ = std::max(lastLaterNeedStart_, start);
         };
-        std::unordered_map<std::string, AggregateDefinition> aggregateDefinitions;
-        std::unordered_map<std::string,
-            std::pair<CFlatParser::InterfaceDefinitionContext*, std::string>> interfaceDefinitions;
         std::function<void(CFlatParser::StructDefinitionContext*, const std::string&)> collectStructDefinition;
         std::function<void(CFlatParser::ClassDefinitionContext*, const std::string&)> collectClassDefinition;
         std::function<void(CFlatParser::ExternalDeclarationContext*, const std::string&)> collectDefinitions;
@@ -2499,9 +4240,31 @@ void MainListener::PreparseAggregateDefinitions(
                     const std::string typeName = namespaceName.empty()
                         ? generic->Identifier()->getText()
                         : namespaceName + "." + generic->Identifier()->getText();
-                    interfaceDefinitions[typeName] = { iface, namespaceName };
+                    fileInterfaces_[typeName] = { iface, namespaceName };
+                    AddFileName(iface, generic->Identifier()->getText(), namespaceName);
                 }
             }
+            if (auto* func = ext->functionDefinition(); func != nullptr && func->directDeclarator() != nullptr)
+            {
+                AddFileName(func, getDirectDeclName(func->directDeclarator()), namespaceName);
+                if (NamesAheadSignature(func)) lastLaterNeedStart_ = std::max(lastLaterNeedStart_, fileNames_.back().Start);
+            }
+            else if (auto* op = ext->functionDefinition(); op != nullptr && NamesAheadSignature(op))
+            {
+                aheadOperators_.emplace_back(op, namespaceName);
+                lastLaterNeedStart_ = std::max(lastLaterNeedStart_, op->getStart()->getStartIndex());
+            }
+            if (auto* alias = ext->usingDeclaration(); alias != nullptr && alias->Identifier() != nullptr)
+                AddFileName(alias, alias->Identifier()->getText(), namespaceName);
+            if (auto* global = ext->declaration(); global != nullptr && global->initDeclaratorList() != nullptr)
+                for (auto* init : global->initDeclaratorList()->initDeclarator())
+                    if (init->declarator() != nullptr && init->declarator()->directDeclarator() != nullptr)
+                    {
+                        const std::string name = getDirectDeclName(init->declarator()->directDeclarator());
+                        AddFileName(global, name, namespaceName);
+                        RecordSizeofConst(global, init, namespaceName.empty() ? name : namespaceName + "." + name,
+                                          namespaceName);
+                    }
             if (auto* ifConst = ext->ifConstDeclaration())
                 collectIfConstDefinitions(ifConst, namespaceName);
         };
@@ -2511,8 +4274,7 @@ void MainListener::PreparseAggregateDefinitions(
             const std::string typeName = namespaceName.empty()
                 ? str->directDeclarator()->getText()
                 : namespaceName + "." + str->directDeclarator()->getText();
-            aggregateDefinitions[typeName] = { str, nullptr, namespaceName,
-                str->getStart()->getStartIndex() };
+            recordAggregate(typeName, str, nullptr, namespaceName, str);
             if (str->genericTypeParameters() == nullptr)
             {
                 for (auto* member : str->aggregateMember())
@@ -2529,8 +4291,7 @@ void MainListener::PreparseAggregateDefinitions(
             const std::string typeName = namespaceName.empty()
                 ? cls->directDeclarator()->getText()
                 : namespaceName + "." + cls->directDeclarator()->getText();
-            aggregateDefinitions[typeName] = { nullptr, cls, namespaceName,
-                cls->getStart()->getStartIndex() };
+            recordAggregate(typeName, nullptr, cls, namespaceName, cls);
             if (cls->genericTypeParameters() == nullptr)
             {
                 for (auto* member : cls->aggregateMember())
@@ -2543,6 +4304,7 @@ void MainListener::PreparseAggregateDefinitions(
         };
         for (auto* ext : ctx->externalDeclaration())
             collectDefinitions(ext, {});
+        CollectFileImplementers();
 
         // A shared static is a global of its type, created with its owner: parse a later type first.
         // The scan already decided every member; an if const condition cannot be evaluated here.
@@ -2566,136 +4328,28 @@ void MainListener::PreparseAggregateDefinitions(
                     recordDeclarationTypes(decl->declarationSpecifiers(), definition.Namespace, definition.SourceIndex);
             }
         };
-        for (const auto& [typeName, definition] : aggregateDefinitions)
+        for (const auto& [typeName, definition] : fileAggregates_)
         {
             recordStaticMemberTypes(definition.Struct, definition);
             recordStaticMemberTypes(definition.Class, definition);
         }
 
-        std::unordered_set<std::string> registeredGenericTemplates;
-        std::function<void(const std::string&)> registerGenericTemplate;
-        registerGenericTemplate = [&](const std::string& typeName) {
-            auto definition = aggregateDefinitions.find(typeName);
-            if (definition == aggregateDefinitions.end()
-                || !registeredGenericTemplates.insert(typeName).second)
-                return;
-            if (auto* str = definition->second.Struct;
-                str != nullptr && str->genericTypeParameters() != nullptr)
-            {
-                LLVMBackend::NamespaceScope scope(Compiler(str), definition->second.Namespace);
-                if (preparsedAggregateDefinitions_.insert(str).second)
-                    ParseStructDefinition(str, {}, definition->second.Namespace);
-            }
-            else if (auto* cls = definition->second.Class;
-                     cls != nullptr && cls->genericTypeParameters() != nullptr)
-            {
-                LLVMBackend::NamespaceScope scope(Compiler(cls), definition->second.Namespace);
-                if (preparsedAggregateClassDefinitions_.insert(cls).second)
-                    ParseClassDefinition(cls, {}, definition->second.Namespace);
-            }
-        };
         for (const auto& typeName : genericTemplateUses)
-            registerGenericTemplate(typeName);
+            RegisterFileTemplate(typeName);
 
-        std::unordered_set<std::string> activeLayoutPreparations;
-        std::unordered_set<std::string> activeInterfacePreparations;
-        std::function<void(const std::string&)> preparseInterface;
-        preparseInterface = [&](const std::string& interfaceName) {
-            auto definition = interfaceDefinitions.find(interfaceName);
-            if (definition == interfaceDefinitions.end()
-                || preparsedInterfaceDefinitions_.count(definition->second.first) != 0
-                || !activeInterfacePreparations.insert(interfaceName).second)
-                return;
-            auto* iface = definition->second.first;
-            LLVMBackend::NamespaceScope scope(Compiler(iface), definition->second.second);
-            for (auto* base : iface->baseSpecifier())
-                preparseInterface(compilerLLVM->ResolveInterfaceName(BaseSpecifierName(base)));
-            ParseInterfaceDefinition(iface, definition->second.second);
-            preparsedInterfaceDefinitions_.insert(iface);
-            activeInterfacePreparations.erase(interfaceName);
-        };
-        std::function<void(const std::string&)> preparseLayout;
-        preparseLayout = [&](const std::string& typeName) {
-            auto definition = aggregateDefinitions.find(typeName);
-            if (definition == aggregateDefinitions.end()
-                || !activeLayoutPreparations.insert(typeName).second)
-                return;
-            if ((definition->second.Struct != nullptr
-                    && definition->second.Struct->genericTypeParameters() != nullptr)
-                || (definition->second.Class != nullptr
-                    && definition->second.Class->genericTypeParameters() != nullptr))
-            {
-                activeLayoutPreparations.erase(typeName);
-                return;
-            }
-            auto existing = compilerLLVM->dataStructures.find(typeName);
-            if (existing != compilerLLVM->dataStructures.end()
-                && existing->second.StructType != nullptr && !existing->second.StructType->isOpaque())
-            {
-                activeLayoutPreparations.erase(typeName);
-                return;
-            }
-            auto* structDef = definition->second.Struct;
-            LLVMBackend::NamespaceScope namespaceScope(
-                Compiler(structDef != nullptr ? static_cast<antlr4::ParserRuleContext*>(structDef)
-                                              : static_cast<antlr4::ParserRuleContext*>(definition->second.Class)),
-                definition->second.Namespace);
-            auto parseTypeDependencies = [&](auto&& self, CFlatParser::TypeSpecifierContext* type) -> void {
-                if (type == nullptr) return;
-                if (std::string dependency = nominalTypeName(type, definition->second.Namespace);
-                    !dependency.empty() && dependency != typeName
-                    && aggregateDefinitions.count(dependency) != 0)
-                {
-                    registerGenericTemplate(dependency);
-                    preparseLayout(dependency);
-                }
-                auto parseGenericArguments = [&](CFlatParser::GenericTypeParametersContext* parameters) {
-                    if (parameters == nullptr || parameters->typeParameterList() == nullptr) return;
-                    for (auto* entry : parameters->typeParameterList()->typeParameterEntry())
-                        if (entry->typeSpecifier() != nullptr && entry->pointer() == nullptr
-                            && entry->arrayTypeSuffix() == nullptr && entry->Identifier() == nullptr)
-                            self(self, entry->typeSpecifier());
-                };
-                if (auto* generic = type->genericIdentifier(); generic != nullptr)
-                    parseGenericArguments(generic->genericTypeParameters());
-                if (auto* qualified = type->qualifiedGenericIdentifier(); qualified != nullptr)
-                    parseGenericArguments(qualified->genericTypeParameters());
-            };
-            auto parseFieldDependencies = [&](const std::vector<CFlatParser::AggregateMemberContext*>& members) {
-                for (auto* member : members)
-                    if (auto* field = member->declaration(); field != nullptr
-                        && field->declarationSpecifiers() != nullptr)
-                        for (auto* spec : field->declarationSpecifiers()->declarationSpecifier())
-                            if (isByValueTypeSpecifier(spec))
-                                if (auto* type = spec->typeSpecifier())
-                                    parseTypeDependencies(parseTypeDependencies, type);
-            };
-            if (structDef != nullptr)
-                parseFieldDependencies(structDef->aggregateMember());
-            else if (auto* classDef = definition->second.Class; classDef != nullptr)
-                parseFieldDependencies(classDef->aggregateMember());
-            if (structDef != nullptr)
-            {
-                if (preparsedAggregateDefinitions_.insert(structDef).second)
-                    ParseStructDefinition(structDef, {}, definition->second.Namespace);
-            }
-            else if (auto* classDef = definition->second.Class; classDef != nullptr)
-            {
-                for (auto* base : classDef->baseSpecifier())
-                    preparseInterface(compilerLLVM->ResolveInterfaceName(BaseSpecifierName(base)));
-                if (preparsedAggregateClassDefinitions_.insert(classDef).second)
-                    ParseClassDefinition(classDef, {}, definition->second.Namespace);
-            }
-            activeLayoutPreparations.erase(typeName);
-        };
         for (const auto& [typeName, uses] : earlierAggregateUses)
         {
-            auto definition = aggregateDefinitions.find(typeName);
-            if (definition != aggregateDefinitions.end()
+            auto definition = fileAggregates_.find(typeName);
+            if (definition != fileAggregates_.end()
                 && std::any_of(uses.begin(), uses.end(), [&](size_t useIndex) {
                     return useIndex < definition->second.SourceIndex;
                 }))
-                preparseLayout(typeName);
+            {
+                // Its array sizes may be constants the walk has not reached: measure those first.
+                std::unordered_map<std::string, int> state;
+                if (!sizeofConsts_.empty()) LayoutReady(typeName, 0, {}, state);
+                CompleteAggregateLayout(typeName);
+            }
         }
         for (const auto& path : pointerFieldAccessPaths)
         {
@@ -2721,18 +4375,18 @@ void MainListener::PreparseAggregateDefinitions(
                 {
                     if (pointerDepth != 1) break;
                     currentType = compilerLLVM->ResolveTypeAlias(field->TypeName);
-                    preparseLayout(currentType);
+                    CompleteAggregateLayout(currentType);
                 }
                 else
                 {
                     if (pointerDepth != 0) break;
                     currentType = compilerLLVM->ResolveTypeAlias(field->TypeName);
-                    preparseLayout(currentType);
+                    CompleteAggregateLayout(currentType);
                 }
             }
         }
         for (const auto& typeName : deferredAggregateTypes)
-            preparseLayout(typeName);
+            CompleteAggregateLayout(typeName);
 }
 
 void MainListener::PrepareDeferredFunctionDefinitions(
@@ -4652,7 +6306,8 @@ bool MainListener::MustWaitForNestStatics(antlr4::ParserRuleContext* aggregate, 
 {
         NestStaticFrame* frame = FindNestStaticFrame(aggregate, name);
         return frame != nullptr && frame->root != aggregate
-            && NestHasStaticMembers(const_cast<antlr4::ParserRuleContext*>(frame->root));
+            && (mutualNests_.count(frame->root) != 0
+                || NestHasStaticMembers(const_cast<antlr4::ParserRuleContext*>(frame->root)));
 }
 
 antlr4::ParserRuleContext* MainListener::OutermostAggregateOf(const antlr4::tree::ParseTree* node)
@@ -4758,6 +6413,156 @@ void MainListener::EmitSharedStatics(antlr4::ParserRuleContext* owner, const std
         global_scope = wasGlobalScope;
 }
 
+// The statics of an aggregate completed ahead are created at its own position, ahead of its members.
+void MainListener::DeferSharedStatics(antlr4::ParserRuleContext* owner, const std::string& ownerName,
+    const SharedStaticMembers& statics, const std::vector<LLVMBackend::DeclTypeAndValue>& fields,
+    const std::vector<LLVMBackend::BitfieldInfo>& bitfields, size_t position, bool instance)
+{
+    NestStaticFrame* frame = FindNestStaticFrame(owner, ownerName);
+    // A nested owner only queues its statics on the frame: nothing is created yet.
+    if (frame != nullptr && frame->root != owner)
+    {
+        EmitSharedStatics(owner, ownerName, statics, fields, bitfields);
+        return;
+    }
+    if (statics.Members.empty() && (frame == nullptr || frame->pending.empty())) return;
+    std::vector<NestStaticFrame::Pending> nested;
+    if (frame != nullptr) nested = std::move(frame->pending);
+    DeferredGenericMemberBody deferred = CaptureMemberContext(owner, ownerName);
+    deferred.kind = DeferredGenericMemberKind::DefaultConstructor;
+    deferred.defaultConstructor = [this, owner, ownerName, statics, fields, bitfields, nested]()
+    {
+        NestFrameScope scope(*this, owner, ownerName, false);
+        if (NestStaticFrame* reopened = FindNestStaticFrame(owner, ownerName))
+            reopened->pending = nested;
+        EmitSharedStatics(owner, ownerName, statics, fields, bitfields);
+        if (aheadDeferredStatics_.erase(ownerName) != 0) QueueAheadRequestsAfter(ownerName);
+    };
+    if (instance)
+    {
+        pendingInstanceStatics_.insert({ ownerName, std::move(deferred) });
+        return;
+    }
+    aheadDeferredStatics_.insert(ownerName);
+    deferredGenericMemberBodies_.insert(deferredGenericMemberBodies_.begin() + position, std::move(deferred));
+}
+
+// The walk reaching an aggregate built ahead: its field types drain, its statics, then its members.
+void MainListener::CompilePreparsedAggregate(const std::string& name)
+{
+    if (auto found = uncheckedInterfaces_.find(name); found != uncheckedInterfaces_.end())
+        for (const auto& interfaceName : found->second)
+            compilerLLVM->VerifyInterfaceImplementation(name, interfaceName);
+    if (auto found = aheadRequests_.find(name); found != aheadRequests_.end())
+    {
+        const std::vector<PendingInstantiation> before = std::exchange(found->second.Before, {});
+        QueueAheadRequests(before, true);
+        if (!aheadDeferredStatics_.contains(name)) QueueAheadRequestsAfter(name);
+    }
+    ProcessDeferredGenericMemberBodies(0, false, name);
+}
+
+void MainListener::QueueAheadRequestsAfter(const std::string& name)
+{
+    auto found = aheadRequests_.find(name);
+    if (found == aheadRequests_.end()) return;
+    const std::vector<PendingInstantiation> after = std::move(found->second.After);
+    aheadRequests_.erase(found);
+    QueueAheadRequests(after, true);
+}
+
+bool MainListener::HasPendingInstanceStatics(const std::string& owner) const
+{
+    return pendingInstanceStatics_.count(owner) != 0;
+}
+
+// Every request for an instance passes here: one built ahead still owes its statics to the walk.
+void MainListener::NoteInstanceRequest(const std::string& templateName, const std::vector<std::string>& typeArgs,
+    const std::string& mangledName, antlr4::ParserRuleContext* site, bool pointerOnly)
+{
+    PendingInstantiation request;
+    request.templateName = templateName;
+    request.typeArgs = typeArgs;
+    request.mangledName = mangledName;
+    request.site = site;
+    request.pointerOnly = pointerOnly;
+    request.staticsOnly = true;
+    if (layingOutAhead_)
+    {
+        if (aheadRequestOwner_.empty() || aheadRequestOwner_ == mangledName) return;
+        AheadRequests& requests = aheadRequests_[aheadRequestOwner_];
+        (aheadPastStatics_ || aheadOwnerIsInstance_ ? requests.After : requests.Before).push_back(std::move(request));
+        return;
+    }
+    if (!aheadRequests_.contains(mangledName) && !HasPendingInstanceStatics(mangledName)) return;
+    if (std::ranges::any_of(pendingInstantiations, [&](const PendingInstantiation& queued)
+            { return queued.staticsOnly && queued.mangledName == mangledName; }))
+        return;
+    pendingInstantiations.push_back(std::move(request));
+}
+
+// A drain inside something built ahead, before its statics, takes what was queued so far with it.
+void MainListener::NoteAheadDrain()
+{
+    if (!layingOutAhead_ || aheadPastStatics_ || aheadRequestOwner_.empty()) return;
+    AheadRequests& requests = aheadRequests_[aheadRequestOwner_];
+    requests.DrainsFirst = true;
+    requests.Before.insert(requests.Before.end(), std::make_move_iterator(requests.After.begin()),
+                           std::make_move_iterator(requests.After.end()));
+    requests.After.clear();
+}
+
+// Asks again, at the walk, for what was asked while something was built ahead.
+void MainListener::QueueAheadRequests(const std::vector<PendingInstantiation>& requests, bool drain)
+{
+    for (const auto& request : requests)
+        NoteInstanceRequest(request.templateName, request.typeArgs, request.mangledName,
+                            request.site, request.pointerOnly);
+    if (!drain) return;
+    auto savedSubstitutions = activeTypeSubstitutions;
+    ProcessPendingInstantiations();
+    activeTypeSubstitutions = savedSubstitutions;
+}
+
+// The walk's first need of an instance built ahead: drains where its own compile would, then makes
+// its statics. What is only queued is picked up by the drain this runs in.
+void MainListener::CreateAheadStatics(const std::string& owner)
+{
+    AheadRequests requests;
+    if (auto found = aheadRequests_.find(owner); found != aheadRequests_.end())
+    {
+        requests = std::move(found->second);
+        aheadRequests_.erase(found);
+    }
+    std::optional<DeferredGenericMemberBody> deferred;
+    if (auto statics = pendingInstanceStatics_.find(owner); statics != pendingInstanceStatics_.end())
+    {
+        deferred = std::move(statics->second);
+        pendingInstanceStatics_.erase(statics);
+    }
+    if (requests.DrainsFirst) QueueAheadRequests(requests.Before, true);
+    if (deferred)
+    {
+        LLVMBackend::BuilderStateGuard savedState(Compiler());
+        RunInMemberContext(*deferred, std::nullopt, [&]() { deferred->defaultConstructor(); });
+    }
+    if (!requests.DrainsFirst) QueueAheadRequests(requests.Before, false);
+    QueueAheadRequests(requests.After, false);
+}
+
+// True when a terminal under `tree` spells the name of an active pack parameter.
+static bool NamesActivePack(const antlr4::tree::ParseTree* tree,
+    const EmptyFastMap<std::string, std::vector<std::string>>& packs)
+{
+    if (packs.empty()) return false;
+    if (auto* terminal = dynamic_cast<const antlr4::tree::TerminalNode*>(tree))
+        return packs.count(terminal->getSymbol()->getText()) != 0;
+    if (auto* rule = dynamic_cast<const antlr4::ParserRuleContext*>(tree))
+        for (auto* child : rule->children)
+            if (NamesActivePack(child, packs)) return true;
+    return false;
+}
+
 void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* ctx, const std::string& nameOverride, const std::string& namespaceName) {
         ResolvedMembersScope memberScope_(resolvedMembers_, (const void*)ctx);
         auto* compiler = Compiler(ctx);
@@ -4782,6 +6587,17 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
             structName = baseName;
         }
         // Nested members of a nest with statics wait for them (see EmitSharedStatics).
+        // A generic instance drained while completing a later aggregate compiles as usual.
+        llvm::SaveAndRestore<bool> ahead(completingAhead_,
+            nameOverride.empty() ? completingAhead_ : layingOutAhead_ && NestHasStaticMembers(ctx));
+        llvm::SaveAndRestore<std::string> requestOwner(aheadRequestOwner_,
+            layingOutAhead_ && (!nameOverride.empty() || aheadRequestOwner_.empty())
+                ? structName : aheadRequestOwner_);
+        llvm::SaveAndRestore<bool> pastStatics(aheadPastStatics_, nameOverride.empty() && aheadPastStatics_);
+        // An instance queues its field types and drains them later; a plain aggregate drains first.
+        llvm::SaveAndRestore<bool> ownerIsInstance(aheadOwnerIsInstance_,
+            !nameOverride.empty() || aheadOwnerIsInstance_);
+        if (layingOutAhead_ && aheadRequestOwner_ == structName) aheadRequests_[structName];
         NestFrameScope nestFrameScope(*this, ctx, structName, !nameOverride.empty());
         const bool deferNestBodies = MustWaitForNestStatics(ctx, structName);
         bool deferBodiesForIncompleteTypeArgument = !nameOverride.empty()
@@ -5093,13 +6909,14 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
         }
 
         // Process nested struct/class definitions before fields so their types are available
+        std::vector<antlr4::ParserRuleContext*> nestedDefinitions;
         for (auto* nestedStruct : MemberStructDefinitions(ctx))
         {
             const std::string key = structName + "." + nestedStruct->directDeclarator()->getText();
             auto it = genericStructTemplates.find(key);
             if (nestedStruct->genericTypeParameters() == nullptr
                 || it == genericStructTemplates.end() || it->second != nestedStruct)
-                ParseStructDefinition(nestedStruct, {}, structName);
+                nestedDefinitions.push_back(nestedStruct);
         }
         for (auto* nestedClass : MemberClassDefinitions(ctx))
         {
@@ -5107,8 +6924,13 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
             auto it = genericClassTemplates.find(key);
             if (nestedClass->genericTypeParameters() == nullptr
                 || it == genericClassTemplates.end() || it->second != nestedClass)
-                ParseClassDefinition(nestedClass, {}, structName);
+                nestedDefinitions.push_back(nestedClass);
         }
+        for (auto* nested : OrderNestedDefinitions(nestedDefinitions, structName, namespaceName))
+            if (auto* nestedStruct = RuleAs<CFlatParser::StructDefinitionContext>(nested))
+                ParseStructDefinition(nestedStruct, {}, structName);
+            else
+                ParseClassDefinition(RuleAs<CFlatParser::ClassDefinitionContext>(nested), {}, structName);
 
         // Push scope so unqualified nested type names resolve (e.g. Inner -> Outer.Inner)
         structScopeStack.push_back(structName);
@@ -5121,16 +6943,14 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
         auto declarationList = MemberDeclarations(ctx);
         std::vector<llvm::Type*> types;
 
-        // Queue and instantiate generic types used in field declarations before
-        // ParseDeclarationList resolves them to LLVM types. Only needed at top-level
-        // (non-template) scope; template instantiations already have activeTypeSubstitutions
-        // or activePackSubstitutions set and their generics are queued via ParseDeclarationSpecifiers.
-        if (activeTypeSubstitutions.empty() && activePackSubstitutions.empty())
-        {
-            for (auto decl : declarationList)
-                ScanAndQueueGenericTypeUses(decl);
+        // Queue generic types named by field declarations and initializers before they are emitted.
+        // A declaration naming an active pack is skipped: its element types are not known yet.
+        for (auto decl : declarationList)
+            if (!NamesActivePack(decl, activePackSubstitutions))
+                ScanAndQueueGenericTypeUses(decl, true, nullptr, false, false, true);
+        // A generic instance only queues: the body it sits in is still being built.
+        if (activeTypeSubstitutions.empty())
             ProcessPendingInstantiations();
-        }
 
         // Build field list, expanding pack fields (T... fieldName -> fieldName_0, fieldName_1, ...)
         std::vector<LLVMBackend::DeclTypeAndValue> declList;
@@ -5257,9 +7077,9 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
         // and registers member functions with the group's lock as a RequiredLock.
         for (auto* lfg : MemberLockFieldGroups(ctx))
         {
-            // Also queue generic types used inside the group.
-            if (activeTypeSubstitutions.empty() && activePackSubstitutions.empty())
-                ScanAndQueueGenericTypeUses(lfg);
+            // Also queue generic types used inside the group (a generic instance too).
+            if (!NamesActivePack(lfg, activePackSubstitutions))
+                ScanAndQueueGenericTypeUses(lfg, true, nullptr, false, false, true);
 
             // Extract the guardian name from the single lock arg expression.
             auto groupArgs = lfg->lockClause()->lockArgList()->expression();
@@ -5444,7 +7264,12 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
 
         if (nameOverride.empty())
             compiler->dataStructures[structName].StaticTraits = ComputeStaticTraits(compiler, ctx, structName);
-        EmitSharedStatics(ctx, structName, sharedStatics, declList, packedBitfields);
+        if (completingAhead_)
+            DeferSharedStatics(ctx, structName, sharedStatics, declList, packedBitfields, deferredBodiesAtEntry,
+                               !nameOverride.empty());
+        else
+            EmitSharedStatics(ctx, structName, sharedStatics, declList, packedBitfields);
+        if (aheadRequestOwner_ == structName) aheadPastStatics_ = true;
         RecheckPendingNontrivialCxxUnionMembers(structName);
         if (deferBodiesForIncompleteTypeArgument)
             for (const auto& field : declList)
@@ -5508,7 +7333,7 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
         if (predeclareConcreteMembers)
             PreDeclareInstantiationMembers(compiler, functionList, baseName, structName, returnType,
                 false, true);
-        if (nestFrameScope.open) CompileWaitingNestMembers(nestFrameScope.deferredAtEntry);
+        if (nestFrameScope.open && !completingAhead_) CompileWaitingNestMembers(nestFrameScope.deferredAtEntry);
         // Flush any nested generic instantiations queued while parsing field declarations,
         // so their constructors exist before this struct's default constructor calls them.
         {
@@ -6590,11 +8415,18 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
         } // end if (!hasExplicitNoArgCtor)
         };
         // A nested struct's default ctor may name the nest's statics (`int k = n + 1`).
-        if (deferNestBodies)
+        // Completed ahead: field defaults may name globals declared above this aggregate.
+        // In the early layout pass nothing its defaults mention need be there yet.
+        if (deferNestBodies || completingAhead_
+            || (preparsingAggregateLayouts_ && nameOverride.empty() && !isCppStruct
+                && !HasEnclosingAggregateContext(ctx)))
         {
+            // Holders compiled before the body must find the constructor, or they zero-fill.
+            if (!isCppStruct && !hasExplicitNoArgCtor)
+                compiler->CreateFunctionDeclaration(structName, returnType, {});
             DeferredGenericMemberBody deferred = CaptureMemberContext(ctx, structName);
             deferred.kind = DeferredGenericMemberKind::DefaultConstructor;
-            deferred.waitForNestStatics = true;
+            deferred.waitForNestStatics = deferNestBodies;
             deferred.defaultConstructor = emitDefaultCtor;
             deferredGenericMemberBodies_.push_back(std::move(deferred));
         }
@@ -8751,9 +10583,9 @@ void MainListener::ParseProgramDefinition(CFlatParser::ProgramDefinitionContext*
         if (activeTypeSubstitutions.empty())
         {
             for (auto decl : ctx->declaration())
-                ScanAndQueueGenericTypeUses(decl);
+                ScanAndQueueGenericTypeUses(decl, true, nullptr, false, false, true);
             for (auto func : ctx->functionDefinition())
-                ScanAndQueueGenericTypeUses(func);
+                ScanAndQueueGenericTypeUses(func, true, nullptr, false, false, true);
             ProcessPendingInstantiations();
         }
 
@@ -9130,6 +10962,17 @@ void MainListener::ParseClassDefinition(CFlatParser::ClassDefinitionContext* ctx
             structName = baseName;
         }
         // Nested members of a nest with statics wait for them (see EmitSharedStatics).
+        // A generic instance drained while completing a later aggregate compiles as usual.
+        llvm::SaveAndRestore<bool> ahead(completingAhead_,
+            nameOverride.empty() ? completingAhead_ : layingOutAhead_ && NestHasStaticMembers(ctx));
+        llvm::SaveAndRestore<std::string> requestOwner(aheadRequestOwner_,
+            layingOutAhead_ && (!nameOverride.empty() || aheadRequestOwner_.empty())
+                ? structName : aheadRequestOwner_);
+        llvm::SaveAndRestore<bool> pastStatics(aheadPastStatics_, nameOverride.empty() && aheadPastStatics_);
+        // An instance queues its field types and drains them later; a plain aggregate drains first.
+        llvm::SaveAndRestore<bool> ownerIsInstance(aheadOwnerIsInstance_,
+            !nameOverride.empty() || aheadOwnerIsInstance_);
+        if (layingOutAhead_ && aheadRequestOwner_ == structName) aheadRequests_[structName];
         NestFrameScope nestFrameScope(*this, ctx, structName, !nameOverride.empty());
         const bool deferNestBodies = MustWaitForNestStatics(ctx, structName);
         bool deferBodiesForIncompleteTypeArgument = !nameOverride.empty()
@@ -9381,13 +11224,14 @@ void MainListener::ParseClassDefinition(CFlatParser::ClassDefinitionContext* ctx
         }
 
         // Process nested struct/class definitions before fields so their types are available
+        std::vector<antlr4::ParserRuleContext*> nestedDefinitions;
         for (auto* nestedStruct : MemberStructDefinitions(ctx))
         {
             const std::string key = structName + "." + nestedStruct->directDeclarator()->getText();
             auto it = genericStructTemplates.find(key);
             if (nestedStruct->genericTypeParameters() == nullptr
                 || it == genericStructTemplates.end() || it->second != nestedStruct)
-                ParseStructDefinition(nestedStruct, {}, structName);
+                nestedDefinitions.push_back(nestedStruct);
         }
         for (auto* nestedClass : MemberClassDefinitions(ctx))
         {
@@ -9395,8 +11239,13 @@ void MainListener::ParseClassDefinition(CFlatParser::ClassDefinitionContext* ctx
             auto it = genericClassTemplates.find(key);
             if (nestedClass->genericTypeParameters() == nullptr
                 || it == genericClassTemplates.end() || it->second != nestedClass)
-                ParseClassDefinition(nestedClass, {}, structName);
+                nestedDefinitions.push_back(nestedClass);
         }
+        for (auto* nested : OrderNestedDefinitions(nestedDefinitions, structName, namespaceName))
+            if (auto* nestedStruct = RuleAs<CFlatParser::StructDefinitionContext>(nested))
+                ParseStructDefinition(nestedStruct, {}, structName);
+            else
+                ParseClassDefinition(RuleAs<CFlatParser::ClassDefinitionContext>(nested), {}, structName);
 
         // Push scope so unqualified nested type names resolve (e.g. Inner -> Outer.Inner)
         structScopeStack.push_back(structName);
@@ -9404,16 +11253,14 @@ void MainListener::ParseClassDefinition(CFlatParser::ClassDefinitionContext* ctx
         auto declarationList = MemberDeclarations(ctx);
         std::vector<llvm::Type*> types;
 
-        // Queue and instantiate generic types used in field declarations before
-        // ParseDeclarationList resolves them to LLVM types. Only needed at top-level
-        // (non-template) scope; template instantiations already have activeTypeSubstitutions
-        // or activePackSubstitutions set and their generics are queued via ParseDeclarationSpecifiers.
-        if (activeTypeSubstitutions.empty() && activePackSubstitutions.empty())
-        {
-            for (auto decl : declarationList)
-                ScanAndQueueGenericTypeUses(decl);
+        // Queue generic types named by field declarations and initializers before they are emitted.
+        // A declaration naming an active pack is skipped: its element types are not known yet.
+        for (auto decl : declarationList)
+            if (!NamesActivePack(decl, activePackSubstitutions))
+                ScanAndQueueGenericTypeUses(decl, true, nullptr, false, false, true);
+        // A generic instance only queues: the body it sits in is still being built.
+        if (activeTypeSubstitutions.empty())
             ProcessPendingInstantiations();
-        }
 
         // Build field list, expanding pack fields (T... fieldName -> fieldName_0, fieldName_1, ...)
         std::vector<LLVMBackend::DeclTypeAndValue> declList;
@@ -9503,8 +11350,8 @@ void MainListener::ParseClassDefinition(CFlatParser::ClassDefinitionContext* ctx
         // Process lock field groups: each group annotates its fields with GuardedBy.
         for (auto* lfg : MemberLockFieldGroups(ctx))
         {
-            if (activeTypeSubstitutions.empty() && activePackSubstitutions.empty())
-                ScanAndQueueGenericTypeUses(lfg);
+            if (!NamesActivePack(lfg, activePackSubstitutions))
+                ScanAndQueueGenericTypeUses(lfg, true, nullptr, false, false, true);
 
             auto groupArgs = lfg->lockClause()->lockArgList()->expression();
             if (groupArgs.empty()) continue;
@@ -9592,7 +11439,12 @@ void MainListener::ParseClassDefinition(CFlatParser::ClassDefinitionContext* ctx
             structType->setBody(llvm::ArrayRef<llvm::Type*>());
         if (nameOverride.empty())
             compiler->dataStructures[structName].StaticTraits = ComputeStaticTraits(compiler, ctx, structName);
-        EmitSharedStatics(ctx, structName, sharedStatics, declList, {});
+        if (completingAhead_)
+            DeferSharedStatics(ctx, structName, sharedStatics, declList, {}, deferredBodiesAtEntry,
+                               !nameOverride.empty());
+        else
+            EmitSharedStatics(ctx, structName, sharedStatics, declList, {});
+        if (aheadRequestOwner_ == structName) aheadPastStatics_ = true;
         compiler->FlushPendingFunctionDeclarations(false);
         RecheckPendingNontrivialCxxUnionMembers(structName);
         if (deferBodiesForIncompleteTypeArgument)
@@ -9652,7 +11504,7 @@ void MainListener::ParseClassDefinition(CFlatParser::ClassDefinitionContext* ctx
         if (predeclareConcreteMembers)
             PreDeclareInstantiationMembers(compiler, functionList, baseName, structName, returnType,
                 false, true);
-        if (nestFrameScope.open) CompileWaitingNestMembers(nestFrameScope.deferredAtEntry);
+        if (nestFrameScope.open && !completingAhead_) CompileWaitingNestMembers(nestFrameScope.deferredAtEntry);
         // Flush any nested generic instantiations queued while parsing field declarations,
         // so their constructors exist before this class's default constructor calls them.
         {
@@ -9746,11 +11598,16 @@ void MainListener::ParseClassDefinition(CFlatParser::ClassDefinitionContext* ctx
         } // end if (!hasExplicitNoArgCtor)
         };
         // A nested struct's default ctor may name the nest's statics (`int k = n + 1`).
-        if (deferNestBodies)
+        // Completed ahead: field defaults may name globals declared above this aggregate.
+        if (deferNestBodies || completingAhead_
+            || (preparsingAggregateLayouts_ && nameOverride.empty() && !HasEnclosingAggregateContext(ctx)))
         {
+            // Holders compiled before the body must find the constructor, or they zero-fill.
+            if (!hasExplicitNoArgCtor)
+                compiler->CreateFunctionDeclaration(structName, returnType, {});
             DeferredGenericMemberBody deferred = CaptureMemberContext(ctx, structName);
             deferred.kind = DeferredGenericMemberKind::DefaultConstructor;
-            deferred.waitForNestStatics = true;
+            deferred.waitForNestStatics = deferNestBodies;
             deferred.defaultConstructor = emitDefaultCtor;
             deferredGenericMemberBodies_.push_back(std::move(deferred));
         }
@@ -10036,8 +11893,14 @@ void MainListener::ParseClassDefinition(CFlatParser::ClassDefinitionContext* ctx
         else
         {
             compiler->RegisterStructInterfaces(structName, ifaceNames);
-            for (const auto& interfaceName : ifaceNames)
-                compiler->VerifyInterfaceImplementation(structName, interfaceName);
+            // Before the walk a method naming a later type is not declared yet: checked at the class.
+            const auto methods = MemberFunctionDefinitions(ctx);
+            if (ctx->parent == nullptr || RuleAs<CFlatParser::ExternalDeclarationContext>(ctx->parent) == nullptr
+                || std::ranges::none_of(methods, [&](auto* method) { return undeclaredMethods_.contains(method); }))
+                for (const auto& interfaceName : ifaceNames)
+                    compiler->VerifyInterfaceImplementation(structName, interfaceName);
+            else
+                uncheckedInterfaces_[structName] = ifaceNames;
         }
 
         // Process any generic instantiations that were queued during this class definition
@@ -10206,7 +12069,7 @@ bool MainListener::CheckValueConstraints(
             auto* predicate = constraint->assignmentExpression();
             if (predicate == nullptr) continue;
 
-            auto folded = FoldCompileTimeInt(Compiler(), predicate);
+            auto folded = FoldCompileTimeIntWide(Compiler(), predicate);
             std::string constraintText = "where " + CollapsedSourceText(constraint);
             if (!folded)
             {
@@ -10731,11 +12594,11 @@ void MainListener::ParseConstructorDefinition(CFlatParser::FunctionDefinitionCon
         // ParseFunctionDefinition scans the parameter list the same way.
         const auto& ctorLocalEnumNames = FunctionLocalEnumNames(func);
         if (auto* paramTypeList = func->parameterTypeList())
-            ScanAndQueueGenericTypeUses(paramTypeList, true, &ctorLocalEnumNames);
+            ScanAndQueueGenericTypeUses(paramTypeList, true, &ctorLocalEnumNames, false, false, true);
         // Pre-scan body for generic instantiations (same as ParseFunctionDefinition)
         if (auto* blockItemList = func->compoundStatement()->blockItemList())
         {
-            ScanAndQueueGenericTypeUses(blockItemList);
+            ScanAndQueueGenericTypeUses(blockItemList, true, nullptr, false, false, true);
             ProcessPendingInstantiations();
         }
         ProcessPendingInstantiations();
@@ -11142,6 +13005,14 @@ void MainListener::ParseConstructorDefinition(CFlatParser::FunctionDefinitionCon
 void MainListener::ParseDestructorDefinition(CFlatParser::DestructorDefinitionContext* ctx, const std::string& structName) {
         auto* compiler = Compiler(ctx);
         LexicalLocalTypeScope lexicalLocalTypeScope(compiler);
+        // The body is a function body: queue the generic instances it names before any block opens
+        // (ParseFunctionDefinition and ParseConstructorDefinition do the same).
+        if (auto* body = ctx->compoundStatement()->blockItemList())
+        {
+            const auto localEnumNames = CollectBodyLocalEnumNames(ctx->compoundStatement(), GetTokens());
+            ScanAndQueueGenericTypeUses(body, true, &localEnumNames, false, false, true);
+            ProcessPendingInstantiations();
+        }
         if (compiler->HasTypeAnnotation(structName, "cpp"))
         {
             LLVMBackend::DeclTypeAndValue thisParam;
@@ -11224,6 +13095,13 @@ void MainListener::ParseDestructorDefinition(CFlatParser::DestructorDefinitionCo
 void MainListener::ParseProgramDestructorDefinition(CFlatParser::DestructorDefinitionContext* ctx, const std::string& name) {
         auto* compiler = Compiler(ctx);
         LexicalLocalTypeScope lexicalLocalTypeScope(compiler);
+        // Same body scan as ParseDestructorDefinition: a `program` teardown body is a function body too.
+        if (auto* body = ctx->compoundStatement()->blockItemList())
+        {
+            const auto localEnumNames = CollectBodyLocalEnumNames(ctx->compoundStatement(), GetTokens());
+            ScanAndQueueGenericTypeUses(body, true, &localEnumNames, false, false, true);
+            ProcessPendingInstantiations();
+        }
         LLVMBackend::DeclTypeAndValue thisParam;
         thisParam.TypeName = name;
         thisParam.VariableName = name + "__";

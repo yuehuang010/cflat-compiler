@@ -3526,6 +3526,106 @@ bool testTupleReturnAndDestructure()
     return result;
 }
 
+// Tuple and generic-instance makers defined BELOW their user: the user's body reaches the
+// instance before the maker's own parse, so it is laid out on demand, like `unique` signatures.
+int tlmDeadCount = 0;
+struct TlmD { int k = 5; TlmD() { } TlmD(TlmD* o) { this.k = o->k; } ~TlmD() { tlmDeadCount++; } };
+class TlmN { int id = 0; TlmN(int i) { this.id = i; } ~TlmN() { tlmDeadCount++; } };
+struct TlmG<T> { T v = default; int k = 5; TlmG() { } TlmG(TlmG<T>* o) { this.k = o->k; } ~TlmG() { tlmDeadCount++; } };
+
+int tlmDestr() { (int a, TlmD b) = tlmMakeTD(); return a + b.k; }
+int tlmAuto() { auto t = tlmMakeTD(); return t.item_0 + t.item_1.k; }
+int tlmField() { return tlmMakeTD().item_0; }
+int tlmArg() { return tlmTake(tlmMakeTD()); }
+int tlmLoop()
+{
+    int s = 0;
+    for (int i = 0; i < 3; i++) { (int a, TlmD b) = tlmMakeTD(); s += a + b.k; }
+    return s;
+}
+int tlmLambda() { Lambda<int()> g = () => { (int a, TlmD b) = tlmMakeTD(); return a + b.k; }; return g(); }
+int tlmGeneric() { return tlmMakeG().k; }
+int tlmUniqueInt() { (int a, unique int* d) = tlmMakeUI(); return a + *d; }
+int tlmUniqueN() { (int a, unique TlmN* p) = tlmMakeUN(); return a + p->id; }
+
+(int, TlmD) tlmMakeTD() { TlmD b = TlmD(); return (1, b); }
+int tlmTake((int, TlmD) t) { return t.item_0 + t.item_1.k; }
+TlmG<int> tlmMakeG() { TlmG<int> g = TlmG<int>(); return g; }
+(int, unique int*) tlmMakeUI() { return (1, new int(4)); }
+(int, unique TlmN*) tlmMakeUN() { return (1, new TlmN(4)); }
+
+// Declared after the signature that names Box<int>*: that instance's member body names tlmLaterGlobal from below.
+int tlmEarly() { return tlmTakeBox(nullptr); }
+struct TlmBox<T> { T v = default; int go() { return tlmLaterGlobal; } };
+int tlmLaterGlobal = 5;
+int tlmTakeBox(TlmBox<int>* p) { return 1; }
+
+// A generic instance with a list and a unique element, named by a signature above its use.
+(list<int>, unique TlmN*) tlmMakeLU() { list<int> l; l.add(1); return (l, new TlmN(2)); }
+int tlmLU() { (list<int> l, unique TlmN* p) = tlmMakeLU(); return l.count() * 10 + p->id; }
+
+// A free operator whose tuple result is declared below its use.
+int tlmOpUse() { TlmA a = default; TlmA b = default; auto t = a + b; return t.item_0; }
+struct TlmA { int x = 2; };
+(int, string) operator+(TlmA a, TlmA b) { string s = "p"; return (a.x + b.x, s.copy()); }
+
+// A unique struct with copy(): a named source copies it, as a plain initializer does.
+[unique] struct TlmCC { int v = 3; ~TlmCC() { tlmDeadCount++; } TlmCC copy() { TlmCC r = default; r.v = this.v + 10; return move r; } };
+(int, TlmCC) tlmMakeCC() { TlmCC k = default; return (1, move k); }
+int tlmCopyable() { auto t = tlmMakeCC(); (int a, TlmCC h) = t; return h.v * 10 + t.item_1.v; }
+
+// A raw binder borrows the pointer of a named source's unique field; a unique binder adopts a raw field.
+int tlmRawBorrow() { auto t = tlmMakeUN(); (int a, TlmN* p) = t; return a + p->id; }
+(int, TlmN*) tlmMakeRaw() { return (1, new TlmN(4)); }
+int tlmAdopt() { (int a, unique TlmN* p) = tlmMakeRaw(); return a + p->id; }
+
+// A generic member default naming a later constant: the instance is emitted after that constant.
+int tlmEarlyConst() { return tlmTakeKB(nullptr) + tlmKB(); }
+struct TlmKB<T> { T v = default; int w = tlmKConst; };
+const int tlmKConst = 3;
+int tlmTakeKB(TlmKB<int>* p) { return 1; }
+int tlmKB() { TlmKB<int> b = default; return b.w; }
+
+// The same through an operator: the early function does not use the generic at all.
+int tlmOpEarly() { TlmA2 a = default; return a.x; }
+struct TlmA2 { int x = 2; };
+struct TlmKS<T> { T v = default; int q = tlmKZ; };
+const int tlmKZ = 5;
+TlmKS<int> operator+(TlmA2 a, TlmA2 b) { TlmKS<int> s = default; return s; }
+int tlmOpConst() { TlmA2 a = default; return tlmOpEarly() + (a + a).q; }
+
+// A select of two method calls yields a temporary: its unique field is taken, freed once (3 + 1 dtor * 10).
+class TlmF { int z = 0; TlmF() { } (int, unique TlmN*) make(int k) { return (k, new TlmN(k)); } };
+int tlmSelectCallsRun(TlmF* f, bool c) { (int a, auto p) = (c ? f->make(1) : f.make(2)); return a + p.id; }
+int tlmSelectCalls() { TlmF f = TlmF(); int before = tlmDeadCount; int r = tlmSelectCallsRun(&f, before >= 0); return r + 1 + (tlmDeadCount - before) * 10; }
+
+bool testTupleLaterMakers()
+{
+    bool result = true;
+    result &= Test("tlm_destr_later", tlmDestr(), 6);
+    result &= Test("tlm_auto_later", tlmAuto(), 6);
+    result &= Test("tlm_field_later", tlmField(), 1);
+    result &= Test("tlm_arg_later", tlmArg(), 6);
+    result &= Test("tlm_loop_later", tlmLoop(), 18);
+    result &= Test("tlm_lambda_later", tlmLambda(), 6);
+    result &= Test("tlm_generic_later", tlmGeneric(), 5);
+    result &= Test("tlm_unique_int_later", tlmUniqueInt(), 5);
+    result &= Test("tlm_unique_class_later", tlmUniqueN(), 5);
+    result &= Test("tlm_global_later", tlmEarly(), 1);
+    result &= Test("tlm_list_unique_later", tlmLU(), 12);
+    result &= Test("tlm_operator_later", tlmOpUse(), 4);
+    result &= Test("tlm_copyable_unique", tlmCopyable(), 133);
+    result &= Test("tlm_raw_borrow_named", tlmRawBorrow(), 5);
+    result &= Test("tlm_raw_adopt_unique", tlmAdopt(), 5);
+    result &= Test("tlm_generic_default_const", tlmEarlyConst(), 4);
+    result &= Test("tlm_generic_default_const_op", tlmOpConst(), 7);
+    result &= Test("tlm_select_method_calls", tlmSelectCalls(), 13);
+    (int, unique int*) tlmHeld = tlmMakeUI();
+    (int mv, unique int* mvd) = move tlmHeld;
+    result &= Test("tlm_unique_move_named", mv + *mvd, 5);
+    return result;
+}
+
 // Builds a (long, char) tuple via field assignment - no '(a, b)' construction expression of
 // this shape exists in the file. Deliberately defined after testTupleReturnAndDestructure.
 (long, char) makeFreshPair()
@@ -10167,6 +10267,7 @@ extern int main()
     total++; passed += testNestedTupleTypeResolution()   ? 1 : 0;
     total++; passed += testT433TupleTypeResolution()     ? 1 : 0;
     total++; passed += testTupleAliasAndElementShapes()  ? 1 : 0;
+    total++; passed += testTupleLaterMakers()            ? 1 : 0;
     total++; passed += testTupleLambdaParamsAndDtors()   ? 1 : 0;
     total++; passed += testTupleArrayView()              ? 1 : 0;
     total++; passed += testITuple()                      ? 1 : 0;
@@ -10305,6 +10406,9 @@ extern int main()
     total++; passed += testLegalNestedGenericDepth();
     total++; passed += testDifferentGenericChains() ? 1 : 0;
     total++; passed += testGenericDependentArguments() ? 1 : 0;
+    total++; passed += testGenericDtorFieldGlobalInstances() ? 1 : 0;
+    total++; passed += testGenericDtorDeadIfConstArm() ? 1 : 0;
+    total++; passed += testGenericIfConstShadowedName() ? 1 : 0;
 
     printf("%d/%d tests passed.\n", passed, total);
     return passed == total ? 0 : 1;
@@ -11710,6 +11814,23 @@ struct GaDMulArg<int K> { int go() { GaDG<K * 2 + 1> a = default; return a.v; } 
 // A type parameter named like a file-scope type measures the type it is bound to.
 struct GaDHidden { i64 p = 0; i64 q = 0; };
 struct GaDHides<type GaDHidden> { int go() { GaDG<sizeof(GaDHidden)> g = default; const int J = sizeof(GaDHidden); GaDG<J> h = default; return g.v * 100 + h.v; } };
+// UVALPARAM: a value parameter folds and reads as its DECLARED type (width, signedness, C promotion).
+struct UvpCmp<u64 K> { int b() { const int J = K > 5 ? 1 : 2; return J; } };
+struct UvpMul<u32 K> { u64 b() { const u64 J = K * 2; return J; } };
+struct UvpDiv<u64 K> { u64 b() { const u64 J = K / 2; return J; } };
+struct UvpMod<u64 K> { u64 b() { const u64 J = K % 10; return J; } };
+struct UvpShr<u64 K> { u64 b() { const u64 J = K >> 1; return J; } };
+struct UvpRun<u32 K> { u64 r() { return K * 2; } };
+struct UvpU32Sub<u32 K> { u64 b() { const u64 J = K - 1; return J; } };
+struct UvpIf<u32 K> { int b() { if const (K - 1 > 5) { return 1; } return 2; } };
+struct UvpArr<u32 K> { i64 n() { int[(K - 1) % 7 + 2] a; return (i64)(sizeof(a) / sizeof(int)); } };
+struct UvpU8<u8 K> { int b() { const int J = K - 1; return J; } };
+struct UvpSizeof<u8 K> { i64 b() { return (i64)sizeof(K); } };
+struct UvpBoolIndex<bool K> { int p() { int[4] g = {10, 20, 30, 40}; int* q = &g[1]; return q[K]; } int w() { int[2][2] m = default; m[K][K] = 6; return m[1][1]; } };
+struct UvpWhere<u32 K> where K - 1 > 5 { int g() { if const (K - 1 > 5) { return 1; } return 2; } };
+struct UvpWhereWide<u64 K> where K > 5 { int g() { return 1; } };
+int uvpBoolVarIndex(bool k) { int[4] g = {10, 20, 30, 40}; int* q = &g[1]; return q[k]; }
+
 bool testGenericDependentArguments()
 {
     bool passed = true;
@@ -11757,5 +11878,117 @@ bool testGenericDependentArguments()
     GaDTuple<5> p17; passed &= Test("dependent argument: tuple element", p17.go(), 4);
     GaDArray<5> p18; passed &= Test("dependent argument: array element", p18.go(), 4);
     GaDMulArg<5> p19; passed &= Test("dependent argument: multiplied", p19.go(), 11);
+    UvpCmp<18446744073709551615> uvp1 = default;
+    passed &= Test("UVALPARAM: u64 compare against 5 folds unsigned", uvp1.b(), 1);
+    UvpMul<4000000000> uvp2 = default;
+    passed &= Test("UVALPARAM: u32 K * 2 wraps at 32 bits", (i64)uvp2.b(), (i64)3705032704);
+    UvpDiv<18446744073709551615> uvp3 = default;
+    passed &= Test("UVALPARAM: u64 K / 2 is unsigned", (i64)uvp3.b(), (i64)9223372036854775807);
+    UvpMod<18446744073709551615> uvp4 = default;
+    passed &= Test("UVALPARAM: u64 K % 10 is unsigned", (i64)uvp4.b(), (i64)5);
+    UvpShr<18446744073709551615> uvp5 = default;
+    passed &= Test("UVALPARAM: u64 K >> 1 is a logical shift", (i64)uvp5.b(), (i64)9223372036854775807);
+    UvpRun<4000000000> uvp6 = default;
+    passed &= Test("UVALPARAM: u32 K * 2 wraps at run time", (i64)uvp6.r(), (i64)3705032704);
+    UvpU32Sub<0> uvp7 = default;
+    passed &= Test("UVALPARAM: u32 K - 1 wraps to 32 bits", (i64)uvp7.b(), (i64)4294967295);
+    UvpIf<0> uvp8 = default;
+    passed &= Test("UVALPARAM: u32 K - 1 under if const", uvp8.b(), 1);
+    UvpArr<0> uvp9 = default;
+    passed &= Test("UVALPARAM: u32 K - 1 wraps in an array size", uvp9.n(), (i64)5);
+    UvpU8<0> uvp10 = default;
+    passed &= Test("UVALPARAM: u8 K - 1 promotes to int", uvp10.b(), -1);
+    UvpSizeof<5> uvp11 = default;
+    passed &= Test("UVALPARAM: sizeof of a u8 value parameter", uvp11.b(), (i64)1);
+    UvpBoolIndex<true> uvp12 = default;
+    passed &= Test("UVALPARAM: a bool value parameter as pointer index", uvp12.p(), 30);
+    passed &= Test("UVALPARAM: a bool value parameter as array index", uvp12.w(), 6);
+    passed &= Test("UVALPARAM: a bool variable as pointer index", uvpBoolVarIndex(true), 30);
+    UvpWhere<0> uvp13 = default;
+    passed &= Test("UVALPARAM: where folds a u32 parameter as if const does", uvp13.g(), 1);
+    UvpWhereWide<18446744073709551615> uvp14 = default;
+    passed &= Test("UVALPARAM: where over a u64 parameter above INT64_MAX", uvp14.g(), 1);
+    return passed;
+}
+
+// DTORGEN: a generic instance named only in a destructor, a generic field initializer, a generic
+// destructor or a global initializer is queued before that code is emitted.
+int dgLive = 0;
+int dgSeen = 0;
+struct DgBox<T> { T v = default; T get() { return v; } DgBox(T a) { v = a; dgLive++; } ~DgBox() { dgLive--; } };
+struct DgUtil<T> { static int size() { return (int)sizeof(T); } };
+struct DgPlainDtor { int x = 1; ~DgPlainDtor() { dgSeen = DgBox<int>(3).get() + DgUtil<i64>.size(); } };
+struct DgFieldG<T> { int x = DgUtil<T>.size() + DgBox<int>(2).get(); };
+struct DgGenDtor<T> { int x = 1; ~DgGenDtor() { dgSeen = DgBox<T>((T)5).get(); } };
+namespace DgNs
+{
+    struct DgBox<T> { T v = default; T get() { return v + 100; } DgBox(T a) { v = a; } };
+    struct DgNsG<T> { int x = DgBox<T>((T)5).get(); };
+}
+int dgGlobal = DgUtil<i64>.size() + DgBox<int>(4).get();
+bool testGenericDtorFieldGlobalInstances()
+{
+    bool passed = true;
+    { DgPlainDtor p = default; }
+    passed &= Test("DTORGEN: destructor of a plain struct names a generic instance only there", dgSeen, 11);
+    passed &= Test("DTORGEN: that destructor's instances are built and freed once", dgLive, 0);
+    DgFieldG<i64> fg = default;
+    passed &= Test("DTORGEN: generic field initializer names instances only there", fg.x, 10);
+    { DgGenDtor<i16> gd = default; }
+    passed &= Test("DTORGEN: destructor of a generic names an instance only there", dgSeen, 5);
+    passed &= Test("DTORGEN: generic destructor's instance is built and freed once", dgLive, 0);
+    passed &= Test("DTORGEN: global initializer names generic instances only there", dgGlobal, 12);
+    DgNs.DgNsG<int> ng = default;
+    passed &= Test("DTORGEN: namespace generic field resolves its own template", ng.x, 105);
+    return passed;
+}
+
+// DTORGEN r2: an untaken if const arm names no instance (its body is invalid if built); a taken arm does.
+int dgDeadRuns = 0;
+int dgDeadBump() { dgDeadRuns++; return 1; }
+struct DgDeadStat<T> { int v = 0; static int s = dgDeadBump(); };
+struct DgTakenStat<T> { static int s = 11; };
+struct DgBadStat<T> { T v = default; int f() { return v.nosuch; } };
+struct DgDeadPlain { int x = 1; ~DgDeadPlain() { if const (false) { DgBadStat<int> b = default; dgSeen = b.f(); } } };
+struct DgDeadGen<T> { int x = 2; ~DgDeadGen() { if const (sizeof(T) > 100) { DgBadStat<T> b = default; dgSeen = b.f(); } if const (sizeof(T) > 4) { dgSeen = DgTakenStat<T>.s; } } };
+function<int(int)> dgDeadLambda = (int x) => { if const (false) { DgDeadStat<int> d = default; return d.v + DgDeadStat<int>.s; } else { return x; } };
+struct DgVar<T...> { int x = DgUtil<i64>.size(); T v = default; };
+bool testGenericDtorDeadIfConstArm()
+{
+    bool passed = true;
+    dgSeen = 0;
+    { DgDeadPlain p = default; }
+    passed &= Test("DTORGEN: dead if const arm of a destructor names no instance", dgDeadRuns, 0);
+    { DgDeadGen<i64> g = default; }
+    passed &= Test("DTORGEN: taken arm of a generic destructor still builds its instance", dgSeen, 11);
+    passed &= Test("DTORGEN: dead arm of a generic destructor names no instance", dgDeadRuns, 0);
+    passed &= Test("DTORGEN: dead arm in a global's lambda is not instantiated", dgDeadLambda(4), 4);
+    passed &= Test("DTORGEN: that global's lambda built no dead static", dgDeadRuns, 0);
+    DgVar<int, i64> dv = default;
+    passed &= Test("DTORGEN: variadic generic field initializer names other instances", dv.x, 8);
+    return passed;
+}
+
+// DTORGEN r3: a body-local name shadowing a file-scope const must pick the arm the body really takes.
+const int UsA = 0;
+const int UsB = 1;
+const int UsC = 0;
+const int UsD = 0;
+int UsDtorRan = 0;
+struct UsUtil<T> { static int size() { return (int)sizeof(T); } };
+int UsFnA() { const int UsA = 1; if const (UsA) { return UsUtil<i64>.size(); } return 0; }
+int UsFnB() { const int UsB = 0; if const (UsB) { return 0; } else { return UsUtil<i64>.size(); } }
+struct UsS { int x = 1; void m() { const int UsC = 1; if const (UsC) { x = UsUtil<i64>.size(); } } };
+struct UsDt { int x = 1; ~UsDt() { const int UsD = 1; if const (UsD) { UsDtorRan = UsUtil<i64>.size(); } } };
+bool testGenericIfConstShadowedName()
+{
+    bool passed = true;
+    passed &= Test("DTORGEN: body-local const shadowing a file-scope const takes its arm", UsFnA(), 8);
+    passed &= Test("DTORGEN: else arm taken under a shadowing local const", UsFnB(), 8);
+    UsS us = default;
+    us.m();
+    passed &= Test("DTORGEN: method's shadowing local const takes its arm", us.x, 8);
+    { UsDt ud = default; }
+    passed &= Test("DTORGEN: destructor's shadowing local const takes its arm", UsDtorRan, 8);
     return passed;
 }

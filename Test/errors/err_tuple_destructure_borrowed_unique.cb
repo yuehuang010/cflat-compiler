@@ -1,0 +1,45 @@
+// Destructuring a NAMED tuple into a move-only binder takes the field out of its source, so it
+// needs `move`, as a plain `unique` initializer does. Without it the source would keep the
+// pointer and free it again. A call result, a construction and `move t` are accepted (test_generics.cb
+// testTupleLaterMakers). Scoped, so the error must occur inside the block.
+
+(int, unique int*) tlmBorrowMake() { return (1, new int(4)); }
+
+(int, unique int*) tlmInner() { return (2, new int(3)); }
+(int, unique int*) tlmTempMake() { return (1, new int(4)); }
+(int, (int, unique int*)) tlmNestMake() { return (1, tlmInner()); }
+
+extern int main()
+{
+    expect_error("from borrowed value 't' - the source still owns it") {
+        (int, unique int*) t = tlmBorrowMake();
+        (int a, unique int* d) = t;
+    }
+    // A nested owning field (a tuple holding a unique) is borrowed too: refused like its plain declaration.
+    expect_error("from borrowed value 'n' - the source still owns it") {
+        (int, (int, unique int*)) n = tlmNestMake();
+        (int a, auto q) = n;
+    }
+    // A raw binder over a unique field of a temporary would outlive its owner: refused as a plain binding is.
+    expect_error("cannot bind a field taken from a temporary") {
+        (int a, int* p) = tlmTempMake();
+    }
+    // A select of two names borrows the arm taken: the owning field is refused as a borrowed source.
+    expect_error("from a borrowed value - the source still owns it") {
+        auto t = tlmTempMake();
+        auto u = tlmTempMake();
+        (int a, unique int* d) = 1 == 0 ? t : u;
+    }
+    // Parentheses around the select do not hide the named arm.
+    expect_error("from a borrowed value - the source still owns it") {
+        auto t = tlmTempMake();
+        auto u = tlmTempMake();
+        (int a, unique int* d) = (1 == 0 ? t : u);
+    }
+    // A unique binder over a raw field of a named tuple would take a pointer its owner still frees.
+    expect_error("from a borrowed value - the source still owns it") {
+        (int, int*) r = (1, new int(3));
+        (int a, unique int* d) = r;
+    }
+    return 0;
+}

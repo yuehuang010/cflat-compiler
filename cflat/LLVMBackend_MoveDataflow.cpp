@@ -3206,6 +3206,9 @@ llvm::Value* LLVMBackend::EmitAbiLoweredCall(const FunctionSymbol& candidate, st
             "", candidate.HasCFlatDefinition());
         ci->setCallingConv(candidate.Function->getCallingConv());
         ApplyAbiCallAttributes(ci, recipe);
+        // The returned value is reloaded from a register-return temp, which hides this call from the
+        // ownership gates at the caller: gate retained join-arm temps on the call itself.
+        DropRetainedJoinArmPtrTemps(ci);
         if (candidate.Function->hasRetAttribute(llvm::Attribute::SExt))
             ci->addRetAttr(llvm::Attribute::SExt);
         if (candidate.Function->hasRetAttribute(llvm::Attribute::ZExt))
@@ -4874,9 +4877,28 @@ namespace
 void LLVMBackend::RecordReceiverScanFacts(const std::string& uniqueName, ReceiverScanFacts facts)
 {
     if (uniqueName.empty()) return;
-    readOnlyMethodMemo_.clear();
+    // A function seen for the first time may be a new candidate anywhere.
+    if (receiverScanFacts_.count(uniqueName) != 0) ForgetReadOnlyMethod(uniqueName);
+    else readOnlyMethodMemo_.clear();
     if (facts.File.empty()) facts.File = sourceFileName;
     receiverScanFacts_[uniqueName] = std::move(facts);
+}
+
+// Drops the answer for this function and every answer that was computed from it.
+void LLVMBackend::ForgetReadOnlyMethod(const std::string& uniqueName)
+{
+    std::vector<std::string> pending{ uniqueName };
+    while (!pending.empty())
+    {
+        const std::string name = std::move(pending.back());
+        pending.pop_back();
+        readOnlyMethodMemo_.erase(name);
+        if (auto users = readOnlyDependents_.find(name); users != readOnlyDependents_.end())
+        {
+            pending.insert(pending.end(), users->second.begin(), users->second.end());
+            readOnlyDependents_.erase(users);
+        }
+    }
 }
 
 bool LLVMBackend::IsNativeReceiverMethod(const FunctionSymbol& method) const
@@ -4914,10 +4936,22 @@ bool LLVMBackend::IsReadOnlyMethod(const FunctionSymbol& method)
     auto nativeStruct = [&](const std::string& name) {
         return dataStructures.count(name) != 0 && !IsCxxRecord(name) && !IsInterfaceType(name);
     };
+    // The answer being computed, and the return summaries being evaluated for it.
+    std::string current;
+    std::vector<std::string> evaluating;
+    auto consulted = [&](const std::string& name) {
+        readOnlyDependents_[name].push_back(current);
+        if (!evaluating.empty()) readOnlyDependents_[name].push_back(evaluating.back());
+    };
     // Codegen's own overload choice at a call site of `owner`'s body: null until that body was
     // emitted, or when the site never reached overload resolution (the caller falls back).
     auto chosen = [&](const std::string& owner, const void* site) -> const FunctionSymbol* {
-        if (receiverBodiesEmitted_.count(owner) == 0) { ++receiverFallbackConsults_; return nullptr; }
+        if (receiverBodiesEmitted_.count(owner) == 0)
+        {
+            consulted(owner);
+            ++receiverFallbackConsults_;
+            return nullptr;
+        }
         if (site == nullptr) return nullptr;
         auto body = receiverCallResolution_.find(owner);
         if (body == receiverCallResolution_.end()) return nullptr;
@@ -4974,16 +5008,23 @@ bool LLVMBackend::IsReadOnlyMethod(const FunctionSymbol& method)
     bool provenanceChanged = false;
     auto evaluateProvenance = [&](const std::string& unique) {
         const ReceiverScanFacts& facts = receiverScanFacts_.at(unique);
+        evaluating.push_back(unique);
+        bool fromReceiver = false;
         for (const auto& r : facts.Returns)
         {
-            if (r.Kind == 2) return true;
             if (r.Kind == 1) continue;
-            if (walk(unique, facts, r.Source, 0).has_value()) return true;
+            if (r.Kind == 2 || walk(unique, facts, r.Source, 0).has_value())
+            {
+                fromReceiver = true;
+                break;
+            }
         }
-        return false;
+        evaluating.pop_back();
+        return fromReceiver;
     };
     std::function<bool(const FunctionSymbol&)> resultIsReceiver = [&](const FunctionSymbol& callee) -> bool {
         const std::string& unique = callee.UniqueName;
+        consulted(unique);
         if (receiverScanFacts_.count(unique) == 0 || provenanceNesting > 256) return true;
         if (auto it = provenance.find(unique); it != provenance.end()) return it->second;
         provenance[unique] = false;
@@ -5157,6 +5198,7 @@ bool LLVMBackend::IsReadOnlyMethod(const FunctionSymbol& method)
             return;
         }
         if (callee.IsExplicitConstMethod()) return;
+        consulted(callee.UniqueName);
         if (auto memo = readOnlyMethodMemo_.find(callee.UniqueName); memo != readOnlyMethodMemo_.end())
         {
             if (!memo->second) { node.Mutating = true; node.Cause = calleeText(callee); }
@@ -5177,6 +5219,7 @@ bool LLVMBackend::IsReadOnlyMethod(const FunctionSymbol& method)
         pending.pop_back();
         if (nodes.count(name) != 0) continue;
         Node& node = nodes[name];
+        current = name;
         const ReceiverScanFacts& facts = receiverScanFacts_.at(name);
         const std::string& self = facts.StructName;
         for (const auto& write : facts.Writes)

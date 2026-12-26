@@ -240,3 +240,246 @@ long long t77_call_cb_short_int(t77_cb_short_int f, int value) { return f(value)
 struct AliasRet { int x; int y; };
 struct AliasRet cflat_alias_ret(void);
 int call_cflat_alias_ret(void) { struct AliasRet r = cflat_alias_ret(); return r.x * 10 + r.y; }
+
+/* Small struct by value on the stack (scs_*): AArch64 stack packing against clang's i64 units.
+   Each type: direct call, C->CFlat callback, CFlat function variable, C->CFlat->C extern. */
+typedef struct ScsC1 { char a; } ScsC1;
+typedef struct ScsC2 { char a, b; } ScsC2;
+typedef struct ScsC3 { char a[3]; } ScsC3;
+typedef struct ScsC5 { char a[5]; } ScsC5;
+typedef struct ScsH3 { short a[3]; } ScsH3;
+typedef struct ScsIC { int a; char b; } ScsIC;
+typedef struct ScsBF { unsigned a : 3; unsigned b : 5; } ScsBF;
+typedef struct ScsNest { ScsC2 p; char c; } ScsNest;
+typedef union ScsUN { char c[2]; short s; } ScsUN;
+enum SEN_E { SEN_A = 1, SEN_B = 2 };
+typedef struct ScsEN { enum SEN_E e; } ScsEN;
+typedef struct ScsS12 { int a, b, c; } ScsS12;
+typedef struct ScsS16 { long long a, b; } ScsS16;
+typedef struct __attribute__((aligned(16))) ScsS16A { long long a, b; } ScsS16A;
+typedef struct ScsHFA { double a, b; } ScsHFA;
+long long scs_p7_ScsC1(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsC1 v, char c, short s, int k, double d) { return 1*a0 + 2*a1 + 3*a2 + 4*a3 + 5*a4 + 6*a5 + 7*a6 + 1000LL*(v.a) + 1000000LL*c + 100000000LL*s + 10000000000LL*k + (long long)(d*2.0); }
+typedef long long (*scs_cbfn_p7_ScsC1)(int,int,int,int,int,int,int,ScsC1,char,short,int,double);
+long long scs_cb_p7_ScsC1(scs_cbfn_p7_ScsC1 f, int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsC1 v, char c, short s, int k, double d) { return f(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+extern long long scs_cf_p7_ScsC1(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsC1 v, char c, short s, int k, double d);
+long long scs_ext_p7_ScsC1(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsC1 v, char c, short s, int k, double d) { return scs_cf_p7_ScsC1(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+long long scs_p8_ScsC1(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC1 v, char c, short s, int k, double d) { return 1*a0 + 2*a1 + 3*a2 + 4*a3 + 5*a4 + 6*a5 + 7*a6 + 8*a7 + 1000LL*(v.a) + 1000000LL*c + 100000000LL*s + 10000000000LL*k + (long long)(d*2.0); }
+typedef long long (*scs_cbfn_p8_ScsC1)(int,int,int,int,int,int,int,int,ScsC1,char,short,int,double);
+long long scs_cb_p8_ScsC1(scs_cbfn_p8_ScsC1 f, int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC1 v, char c, short s, int k, double d) { return f(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+extern long long scs_cf_p8_ScsC1(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC1 v, char c, short s, int k, double d);
+long long scs_ext_p8_ScsC1(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC1 v, char c, short s, int k, double d) { return scs_cf_p8_ScsC1(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+long long scs_two_ScsC1(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC1 v, ScsC1 w, char c, int k) { return 1*a0 + 2*a1 + 3*a2 + 4*a3 + 5*a4 + 6*a5 + 7*a6 + 8*a7 + 1000LL*(v.a) + 100000000LL*(w.a) + 100000000000000LL*c + k; }
+typedef long long (*scs_cbfn_two_ScsC1)(int,int,int,int,int,int,int,int,ScsC1,ScsC1,char,int);
+long long scs_cb_two_ScsC1(scs_cbfn_two_ScsC1 f, int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC1 v, ScsC1 w, char c, int k) { return f(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+extern long long scs_cf_two_ScsC1(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC1 v, ScsC1 w, char c, int k);
+long long scs_ext_two_ScsC1(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC1 v, ScsC1 w, char c, int k) { return scs_cf_two_ScsC1(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+
+long long scs_p7_ScsC2(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsC2 v, char c, short s, int k, double d) { return 1*a0 + 2*a1 + 3*a2 + 4*a3 + 5*a4 + 6*a5 + 7*a6 + 1000LL*(v.a + 2*v.b) + 1000000LL*c + 100000000LL*s + 10000000000LL*k + (long long)(d*2.0); }
+typedef long long (*scs_cbfn_p7_ScsC2)(int,int,int,int,int,int,int,ScsC2,char,short,int,double);
+long long scs_cb_p7_ScsC2(scs_cbfn_p7_ScsC2 f, int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsC2 v, char c, short s, int k, double d) { return f(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+extern long long scs_cf_p7_ScsC2(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsC2 v, char c, short s, int k, double d);
+long long scs_ext_p7_ScsC2(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsC2 v, char c, short s, int k, double d) { return scs_cf_p7_ScsC2(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+long long scs_p8_ScsC2(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC2 v, char c, short s, int k, double d) { return 1*a0 + 2*a1 + 3*a2 + 4*a3 + 5*a4 + 6*a5 + 7*a6 + 8*a7 + 1000LL*(v.a + 2*v.b) + 1000000LL*c + 100000000LL*s + 10000000000LL*k + (long long)(d*2.0); }
+typedef long long (*scs_cbfn_p8_ScsC2)(int,int,int,int,int,int,int,int,ScsC2,char,short,int,double);
+long long scs_cb_p8_ScsC2(scs_cbfn_p8_ScsC2 f, int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC2 v, char c, short s, int k, double d) { return f(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+extern long long scs_cf_p8_ScsC2(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC2 v, char c, short s, int k, double d);
+long long scs_ext_p8_ScsC2(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC2 v, char c, short s, int k, double d) { return scs_cf_p8_ScsC2(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+long long scs_two_ScsC2(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC2 v, ScsC2 w, char c, int k) { return 1*a0 + 2*a1 + 3*a2 + 4*a3 + 5*a4 + 6*a5 + 7*a6 + 8*a7 + 1000LL*(v.a + 2*v.b) + 100000000LL*(w.a + 2*w.b) + 100000000000000LL*c + k; }
+typedef long long (*scs_cbfn_two_ScsC2)(int,int,int,int,int,int,int,int,ScsC2,ScsC2,char,int);
+long long scs_cb_two_ScsC2(scs_cbfn_two_ScsC2 f, int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC2 v, ScsC2 w, char c, int k) { return f(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+extern long long scs_cf_two_ScsC2(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC2 v, ScsC2 w, char c, int k);
+long long scs_ext_two_ScsC2(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC2 v, ScsC2 w, char c, int k) { return scs_cf_two_ScsC2(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+
+long long scs_p7_ScsC3(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsC3 v, char c, short s, int k, double d) { return 1*a0 + 2*a1 + 3*a2 + 4*a3 + 5*a4 + 6*a5 + 7*a6 + 1000LL*(v.a[0] + 2*v.a[1] + 3*v.a[2]) + 1000000LL*c + 100000000LL*s + 10000000000LL*k + (long long)(d*2.0); }
+typedef long long (*scs_cbfn_p7_ScsC3)(int,int,int,int,int,int,int,ScsC3,char,short,int,double);
+long long scs_cb_p7_ScsC3(scs_cbfn_p7_ScsC3 f, int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsC3 v, char c, short s, int k, double d) { return f(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+extern long long scs_cf_p7_ScsC3(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsC3 v, char c, short s, int k, double d);
+long long scs_ext_p7_ScsC3(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsC3 v, char c, short s, int k, double d) { return scs_cf_p7_ScsC3(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+long long scs_p8_ScsC3(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC3 v, char c, short s, int k, double d) { return 1*a0 + 2*a1 + 3*a2 + 4*a3 + 5*a4 + 6*a5 + 7*a6 + 8*a7 + 1000LL*(v.a[0] + 2*v.a[1] + 3*v.a[2]) + 1000000LL*c + 100000000LL*s + 10000000000LL*k + (long long)(d*2.0); }
+typedef long long (*scs_cbfn_p8_ScsC3)(int,int,int,int,int,int,int,int,ScsC3,char,short,int,double);
+long long scs_cb_p8_ScsC3(scs_cbfn_p8_ScsC3 f, int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC3 v, char c, short s, int k, double d) { return f(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+extern long long scs_cf_p8_ScsC3(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC3 v, char c, short s, int k, double d);
+long long scs_ext_p8_ScsC3(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC3 v, char c, short s, int k, double d) { return scs_cf_p8_ScsC3(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+long long scs_two_ScsC3(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC3 v, ScsC3 w, char c, int k) { return 1*a0 + 2*a1 + 3*a2 + 4*a3 + 5*a4 + 6*a5 + 7*a6 + 8*a7 + 1000LL*(v.a[0] + 2*v.a[1] + 3*v.a[2]) + 100000000LL*(w.a[0] + 2*w.a[1] + 3*w.a[2]) + 100000000000000LL*c + k; }
+typedef long long (*scs_cbfn_two_ScsC3)(int,int,int,int,int,int,int,int,ScsC3,ScsC3,char,int);
+long long scs_cb_two_ScsC3(scs_cbfn_two_ScsC3 f, int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC3 v, ScsC3 w, char c, int k) { return f(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+extern long long scs_cf_two_ScsC3(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC3 v, ScsC3 w, char c, int k);
+long long scs_ext_two_ScsC3(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC3 v, ScsC3 w, char c, int k) { return scs_cf_two_ScsC3(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+
+long long scs_p7_ScsC5(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsC5 v, char c, short s, int k, double d) { return 1*a0 + 2*a1 + 3*a2 + 4*a3 + 5*a4 + 6*a5 + 7*a6 + 1000LL*(v.a[0] + 2*v.a[1] + 3*v.a[2] + 4*v.a[3] + 5*v.a[4]) + 1000000LL*c + 100000000LL*s + 10000000000LL*k + (long long)(d*2.0); }
+typedef long long (*scs_cbfn_p7_ScsC5)(int,int,int,int,int,int,int,ScsC5,char,short,int,double);
+long long scs_cb_p7_ScsC5(scs_cbfn_p7_ScsC5 f, int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsC5 v, char c, short s, int k, double d) { return f(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+extern long long scs_cf_p7_ScsC5(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsC5 v, char c, short s, int k, double d);
+long long scs_ext_p7_ScsC5(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsC5 v, char c, short s, int k, double d) { return scs_cf_p7_ScsC5(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+long long scs_p8_ScsC5(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC5 v, char c, short s, int k, double d) { return 1*a0 + 2*a1 + 3*a2 + 4*a3 + 5*a4 + 6*a5 + 7*a6 + 8*a7 + 1000LL*(v.a[0] + 2*v.a[1] + 3*v.a[2] + 4*v.a[3] + 5*v.a[4]) + 1000000LL*c + 100000000LL*s + 10000000000LL*k + (long long)(d*2.0); }
+typedef long long (*scs_cbfn_p8_ScsC5)(int,int,int,int,int,int,int,int,ScsC5,char,short,int,double);
+long long scs_cb_p8_ScsC5(scs_cbfn_p8_ScsC5 f, int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC5 v, char c, short s, int k, double d) { return f(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+extern long long scs_cf_p8_ScsC5(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC5 v, char c, short s, int k, double d);
+long long scs_ext_p8_ScsC5(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC5 v, char c, short s, int k, double d) { return scs_cf_p8_ScsC5(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+long long scs_two_ScsC5(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC5 v, ScsC5 w, char c, int k) { return 1*a0 + 2*a1 + 3*a2 + 4*a3 + 5*a4 + 6*a5 + 7*a6 + 8*a7 + 1000LL*(v.a[0] + 2*v.a[1] + 3*v.a[2] + 4*v.a[3] + 5*v.a[4]) + 100000000LL*(w.a[0] + 2*w.a[1] + 3*w.a[2] + 4*w.a[3] + 5*w.a[4]) + 100000000000000LL*c + k; }
+typedef long long (*scs_cbfn_two_ScsC5)(int,int,int,int,int,int,int,int,ScsC5,ScsC5,char,int);
+long long scs_cb_two_ScsC5(scs_cbfn_two_ScsC5 f, int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC5 v, ScsC5 w, char c, int k) { return f(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+extern long long scs_cf_two_ScsC5(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC5 v, ScsC5 w, char c, int k);
+long long scs_ext_two_ScsC5(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC5 v, ScsC5 w, char c, int k) { return scs_cf_two_ScsC5(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+
+long long scs_p7_ScsH3(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsH3 v, char c, short s, int k, double d) { return 1*a0 + 2*a1 + 3*a2 + 4*a3 + 5*a4 + 6*a5 + 7*a6 + 1000LL*(v.a[0] + 2*v.a[1] + 3*v.a[2]) + 1000000LL*c + 100000000LL*s + 10000000000LL*k + (long long)(d*2.0); }
+typedef long long (*scs_cbfn_p7_ScsH3)(int,int,int,int,int,int,int,ScsH3,char,short,int,double);
+long long scs_cb_p7_ScsH3(scs_cbfn_p7_ScsH3 f, int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsH3 v, char c, short s, int k, double d) { return f(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+extern long long scs_cf_p7_ScsH3(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsH3 v, char c, short s, int k, double d);
+long long scs_ext_p7_ScsH3(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsH3 v, char c, short s, int k, double d) { return scs_cf_p7_ScsH3(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+long long scs_p8_ScsH3(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsH3 v, char c, short s, int k, double d) { return 1*a0 + 2*a1 + 3*a2 + 4*a3 + 5*a4 + 6*a5 + 7*a6 + 8*a7 + 1000LL*(v.a[0] + 2*v.a[1] + 3*v.a[2]) + 1000000LL*c + 100000000LL*s + 10000000000LL*k + (long long)(d*2.0); }
+typedef long long (*scs_cbfn_p8_ScsH3)(int,int,int,int,int,int,int,int,ScsH3,char,short,int,double);
+long long scs_cb_p8_ScsH3(scs_cbfn_p8_ScsH3 f, int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsH3 v, char c, short s, int k, double d) { return f(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+extern long long scs_cf_p8_ScsH3(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsH3 v, char c, short s, int k, double d);
+long long scs_ext_p8_ScsH3(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsH3 v, char c, short s, int k, double d) { return scs_cf_p8_ScsH3(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+long long scs_two_ScsH3(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsH3 v, ScsH3 w, char c, int k) { return 1*a0 + 2*a1 + 3*a2 + 4*a3 + 5*a4 + 6*a5 + 7*a6 + 8*a7 + 1000LL*(v.a[0] + 2*v.a[1] + 3*v.a[2]) + 100000000LL*(w.a[0] + 2*w.a[1] + 3*w.a[2]) + 100000000000000LL*c + k; }
+typedef long long (*scs_cbfn_two_ScsH3)(int,int,int,int,int,int,int,int,ScsH3,ScsH3,char,int);
+long long scs_cb_two_ScsH3(scs_cbfn_two_ScsH3 f, int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsH3 v, ScsH3 w, char c, int k) { return f(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+extern long long scs_cf_two_ScsH3(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsH3 v, ScsH3 w, char c, int k);
+long long scs_ext_two_ScsH3(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsH3 v, ScsH3 w, char c, int k) { return scs_cf_two_ScsH3(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+
+long long scs_p7_ScsIC(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsIC v, char c, short s, int k, double d) { return 1*a0 + 2*a1 + 3*a2 + 4*a3 + 5*a4 + 6*a5 + 7*a6 + 1000LL*(v.a + 2*v.b) + 1000000LL*c + 100000000LL*s + 10000000000LL*k + (long long)(d*2.0); }
+typedef long long (*scs_cbfn_p7_ScsIC)(int,int,int,int,int,int,int,ScsIC,char,short,int,double);
+long long scs_cb_p7_ScsIC(scs_cbfn_p7_ScsIC f, int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsIC v, char c, short s, int k, double d) { return f(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+extern long long scs_cf_p7_ScsIC(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsIC v, char c, short s, int k, double d);
+long long scs_ext_p7_ScsIC(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsIC v, char c, short s, int k, double d) { return scs_cf_p7_ScsIC(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+long long scs_p8_ScsIC(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsIC v, char c, short s, int k, double d) { return 1*a0 + 2*a1 + 3*a2 + 4*a3 + 5*a4 + 6*a5 + 7*a6 + 8*a7 + 1000LL*(v.a + 2*v.b) + 1000000LL*c + 100000000LL*s + 10000000000LL*k + (long long)(d*2.0); }
+typedef long long (*scs_cbfn_p8_ScsIC)(int,int,int,int,int,int,int,int,ScsIC,char,short,int,double);
+long long scs_cb_p8_ScsIC(scs_cbfn_p8_ScsIC f, int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsIC v, char c, short s, int k, double d) { return f(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+extern long long scs_cf_p8_ScsIC(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsIC v, char c, short s, int k, double d);
+long long scs_ext_p8_ScsIC(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsIC v, char c, short s, int k, double d) { return scs_cf_p8_ScsIC(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+long long scs_two_ScsIC(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsIC v, ScsIC w, char c, int k) { return 1*a0 + 2*a1 + 3*a2 + 4*a3 + 5*a4 + 6*a5 + 7*a6 + 8*a7 + 1000LL*(v.a + 2*v.b) + 100000000LL*(w.a + 2*w.b) + 100000000000000LL*c + k; }
+typedef long long (*scs_cbfn_two_ScsIC)(int,int,int,int,int,int,int,int,ScsIC,ScsIC,char,int);
+long long scs_cb_two_ScsIC(scs_cbfn_two_ScsIC f, int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsIC v, ScsIC w, char c, int k) { return f(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+extern long long scs_cf_two_ScsIC(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsIC v, ScsIC w, char c, int k);
+long long scs_ext_two_ScsIC(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsIC v, ScsIC w, char c, int k) { return scs_cf_two_ScsIC(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+
+long long scs_p7_ScsBF(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsBF v, char c, short s, int k, double d) { return 1*a0 + 2*a1 + 3*a2 + 4*a3 + 5*a4 + 6*a5 + 7*a6 + 1000LL*(v.a + 2*v.b) + 1000000LL*c + 100000000LL*s + 10000000000LL*k + (long long)(d*2.0); }
+typedef long long (*scs_cbfn_p7_ScsBF)(int,int,int,int,int,int,int,ScsBF,char,short,int,double);
+long long scs_cb_p7_ScsBF(scs_cbfn_p7_ScsBF f, int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsBF v, char c, short s, int k, double d) { return f(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+extern long long scs_cf_p7_ScsBF(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsBF v, char c, short s, int k, double d);
+long long scs_ext_p7_ScsBF(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsBF v, char c, short s, int k, double d) { return scs_cf_p7_ScsBF(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+long long scs_p8_ScsBF(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsBF v, char c, short s, int k, double d) { return 1*a0 + 2*a1 + 3*a2 + 4*a3 + 5*a4 + 6*a5 + 7*a6 + 8*a7 + 1000LL*(v.a + 2*v.b) + 1000000LL*c + 100000000LL*s + 10000000000LL*k + (long long)(d*2.0); }
+typedef long long (*scs_cbfn_p8_ScsBF)(int,int,int,int,int,int,int,int,ScsBF,char,short,int,double);
+long long scs_cb_p8_ScsBF(scs_cbfn_p8_ScsBF f, int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsBF v, char c, short s, int k, double d) { return f(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+extern long long scs_cf_p8_ScsBF(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsBF v, char c, short s, int k, double d);
+long long scs_ext_p8_ScsBF(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsBF v, char c, short s, int k, double d) { return scs_cf_p8_ScsBF(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+long long scs_two_ScsBF(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsBF v, ScsBF w, char c, int k) { return 1*a0 + 2*a1 + 3*a2 + 4*a3 + 5*a4 + 6*a5 + 7*a6 + 8*a7 + 1000LL*(v.a + 2*v.b) + 100000000LL*(w.a + 2*w.b) + 100000000000000LL*c + k; }
+typedef long long (*scs_cbfn_two_ScsBF)(int,int,int,int,int,int,int,int,ScsBF,ScsBF,char,int);
+long long scs_cb_two_ScsBF(scs_cbfn_two_ScsBF f, int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsBF v, ScsBF w, char c, int k) { return f(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+extern long long scs_cf_two_ScsBF(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsBF v, ScsBF w, char c, int k);
+long long scs_ext_two_ScsBF(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsBF v, ScsBF w, char c, int k) { return scs_cf_two_ScsBF(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+
+long long scs_p7_ScsNest(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsNest v, char c, short s, int k, double d) { return 1*a0 + 2*a1 + 3*a2 + 4*a3 + 5*a4 + 6*a5 + 7*a6 + 1000LL*(v.p.a + 2*v.p.b + 3*v.c) + 1000000LL*c + 100000000LL*s + 10000000000LL*k + (long long)(d*2.0); }
+typedef long long (*scs_cbfn_p7_ScsNest)(int,int,int,int,int,int,int,ScsNest,char,short,int,double);
+long long scs_cb_p7_ScsNest(scs_cbfn_p7_ScsNest f, int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsNest v, char c, short s, int k, double d) { return f(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+extern long long scs_cf_p7_ScsNest(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsNest v, char c, short s, int k, double d);
+long long scs_ext_p7_ScsNest(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsNest v, char c, short s, int k, double d) { return scs_cf_p7_ScsNest(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+long long scs_p8_ScsNest(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsNest v, char c, short s, int k, double d) { return 1*a0 + 2*a1 + 3*a2 + 4*a3 + 5*a4 + 6*a5 + 7*a6 + 8*a7 + 1000LL*(v.p.a + 2*v.p.b + 3*v.c) + 1000000LL*c + 100000000LL*s + 10000000000LL*k + (long long)(d*2.0); }
+typedef long long (*scs_cbfn_p8_ScsNest)(int,int,int,int,int,int,int,int,ScsNest,char,short,int,double);
+long long scs_cb_p8_ScsNest(scs_cbfn_p8_ScsNest f, int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsNest v, char c, short s, int k, double d) { return f(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+extern long long scs_cf_p8_ScsNest(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsNest v, char c, short s, int k, double d);
+long long scs_ext_p8_ScsNest(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsNest v, char c, short s, int k, double d) { return scs_cf_p8_ScsNest(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+long long scs_two_ScsNest(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsNest v, ScsNest w, char c, int k) { return 1*a0 + 2*a1 + 3*a2 + 4*a3 + 5*a4 + 6*a5 + 7*a6 + 8*a7 + 1000LL*(v.p.a + 2*v.p.b + 3*v.c) + 100000000LL*(w.p.a + 2*w.p.b + 3*w.c) + 100000000000000LL*c + k; }
+typedef long long (*scs_cbfn_two_ScsNest)(int,int,int,int,int,int,int,int,ScsNest,ScsNest,char,int);
+long long scs_cb_two_ScsNest(scs_cbfn_two_ScsNest f, int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsNest v, ScsNest w, char c, int k) { return f(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+extern long long scs_cf_two_ScsNest(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsNest v, ScsNest w, char c, int k);
+long long scs_ext_two_ScsNest(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsNest v, ScsNest w, char c, int k) { return scs_cf_two_ScsNest(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+
+long long scs_p7_ScsUN(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsUN v, char c, short s, int k, double d) { return 1*a0 + 2*a1 + 3*a2 + 4*a3 + 5*a4 + 6*a5 + 7*a6 + 1000LL*(v.s) + 1000000LL*c + 100000000LL*s + 10000000000LL*k + (long long)(d*2.0); }
+typedef long long (*scs_cbfn_p7_ScsUN)(int,int,int,int,int,int,int,ScsUN,char,short,int,double);
+long long scs_cb_p7_ScsUN(scs_cbfn_p7_ScsUN f, int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsUN v, char c, short s, int k, double d) { return f(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+extern long long scs_cf_p7_ScsUN(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsUN v, char c, short s, int k, double d);
+long long scs_ext_p7_ScsUN(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsUN v, char c, short s, int k, double d) { return scs_cf_p7_ScsUN(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+long long scs_p8_ScsUN(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsUN v, char c, short s, int k, double d) { return 1*a0 + 2*a1 + 3*a2 + 4*a3 + 5*a4 + 6*a5 + 7*a6 + 8*a7 + 1000LL*(v.s) + 1000000LL*c + 100000000LL*s + 10000000000LL*k + (long long)(d*2.0); }
+typedef long long (*scs_cbfn_p8_ScsUN)(int,int,int,int,int,int,int,int,ScsUN,char,short,int,double);
+long long scs_cb_p8_ScsUN(scs_cbfn_p8_ScsUN f, int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsUN v, char c, short s, int k, double d) { return f(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+extern long long scs_cf_p8_ScsUN(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsUN v, char c, short s, int k, double d);
+long long scs_ext_p8_ScsUN(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsUN v, char c, short s, int k, double d) { return scs_cf_p8_ScsUN(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+long long scs_two_ScsUN(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsUN v, ScsUN w, char c, int k) { return 1*a0 + 2*a1 + 3*a2 + 4*a3 + 5*a4 + 6*a5 + 7*a6 + 8*a7 + 1000LL*(v.s) + 100000000LL*(w.s) + 100000000000000LL*c + k; }
+typedef long long (*scs_cbfn_two_ScsUN)(int,int,int,int,int,int,int,int,ScsUN,ScsUN,char,int);
+long long scs_cb_two_ScsUN(scs_cbfn_two_ScsUN f, int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsUN v, ScsUN w, char c, int k) { return f(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+extern long long scs_cf_two_ScsUN(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsUN v, ScsUN w, char c, int k);
+long long scs_ext_two_ScsUN(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsUN v, ScsUN w, char c, int k) { return scs_cf_two_ScsUN(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+
+long long scs_p7_ScsEN(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsEN v, char c, short s, int k, double d) { return 1*a0 + 2*a1 + 3*a2 + 4*a3 + 5*a4 + 6*a5 + 7*a6 + 1000LL*((int)v.e * 7) + 1000000LL*c + 100000000LL*s + 10000000000LL*k + (long long)(d*2.0); }
+typedef long long (*scs_cbfn_p7_ScsEN)(int,int,int,int,int,int,int,ScsEN,char,short,int,double);
+long long scs_cb_p7_ScsEN(scs_cbfn_p7_ScsEN f, int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsEN v, char c, short s, int k, double d) { return f(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+extern long long scs_cf_p7_ScsEN(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsEN v, char c, short s, int k, double d);
+long long scs_ext_p7_ScsEN(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsEN v, char c, short s, int k, double d) { return scs_cf_p7_ScsEN(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+long long scs_p8_ScsEN(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsEN v, char c, short s, int k, double d) { return 1*a0 + 2*a1 + 3*a2 + 4*a3 + 5*a4 + 6*a5 + 7*a6 + 8*a7 + 1000LL*((int)v.e * 7) + 1000000LL*c + 100000000LL*s + 10000000000LL*k + (long long)(d*2.0); }
+typedef long long (*scs_cbfn_p8_ScsEN)(int,int,int,int,int,int,int,int,ScsEN,char,short,int,double);
+long long scs_cb_p8_ScsEN(scs_cbfn_p8_ScsEN f, int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsEN v, char c, short s, int k, double d) { return f(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+extern long long scs_cf_p8_ScsEN(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsEN v, char c, short s, int k, double d);
+long long scs_ext_p8_ScsEN(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsEN v, char c, short s, int k, double d) { return scs_cf_p8_ScsEN(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+long long scs_two_ScsEN(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsEN v, ScsEN w, char c, int k) { return 1*a0 + 2*a1 + 3*a2 + 4*a3 + 5*a4 + 6*a5 + 7*a6 + 8*a7 + 1000LL*((int)v.e * 7) + 100000000LL*((int)w.e * 7) + 100000000000000LL*c + k; }
+typedef long long (*scs_cbfn_two_ScsEN)(int,int,int,int,int,int,int,int,ScsEN,ScsEN,char,int);
+long long scs_cb_two_ScsEN(scs_cbfn_two_ScsEN f, int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsEN v, ScsEN w, char c, int k) { return f(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+extern long long scs_cf_two_ScsEN(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsEN v, ScsEN w, char c, int k);
+long long scs_ext_two_ScsEN(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsEN v, ScsEN w, char c, int k) { return scs_cf_two_ScsEN(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+
+long long scs_p7_ScsS12(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsS12 v, char c, short s, int k, double d) { return 1*a0 + 2*a1 + 3*a2 + 4*a3 + 5*a4 + 6*a5 + 7*a6 + 1000LL*(v.a + 2*v.b + 3*v.c) + 1000000LL*c + 100000000LL*s + 10000000000LL*k + (long long)(d*2.0); }
+typedef long long (*scs_cbfn_p7_ScsS12)(int,int,int,int,int,int,int,ScsS12,char,short,int,double);
+long long scs_cb_p7_ScsS12(scs_cbfn_p7_ScsS12 f, int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsS12 v, char c, short s, int k, double d) { return f(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+extern long long scs_cf_p7_ScsS12(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsS12 v, char c, short s, int k, double d);
+long long scs_ext_p7_ScsS12(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsS12 v, char c, short s, int k, double d) { return scs_cf_p7_ScsS12(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+long long scs_p8_ScsS12(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsS12 v, char c, short s, int k, double d) { return 1*a0 + 2*a1 + 3*a2 + 4*a3 + 5*a4 + 6*a5 + 7*a6 + 8*a7 + 1000LL*(v.a + 2*v.b + 3*v.c) + 1000000LL*c + 100000000LL*s + 10000000000LL*k + (long long)(d*2.0); }
+typedef long long (*scs_cbfn_p8_ScsS12)(int,int,int,int,int,int,int,int,ScsS12,char,short,int,double);
+long long scs_cb_p8_ScsS12(scs_cbfn_p8_ScsS12 f, int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsS12 v, char c, short s, int k, double d) { return f(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+extern long long scs_cf_p8_ScsS12(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsS12 v, char c, short s, int k, double d);
+long long scs_ext_p8_ScsS12(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsS12 v, char c, short s, int k, double d) { return scs_cf_p8_ScsS12(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+long long scs_two_ScsS12(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsS12 v, ScsS12 w, char c, int k) { return 1*a0 + 2*a1 + 3*a2 + 4*a3 + 5*a4 + 6*a5 + 7*a6 + 8*a7 + 1000LL*(v.a + 2*v.b + 3*v.c) + 100000000LL*(w.a + 2*w.b + 3*w.c) + 100000000000000LL*c + k; }
+typedef long long (*scs_cbfn_two_ScsS12)(int,int,int,int,int,int,int,int,ScsS12,ScsS12,char,int);
+long long scs_cb_two_ScsS12(scs_cbfn_two_ScsS12 f, int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsS12 v, ScsS12 w, char c, int k) { return f(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+extern long long scs_cf_two_ScsS12(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsS12 v, ScsS12 w, char c, int k);
+long long scs_ext_two_ScsS12(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsS12 v, ScsS12 w, char c, int k) { return scs_cf_two_ScsS12(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+
+long long scs_p7_ScsS16(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsS16 v, char c, short s, int k, double d) { return 1*a0 + 2*a1 + 3*a2 + 4*a3 + 5*a4 + 6*a5 + 7*a6 + 1000LL*(v.a + 3*v.b) + 1000000LL*c + 100000000LL*s + 10000000000LL*k + (long long)(d*2.0); }
+typedef long long (*scs_cbfn_p7_ScsS16)(int,int,int,int,int,int,int,ScsS16,char,short,int,double);
+long long scs_cb_p7_ScsS16(scs_cbfn_p7_ScsS16 f, int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsS16 v, char c, short s, int k, double d) { return f(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+extern long long scs_cf_p7_ScsS16(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsS16 v, char c, short s, int k, double d);
+long long scs_ext_p7_ScsS16(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsS16 v, char c, short s, int k, double d) { return scs_cf_p7_ScsS16(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+long long scs_p8_ScsS16(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsS16 v, char c, short s, int k, double d) { return 1*a0 + 2*a1 + 3*a2 + 4*a3 + 5*a4 + 6*a5 + 7*a6 + 8*a7 + 1000LL*(v.a + 3*v.b) + 1000000LL*c + 100000000LL*s + 10000000000LL*k + (long long)(d*2.0); }
+typedef long long (*scs_cbfn_p8_ScsS16)(int,int,int,int,int,int,int,int,ScsS16,char,short,int,double);
+long long scs_cb_p8_ScsS16(scs_cbfn_p8_ScsS16 f, int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsS16 v, char c, short s, int k, double d) { return f(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+extern long long scs_cf_p8_ScsS16(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsS16 v, char c, short s, int k, double d);
+long long scs_ext_p8_ScsS16(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsS16 v, char c, short s, int k, double d) { return scs_cf_p8_ScsS16(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+long long scs_two_ScsS16(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsS16 v, ScsS16 w, char c, int k) { return 1*a0 + 2*a1 + 3*a2 + 4*a3 + 5*a4 + 6*a5 + 7*a6 + 8*a7 + 1000LL*(v.a + 3*v.b) + 100000000LL*(w.a + 3*w.b) + 100000000000000LL*c + k; }
+typedef long long (*scs_cbfn_two_ScsS16)(int,int,int,int,int,int,int,int,ScsS16,ScsS16,char,int);
+long long scs_cb_two_ScsS16(scs_cbfn_two_ScsS16 f, int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsS16 v, ScsS16 w, char c, int k) { return f(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+extern long long scs_cf_two_ScsS16(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsS16 v, ScsS16 w, char c, int k);
+long long scs_ext_two_ScsS16(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsS16 v, ScsS16 w, char c, int k) { return scs_cf_two_ScsS16(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+
+long long scs_p7_ScsS16A(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsS16A v, char c, short s, int k, double d) { return 1*a0 + 2*a1 + 3*a2 + 4*a3 + 5*a4 + 6*a5 + 7*a6 + 1000LL*(v.a + 3*v.b) + 1000000LL*c + 100000000LL*s + 10000000000LL*k + (long long)(d*2.0); }
+typedef long long (*scs_cbfn_p7_ScsS16A)(int,int,int,int,int,int,int,ScsS16A,char,short,int,double);
+long long scs_cb_p7_ScsS16A(scs_cbfn_p7_ScsS16A f, int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsS16A v, char c, short s, int k, double d) { return f(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+extern long long scs_cf_p7_ScsS16A(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsS16A v, char c, short s, int k, double d);
+long long scs_ext_p7_ScsS16A(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsS16A v, char c, short s, int k, double d) { return scs_cf_p7_ScsS16A(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+long long scs_p8_ScsS16A(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsS16A v, char c, short s, int k, double d) { return 1*a0 + 2*a1 + 3*a2 + 4*a3 + 5*a4 + 6*a5 + 7*a6 + 8*a7 + 1000LL*(v.a + 3*v.b) + 1000000LL*c + 100000000LL*s + 10000000000LL*k + (long long)(d*2.0); }
+typedef long long (*scs_cbfn_p8_ScsS16A)(int,int,int,int,int,int,int,int,ScsS16A,char,short,int,double);
+long long scs_cb_p8_ScsS16A(scs_cbfn_p8_ScsS16A f, int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsS16A v, char c, short s, int k, double d) { return f(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+extern long long scs_cf_p8_ScsS16A(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsS16A v, char c, short s, int k, double d);
+long long scs_ext_p8_ScsS16A(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsS16A v, char c, short s, int k, double d) { return scs_cf_p8_ScsS16A(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+long long scs_two_ScsS16A(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsS16A v, ScsS16A w, char c, int k) { return 1*a0 + 2*a1 + 3*a2 + 4*a3 + 5*a4 + 6*a5 + 7*a6 + 8*a7 + 1000LL*(v.a + 3*v.b) + 100000000LL*(w.a + 3*w.b) + 100000000000000LL*c + k; }
+typedef long long (*scs_cbfn_two_ScsS16A)(int,int,int,int,int,int,int,int,ScsS16A,ScsS16A,char,int);
+long long scs_cb_two_ScsS16A(scs_cbfn_two_ScsS16A f, int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsS16A v, ScsS16A w, char c, int k) { return f(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+extern long long scs_cf_two_ScsS16A(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsS16A v, ScsS16A w, char c, int k);
+long long scs_ext_two_ScsS16A(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsS16A v, ScsS16A w, char c, int k) { return scs_cf_two_ScsS16A(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+
+long long scs_p7_ScsHFA(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsHFA v, char c, short s, int k, double d) { return 1*a0 + 2*a1 + 3*a2 + 4*a3 + 5*a4 + 6*a5 + 7*a6 + 1000LL*((long long)(v.a*2.0 + v.b*3.0)) + 1000000LL*c + 100000000LL*s + 10000000000LL*k + (long long)(d*2.0); }
+typedef long long (*scs_cbfn_p7_ScsHFA)(int,int,int,int,int,int,int,ScsHFA,char,short,int,double);
+long long scs_cb_p7_ScsHFA(scs_cbfn_p7_ScsHFA f, int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsHFA v, char c, short s, int k, double d) { return f(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+extern long long scs_cf_p7_ScsHFA(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsHFA v, char c, short s, int k, double d);
+long long scs_ext_p7_ScsHFA(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsHFA v, char c, short s, int k, double d) { return scs_cf_p7_ScsHFA(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+long long scs_p8_ScsHFA(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsHFA v, char c, short s, int k, double d) { return 1*a0 + 2*a1 + 3*a2 + 4*a3 + 5*a4 + 6*a5 + 7*a6 + 8*a7 + 1000LL*((long long)(v.a*2.0 + v.b*3.0)) + 1000000LL*c + 100000000LL*s + 10000000000LL*k + (long long)(d*2.0); }
+typedef long long (*scs_cbfn_p8_ScsHFA)(int,int,int,int,int,int,int,int,ScsHFA,char,short,int,double);
+long long scs_cb_p8_ScsHFA(scs_cbfn_p8_ScsHFA f, int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsHFA v, char c, short s, int k, double d) { return f(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+extern long long scs_cf_p8_ScsHFA(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsHFA v, char c, short s, int k, double d);
+long long scs_ext_p8_ScsHFA(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsHFA v, char c, short s, int k, double d) { return scs_cf_p8_ScsHFA(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+long long scs_two_ScsHFA(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsHFA v, ScsHFA w, char c, int k) { return 1*a0 + 2*a1 + 3*a2 + 4*a3 + 5*a4 + 6*a5 + 7*a6 + 8*a7 + 1000LL*((long long)(v.a*2.0 + v.b*3.0)) + 100000000LL*((long long)(w.a*2.0 + w.b*3.0)) + 100000000000000LL*c + k; }
+typedef long long (*scs_cbfn_two_ScsHFA)(int,int,int,int,int,int,int,int,ScsHFA,ScsHFA,char,int);
+long long scs_cb_two_ScsHFA(scs_cbfn_two_ScsHFA f, int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsHFA v, ScsHFA w, char c, int k) { return f(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+extern long long scs_cf_two_ScsHFA(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsHFA v, ScsHFA w, char c, int k);
+long long scs_ext_two_ScsHFA(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsHFA v, ScsHFA w, char c, int k) { return scs_cf_two_ScsHFA(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+
+

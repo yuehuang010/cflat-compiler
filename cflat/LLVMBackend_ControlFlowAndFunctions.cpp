@@ -374,6 +374,7 @@ LLVMBackend::BuilderState LLVMBackend::SaveBuilderState()
         s.pendingStringTemps  = std::move(pendingOwnedStringTemps);
         s.pendingClosureTemps = std::move(pendingOwnedClosureTemps);
         s.pendingStructTemps  = std::move(pendingOwnedStructTemps);
+        s.operandSources = std::move(operandSources_);
         s.pendingPtrTemps     = std::move(pendingOwnedPtrTemps);
         s.ownedReturnTemps    = std::move(ownedReturnTemps_);
         s.ownedReturnReleaseTemps = std::move(ownedReturnReleaseTemps_);
@@ -384,6 +385,7 @@ LLVMBackend::BuilderState LLVMBackend::SaveBuilderState()
         s.viewJoinTypes = std::move(viewJoinTypes_);
         s.interfaceBoxRecords = std::move(interfaceBoxRecords_);
         s.nullCoalesceJoins   = std::move(nullCoalesceJoins_);
+        s.rrefSpillValues     = std::move(rrefSpillValues_);
         s.joinArmOccurrences  = std::move(joinArmOccurrences_);
         s.codeValues          = std::move(codeValues_);
         s.dataValues          = std::move(dataValues_);
@@ -429,6 +431,7 @@ LLVMBackend::BuilderState LLVMBackend::SaveBuilderState()
         viewJoinTypes_.clear();
         interfaceBoxRecords_.clear();
         nullCoalesceJoins_.clear();
+        rrefSpillValues_.clear();
         joinArmOccurrences_.clear();
         codeValues_.clear();
         dataValues_.clear();
@@ -476,6 +479,7 @@ void LLVMBackend::RestoreBuilderState(const BuilderState& state)
         pendingOwnedStringTemps  = state.pendingStringTemps;
         pendingOwnedClosureTemps = state.pendingClosureTemps;
         pendingOwnedStructTemps  = state.pendingStructTemps;
+        operandSources_          = state.operandSources;
         pendingOwnedPtrTemps     = state.pendingPtrTemps;
         ownedReturnTemps_        = state.ownedReturnTemps;
         ownedReturnReleaseTemps_ = state.ownedReturnReleaseTemps;
@@ -486,6 +490,7 @@ void LLVMBackend::RestoreBuilderState(const BuilderState& state)
         viewJoinTypes_ = state.viewJoinTypes;
         interfaceBoxRecords_    = state.interfaceBoxRecords;
         nullCoalesceJoins_      = state.nullCoalesceJoins;
+        rrefSpillValues_        = state.rrefSpillValues;
         joinArmOccurrences_     = state.joinArmOccurrences;
         codeValues_             = state.codeValues;
         dataValues_             = state.dataValues;
@@ -830,6 +835,9 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
                                              bool checkUnknownTempLifetime,
                                              const llvm::Value* targetStorage)
 {
+        // A by-value argument whose type has no layout yet may own: the module end decides.
+        for (llvm::Value* value : args)
+            MarkOpaqueReturnBorrow(value);
         auto* i8PtrTy = cflat_llvm::PointerTo(builder->getInt8Ty());
         lastCxxRetTemp_ = nullptr;
         lastCxxRetValue_ = nullptr;
@@ -871,6 +879,18 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
                 args[i] = convertedArgNVs[i].Primary;
             }
         if (!convertedArgNVs.empty()) argNVs = &convertedArgNVs;
+        // A function value binds its parameters as a call does: a proven non-char pointer never reads as text.
+        if (argNVs != nullptr)
+            for (size_t i = 0; i < argNVs->size() && i < funcPtrType.Rare.get().FuncPtrParams.size(); ++i)
+            {
+                TypeAndValue shown;
+                if (IsNonCharPointerValueIntoString((*argNVs)[i],
+                        FuncPtrParamAsTypeAndValue(funcPtrType.Rare.get().FuncPtrParams[i], i), &shown, true))
+                {
+                    LogError(NonCharPointerIntoStringText(shown));
+                    return nullptr;
+                }
+            }
         // The callee is any bindable function, so its count requirement is the union over them.
         if (argNVs != nullptr)
             RequireKnownFuncPtrViewArguments(funcPtrType, *argNVs);
@@ -1037,10 +1057,20 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
             return { structTy, dest };
         };
         // A by-value return whose type is still opaque: revisit once it completes.
-        auto recordOpaqueReturn = [&](llvm::CallBase* call) {
+        auto recordOpaqueReturn = [&](llvm::CallBase* call, llvm::Value* slot) {
             if (call == nullptr || funcPtrType.FuncPtrReturnPointer
                 || funcPtrType.FuncPtrReturnAlias)
                 return;
+            // Already returned through a slot whose type has no layout: its destructor is unknown.
+            if (auto* alloca = llvm::dyn_cast_or_null<llvm::AllocaInst>(slot))
+            {
+                if (auto* st = llvm::dyn_cast<llvm::StructType>(alloca->getAllocatedType());
+                    st != nullptr && st->isOpaque())
+                    opaqueReturnDiscardSites_.push_back({ llvm::WeakTrackingVH(call), alloca,
+                        funcPtrType.Rare.get().FuncPtrReturnTypeName, funcPtrType.VariableName,
+                        false, false, false, false, sourceFileName, currentLine, currentColumn });
+                return;
+            }
             if (auto* st = llvm::dyn_cast<llvm::StructType>(call->getType());
                 st != nullptr && st->isOpaque())
             {
@@ -1533,7 +1563,7 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
             else
                 value = retTy->isVoidTy() ? nullptr : result;
             if (cxxSretReturn) publishIndirectSretValue(retTV, value);
-            recordOpaqueReturn(result);
+            recordOpaqueReturn(result, cxxSretReturn ? cxxSret.second : nullptr);
             RegisterRawArrayCallResult(value, rawReturnCountSlot,
                                        retTV.AllocAlignValue, retTV.IsArrayView, retTV.IsMove,
                                        retTV.PointerDepth > 1 && !retTV.IsArrayView);
@@ -1706,7 +1736,7 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
             ? static_cast<llvm::Value*>(builder->CreateLoad(cxxSret.first, cxxSret.second))
             : (retTy->isVoidTy() ? nullptr : result);
         if (cxxSretReturn) publishIndirectSretValue(retTV, value);
-        recordOpaqueReturn(result);
+        recordOpaqueReturn(result, cxxSretReturn ? cxxSret.second : nullptr);
         RegisterRawArrayCallResult(value, rawReturnCountSlot,
                                    retTV.AllocAlignValue, retTV.IsArrayView, retTV.IsMove,
                                    retTV.PointerDepth > 1 && !retTV.IsArrayView);
@@ -2290,9 +2320,17 @@ std::vector<llvm::Type*> LLVMBackend::ClassifyAArch64Struct(llvm::StructType* st
                  llvm::Type::getIntNTy(*context, (unsigned)((size - 8) * 8)) };
     }
 
-LLVMBackend::AbiSlot LLVMBackend::ClassifyAArch64Param(llvm::StructType* st, uint64_t align)
+LLVMBackend::AbiSlot LLVMBackend::ClassifyAArch64Param(llvm::StructType* st, uint64_t align,
+                                                        uint64_t effAlign)
 {
+        // clang's argument lowering: a non-HFA composite of <= 8 bytes is one i64 (a stack argument
+        // takes one 8-byte unit whatever its size). A 16-byte composite aligned to 16 is i128 on
+        // Darwin and Windows; plain AAPCS (Linux) ignores alignas here.
         std::vector<llvm::Type*> coerce = ClassifyAArch64Struct(st);
+        if (coerce.size() == 1 && coerce[0]->isIntegerTy())
+            coerce[0] = llvm::Type::getInt64Ty(*context);
+        else if (coerce.size() == 2 && (targetMacOS_ || targetWindows_) && effAlign >= 16)
+            coerce = { llvm::Type::getIntNTy(*context, 128) };
         AbiSlot slot;
         if (coerce.size() == 2)
         {
@@ -2326,7 +2364,7 @@ LLVMBackend::AbiSlot LLVMBackend::ClassifyAbiParam(const TypeAndValue& tv)
         uint64_t size  = dl.getTypeAllocSize(st);
         uint64_t align = dl.getABITypeAlign(st).value();
         if (targetArm64_)
-            return ClassifyAArch64Param(st, align);
+            return ClassifyAArch64Param(st, align, GetEffectiveAlignmentForType(tv.TypeName, st));
         if (!targetWindows_)
             return ClassifySysVParam(st, align);
         if (platformValue == 64 && (size == 1 || size == 2 || size == 4 || size == 8))
@@ -3086,7 +3124,7 @@ void LLVMBackend::RecordOpaqueReturnCall(llvm::Value* value, const std::string& 
         for (const auto& site : opaqueReturnDiscardSites_)
             if (static_cast<llvm::Value*>(site.call) == call) return;
         opaqueReturnDiscardSites_.push_back(
-            { llvm::WeakTrackingVH(call), nullptr, typeName, functionName, false, false, false,
+            { llvm::WeakTrackingVH(call), nullptr, typeName, functionName, false, false, false, false,
               sourceFileName, currentLine, currentColumn });
     }
 
@@ -3103,7 +3141,8 @@ void LLVMBackend::MarkOpaqueReturnDiscard(llvm::Value* value, const std::string&
             work.pop_back();
             if (current == nullptr || !visited.insert(current).second) continue;
             for (auto& site : opaqueReturnDiscardSites_)
-                if (static_cast<llvm::Value*>(site.call) == current)
+                if (static_cast<llvm::Value*>(site.call) == current
+                    || static_cast<llvm::Value*>(site.storage) == current)
                 {
                     site.discarded = true;
                     site.bare = site.bare || bare;
@@ -3114,6 +3153,16 @@ void LLVMBackend::MarkOpaqueReturnDiscard(llvm::Value* value, const std::string&
             if (auto* user = llvm::dyn_cast<llvm::User>(current))
                 for (llvm::Value* operand : user->operand_values()) work.push_back(operand);
         }
+    }
+
+void LLVMBackend::MarkOpaqueReturnBorrow(llvm::Value* value)
+{
+        auto* load = llvm::dyn_cast_or_null<llvm::LoadInst>(value);
+        llvm::Value* slot = load != nullptr ? load->getPointerOperand() : value;
+        for (auto& site : opaqueReturnDiscardSites_)
+            if (static_cast<llvm::Value*>(site.call) == value
+                || (slot != nullptr && static_cast<llvm::Value*>(site.storage) == slot))
+                site.borrowed = true;
     }
 
 void LLVMBackend::RepairOpaqueReturnDiscardSites()
@@ -3132,9 +3181,23 @@ void LLVMBackend::RepairOpaqueReturnDiscardSites()
                 opaqueReturnDiscardSites_.push_back(std::move(site));
                 continue;
             }
-            if (!site.discarded || site.fixupFailed) continue;
-            // Complete and not owning: nothing to diagnose or destroy, drop the site.
-            if (!IsOwningValueType(site.typeName)) continue;
+            if ((!site.discarded && !site.borrowed) || site.fixupFailed) continue;
+            // A bare drop of an owning type reports at once; destroying waits for the whole type.
+            const bool owning = IsOwningValueType(site.typeName);
+            if (!opaqueReturnsFinal_ && !(owning && site.bare))
+            {
+                opaqueReturnDiscardSites_.push_back(std::move(site));
+                continue;
+            }
+            if (!owning) continue;
+            if (site.borrowed)
+            {
+                // The temporary's destructor was unknown at the call: never drop it silently.
+                ReportingFileScope reportScope(this, site.file, site.line, site.column);
+                LogError(std::format("type '{}' is incomplete here, so it cannot be passed by value or returned",
+                    SpellType(*this, TypeAndValue{ .TypeName = site.typeName })));
+                continue;
+            }
             if (site.bare)
             {
                 ReportingFileScope reportScope(this, site.file, site.line, site.column);
@@ -3423,6 +3486,7 @@ void LLVMBackend::FlushPendingFunctionDeclarations(bool force)
 // actually used from here on would carry the wrong ABI, so report it instead.
 void LLVMBackend::ReportUnresolvedProvisionalDeclarations()
 {
+        opaqueReturnsFinal_ = true;
         FlushPendingFunctionDeclarations();
         auto leftovers = std::move(pendingFunctionDeclarations_);
         pendingFunctionDeclarations_.clear();

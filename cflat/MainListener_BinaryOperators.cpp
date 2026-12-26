@@ -964,6 +964,7 @@ LLVMBackend::TypedValue MainListener::ParseEqualityExpression(CFlatParser::Equal
             lowerCoreUniqueValue(rv);
 
             overloadOperandSign_ = { true, lv.isUnsigned, rv.isUnsigned };
+            overloadOperandDecay_ = { lv.sourceType.get().DecayedPointerDepth(), rv.sourceType.get().DecayedPointerDepth() };
             auto* overload = TryBinaryOperatorOverload(lv, op, rv, ctx, lv.elemType,
                                                        rv.pointerDepth, rv.elemPointer,
                                                        lv.receiverStorage, rv.receiverStorage,
@@ -1949,6 +1950,7 @@ LLVMBackend::TypedValue MainListener::ParseRelationalExpression(CFlatParser::Rel
                                                         CxxCompareOperandType(rv), rv.value);
 
             overloadOperandSign_ = { true, lv.isUnsigned, rv.isUnsigned };
+            overloadOperandDecay_ = { lv.sourceType.get().DecayedPointerDepth(), rv.sourceType.get().DecayedPointerDepth() };
             auto* overload = TryBinaryOperatorOverload(lv, op, rv, ctx, lv.elemType,
                                                        rv.pointerDepth, rv.elemPointer,
                                                        lv.receiverStorage, rv.receiverStorage,
@@ -3229,7 +3231,9 @@ MainListener::ShiftPairResult MainListener::ParseShiftPair(
                     if (candidate.IsCxx || candidate.IsMethod || candidate.Parameters.size() != 2)
                         return false;
                     const auto& param = candidate.Parameters[1];
-                    return !param.Pointer && !param.IsAlias && !param.IsCxxRef() && !param.IsRvalueRef
+                    // `alias T` / `T*` bind the operand as they bind a call argument.
+                    return (!param.Pointer || (param.PointerDepth <= 1 && !param.IsMove))
+                        && !param.IsCxxRef() && !param.IsRvalueRef
                         && compiler->ResolveTypeAlias(param.TypeName)
                             == compiler->ResolveTypeAlias(nativeRhsType);
                 });
@@ -3258,6 +3262,25 @@ MainListener::ShiftPairResult MainListener::ParseShiftPair(
                 la.Primary      = lv.value;
                 la.BaseType     = lv.value ? lv.value->getType() : nullptr;
                 la.CallerName   = lhsName;
+                // OPSELF: a by-pointer receiver binds an lvalue's own storage, and a temporary's one owned slot.
+                const std::string selectedLhsName = hasGlobalLhsOperator ? opName : namespacedLhsOperator;
+                const auto lhsSelectedByPointer = [&]() {
+                    auto found = compiler->functionTable.find(selectedLhsName);
+                    return found != compiler->functionTable.end()
+                        && std::any_of(found->second.begin(), found->second.end(), [&](const auto& candidate) {
+                            return !candidate.Parameters.empty()
+                                && candidate.Parameters[0].TypeName == nativeLhsType
+                                && candidate.Parameters[0].Pointer;
+                        });
+                };
+                const bool lhsByPointerOperator = lv.pointerDepth == 0 && lhsSelectedByPointer();
+                if (lhsByPointerOperator && !lv.isRvalue)
+                    la.Storage = lv.receiverStorage;
+                else if (lhsByPointerOperator && !compiler->IsCxxRecord(nativeLhsType))
+                {
+                    la.Storage = compiler->RegisterBorrowedOwningStructTemp(la, true);
+                    la.TernaryTempAlreadyRegistered = la.Storage != nullptr;
+                }
                 LLVMBackend::NamedVariable ra;
                 ra.TypeAndValue = rhsNV.TypeAndValue;
                 ra.TypeAndValue.TypeName = rhsType.empty() ? rhsClass : rhsType;
@@ -3285,6 +3308,9 @@ MainListener::ShiftPairResult MainListener::ParseShiftPair(
                 result.value = { res, resultNV.TypeAndValue.IsUnsignedInteger() != -1 };
                 result.value.receiverStorage = resultNV.Storage;
                 result.value.cxxRefValueType = CxxReferenceResultType(ctx, resultNV, res);
+                // By value, not alias: a temporary for the next operator of a chain, as `+` carries it.
+                result.value.isRvalue = res->getType()->isStructTy() && !resultNV.TypeAndValue.IsAlias
+                    && !resultNV.TypeAndValue.Pointer && !resultNV.TypeAndValue.IsCxxRef();
                 result.named = resultNV;
                 return result;
             }
@@ -3419,6 +3445,16 @@ LLVMBackend::TypedValue MainListener::ParseShiftExpression(CFlatParser::ShiftExp
             if (lookup(text).Storage != nullptr || compiler->IsDataStructure(text)) return {};
             return text;
         };
+        // The parsed operand knows the variable it read (parameter, field, static, shadowing local);
+        // a second lookup by name took a same-named global instead.
+        auto namedOf = [&](const std::string& name, const LLVMBackend::TypedValue& v) {
+            LLVMBackend::NamedVariable named;
+            if (name.empty() || !v.hasSourceType) return named;
+            named.TypeAndValue = v.sourceType;
+            named.Storage = v.receiverStorage;
+            named.CallerName = name;
+            return named;
+        };
         ShiftOperand lhs;
         lhs.cxxName = cxxNameOf(nextCtxs[0]);
         if (lhs.cxxName.empty())
@@ -3428,7 +3464,7 @@ LLVMBackend::TypedValue MainListener::ParseShiftExpression(CFlatParser::ShiftExp
             });
             NormalizeCxxReferenceOperand(ctx, lhs.value);
             lhs.name = TryGetSimpleIdentifier(nextCtxs[0]);
-            lhs.named = lookup(lhs.name);
+            lhs.named = namedOf(lhs.name, lhs.value);
             lhs.literalType = literalTypeOf(nextCtxs[0], lhs.value);
             lhs.expr = nextCtxs[0];
         }
@@ -3478,7 +3514,7 @@ LLVMBackend::TypedValue MainListener::ParseShiftExpression(CFlatParser::ShiftExp
                 }();
                 NormalizeCxxReferenceOperand(ctx, rhs.value);
                 rhs.name = TryGetSimpleIdentifier(nextCtxs[i]);
-                rhs.named = lookup(rhs.name);
+                rhs.named = namedOf(rhs.name, rhs.value);
                 rhs.literalType = literalTypeOf(nextCtxs[i], rhs.value);
                 rhs.expr = nextCtxs[i];
             }
@@ -3875,6 +3911,8 @@ LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::Addit
                     unsigned leftBits = BinaryOperandBits(lvalue);
                     unsigned rightBits = BinaryOperandBits(rvalue);
                     CxxFoldSretScope foldSret(Compiler(ctx), i + 1 < nextCtxs.size());
+                    overloadOperandDecay_ = { lvalue == lv.value ? lv.sourceType.get().DecayedPointerDepth() : 0,
+                        rv.sourceType.get().DecayedPointerDepth() };
                     auto* overload = TryBinaryOperatorOverload(lvalue, op, rvalue, ctx, nullptr,
                                                                rv.pointerDepth, rv.elemPointer,
                                                                lhsStorage, rv.receiverStorage,
@@ -4466,6 +4504,7 @@ llvm::Value* MainListener::LoadNamedVariable(LLVMBackend::NamedVariable& namedVa
         auto* compiler = Compiler();
         const bool storedPointerJoinOwner = compiler->ApplyStoredPointerJoinOwner(namedVar);
         llvm::Value* result = LoadNamedVariableImpl(namedVar);
+        compiler->NoteOperandSource(result, namedVar);
         if (storedPointerJoinOwner && result != nullptr)
             compiler->RegisterStoredPointerJoinOwnerValue(result, namedVar);
         else if (result != nullptr && !namedVar.TypeAndValue.IsMove && !namedVar.IsExplicitMove
@@ -4739,6 +4778,8 @@ llvm::Value* MainListener::TryUnaryOperatorOverload(
                     receiverFound = true;
                     receiverIsFreeParam = receiverIsFreeParam || !candidate.IsMethod;
                     const auto& param = candidate.Parameters[0];
+                    // A native binary overload takes nothing from a unary operand.
+                    if (!candidate.IsCxx && candidate.Parameters.size() != 1) continue;
                     if (!param.Pointer && param.IsMove) receiverConsumes = true;
                     const bool aliasReturnSlot = !candidate.IsCxx
                         && compiler->ParamIsAliasReturnSlot(candidate.ReturnType, param);
@@ -4986,7 +5027,8 @@ llvm::Value* MainListener::TryUnaryOperatorOverload(
         // call-argument lowering, and registering it here too would destruct the temp twice.
         bool receiverArmsAlreadyRegistered = inCallArgument_ && llvm::isa<llvm::PHINode>(operand);
         bool receiverTempAlreadyRegistered = receiverArmsAlreadyRegistered;
-        if (usePointer && !receiverConsumes && !receiverArmsAlreadyRegistered)
+        if (usePointer && !receiverConsumes && !receiverArmsAlreadyRegistered
+            && !IsOperatorReceiverJoin(operandStorage))
         {
             LLVMBackend::NamedVariable receiverNV;
             receiverNV.Primary = operand;
@@ -5051,7 +5093,9 @@ llvm::Value* MainListener::TryUnaryOperatorOverload(
                 && thisNV.CxxLvalueKind == 1)
                 || (lvalueRefResult && thisNV.CxxLvalueKind == 2);
             thisNV.TernaryTempAlreadyRegistered = receiverTempAlreadyRegistered;
-            thisNV.IsExplicitMove = receiverIsFreeParam && operandExplicitMove;
+            // A CFlat member receiver borrows: `move` into it is refused, as a method call's is.
+            thisNV.IsExplicitMove = operandExplicitMove
+                && (receiverIsFreeParam || compiler->IsNativeOperandStruct(typeName));
 
             FlushCallPostfix();
             return compiler->CreateOverloadedFunctionCall(opName, { thisNV });
@@ -5070,7 +5114,9 @@ llvm::Value* MainListener::TryUnaryOperatorOverload(
             if (!cxxPinnedMembers.empty())
                 thisNV.RareFields.mut().CxxPinnedMemberNames = cxxPinnedMembers;
             thisNV.TernaryTempAlreadyRegistered = receiverTempAlreadyRegistered;
-            thisNV.IsExplicitMove = receiverIsFreeParam && operandExplicitMove;
+            // A CFlat member receiver borrows: `move` into it is refused, as a method call's is.
+            thisNV.IsExplicitMove = operandExplicitMove
+                && (receiverIsFreeParam || compiler->IsNativeOperandStruct(typeName));
             // The receiver's value category decides which C++ overload binds (`S&` vs `S&&`).
             if (auto* unaryCtx = RuleAs<CFlatParser::UnaryExpressionContext>(ctx);
                 unaryCtx != nullptr && unaryCtx->castExpression() != nullptr)
@@ -6254,7 +6300,39 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
         const OverloadOperandSign signHint = std::exchange(overloadOperandSign_, OverloadOperandSign{});
         auto* compiler = Compiler(ctx);
         if (cxxFreeOperatorSelected != nullptr) *cxxFreeOperatorSelected = false;
+        const std::pair<int, int> decayHint = std::exchange(overloadOperandDecay_, {});
         if (!lvalue) return nullptr;
+        // Operand shapes for the text-parameter test: a pointer, array or view of non-char data.
+        const auto operandData = [&](const llvm::Value* value, const std::string& name, int depth, int decay) {
+            LLVMBackend::TypeAndValue data;
+            if (depth < 1) depth = decay;
+            if (value == nullptr || !value->getType()->isPointerTy() || depth < 1 || name.empty()) return data;
+            if (depth == 1 && compiler->IsTextElementName(name)) return data;
+            data.TypeName = name;
+            data.Pointer = true;
+            data.PointerDepth = depth;
+            return data;
+        };
+        const auto lhsData = operandData(lvalue, lhsTypeName, lhsPointerDepth, decayHint.first);
+        const auto rhsData = operandData(rvalue, rhsTypeName, rhsPointerDepth, decayHint.second);
+        const auto markOperand = [&](LLVMBackend::NamedVariable& arg, const LLVMBackend::TypeAndValue& data) {
+            if (data.TypeName.empty()) return;
+            // Text beside the pointer (a literal left operand is wrapped to a string by now).
+            const auto* stringTy = llvm::StructType::getTypeByName(*compiler->context, "string");
+            const bool besideString = lhsTypeName == "string" || rhsTypeName == "string"
+                || (stringTy != nullptr && lvalue->getType() == stringTy);
+            arg.RareFields.mut().OperatorOperandData = data;
+            arg.RareFields.mut().OperatorOperandVoidBinds = !besideString && data.PointerDepth == 1
+                && compiler->ResolveTypeAlias(data.TypeName) == "void";
+            // Beside a string a CFlat struct or enum pointee ranks operators as a call argument does.
+            if (besideString && arg.TypeAndValue.TypeName.empty()
+                && !LLVMBackend::IsPrimitiveTypeName(data.TypeName) && !compiler->IsCxxRecord(data.TypeName))
+            {
+                arg.TypeAndValue.TypeName = data.TypeName;
+                arg.TypeAndValue.Pointer = true;
+                arg.TypeAndValue.PointerDepth = data.PointerDepth;
+            }
+        };
         OperatorCallReinitScope reinitScope(compiler, ctx);
         // Operator operands bind through `operator A&() &` too; restored on every return path.
         struct RefConversionScope { bool& flag; bool saved; ~RefConversionScope() { flag = saved; } }
@@ -6348,7 +6426,10 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                 const auto& p1 = candidate.Parameters[1];
                 const bool cxxClassRef = candidate.IsCxx && p1.IsCxxRef()
                     && !p1.IsCxxRefToPointer;
-                if ((!cxxClassRef && (p1.Pointer || p1.IsRvalueRef || p1.IsAlias))
+                // A CFlat operator's `alias T` / `T*` parameter binds the operand as a call's does.
+                const bool cflatByReference = !candidate.IsCxx && !p1.IsRvalueRef && !p1.IsMove
+                    && (!p1.Pointer || p1.PointerDepth <= 1) && compiler->IsNativeOperandStruct(rhsTypeName);
+                if ((!cxxClassRef && !cflatByReference && (p1.Pointer || p1.IsRvalueRef || p1.IsAlias))
                     || (cxxClassRef && p1.IsRvalueRef && !rhsIsRvalue)
                     || (cxxClassRef && p1.IsAlias && !p1.CxxConstRef()
                         && (rhsIsRvalue || (rhsObjectCv & 1) != 0))
@@ -6895,9 +6976,10 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                 if (valuePhi->getIncomingBlock(i) != storagePhi->getIncomingBlock(i)) return false;
             return true;
         };
-        // Only a C++ record keeps it: native alias joins stay on master's copy path.
+        // Only a C++ record or a receiver join keeps it: native alias joins stay on master's copy path.
         if (llvm::isa<llvm::PHINode>(lvalue)
-            && !(isCxxRecordValue(lvalue) && isParallelStorageJoin(lvalue, lhsStorage)))
+            && !((isCxxRecordValue(lvalue) || IsOperatorReceiverJoin(lhsStorage))
+                && isParallelStorageJoin(lvalue, lhsStorage)))
             lhsStorage = nullptr;
         // A scalar `?:` join beside a C++ class receiver keeps its parallel storage: the C++ `T&`
         // operand binds the selected slot (`c op= (b ? k : j)`, clang). Native operands keep the drop.
@@ -7009,6 +7091,15 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                 "compare with an empty string or use .length()");
             return nullptr;
         }
+        // Concatenation with a bare nullptr would strlen a null buffer at run time (`s + nullptr`, `s += nullptr`).
+        if (op == "+" && ((lhsIsStringValue && rhsIsBareNullptr)
+                || (rhsIsStringValue && lhsIsBareNullptr)))
+        {
+            LogErrorContext(ctx,
+                "a 'string' is a value type and cannot be concatenated with nullptr; "
+                "concatenate with an empty string instead");
+            return nullptr;
+        }
         /*
          * A right operand that is a pointer no depth describes (`T(*)[N]` from an array of
          * arrays, depth -1) or with no identity at all must never satisfy a C++ `U*` parameter of
@@ -7046,6 +7137,7 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
          */
         auto negateEquality = [&]() -> llvm::Value* {
             if (op != "!=") return nullptr;
+            overloadOperandDecay_ = decayHint;
             llvm::Value* eq = TryBinaryOperatorOverload(lvalue, "==", rvalue, ctx, lhsElemType,
                                                         rhsPointerDepth, rhsElemPointer, lhsStorage,
                                                         rhsStorage, false, allowReversed,
@@ -8341,10 +8433,12 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                         // shape - `const T&` or `T&` - is passed as the address of that value. The
                         // raw spelling is the first source; the mapped shape is the fallback for a
                         // signature whose spelling was not recorded.
-                        if (!leftInfo.second.empty())
+                        // A CFlat operator takes the operand as a CFlat call takes the argument: the
+                        // value goes to the call lowering, which binds `alias` / `T*` parameters.
+                        if (!leftInfo.second.empty() && candidate.IsCxx)
                             leftReference = leftReference || isReferenceParam(candidate, 0)
                                          || candidate.Parameters[0].Pointer;
-                        if (!rightInfo.second.empty())
+                        if (!rightInfo.second.empty() && candidate.IsCxx)
                             rightReference = rightReference || isReferenceParam(candidate, 1)
                                          || candidate.Parameters[1].Pointer;
                         // A by-value parameter of the operand's own class beside a reference one: the
@@ -8552,6 +8646,8 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                                               rightInfo.first, rightInfo.second, rightReference,
                                               rhsPointerDepth, rhsCxxNullptrT, rightByValueSame,
                                               !rhsIsRvalue);
+                markOperand(leftArg, lhsData);
+                markOperand(rightArg, rhsData);
                 setLiteralIdentity(leftArg, 0);
                 setLiteralIdentity(rightArg, 1);
                 // The floating operand rule (C++ binary operator scalar parameters) applies to both sides.
@@ -8937,6 +9033,7 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
             if (relation == nullptr) return nullptr;
             RewriteDepthScope rewriteScope(cxxOperatorRewriteDepth_);
             lastRewriteWasReversed_ = false;
+            overloadOperandDecay_ = decayHint;
             llvm::Value* ordering = TryBinaryOperatorOverload(
                 lvalue, "<=>", rvalue, ctx, lhsElemType, rhsPointerDepth, rhsElemPointer,
                 lhsStorage, rhsStorage, false, allowReversed, lhsIsRvalue, rhsIsRvalue,
@@ -9018,6 +9115,7 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
             }
             RewriteDepthScope rewriteScope(cxxOperatorRewriteDepth_);
             RewriteDepthScope reversedProbe(reversedPointerProbeDepth_);
+            overloadOperandDecay_ = { decayHint.second, decayHint.first };
             llvm::Value* reversed = TryBinaryOperatorOverload(
                 rvalue, op, lvalue, ctx, nullptr,
                 lhsPointerDepth, lhsElemPointer,
@@ -10390,6 +10488,7 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                     if (llvm::Value* converted = reportNoOperator(rhsTypeName, true)) return converted;
                 if (spaceshipProbeDepth_ > 0
                     && (spaceshipPointerOperand_ || spaceshipPointerRightOperand_)) return nullptr;
+                overloadOperandDecay_ = decayHint;
                 return TryBinaryOperatorOverload(
                     compiler->WrapStringLiteralAsString(lvalue), op, rvalue, ctx, lhsElemType,
                     rhsPointerDepth, rhsElemPointer, lhsStorage, rhsStorage, reportMissing,
@@ -10699,6 +10798,7 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
         bool binaryReceiverFound = false;
         bool receiverConsumes = false;
         bool receiverSinkConsumes = false;
+        std::vector<std::string> consumingOverloads;
         if (auto it = compiler->functionTable.find(opName); it != compiler->functionTable.end())
             for (const auto& candidate : it->second)
                 if (isReceiverCandidate(candidate) && !candidate.Parameters.empty()
@@ -10707,7 +10807,10 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                     receiverFound = true;
                     if (candidate.Parameters.size() == 2) binaryReceiverFound = true;
                     if (!candidate.Parameters[0].Pointer && candidate.Parameters[0].IsMove)
+                    {
                         receiverConsumes = true;
+                        consumingOverloads.push_back(candidate.UniqueName);
+                    }
                     // A by-value left operand the body consumes (an inferred sink, `return x;`).
                     const auto& param = candidate.Parameters[0];
                     const bool aliasReturnSlot = !candidate.IsCxx
@@ -10727,7 +10830,10 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                         : compiler->OwningSinkConsumesConcrete(param);
                     if (!param.Pointer && sinkConsumes
                         && compiler->IsOwningValueType(param.TypeName))
+                    {
                         receiverSinkConsumes = true;
+                        consumingOverloads.push_back(candidate.UniqueName);
+                    }
                 }
         // Clang's rule for `a OP s` with a CFlat user operator on the left: the user operator wins
         // arg 1 (exact class) and must also rank no worse than the built-in on arg 2, else ambiguous.
@@ -10903,35 +11009,33 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                 }
             }
         }
-        // Every by-pointer receiver candidate of this native type returns void: the compound
-        // operator's only effect is on its receiver, so it binds the caller's storage.
-        auto nativeCompoundReturnsVoid = [&]() {
-            if (compiler->IsCxxRecord(typeName)) return false;
-            auto funcSym = compiler->functionTable.find(opName);
-            if (funcSym == compiler->functionTable.end()) return false;
-            bool any = false;
-            for (const auto& candidate : funcSym->second)
-            {
-                if (!isReceiverCandidate(candidate) || candidate.Parameters.empty()
-                    || candidate.Parameters[0].TypeName != typeName || !candidate.Parameters[0].Pointer)
-                    continue;
-                if (candidate.ReturnType.TypeName != "void" || candidate.ReturnType.Pointer) return false;
-                any = true;
-            }
-            return any;
-        };
         bool receiverTempAlreadyRegistered = receiverArmsAlreadyRegistered;
+        // The owned slot of a temporary receiver: the operator runs on it, so it is destroyed once.
+        llvm::Value* receiverTempSlot = nullptr;
         // A by-VALUE receiver that is not a ternary join is registered by the call itself
         // (CreateOverloadedFunctionCall); registering it here too destroyed a temp twice.
-        if (!receiverConsumes && !receiverSinkConsumes && !receiverArmsAlreadyRegistered
+        // A named lvalue is not a temporary: registering it destroyed the variable a second time.
+        const bool lvalueReceiver = !lhsIsRvalue && lhsStorage != nullptr && lhsPointerDepth == 0
+            && !llvm::isa<llvm::PHINode>(lvalue) && !compiler->IsCxxRecord(typeName);
+        // Beside a member or `T*` overload a consuming one decides nothing: overload selection does.
+        const bool ownerDecidedByOverload = (receiverConsumes || receiverSinkConsumes)
+            && usePointer && !compiler->IsCxxRecord(typeName);
+        if ((ownerDecidedByOverload || (!receiverConsumes && !receiverSinkConsumes))
+            && !receiverArmsAlreadyRegistered
+            && !IsOperatorReceiverJoin(lhsStorage) && !lvalueReceiver
             && (usePointer || llvm::isa<llvm::PHINode>(lvalue)))
         {
             LLVMBackend::NamedVariable receiverNV;
             receiverNV.Primary = lvalue;
             receiverNV.BaseType = structTy;
             receiverNV.TypeAndValue.TypeName = typeName;
-            compiler->RegisterBorrowedOwningStructTemp(receiverNV, true);
+            receiverTempSlot = compiler->OperatorReceiverTempSlot(receiverNV);
             receiverTempAlreadyRegistered = true;
+            if (receiverTempSlot != nullptr)
+            {
+                if (!ownerDecidedByOverload) compiler->OwnOperatorReceiverTemp(receiverTempSlot, typeName);
+                compiler->NoteOperandTempRegistered(lvalue, typeName);
+            }
         }
 
         bool rhsConsumes = false;
@@ -10955,7 +11059,8 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
             {
                 if (!isReceiverCandidate(candidate) || candidate.Parameters.size() < 2
                     || candidate.Parameters[0].TypeName != typeName
-                    || candidate.Parameters[0].Pointer != usePointer)
+                    || (candidate.Parameters[0].Pointer != usePointer
+                        && (!usePointer || candidate.IsCxx || candidate.IsMethod)))
                     continue;
                 const auto& rhsParam = candidate.Parameters[1];
                 const std::string templatePointerReferenceName = candidate.IsCxxTemplateSpecialization
@@ -11061,6 +11166,7 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
             rightNV.IsElementAccess = rhsIsElementAccess;
             rightNV.ConditionalMoveSources = rhsConditionalMoves;
             rightNV.ForceOperatorConsume = rhsConsumes;
+            markOperand(rightNV, rhsData);
             if ((rhsObjectCv & 1) != 0) rightNV.TypeAndValue.SetPointeeConstBit(true);
             // A scalar variable or call result: its declared CFlat name is the proof (never the width),
             // kept only when it lowers to the value's own type.
@@ -11554,7 +11660,8 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
         if (!rhsConsumes && !rhsIsAlias && llvm::isa<llvm::PHINode>(rvalue)
             && !rightNV.TernaryTempAlreadyRegistered)
         {
-            compiler->RegisterBorrowedOwningStructTemp(rightNV, true);
+            if (compiler->RegisterBorrowedOwningStructTemp(rightNV, true) != nullptr)
+                compiler->NoteOperandTempRegistered(rvalue, rightNV.TypeAndValue.TypeName);
             rightNV.TernaryTempAlreadyRegistered = true;
         }
 
@@ -11607,11 +11714,9 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
         {
             // By-pointer dispatch: conventional user-defined struct operators (T* this).
             /*
-             * A C++ operator selected by pointer takes its left operand as `this` or as a
-             * reference, and C++ NEVER copies for either: it binds the caller's object. Hand over
-             * the real storage when there is any, or a mutating operator (`a += b`,
-             * `sink << value`) would update a temporary. A by-VALUE C++ parameter is not a
-             * pointer, so it never reaches this branch and still gets its copy.
+             * OPSELF: a pointer-selected operator binds an lvalue left operand's own storage for every
+             * operator, CFlat or C++ (C++ never copies for `this`). Only a temporary gets a copy, so
+             * it is still destroyed once. A by-VALUE parameter is not a pointer: it keeps its copy.
              */
             llvm::Value* tempAlloca = nullptr;
             if (lhsIsAlias && !compiler->IsCxxRecord(typeName)
@@ -11621,9 +11726,11 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                 && (compiler->IsCxxRecord(typeName)
                     || compiler->generatedCxxRecords_.count(typeName) != 0))
                 tempAlloca = lhsStorage;
-            else if (!lhsIsRvalue && lhsStorage != nullptr && lhsPointerDepth == 0
-                && isCxxCompoundOperator(op) && nativeCompoundReturnsVoid())
-                tempAlloca = lhsStorage; // nothing is stored back: the operator writes its receiver
+            else if (!lhsIsRvalue && lhsStorage != nullptr && lhsPointerDepth == 0)
+                tempAlloca = lhsStorage; // OPSELF: an lvalue receiver is the object itself, as for unary and +=
+            else if (lhsIsRvalue && !lhsExplicitMove && receiverTempSlot != nullptr
+                && !compiler->IsCxxRecord(typeName) && compiler->generatedCxxRecords_.count(typeName) == 0)
+                tempAlloca = receiverTempSlot; // OPSELF: a temporary receiver is the object its owned slot destroys
             else
             {
                 tempAlloca = compiler->CreateAlloca(structTy);
@@ -11689,6 +11796,16 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
             // The operator expression is the site key codegen's choice is recorded under.
             compiler->pendingCallSite_ = ctx;
             auto freeReceiverNV = makeValueOperatorReceiver();
+            // The free overload's value and `this` are one object: the lvalue itself, or the
+            // temporary's owned slot (so an `alias` parameter writes it and it is freed once).
+            if (!compiler->IsCxxRecord(typeName))
+            {
+                if (receiverTempSlot != nullptr) freeReceiverNV.Storage = receiverTempSlot;
+                else if (!lhsIsRvalue && lhsStorage != nullptr && lhsPointerDepth == 0)
+                    freeReceiverNV.Storage = lhsStorage;
+            }
+            if (ownerDecidedByOverload && receiverTempSlot != nullptr)
+                compiler->pendingOperatorReceiver_ = { receiverTempSlot, typeName, consumingOverloads };
             auto* result = compiler->CreateOverloadedFunctionCall(opName, { thisNV, rightNV },
                 false, {}, {}, false, {}, /*allowOperatorAliasReturnStringTemp*/ true, lhsStorage,
                 nullptr, {}, nullptr, false, nullptr,
@@ -11696,11 +11813,6 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                 hasWrittenOperatorRewrite ? rewrittenCandidateOperator : std::string(),
                 nullptr, !compiler->IsCxxRecord(typeName), op, &freeReceiverNV);
             compiler->pendingCallSite_ = nullptr;
-            // A void compound overload picked beside value-returning ones wrote the copy: write it back.
-            if (result != nullptr && result->getType()->isVoidTy() && tempAlloca != lhsStorage
-                && !lhsIsRvalue && lhsStorage != nullptr && lhsPointerDepth == 0
-                && isCxxCompoundOperator(op) && !compiler->IsCxxRecord(typeName))
-                compiler->builder->CreateStore(compiler->CreateLoad(structTy, tempAlloca), lhsStorage);
             TrackOwnedStringOperatorResult(compiler, result);
             return result;
         }
@@ -11718,6 +11830,17 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
             // CFlat structs holding a non-trivial C++ field get the same copy path as C++ records.
             if (compiler->IsCxxRecord(typeName) || compiler->NeedsCxxLoweringType(typeName))
                 thisNV.Storage = lhsStorage;
+            // An `alias` left parameter writes the caller's object, as `f(a, b)` does (`a += b`).
+            else if (!lhsIsRvalue && lhsStorage != nullptr && lhsPointerDepth == 0
+                && !llvm::isa<llvm::PHINode>(lvalue))
+                if (auto it = compiler->functionTable.find(opName); it != compiler->functionTable.end()
+                    && std::any_of(it->second.begin(), it->second.end(),
+                           [&](const LLVMBackend::FunctionSymbol& c) {
+                               return !c.IsCxx && !c.IsMethod && !c.Parameters.empty()
+                                   && c.Parameters[0].TypeName == typeName
+                                   && c.Parameters[0].IsAlias && !c.Parameters[0].Pointer;
+                           }))
+                    thisNV.Storage = lhsStorage;
             thisNV.CallerName = lhsCallerName;
             if (lhsExplicitMove)
             {
@@ -11790,6 +11913,7 @@ LLVMBackend::TypedValue MainListener::ParseMultiplicativeExpression(CFlatParser:
             });
             ResolveGenericFunctionValueOperand(firstNV, nextCtxs[0]);
             NormalizeCxxReferenceNamed(ctx, firstNV);
+            BindNullConditionalReceiver(firstNV, nextCtxs[0]);
             bool lu = firstNV.TypeAndValue.IsUnsignedInteger() != -1;
             bool lhsIsRvalue = firstNV.IsRvalue;
             llvm::Value* lvalue = LoadNamedVariable(firstNV);

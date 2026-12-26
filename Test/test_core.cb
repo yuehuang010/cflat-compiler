@@ -7745,6 +7745,70 @@ int testPrimitiveIntegerIdentityViews()
     return passed;
 }
 
+class StrptrNamed : IString { string ToString() { return string("named"); } };
+
+// STRPTR: the legal string shapes. Refused shapes are in Test/errors/err_string_from_pointer.cb.
+int testStringFromPointerLegs()
+{
+    int passed = 0;
+    string v = "vvvvvvvv";
+    string* q = &v;
+    string a = "lit";
+    passed += Test("strptr literal initializes a string", a.length() == 3, true);
+    const char* cp = "abc";
+    string b = cp;
+    passed += Test("strptr const char* initializes a string", b.length() == 3, true);
+    char first = *cp;
+    passed += Test("strptr dereferenced const char* is a char", first == 97, true);
+    string g = "q" + cp;
+    passed += Test("strptr literal plus const char* concatenates", g.length() == 4, true);
+    string h = "z" + string("ab");
+    passed += Test("strptr literal plus string concatenates", h.length() == 3, true);
+    string[2] xs = { "a", "bb" };
+    string k = xs[1];
+    passed += Test("strptr string array element initializes a string", k.length() == 2, true);
+    passed += Test("strptr string array element passes as an argument", xs[0].length() == 1, true);
+    passed += Test("strptr string pointers compare as addresses", q == &v, true);
+    list<string> l = { "one", "three" };
+    passed += Test("strptr list brace element of string literals", l[1].length() == 5, true);
+    // Char data stays text: a view, a row of a 2-D array, a char buffer.
+    char[4] buf;
+    buf[0] = 98;
+    buf[1] = 0;
+    char[] cv = buf;
+    string bs = "b";
+    passed += Test("strptr string equals a char view", bs == cv, true);
+    string m = a + cv;
+    passed += Test("strptr string plus a char view", m == "litb", true);
+    char[2][4] rows;
+    rows[0][0] = 99;
+    rows[0][1] = 0;
+    string n = a + rows[0];
+    passed += Test("strptr string plus a row of a char array", n == "litc", true);
+    string i = a + (q ?? "x");
+    passed += Test("strptr ?? of a string pointer and a literal reads the string", i == "litvvvvvvvv", true);
+    // Byte data is text where it always converted: u8 arrays and views, byte pointers in a list.
+    u8[4] bytes;
+    bytes[0] = 122;
+    bytes[1] = 0;
+    u8[] byteView = bytes;
+    string fromBytes = bytes;
+    passed += Test("strptr string from a u8 array", fromBytes == "z", true);
+    u8* bytePtr = (u8*)&bytes[0];
+    list<string> byteList = { bytes, byteView, bytePtr };
+    passed += Test("strptr list brace of u8 array, view and pointer",
+        byteList[0] == "z" && byteList[1] == "z" && byteList[2] == "z", true);
+    function<bool(string)> takesString = (string text) => text == "z";
+    passed += Test("strptr function value takes byte data", takesString(bytes) && takesString(bytePtr), true);
+    byteList[0] = "q";
+    byteList[0] = bytePtr;
+    passed += Test("strptr byte pointer stored through operator[]", byteList[0] == "z", true);
+    StrptrNamed* named = new StrptrNamed();
+    string o = a + named;
+    passed += Test("strptr string plus a class pointer calls ToString", o == "litnamed", true);
+    return passed;
+}
+
 extern int main()
 {
     int passed = 0;
@@ -7810,6 +7874,7 @@ extern int main()
     r = testT513DiscardedVoidArms(); passed += r; total += 5;
     r = testT323ImplicitCoreGlobal(); passed += r; total += 1;
     r = testPointerDepthAcceptSet(); passed += r; total += 9;
+    r = testStringFromPointerLegs(); passed += r; total += 18;
 
     printf("\n%d / %d tests passed.\n", passed, total);
     return passed == total ? 0 : 1;

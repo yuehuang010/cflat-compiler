@@ -529,6 +529,15 @@
       "f",
       "cppcopy.PrivCopy"
     ],
+    "cannotinitializearg0...oramovereturningcall02509909e67d6a66": [
+      "unique<int>",
+      "d",
+      "t"
+    ],
+    "cannotinitializearg0...oramovereturningcall3b1aba7258c3b435": [
+      "unique<int>",
+      "d"
+    ],
     "cannotjoinanarrayvie...obotharmsmustshareit3d3e026ed1b69627": [
       "int",
       "u8"
@@ -1370,6 +1379,9 @@
       "&",
       "cxxcall.CTL7",
       "no viable conversion from returned value of type 'cxxcall::CTL7' to function return type 'double'"
+    ],
+    "theparameterarg0isar...luethatisnotapointer0c66d442dad91dfb": [
+      "value"
     ],
     "unknowntypearg0": [
       "GiDeadOnly__i32"
@@ -2540,6 +2552,8 @@
     "cannotcopystructarg0...letedcopyconstructore499d96df5438647": "cannot copy struct '{0}' into the return slot: field '{1}' of C++ class '{2}' has a deleted copy constructor",
     "cannotcopystructarg0...opyconstructorisarg3898ecefb4f18cbdf": "cannot copy struct '{0}' because field '{1}' contains C++ class '{2}' whose copy constructor is {3}",
     "cannotcopystructarg0...siblecopyconstructor945280ed39131130": "cannot copy struct '{0}' into local '{1}': field '{2}' of C++ class '{3}' has an inaccessible copy constructor",
+    "cannotinitializearg0...oramovereturningcall02509909e67d6a66": "cannot initialize {0} '{1}' from borrowed value '{2}' - the source still owns it; use 'new', a 'move' expression, or a move-returning call",
+    "cannotinitializearg0...oramovereturningcall3b1aba7258c3b435": "cannot initialize {0} '{1}' from a borrowed value - the source still owns it; use 'new', a 'move' expression, or a move-returning call",
     "cannotjoinanarrayvie...obotharmsmustshareit3d3e026ed1b69627": "cannot join an array view of '{0}' with an array view of '{1}' in a '?:' - a view indexes by its own element, so both arms must share it",
     "cannotlocatecflatbui...timedirectoryisunsetd6eb6b14f48bb579": "cannot locate cflat_builtins.c: runtime directory is unset.",
     "cannotlocatecrashhan...timedirectoryisunsetef91181cafe6b040": "cannot locate crash handler source: runtime directory is unset.",
@@ -2761,6 +2775,7 @@
     "theconstructorofarg0...oldthevaluebypointer5d5e6d6cb5138938": "the constructor of '{0}' returns the object by value, which would leave its stored closure pointing at the constructor's temporary ('this' captured in {1}'s constructor); declare a 'Lambda' field directly in '{2}' so it is built in place, or hold the value by pointer",
     "theconstructorofarg0...oldthevaluebypointer7de859deb9924293": "the constructor of '{0}' lets 'this' escape into storage that outlives the object; the object may move later ('this' captured in {1}'s constructor); declare a 'Lambda' field directly in '{2}' or hold the value by pointer",
     "theconversiontemplat...onvertatemporaryarg3aa419408b90cb002": "the conversion template 'operator {0}{1}' of C++ class '{2}' cannot convert a temporary: {3}",
+    "theparameterarg0isar...luethatisnotapointer0c66d442dad91dfb": "the parameter '{0}' is a reference to a pointer and cannot bind a value that is not a pointer",
     "unclosedcheckforamissingclosingbrace": "unclosed '{{' - check for a missing closing brace",
     "unexpectedcharacterarg0": "unexpected character: {0}",
     "unknownfunctionarg0": "unknown function '{0}'",

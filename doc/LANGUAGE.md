@@ -906,6 +906,8 @@ bool isOdd(int n)
 }
 ```
 
+Structs and classes can be declared in any order too: a type held by value (a field, a fixed array element, a generic argument stored inside) may be declared below the type that holds it. Only a by-value cycle (`A` holds `B`, which holds `A`) is an error; use a pointer to break it.
+
 ### Inline Return-Block Functions (Experimental)
 
 A function whose body is a single `return { ... };` is inlined at every call site. The `return` statement inside the block exits the **caller**, not the function. This enables assert-style helpers:
@@ -3447,6 +3449,14 @@ Struct member overloads support `operator+`, `operator-`, `operator*`, `operator
 `operator<`, `operator<=`, `operator>`, `operator>=`, `operator+=`, `operator-=`, `operator*=`,
 `operator/=`, `operator%=`, `operator<<=`, `operator>>=`, `operator&=`, `operator|=`, `operator^=`,
 `operator++`, `operator--`, `operator[]`, `operator()`, `operator->`, `operator!`, and `operator~`.
+A member operator on an lvalue left operand (`obj << 3`, `obj - 1`) runs on that object itself, as
+unary operators and `+=` do; a temporary left operand is its own object, destroyed once. A `p?.field`
+left operand of such an operator is the field itself (a zero value when `p` is null); a C++ class
+field, or a type that also overloads the operator by value, works on a copy there.
+A `(c ? a : b)` of two lvalues of one struct type is an lvalue for these operators, as in C++: the
+operator runs on the chosen object (a `const` arm makes it read-only). A temporary or cast arm makes
+the whole `?:` a value.
+
 The allocator hooks `operator new` and `operator delete` and the string conversion hook are separate
 runtime hooks; `operator bool` is a free function as described below:
 

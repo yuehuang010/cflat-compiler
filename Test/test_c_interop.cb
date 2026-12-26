@@ -775,6 +775,392 @@ int* cdropLiteralArg(int* v) { return C_DROP_PTR("x", v); }
 // A static member of a C struct type without an initializer keeps the per-instance field.
 struct StaticCRecordOwner { static T38CRecord record; int x = 1; };
 
+// Small struct by value on the stack (struct_byval_util.c scs block): the callee-side and
+// caller-side legs for the same signatures; expected values are clang's (scratch oracle).
+i64 scs_cbcf_p7_ScsC1(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsC1 v, char c, short s, int k, double d) { return scs_p7_ScsC1(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+extern i64 scs_cf_p7_ScsC1(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsC1 v, char c, short s, int k, double d) { return scs_p7_ScsC1(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+i64 scs_cbcf_p8_ScsC1(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC1 v, char c, short s, int k, double d) { return scs_p8_ScsC1(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+extern i64 scs_cf_p8_ScsC1(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC1 v, char c, short s, int k, double d) { return scs_p8_ScsC1(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+i64 scs_cbcf_two_ScsC1(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC1 v, ScsC1 w, char c, int k) { return scs_two_ScsC1(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+extern i64 scs_cf_two_ScsC1(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC1 v, ScsC1 w, char c, int k) { return scs_two_ScsC1(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+i64 scs_cbcf_p7_ScsC2(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsC2 v, char c, short s, int k, double d) { return scs_p7_ScsC2(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+extern i64 scs_cf_p7_ScsC2(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsC2 v, char c, short s, int k, double d) { return scs_p7_ScsC2(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+i64 scs_cbcf_p8_ScsC2(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC2 v, char c, short s, int k, double d) { return scs_p8_ScsC2(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+extern i64 scs_cf_p8_ScsC2(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC2 v, char c, short s, int k, double d) { return scs_p8_ScsC2(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+i64 scs_cbcf_two_ScsC2(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC2 v, ScsC2 w, char c, int k) { return scs_two_ScsC2(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+extern i64 scs_cf_two_ScsC2(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC2 v, ScsC2 w, char c, int k) { return scs_two_ScsC2(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+i64 scs_cbcf_p7_ScsC3(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsC3 v, char c, short s, int k, double d) { return scs_p7_ScsC3(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+extern i64 scs_cf_p7_ScsC3(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsC3 v, char c, short s, int k, double d) { return scs_p7_ScsC3(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+i64 scs_cbcf_p8_ScsC3(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC3 v, char c, short s, int k, double d) { return scs_p8_ScsC3(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+extern i64 scs_cf_p8_ScsC3(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC3 v, char c, short s, int k, double d) { return scs_p8_ScsC3(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+i64 scs_cbcf_two_ScsC3(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC3 v, ScsC3 w, char c, int k) { return scs_two_ScsC3(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+extern i64 scs_cf_two_ScsC3(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC3 v, ScsC3 w, char c, int k) { return scs_two_ScsC3(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+i64 scs_cbcf_p7_ScsC5(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsC5 v, char c, short s, int k, double d) { return scs_p7_ScsC5(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+extern i64 scs_cf_p7_ScsC5(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsC5 v, char c, short s, int k, double d) { return scs_p7_ScsC5(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+i64 scs_cbcf_p8_ScsC5(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC5 v, char c, short s, int k, double d) { return scs_p8_ScsC5(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+extern i64 scs_cf_p8_ScsC5(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC5 v, char c, short s, int k, double d) { return scs_p8_ScsC5(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+i64 scs_cbcf_two_ScsC5(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC5 v, ScsC5 w, char c, int k) { return scs_two_ScsC5(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+extern i64 scs_cf_two_ScsC5(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsC5 v, ScsC5 w, char c, int k) { return scs_two_ScsC5(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+i64 scs_cbcf_p7_ScsH3(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsH3 v, char c, short s, int k, double d) { return scs_p7_ScsH3(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+extern i64 scs_cf_p7_ScsH3(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsH3 v, char c, short s, int k, double d) { return scs_p7_ScsH3(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+i64 scs_cbcf_p8_ScsH3(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsH3 v, char c, short s, int k, double d) { return scs_p8_ScsH3(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+extern i64 scs_cf_p8_ScsH3(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsH3 v, char c, short s, int k, double d) { return scs_p8_ScsH3(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+i64 scs_cbcf_two_ScsH3(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsH3 v, ScsH3 w, char c, int k) { return scs_two_ScsH3(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+extern i64 scs_cf_two_ScsH3(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsH3 v, ScsH3 w, char c, int k) { return scs_two_ScsH3(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+i64 scs_cbcf_p7_ScsIC(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsIC v, char c, short s, int k, double d) { return scs_p7_ScsIC(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+extern i64 scs_cf_p7_ScsIC(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsIC v, char c, short s, int k, double d) { return scs_p7_ScsIC(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+i64 scs_cbcf_p8_ScsIC(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsIC v, char c, short s, int k, double d) { return scs_p8_ScsIC(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+extern i64 scs_cf_p8_ScsIC(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsIC v, char c, short s, int k, double d) { return scs_p8_ScsIC(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+i64 scs_cbcf_two_ScsIC(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsIC v, ScsIC w, char c, int k) { return scs_two_ScsIC(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+extern i64 scs_cf_two_ScsIC(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsIC v, ScsIC w, char c, int k) { return scs_two_ScsIC(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+i64 scs_cbcf_p7_ScsBF(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsBF v, char c, short s, int k, double d) { return scs_p7_ScsBF(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+extern i64 scs_cf_p7_ScsBF(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsBF v, char c, short s, int k, double d) { return scs_p7_ScsBF(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+i64 scs_cbcf_p8_ScsBF(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsBF v, char c, short s, int k, double d) { return scs_p8_ScsBF(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+extern i64 scs_cf_p8_ScsBF(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsBF v, char c, short s, int k, double d) { return scs_p8_ScsBF(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+i64 scs_cbcf_two_ScsBF(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsBF v, ScsBF w, char c, int k) { return scs_two_ScsBF(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+extern i64 scs_cf_two_ScsBF(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsBF v, ScsBF w, char c, int k) { return scs_two_ScsBF(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+i64 scs_cbcf_p7_ScsNest(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsNest v, char c, short s, int k, double d) { return scs_p7_ScsNest(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+extern i64 scs_cf_p7_ScsNest(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsNest v, char c, short s, int k, double d) { return scs_p7_ScsNest(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+i64 scs_cbcf_p8_ScsNest(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsNest v, char c, short s, int k, double d) { return scs_p8_ScsNest(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+extern i64 scs_cf_p8_ScsNest(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsNest v, char c, short s, int k, double d) { return scs_p8_ScsNest(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+i64 scs_cbcf_two_ScsNest(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsNest v, ScsNest w, char c, int k) { return scs_two_ScsNest(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+extern i64 scs_cf_two_ScsNest(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsNest v, ScsNest w, char c, int k) { return scs_two_ScsNest(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+i64 scs_cbcf_p7_ScsUN(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsUN v, char c, short s, int k, double d) { return scs_p7_ScsUN(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+extern i64 scs_cf_p7_ScsUN(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsUN v, char c, short s, int k, double d) { return scs_p7_ScsUN(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+i64 scs_cbcf_p8_ScsUN(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsUN v, char c, short s, int k, double d) { return scs_p8_ScsUN(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+extern i64 scs_cf_p8_ScsUN(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsUN v, char c, short s, int k, double d) { return scs_p8_ScsUN(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+i64 scs_cbcf_two_ScsUN(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsUN v, ScsUN w, char c, int k) { return scs_two_ScsUN(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+extern i64 scs_cf_two_ScsUN(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsUN v, ScsUN w, char c, int k) { return scs_two_ScsUN(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+i64 scs_cbcf_p7_ScsEN(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsEN v, char c, short s, int k, double d) { return scs_p7_ScsEN(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+extern i64 scs_cf_p7_ScsEN(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsEN v, char c, short s, int k, double d) { return scs_p7_ScsEN(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+i64 scs_cbcf_p8_ScsEN(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsEN v, char c, short s, int k, double d) { return scs_p8_ScsEN(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+extern i64 scs_cf_p8_ScsEN(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsEN v, char c, short s, int k, double d) { return scs_p8_ScsEN(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+i64 scs_cbcf_two_ScsEN(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsEN v, ScsEN w, char c, int k) { return scs_two_ScsEN(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+extern i64 scs_cf_two_ScsEN(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsEN v, ScsEN w, char c, int k) { return scs_two_ScsEN(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+i64 scs_cbcf_p7_ScsS12(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsS12 v, char c, short s, int k, double d) { return scs_p7_ScsS12(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+extern i64 scs_cf_p7_ScsS12(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsS12 v, char c, short s, int k, double d) { return scs_p7_ScsS12(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+i64 scs_cbcf_p8_ScsS12(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsS12 v, char c, short s, int k, double d) { return scs_p8_ScsS12(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+extern i64 scs_cf_p8_ScsS12(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsS12 v, char c, short s, int k, double d) { return scs_p8_ScsS12(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+i64 scs_cbcf_two_ScsS12(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsS12 v, ScsS12 w, char c, int k) { return scs_two_ScsS12(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+extern i64 scs_cf_two_ScsS12(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsS12 v, ScsS12 w, char c, int k) { return scs_two_ScsS12(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+i64 scs_cbcf_p7_ScsS16(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsS16 v, char c, short s, int k, double d) { return scs_p7_ScsS16(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+extern i64 scs_cf_p7_ScsS16(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsS16 v, char c, short s, int k, double d) { return scs_p7_ScsS16(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+i64 scs_cbcf_p8_ScsS16(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsS16 v, char c, short s, int k, double d) { return scs_p8_ScsS16(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+extern i64 scs_cf_p8_ScsS16(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsS16 v, char c, short s, int k, double d) { return scs_p8_ScsS16(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+i64 scs_cbcf_two_ScsS16(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsS16 v, ScsS16 w, char c, int k) { return scs_two_ScsS16(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+extern i64 scs_cf_two_ScsS16(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsS16 v, ScsS16 w, char c, int k) { return scs_two_ScsS16(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+i64 scs_cbcf_p7_ScsS16A(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsS16A v, char c, short s, int k, double d) { return scs_p7_ScsS16A(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+extern i64 scs_cf_p7_ScsS16A(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsS16A v, char c, short s, int k, double d) { return scs_p7_ScsS16A(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+i64 scs_cbcf_p8_ScsS16A(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsS16A v, char c, short s, int k, double d) { return scs_p8_ScsS16A(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+extern i64 scs_cf_p8_ScsS16A(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsS16A v, char c, short s, int k, double d) { return scs_p8_ScsS16A(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+i64 scs_cbcf_two_ScsS16A(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsS16A v, ScsS16A w, char c, int k) { return scs_two_ScsS16A(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+extern i64 scs_cf_two_ScsS16A(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsS16A v, ScsS16A w, char c, int k) { return scs_two_ScsS16A(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+i64 scs_cbcf_p7_ScsHFA(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsHFA v, char c, short s, int k, double d) { return scs_p7_ScsHFA(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+extern i64 scs_cf_p7_ScsHFA(int a0, int a1, int a2, int a3, int a4, int a5, int a6, ScsHFA v, char c, short s, int k, double d) { return scs_p7_ScsHFA(a0, a1, a2, a3, a4, a5, a6, v, c, s, k, d); }
+i64 scs_cbcf_p8_ScsHFA(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsHFA v, char c, short s, int k, double d) { return scs_p8_ScsHFA(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+extern i64 scs_cf_p8_ScsHFA(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsHFA v, char c, short s, int k, double d) { return scs_p8_ScsHFA(a0, a1, a2, a3, a4, a5, a6, a7, v, c, s, k, d); }
+i64 scs_cbcf_two_ScsHFA(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsHFA v, ScsHFA w, char c, int k) { return scs_two_ScsHFA(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+extern i64 scs_cf_two_ScsHFA(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, ScsHFA v, ScsHFA w, char c, int k) { return scs_two_ScsHFA(a0, a1, a2, a3, a4, a5, a6, a7, v, w, c, k); }
+
+static int scsStackLegs()
+{
+    {
+        ScsC1 v = default;
+        v.a = 3+0;
+        ScsC1 w = default;
+        w.a = 3+1;
+        if (scs_p7_ScsC1(1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607003145) return 36000;
+        if (scs_ext_p7_ScsC1(1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607003145) return 36001;
+        if (scs_cb_p7_ScsC1(scs_cbcf_p7_ScsC1, 1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607003145) return 36002;
+        function<i64(int,int,int,int,int,int,int,ScsC1,char,short,int,double)> fv_p7_ScsC1 = scs_p7_ScsC1;
+        if (fv_p7_ScsC1(1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607003145) return 36003;
+        if (scs_p8_ScsC1(1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607003209) return 36004;
+        if (scs_ext_p8_ScsC1(1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607003209) return 36005;
+        if (scs_cb_p8_ScsC1(scs_cbcf_p8_ScsC1, 1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607003209) return 36006;
+        function<i64(int,int,int,int,int,int,int,int,ScsC1,char,short,int,double)> fv_p8_ScsC1 = scs_p8_ScsC1;
+        if (fv_p8_ScsC1(1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607003209) return 36007;
+        if (scs_two_ScsC1(1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700000400003213) return 36008;
+        if (scs_ext_two_ScsC1(1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700000400003213) return 36009;
+        if (scs_cb_two_ScsC1(scs_cbcf_two_ScsC1, 1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700000400003213) return 36010;
+        function<i64(int,int,int,int,int,int,int,int,ScsC1,ScsC1,char,int)> fv_two_ScsC1 = scs_two_ScsC1;
+        if (fv_two_ScsC1(1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700000400003213) return 36011;
+    }
+    {
+        ScsC2 v = default;
+        v.a = 3+0; v.b = 5+0;
+        ScsC2 w = default;
+        w.a = 3+1; w.b = 5+1;
+        if (scs_p7_ScsC2(1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607013145) return 36012;
+        if (scs_ext_p7_ScsC2(1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607013145) return 36013;
+        if (scs_cb_p7_ScsC2(scs_cbcf_p7_ScsC2, 1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607013145) return 36014;
+        function<i64(int,int,int,int,int,int,int,ScsC2,char,short,int,double)> fv_p7_ScsC2 = scs_p7_ScsC2;
+        if (fv_p7_ScsC2(1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607013145) return 36015;
+        if (scs_p8_ScsC2(1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607013209) return 36016;
+        if (scs_ext_p8_ScsC2(1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607013209) return 36017;
+        if (scs_cb_p8_ScsC2(scs_cbcf_p8_ScsC2, 1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607013209) return 36018;
+        function<i64(int,int,int,int,int,int,int,int,ScsC2,char,short,int,double)> fv_p8_ScsC2 = scs_p8_ScsC2;
+        if (fv_p8_ScsC2(1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607013209) return 36019;
+        if (scs_two_ScsC2(1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700001600013213) return 36020;
+        if (scs_ext_two_ScsC2(1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700001600013213) return 36021;
+        if (scs_cb_two_ScsC2(scs_cbcf_two_ScsC2, 1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700001600013213) return 36022;
+        function<i64(int,int,int,int,int,int,int,int,ScsC2,ScsC2,char,int)> fv_two_ScsC2 = scs_two_ScsC2;
+        if (fv_two_ScsC2(1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700001600013213) return 36023;
+    }
+    {
+        ScsC3 v = default;
+        v.a[0] = 3+0; v.a[1] = 5+0; v.a[2] = 7+0;
+        ScsC3 w = default;
+        w.a[0] = 3+1; w.a[1] = 5+1; w.a[2] = 7+1;
+        if (scs_p7_ScsC3(1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607034145) return 36024;
+        if (scs_ext_p7_ScsC3(1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607034145) return 36025;
+        if (scs_cb_p7_ScsC3(scs_cbcf_p7_ScsC3, 1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607034145) return 36026;
+        function<i64(int,int,int,int,int,int,int,ScsC3,char,short,int,double)> fv_p7_ScsC3 = scs_p7_ScsC3;
+        if (fv_p7_ScsC3(1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607034145) return 36027;
+        if (scs_p8_ScsC3(1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607034209) return 36028;
+        if (scs_ext_p8_ScsC3(1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607034209) return 36029;
+        if (scs_cb_p8_ScsC3(scs_cbcf_p8_ScsC3, 1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607034209) return 36030;
+        function<i64(int,int,int,int,int,int,int,int,ScsC3,char,short,int,double)> fv_p8_ScsC3 = scs_p8_ScsC3;
+        if (fv_p8_ScsC3(1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607034209) return 36031;
+        if (scs_two_ScsC3(1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700004000034213) return 36032;
+        if (scs_ext_two_ScsC3(1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700004000034213) return 36033;
+        if (scs_cb_two_ScsC3(scs_cbcf_two_ScsC3, 1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700004000034213) return 36034;
+        function<i64(int,int,int,int,int,int,int,int,ScsC3,ScsC3,char,int)> fv_two_ScsC3 = scs_two_ScsC3;
+        if (fv_two_ScsC3(1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700004000034213) return 36035;
+    }
+    {
+        ScsC5 v = default;
+        v.a[0] = 1+0; v.a[1] = 2+0; v.a[2] = 3+0; v.a[3] = 4+0; v.a[4] = 5+0;
+        ScsC5 w = default;
+        w.a[0] = 1+1; w.a[1] = 2+1; w.a[2] = 3+1; w.a[3] = 4+1; w.a[4] = 5+1;
+        if (scs_p7_ScsC5(1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607055145) return 36036;
+        if (scs_ext_p7_ScsC5(1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607055145) return 36037;
+        if (scs_cb_p7_ScsC5(scs_cbcf_p7_ScsC5, 1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607055145) return 36038;
+        function<i64(int,int,int,int,int,int,int,ScsC5,char,short,int,double)> fv_p7_ScsC5 = scs_p7_ScsC5;
+        if (fv_p7_ScsC5(1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607055145) return 36039;
+        if (scs_p8_ScsC5(1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607055209) return 36040;
+        if (scs_ext_p8_ScsC5(1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607055209) return 36041;
+        if (scs_cb_p8_ScsC5(scs_cbcf_p8_ScsC5, 1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607055209) return 36042;
+        function<i64(int,int,int,int,int,int,int,int,ScsC5,char,short,int,double)> fv_p8_ScsC5 = scs_p8_ScsC5;
+        if (fv_p8_ScsC5(1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607055209) return 36043;
+        if (scs_two_ScsC5(1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700007000055213) return 36044;
+        if (scs_ext_two_ScsC5(1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700007000055213) return 36045;
+        if (scs_cb_two_ScsC5(scs_cbcf_two_ScsC5, 1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700007000055213) return 36046;
+        function<i64(int,int,int,int,int,int,int,int,ScsC5,ScsC5,char,int)> fv_two_ScsC5 = scs_two_ScsC5;
+        if (fv_two_ScsC5(1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700007000055213) return 36047;
+    }
+    {
+        ScsH3 v = default;
+        v.a[0] = 300+0; v.a[1] = 500+0; v.a[2] = 700+0;
+        ScsH3 w = default;
+        w.a[0] = 300+1; w.a[1] = 500+1; w.a[2] = 700+1;
+        if (scs_p7_ScsH3(1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90610400145) return 36048;
+        if (scs_ext_p7_ScsH3(1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90610400145) return 36049;
+        if (scs_cb_p7_ScsH3(scs_cbcf_p7_ScsH3, 1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90610400145) return 36050;
+        function<i64(int,int,int,int,int,int,int,ScsH3,char,short,int,double)> fv_p7_ScsH3 = scs_p7_ScsH3;
+        if (fv_p7_ScsH3(1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90610400145) return 36051;
+        if (scs_p8_ScsH3(1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90610400209) return 36052;
+        if (scs_ext_p8_ScsH3(1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90610400209) return 36053;
+        if (scs_cb_p8_ScsH3(scs_cbcf_p8_ScsH3, 1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90610400209) return 36054;
+        function<i64(int,int,int,int,int,int,int,int,ScsH3,char,short,int,double)> fv_p8_ScsH3 = scs_p8_ScsH3;
+        if (fv_p8_ScsH3(1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90610400209) return 36055;
+        if (scs_two_ScsH3(1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700340603400213) return 36056;
+        if (scs_ext_two_ScsH3(1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700340603400213) return 36057;
+        if (scs_cb_two_ScsH3(scs_cbcf_two_ScsH3, 1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700340603400213) return 36058;
+        function<i64(int,int,int,int,int,int,int,int,ScsH3,ScsH3,char,int)> fv_two_ScsH3 = scs_two_ScsH3;
+        if (fv_two_ScsH3(1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700340603400213) return 36059;
+    }
+    {
+        ScsIC v = default;
+        v.a = 40+0; v.b = 9+0;
+        ScsIC w = default;
+        w.a = 40+1; w.b = 9+1;
+        if (scs_p7_ScsIC(1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607058145) return 36060;
+        if (scs_ext_p7_ScsIC(1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607058145) return 36061;
+        if (scs_cb_p7_ScsIC(scs_cbcf_p7_ScsIC, 1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607058145) return 36062;
+        function<i64(int,int,int,int,int,int,int,ScsIC,char,short,int,double)> fv_p7_ScsIC = scs_p7_ScsIC;
+        if (fv_p7_ScsIC(1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607058145) return 36063;
+        if (scs_p8_ScsIC(1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607058209) return 36064;
+        if (scs_ext_p8_ScsIC(1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607058209) return 36065;
+        if (scs_cb_p8_ScsIC(scs_cbcf_p8_ScsIC, 1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607058209) return 36066;
+        function<i64(int,int,int,int,int,int,int,int,ScsIC,char,short,int,double)> fv_p8_ScsIC = scs_p8_ScsIC;
+        if (fv_p8_ScsIC(1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607058209) return 36067;
+        if (scs_two_ScsIC(1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700006100058213) return 36068;
+        if (scs_ext_two_ScsIC(1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700006100058213) return 36069;
+        if (scs_cb_two_ScsIC(scs_cbcf_two_ScsIC, 1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700006100058213) return 36070;
+        function<i64(int,int,int,int,int,int,int,int,ScsIC,ScsIC,char,int)> fv_two_ScsIC = scs_two_ScsIC;
+        if (fv_two_ScsIC(1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700006100058213) return 36071;
+    }
+    {
+        ScsBF v = default;
+        v.a = 2+0; v.b = 17+0;
+        ScsBF w = default;
+        w.a = 2+1; w.b = 17+1;
+        if (scs_p7_ScsBF(1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607036145) return 36072;
+        if (scs_ext_p7_ScsBF(1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607036145) return 36073;
+        if (scs_cb_p7_ScsBF(scs_cbcf_p7_ScsBF, 1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607036145) return 36074;
+        function<i64(int,int,int,int,int,int,int,ScsBF,char,short,int,double)> fv_p7_ScsBF = scs_p7_ScsBF;
+        if (fv_p7_ScsBF(1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607036145) return 36075;
+        if (scs_p8_ScsBF(1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607036209) return 36076;
+        if (scs_ext_p8_ScsBF(1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607036209) return 36077;
+        if (scs_cb_p8_ScsBF(scs_cbcf_p8_ScsBF, 1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607036209) return 36078;
+        function<i64(int,int,int,int,int,int,int,int,ScsBF,char,short,int,double)> fv_p8_ScsBF = scs_p8_ScsBF;
+        if (fv_p8_ScsBF(1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607036209) return 36079;
+        if (scs_two_ScsBF(1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700003900036213) return 36080;
+        if (scs_ext_two_ScsBF(1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700003900036213) return 36081;
+        if (scs_cb_two_ScsBF(scs_cbcf_two_ScsBF, 1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700003900036213) return 36082;
+        function<i64(int,int,int,int,int,int,int,int,ScsBF,ScsBF,char,int)> fv_two_ScsBF = scs_two_ScsBF;
+        if (fv_two_ScsBF(1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700003900036213) return 36083;
+    }
+    {
+        ScsNest v = default;
+        v.p.a = 3+0; v.p.b = 5+0; v.c = 7+0;
+        ScsNest w = default;
+        w.p.a = 3+1; w.p.b = 5+1; w.c = 7+1;
+        if (scs_p7_ScsNest(1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607034145) return 36084;
+        if (scs_ext_p7_ScsNest(1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607034145) return 36085;
+        if (scs_cb_p7_ScsNest(scs_cbcf_p7_ScsNest, 1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607034145) return 36086;
+        function<i64(int,int,int,int,int,int,int,ScsNest,char,short,int,double)> fv_p7_ScsNest = scs_p7_ScsNest;
+        if (fv_p7_ScsNest(1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607034145) return 36087;
+        if (scs_p8_ScsNest(1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607034209) return 36088;
+        if (scs_ext_p8_ScsNest(1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607034209) return 36089;
+        if (scs_cb_p8_ScsNest(scs_cbcf_p8_ScsNest, 1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607034209) return 36090;
+        function<i64(int,int,int,int,int,int,int,int,ScsNest,char,short,int,double)> fv_p8_ScsNest = scs_p8_ScsNest;
+        if (fv_p8_ScsNest(1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607034209) return 36091;
+        if (scs_two_ScsNest(1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700004000034213) return 36092;
+        if (scs_ext_two_ScsNest(1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700004000034213) return 36093;
+        if (scs_cb_two_ScsNest(scs_cbcf_two_ScsNest, 1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700004000034213) return 36094;
+        function<i64(int,int,int,int,int,int,int,int,ScsNest,ScsNest,char,int)> fv_two_ScsNest = scs_two_ScsNest;
+        if (fv_two_ScsNest(1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700004000034213) return 36095;
+    }
+    {
+        ScsUN v = default;
+        v.s = 1538+0;
+        ScsUN w = default;
+        w.s = 1538+1;
+        if (scs_p7_ScsUN(1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90608538145) return 36096;
+        if (scs_ext_p7_ScsUN(1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90608538145) return 36097;
+        if (scs_cb_p7_ScsUN(scs_cbcf_p7_ScsUN, 1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90608538145) return 36098;
+        function<i64(int,int,int,int,int,int,int,ScsUN,char,short,int,double)> fv_p7_ScsUN = scs_p7_ScsUN;
+        if (fv_p7_ScsUN(1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90608538145) return 36099;
+        if (scs_p8_ScsUN(1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90608538209) return 36100;
+        if (scs_ext_p8_ScsUN(1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90608538209) return 36101;
+        if (scs_cb_p8_ScsUN(scs_cbcf_p8_ScsUN, 1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90608538209) return 36102;
+        function<i64(int,int,int,int,int,int,int,int,ScsUN,char,short,int,double)> fv_p8_ScsUN = scs_p8_ScsUN;
+        if (fv_p8_ScsUN(1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90608538209) return 36103;
+        if (scs_two_ScsUN(1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700153901538213) return 36104;
+        if (scs_ext_two_ScsUN(1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700153901538213) return 36105;
+        if (scs_cb_two_ScsUN(scs_cbcf_two_ScsUN, 1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700153901538213) return 36106;
+        function<i64(int,int,int,int,int,int,int,int,ScsUN,ScsUN,char,int)> fv_two_ScsUN = scs_two_ScsUN;
+        if (fv_two_ScsUN(1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700153901538213) return 36107;
+    }
+    {
+        ScsEN v = default;
+        v.e = 2;
+        ScsEN w = default;
+        w.e = 2;
+        if (scs_p7_ScsEN(1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607014145) return 36108;
+        if (scs_ext_p7_ScsEN(1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607014145) return 36109;
+        if (scs_cb_p7_ScsEN(scs_cbcf_p7_ScsEN, 1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607014145) return 36110;
+        function<i64(int,int,int,int,int,int,int,ScsEN,char,short,int,double)> fv_p7_ScsEN = scs_p7_ScsEN;
+        if (fv_p7_ScsEN(1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607014145) return 36111;
+        if (scs_p8_ScsEN(1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607014209) return 36112;
+        if (scs_ext_p8_ScsEN(1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607014209) return 36113;
+        if (scs_cb_p8_ScsEN(scs_cbcf_p8_ScsEN, 1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607014209) return 36114;
+        function<i64(int,int,int,int,int,int,int,int,ScsEN,char,short,int,double)> fv_p8_ScsEN = scs_p8_ScsEN;
+        if (fv_p8_ScsEN(1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607014209) return 36115;
+        if (scs_two_ScsEN(1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700001400014213) return 36116;
+        if (scs_ext_two_ScsEN(1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700001400014213) return 36117;
+        if (scs_cb_two_ScsEN(scs_cbcf_two_ScsEN, 1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700001400014213) return 36118;
+        function<i64(int,int,int,int,int,int,int,int,ScsEN,ScsEN,char,int)> fv_two_ScsEN = scs_two_ScsEN;
+        if (fv_two_ScsEN(1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700001400014213) return 36119;
+    }
+    {
+        ScsS12 v = default;
+        v.a = 1+0; v.b = 2+0; v.c = 3+0;
+        ScsS12 w = default;
+        w.a = 1+1; w.b = 2+1; w.c = 3+1;
+        if (scs_p7_ScsS12(1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607014145) return 36120;
+        if (scs_ext_p7_ScsS12(1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607014145) return 36121;
+        if (scs_cb_p7_ScsS12(scs_cbcf_p7_ScsS12, 1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607014145) return 36122;
+        function<i64(int,int,int,int,int,int,int,ScsS12,char,short,int,double)> fv_p7_ScsS12 = scs_p7_ScsS12;
+        if (fv_p7_ScsS12(1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607014145) return 36123;
+        if (scs_p8_ScsS12(1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607014209) return 36124;
+        if (scs_ext_p8_ScsS12(1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607014209) return 36125;
+        if (scs_cb_p8_ScsS12(scs_cbcf_p8_ScsS12, 1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607014209) return 36126;
+        function<i64(int,int,int,int,int,int,int,int,ScsS12,char,short,int,double)> fv_p8_ScsS12 = scs_p8_ScsS12;
+        if (fv_p8_ScsS12(1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607014209) return 36127;
+        if (scs_two_ScsS12(1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700002000014213) return 36128;
+        if (scs_ext_two_ScsS12(1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700002000014213) return 36129;
+        if (scs_cb_two_ScsS12(scs_cbcf_two_ScsS12, 1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700002000014213) return 36130;
+        function<i64(int,int,int,int,int,int,int,int,ScsS12,ScsS12,char,int)> fv_two_ScsS12 = scs_two_ScsS12;
+        if (fv_two_ScsS12(1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700002000014213) return 36131;
+    }
+    {
+        ScsS16 v = default;
+        v.a = 4+0; v.b = 5+0;
+        ScsS16 w = default;
+        w.a = 4+1; w.b = 5+1;
+        if (scs_p7_ScsS16(1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607019145) return 36132;
+        if (scs_ext_p7_ScsS16(1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607019145) return 36133;
+        if (scs_cb_p7_ScsS16(scs_cbcf_p7_ScsS16, 1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607019145) return 36134;
+        function<i64(int,int,int,int,int,int,int,ScsS16,char,short,int,double)> fv_p7_ScsS16 = scs_p7_ScsS16;
+        if (fv_p7_ScsS16(1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607019145) return 36135;
+        if (scs_p8_ScsS16(1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607019209) return 36136;
+        if (scs_ext_p8_ScsS16(1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607019209) return 36137;
+        if (scs_cb_p8_ScsS16(scs_cbcf_p8_ScsS16, 1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607019209) return 36138;
+        function<i64(int,int,int,int,int,int,int,int,ScsS16,char,short,int,double)> fv_p8_ScsS16 = scs_p8_ScsS16;
+        if (fv_p8_ScsS16(1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607019209) return 36139;
+        if (scs_two_ScsS16(1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700002300019213) return 36140;
+        if (scs_ext_two_ScsS16(1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700002300019213) return 36141;
+        if (scs_cb_two_ScsS16(scs_cbcf_two_ScsS16, 1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700002300019213) return 36142;
+        function<i64(int,int,int,int,int,int,int,int,ScsS16,ScsS16,char,int)> fv_two_ScsS16 = scs_two_ScsS16;
+        if (fv_two_ScsS16(1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700002300019213) return 36143;
+    }
+    {
+        ScsS16A v = default;
+        v.a = 6+0; v.b = 7+0;
+        ScsS16A w = default;
+        w.a = 6+1; w.b = 7+1;
+        if (scs_p7_ScsS16A(1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607027145) return 36144;
+        if (scs_ext_p7_ScsS16A(1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607027145) return 36145;
+        if (scs_cb_p7_ScsS16A(scs_cbcf_p7_ScsS16A, 1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607027145) return 36146;
+        function<i64(int,int,int,int,int,int,int,ScsS16A,char,short,int,double)> fv_p7_ScsS16A = scs_p7_ScsS16A;
+        if (fv_p7_ScsS16A(1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607027145) return 36147;
+        if (scs_p8_ScsS16A(1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607027209) return 36148;
+        if (scs_ext_p8_ScsS16A(1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607027209) return 36149;
+        if (scs_cb_p8_ScsS16A(scs_cbcf_p8_ScsS16A, 1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607027209) return 36150;
+        function<i64(int,int,int,int,int,int,int,int,ScsS16A,char,short,int,double)> fv_p8_ScsS16A = scs_p8_ScsS16A;
+        if (fv_p8_ScsS16A(1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607027209) return 36151;
+        if (scs_two_ScsS16A(1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700003100027213) return 36152;
+        if (scs_ext_two_ScsS16A(1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700003100027213) return 36153;
+        if (scs_cb_two_ScsS16A(scs_cbcf_two_ScsS16A, 1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700003100027213) return 36154;
+        function<i64(int,int,int,int,int,int,int,int,ScsS16A,ScsS16A,char,int)> fv_two_ScsS16A = scs_two_ScsS16A;
+        if (fv_two_ScsS16A(1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700003100027213) return 36155;
+    }
+    {
+        ScsHFA v = default;
+        v.a = 1.5+0; v.b = 2.5+0;
+        ScsHFA w = default;
+        w.a = 1.5+1; w.b = 2.5+1;
+        if (scs_p7_ScsHFA(1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607010145) return 36156;
+        if (scs_ext_p7_ScsHFA(1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607010145) return 36157;
+        if (scs_cb_p7_ScsHFA(scs_cbcf_p7_ScsHFA, 1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607010145) return 36158;
+        function<i64(int,int,int,int,int,int,int,ScsHFA,char,short,int,double)> fv_p7_ScsHFA = scs_p7_ScsHFA;
+        if (fv_p7_ScsHFA(1,2,3,4,5,6,7, v, (char)7, (short)6, 9, 2.5) != 90607010145) return 36159;
+        if (scs_p8_ScsHFA(1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607010209) return 36160;
+        if (scs_ext_p8_ScsHFA(1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607010209) return 36161;
+        if (scs_cb_p8_ScsHFA(scs_cbcf_p8_ScsHFA, 1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607010209) return 36162;
+        function<i64(int,int,int,int,int,int,int,int,ScsHFA,char,short,int,double)> fv_p8_ScsHFA = scs_p8_ScsHFA;
+        if (fv_p8_ScsHFA(1,2,3,4,5,6,7,8, v, (char)7, (short)6, 9, 2.5) != 90607010209) return 36163;
+        if (scs_two_ScsHFA(1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700001500010213) return 36164;
+        if (scs_ext_two_ScsHFA(1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700001500010213) return 36165;
+        if (scs_cb_two_ScsHFA(scs_cbcf_two_ScsHFA, 1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700001500010213) return 36166;
+        function<i64(int,int,int,int,int,int,int,int,ScsHFA,ScsHFA,char,int)> fv_two_ScsHFA = scs_two_ScsHFA;
+        if (fv_two_ScsHFA(1,2,3,4,5,6,7,8, v, w, (char)7, 9) != 700001500010213) return 36167;
+    }
+    return 0;
+}
+
 extern int main()
 {
     ArrfillElisionBF directBitfield = {a = 13};
@@ -2141,6 +2527,9 @@ extern int main()
 
     int t190 = t190AbiLegs();
     if (t190 != 0) return t190;
+
+    int scs = scsStackLegs();
+    if (scs != 0) return scs;
 
     int t137 = t137ArrayDimLegs();
     if (t137 != 0) return t137;

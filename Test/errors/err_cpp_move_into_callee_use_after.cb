@@ -1,5 +1,7 @@
 import cpp "cpp_interop_poly.h";
 import cpp "memory";
+import cpp "utility";
+import cpp "cpp_interop_pushnew.hpp";
 
 expect_error("use of moved variable 'owner'") {
     void use_after_move()
@@ -32,5 +34,25 @@ expect_error("cannot 'move' 'borrowed' - it copies 'owner'") {
         cpppoly.Shape* owner = new cpppoly.Shape();
         cpppoly.Shape* borrowed = owner;
         cpppoly.destroy_through(move borrowed);
+    }
+}
+
+// MOVEFWD: a forwarding `U&&` consumes an owner like a direct sink does.
+expect_error("use of moved variable 'forwarded'") {
+    void forwarding_member_use_after_move()
+    {
+        PnFwd s;
+        PnCK* forwarded = new PnCK(1);
+        s.fwd(move forwarded);
+        _ = forwarded->k;
+    }
+}
+
+expect_error("use of moved variable 'paired'") {
+    void forwarding_free_use_after_move()
+    {
+        PnCK* paired = new PnCK(1);
+        auto p = std.make_pair(move paired, 2);
+        _ = paired->k;
     }
 }

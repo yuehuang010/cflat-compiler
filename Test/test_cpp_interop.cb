@@ -11366,10 +11366,38 @@ int BorsinkCxxDroppedOwnerLegs()
     return 0;
 }
 
+// '??' with a throwing right side or copy: the join destroys only the arm it built (live back to 0).
+int cjRhsThrows(int x) { copycount.ThrowCopy s = copycount.mkThrowCopy(0); copycount.ThrowCopy r = s ?? copycount.mkThrowOr(5, x); return r.v; }
+int cjLhsCopyThrows(int x) { copycount.ThrowCopy s = copycount.mkThrowCopy(13); copycount.ThrowCopy r = s ?? copycount.mkThrowCopy(4); return r.v + x; }
+int cjRhsCopyThrows(int x) { copycount.ThrowCopy s = copycount.mkThrowCopy(0); copycount.ThrowCopy r = s ?? copycount.mkThrowCopy(13); return r.v + x; }
+int cjLoopThrows(int x)
+{
+    int total = 0;
+    for (int i = 0; i < 2; i++)
+    {
+        copycount.ThrowCopy y = copycount.mkThrowCopy(i == 0 ? 0 : 13);
+        copycount.ThrowCopy r = y ?? copycount.mkThrowCopy(4);
+        total += r.v;
+    }
+    return total + x;
+}
+int cjNoThrow(int x) { copycount.ThrowCopy s = copycount.mkThrowCopy(4); copycount.ThrowCopy r = s ?? copycount.mkThrowCopy(5); return r.v + x; }
+int coalesceThrowLegs()
+{
+    if (copycount.guarded(cjNoThrow, 0) != 4 || copycount.throwCopyLive() != 0) return 58105;
+    if (copycount.guarded(cjRhsThrows, 1) != -1 || copycount.throwCopyLive() != 0) return 58101;
+    if (copycount.guarded(cjLhsCopyThrows, 0) != -1 || copycount.throwCopyLive() != 0) return 58102;
+    if (copycount.guarded(cjRhsCopyThrows, 0) != -1 || copycount.throwCopyLive() != 0) return 58103;
+    if (copycount.guarded(cjLoopThrows, 0) != -1 || copycount.throwCopyLive() != 0) return 58104;
+    return 0;
+}
+
 extern int main()
 {
     int borsinkCxxCode = BorsinkCxxDroppedOwnerLegs();
     if (borsinkCxxCode != 0) return borsinkCxxCode;
+    int coalesceCode = coalesceThrowLegs();
+    if (coalesceCode != 0) return coalesceCode;
     int refmemReadCode = RefMemReadLegs();
     if (refmemReadCode != 0) return refmemReadCode;
     int globcxxCode = GlobCxxLegs();

@@ -606,12 +606,100 @@ LLVMBackend::NamedVariable MainListener::ParseAssignmentExpressionNamed(CFlatPar
         return result;
 }
 
+// The binary operator whose LEFT operand `node` is (through parentheses), else empty.
+static std::string LeftOperandOperator(antlr4::tree::ParseTree* node)
+{
+    while (node != nullptr && node->parent != nullptr)
+    {
+        auto* parent = node->parent;
+        if (parent->children.size() == 1) { node = parent; continue; }
+        auto* first = TreeAs<antlr4::tree::TerminalNode>(parent->children[0]);
+        if (parent->children.size() == 3 && parent->children[1] == node && first != nullptr
+            && first->getSymbol()->getType() == CFlatLexer::LeftParen
+            && TreeAs<CFlatParser::PrimaryExpressionContext>(parent) != nullptr)
+        {
+            node = parent;
+            continue;
+        }
+        if (!operatorlevel::HasOperator(parent) || parent->children[0] != node) return {};
+        std::string op = parent->children[1]->getText();
+        if (op == ">" && parent->children[2]->getText() == ">") op = ">>";
+        return op;
+    }
+    return {};
+}
+
+/*
+ * `p?.field` as the left operand of an operator that takes `this` by pointer is a borrowed place:
+ * the operator acts on the field itself, as `p?.field.method()` does, so no copy is made. A null
+ * `p` gives it a zero value, destroyed once. Any by-value candidate keeps the copy.
+ */
+void MainListener::BindNullConditionalReceiver(
+        LLVMBackend::NamedVariable& value,
+        antlr4::ParserRuleContext* ctx) {
+        auto* compiler = Compiler(ctx);
+        llvm::Value* place = value.RarePtrs.get().NullConditionalBorrowStorage;
+        // The `?.` join itself (its value is read from the join slot), not a later member of it.
+        auto* joined = llvm::dyn_cast_or_null<llvm::LoadInst>(value.Primary);
+        auto* joinSlot = joined != nullptr
+            ? llvm::dyn_cast<llvm::AllocaInst>(joined->getPointerOperand()) : nullptr;
+        if (place == nullptr || joinSlot == nullptr || joinSlot->getMetadata("cflat.join-temp") == nullptr
+            || value.Storage != nullptr || value.TypeAndValue.Pointer || value.BaseType == nullptr
+            || !value.BaseType->isStructTy() || joined->getType() != value.BaseType) return;
+        const std::string typeName = value.TypeAndValue.TypeName;
+        if (typeName.empty() || typeName == "string" || compiler->IsCxxRecord(typeName)
+            || compiler->generatedCxxRecords_.count(typeName) != 0) return;
+        const std::string op = LeftOperandOperator(ctx);
+        if (op.empty()) return;
+
+        std::vector<std::string> names{ "operator" + op };
+        if (op == "==" || op == "!=")
+            names = { "operator==", "operator!=" };
+        else if (op == "<" || op == ">" || op == "<=" || op == ">=" || op == "<=>")
+            names = { "operator<", "operator>", "operator<=", "operator>=", "operator<=>" };
+        const std::string base = typeName.substr(0, typeName.find('$'));
+        const size_t dot = base.rfind('.');
+        bool byPointer = false;
+        for (const auto& name : names)
+            for (const auto& scoped : { name, dot == std::string::npos ? name : base.substr(0, dot + 1) + name })
+            {
+                auto found = compiler->functionTable.find(scoped);
+                if (found == compiler->functionTable.end()) continue;
+                for (const auto& candidate : found->second)
+                {
+                    if (candidate.Parameters.empty() || candidate.Parameters[0].TypeName != typeName) continue;
+                    if (!candidate.Parameters[0].Pointer) return;
+                    byPointer = true;
+                }
+            }
+        if (!byPointer) return;
+
+        auto* builder = compiler->builder.get();
+        auto* zero = compiler->AllocaAtEntry(value.BaseType, nullptr, "nc.nullreceiver");
+        builder->CreateStore(llvm::Constant::getNullValue(value.BaseType), zero);
+        auto* isNull = builder->CreateIsNull(place, "nc.receiver.isnull");
+        if (compiler->IsOwningValueType(typeName))
+        {
+            auto* live = compiler->AllocaAtEntry(builder->getInt1Ty(), nullptr, "nc.nullreceiver.live");
+            builder->CreateStore(isNull, live);
+            compiler->RegisterOwnedStructTemp(zero, typeName, live);
+        }
+        value.Storage = builder->CreateSelect(isNull, zero, place, "nc.receiver");
+        value.RarePtrs.mut().NullConditionalBorrowStorage = nullptr;
+        value.IsNullConditionalOwningValue = false;
+        value.IsRvalue = false;
+}
+
 void MainListener::MaterializeNullConditionalOwningValue(
         LLVMBackend::NamedVariable& value,
         antlr4::ParserRuleContext* ctx) {
         auto* compiler = Compiler(ctx);
+        BindNullConditionalReceiver(value, ctx);
         if (!value.IsNullConditionalOwningValue) return;
         const std::string typeName = value.TypeAndValue.TypeName;
+        // An operator operand stays a borrow of the field, as the same call argument does.
+        if (IsOperatorOperand(ctx) && compiler->IsNativeOperandStruct(typeName))
+            return;
         if (!compiler->IsCopyableType(typeName)
             || compiler->IsLoweredCFlatOnlyStruct(typeName))
         {
@@ -4969,6 +5057,14 @@ static bool LoopUsesKeepRawNewProvenance(antlr4::tree::ParseTree* loop, const st
     return visit(loop);
 }
 
+bool MainListener::IsJoinedPointerElement(llvm::Value* storage)
+{
+        auto* gep = llvm::dyn_cast_or_null<llvm::GEPOperator>(storage);
+        return gep != nullptr && gep->getNumIndices() == 1
+            && (llvm::isa<llvm::PHINode>(gep->getPointerOperand())
+                || llvm::isa<llvm::SelectInst>(gep->getPointerOperand()));
+}
+
 bool MainListener::IsDeclaredPointerSubscriptString(
         CFlatParser::AssignmentExpressionContext* expression,
         llvm::Value* value, llvm::Value* storage, bool anyOwningStruct)
@@ -4993,6 +5089,12 @@ bool MainListener::IsDeclaredPointerSubscriptString(
                 call != nullptr && compilerLLVM->FindRawArrayResult(call) == nullptr)
                 return true;
         }
+        // `(c ? u : w)[i]` reads a live element through a joined pointer, as `*(c ? u : w)` does.
+        if (anyOwningStruct && postfix != nullptr && postfix->LeftBracket().size() == 1
+            && postfix->children.size() == 4 && postfix->primaryExpression() != nullptr
+            && postfix->primaryExpression()->expression() != nullptr
+            && IsJoinedPointerElement(storage))
+            return true;
         // N-COPY: `geth()->q[i]`, `g.get().q[i]` - an owning struct read through a field-loaded pointer
         // behind a call has no syntactic slot to consult; the field load decides.
         if (anyOwningStruct && postfix != nullptr && postfix->LeftBracket().size() == 1
@@ -11190,6 +11292,8 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                     }
                 }
                 compiler->SetVariableOwning(namedVar.CallerName, sourceTransfersInterfaceOwnership);
+                compiler->SetVariableAdoptedInterfaceBox(namedVar.CallerName,
+                    boxedOwnershipTransferred || AsDirectNew(assignCtx) != nullptr);
                 compiler->SetVariableOwnsInterfaceBox(
                     namedVar.CallerName, sourceTransfersInterfaceOwnership);
                 compiler->SetVariableOwnsProducedInterfaceBox(
@@ -11561,7 +11665,20 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                     // current object, as the binary operand path reports it.
                     const std::string& lhsSource = namedVar.CallerName.empty()
                         ? namedVar.TypeAndValue.VariableName : namedVar.CallerName.get();
+                    // `(mk(5)) += k` / `(mq().o) += k`: the receiver is the temporary's own place, freed
+                    // with the statement, as for `(mk(5)).f(k)`; a copy would leave it stale.
+                    if (namedVar.Storage != nullptr && !namedVar.TernaryTempAlreadyRegistered
+                        && (namedVar.IsParenthesizedProducedTemp || namedVar.FromOwningTempField)
+                        && compiler->IsNativeOperandStruct(namedVar.TypeAndValue.TypeName))
+                    {
+                        namedVar.IsRvalue = false;
+                        if (llvm::isa<llvm::AllocaInst>(namedVar.Storage) && namedVar.FieldName.empty()
+                            && !namedVar.FromOwningTempField
+                            && !compiler->IsOwnedStructTempSince(LLVMBackend::OwnedTempMark{}, namedVar.Storage))
+                            compiler->RegisterOwnedStructTemp(namedVar.Storage, namedVar.TypeAndValue.TypeName);
+                    }
                     auto emitCompound = [&]() {
+                        overloadOperandDecay_ = { 0, rightNV.TypeAndValue.DecayedPointerDepth() };
                         return TryBinaryOperatorOverload(
                             left, operatorText, right, ctx, namedVar.BaseType,
                             rhsDepth, rhsElemPointer, namedVar.Storage,
@@ -11736,6 +11853,8 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                         && !cxxEnumPointerCompound
                         && !(cxxImportedEnumLeft && right != nullptr
                              && right->getType()->isPointerTy()))
+                    {
+                        overloadOperandDecay_ = { 0, rightNV.TypeAndValue.DecayedPointerDepth() };
                         overload = TryBinaryOperatorOverload(
                             left, std::string(binaryOp), right, ctx, namedVar.BaseType,
                             rhsDepth, rhsElemPointer, namedVar.Storage,
@@ -11758,6 +11877,7 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                                 nullptr, nullptr,
                                 cxxImportedEnumLeft ? assignmentOp : nullptr,
                                 cxxImportedEnumLeft ? operatorText : std::string());
+                    }
                     adlSuppress.Release();
                     // Scalar left, C++ class right with no builtin answer: the written compound.
                     if (!cxxClassCompoundAttempted && overload == nullptr

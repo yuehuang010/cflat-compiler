@@ -3311,7 +3311,30 @@ static bool InstantiationBindsValueParam(LLVMBackend* compiler, const std::strin
 {
     const auto macro = compiler->GetCompileTimeMacro(name);
     return llvm::isa_and_nonnull<llvm::ConstantInt>(macro.value)
-        && (macro.type == "int" || macro.type == "i64");
+        && (macro.type == "int" || macro.type == "i64" || macro.type.starts_with("value:"));
+}
+// A generic value parameter bound with its declared type ("value:<type>", see GenericValueMacroScope::Bind).
+// Wide mode reads it as that C type (a u32 wraps at 32 bits); the int32-capped mode reads the mathematical
+// value and undecides one outside int32, as a typed global does.
+static std::optional<int64_t> FoldTypedValueMacro(LLVMBackend* compiler, const std::string& tag,
+    const llvm::ConstantInt* ci)
+{
+    const std::string declared = tag.substr(6);
+    const bool unsignedType = declared == "bool"
+        || LLVMBackend::TypeAndValue{ .TypeName = declared }.IsUnsignedInteger() != -1;
+    const auto type = ScannerFoldTypeOf(compiler, declared);
+    if (unsignedType)
+    {
+        const uint64_t magnitude = ci->getZExtValue();
+        if (!gWideFoldMode) return FoldTyped(magnitude <= (uint64_t)INT32_MAX
+            ? std::optional<int64_t>((int64_t)magnitude) : std::nullopt);
+        const ScannerFoldType wide = type.value_or(ScannerFoldType{});
+        return FoldTyped(WideConvert((int64_t)magnitude, wide), wide);
+    }
+    const int64_t value = ci->getSExtValue();
+    if (!gWideFoldMode) return FoldTyped(InScannerInt32Range(value) ? std::optional<int64_t>(value) : std::nullopt);
+    const ScannerFoldType wide = type.value_or(ScannerFoldType{});
+    return FoldTyped(WideConvert(value, wide), wide);
 }
 
 std::optional<int64_t> FoldLexicalConstLocal(LLVMBackend* compiler, antlr4::tree::ParseTree* use,
@@ -3407,6 +3430,8 @@ std::optional<int64_t> FoldCompileTimeIdentifier(LLVMBackend* compiler,
     if (compiler->FindImplicitThisField(name, nullptr, nullptr) != nullptr
         || !FindSharedStaticAt(compiler, gid, name).empty()) return std::nullopt;
     auto macro = compiler->GetCompileTimeMacro(name);
+    if (llvm::isa_and_nonnull<llvm::ConstantInt>(macro.value) && macro.type.starts_with("value:"))
+        return FoldTypedValueMacro(compiler, macro.type, llvm::cast<llvm::ConstantInt>(macro.value));
     if (auto* ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(macro.value); ci != nullptr && macro.type == "int")
     {
         int64_t mv = (int64_t)ci->getSExtValue();
@@ -4703,14 +4728,19 @@ std::string ResolveCastTypeNameForScanner(
 std::unordered_set<std::string> CollectFunctionLocalEnumNames(
     CFlatParser::FunctionDefinitionContext* function, antlr4::BufferedTokenStream* tokens)
 {
+    return CollectBodyLocalEnumNames(function != nullptr ? function->compoundStatement() : nullptr, tokens);
+}
+std::unordered_set<std::string> CollectBodyLocalEnumNames(
+    CFlatParser::CompoundStatementContext* body, antlr4::BufferedTokenStream* tokens)
+{
     std::unordered_set<std::string> names;
-    if (function == nullptr || function->compoundStatement() == nullptr) return names;
+    if (body == nullptr) return names;
     // A body without an 'enum' token declares none: scan its tokens instead of walking the tree,
     // trusted only when the stream provably holds this body's own tokens.
     if (tokens != nullptr)
     {
-        antlr4::Token* start = function->compoundStatement()->getStart();
-        antlr4::Token* stop = function->compoundStatement()->getStop();
+        antlr4::Token* start = body->getStart();
+        antlr4::Token* stop = body->getStop();
         if (start != nullptr && stop != nullptr && start->getTokenIndex() <= stop->getTokenIndex()
             && stop->getTokenIndex() < tokens->size()
             && tokens->get(start->getTokenIndex()) == start && tokens->get(stop->getTokenIndex()) == stop)
@@ -4728,7 +4758,7 @@ std::unordered_set<std::string> CollectFunctionLocalEnumNames(
             names.insert(enumSpec->Identifier()->getText());
         for (auto* child : node->children) self(self, child);
     };
-    visit(visit, function->compoundStatement());
+    visit(visit, body);
     return names;
 }
 std::string SimpleTypeSpecifierName(CFlatParser::TypeSpecifierContext* typeSpec)

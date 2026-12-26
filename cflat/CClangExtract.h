@@ -272,8 +272,8 @@ namespace cflat_cinterop
         std::string calleeIdentity;
         CtorPick ctorPick = CtorPick::Unknown;
         // Generated wrappers only: per wrapper parameter, how the callee clang SELECTED binds it
-        // (WrapperParameterBindKinds): '.' unused, 'v'/'r' by value / reference, 'V'/'R' the same
-        // for a pointer slot the wrapper dereferences (the callee reads the caller's storage).
+        // (WrapperParameterBindKinds): '.' unused, 'v'/'r' by value / reference, 'k' a `T *const &`,
+        // 'V'/'R' as 'v'/'r' for a pointer slot the wrapper dereferences (the callee reads it).
         std::string paramBindKinds;
         // Generated constructor wrappers only: the parameter spellings of the constructor clang selected
         // (the deduced specialization for a constructor template). Empty otherwise.
@@ -683,6 +683,8 @@ namespace cflat_cinterop
         bool canPassInRegisters = false;
         // Clang isEmpty(): an empty class is ignored in the register ABI (no argument at all).
         bool isEmptyRecord = false;
+        // Clang passes it by value in FP registers (arm64 HFA, SysV SSE eightbyte).
+        bool passedInFpRegisters = false;
         bool hasDeletedDefaultCtor = false;
         bool hasDeletedCopyCtor = false;
         bool hasDefaultCtor = false;

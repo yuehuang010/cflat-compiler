@@ -4525,6 +4525,19 @@ void LLVMBackend::SetVariableOwnsInterfaceBox(const std::string& varName, bool v
         }
     }
 
+void LLVMBackend::SetVariableAdoptedInterfaceBox(const std::string& varName, bool value)
+{
+        for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
+        {
+            auto it = frame.namedVariable.find(varName);
+            if (it != frame.namedVariable.end())
+            {
+                it->second.AdoptedInterfaceBox = value;
+                return;
+            }
+        }
+    }
+
 bool LLVMBackend::IsVariableOwning(const std::string& name) const
 {
         if (name.empty()) return false;
@@ -6408,6 +6421,12 @@ void LLVMBackend::DropRetainedJoinArmPtrTemps(llvm::Value* callResult,
             {
                 llvm::Value* cur = work.pop_back_val();
                 if (cur == nullptr || !seen.insert(cur).second) continue;
+                // A T*&& spill temp hands the callee its value: the walk continues at that value.
+                if (auto spill = rrefSpillValues_.find(cur); spill != rrefSpillValues_.end())
+                {
+                    work.push_back(spill->second);
+                    continue;
+                }
                 const bool hasPendingTemp = std::any_of(
                     pendingOwnedPtrTemps.begin(), pendingOwnedPtrTemps.end(),
                     [&](const PendingOwnedPtrTemp& p) { return p.Value == cur; });
@@ -6599,6 +6618,12 @@ void LLVMBackend::PreserveRetainedJoinArmTempsBeforeCall(const llvm::Function* c
             {
                 llvm::Value* value = work.pop_back_val();
                 if (value == nullptr || !seen.insert(value).second) continue;
+                // A T*&& / T* const& spill temp hands the callee its value: follow it.
+                if (auto spill = rrefSpillValues_.find(value); spill != rrefSpillValues_.end())
+                {
+                    work.push_back(spill->second);
+                    continue;
+                }
                 if (const auto* join = FindNullCoalesceJoin(value))
                 {
                     for (const auto& arm : join->Arms) work.push_back(arm.Value);
@@ -12514,6 +12539,58 @@ void LLVMBackend::EmitOwnedPtrTempFree(llvm::Value* ptrVal, const std::string& t
         builder->SetInsertPoint(afterBB);
     }
 
+void LLVMBackend::HoldOwnedTempsSince(const OwnedTempMark& mark, size_t frame)
+{
+        if (!IsInsertBlockLive() || frame >= stackNamedVariable.size()) return;
+        NoteNativeCtorResultRelocations();
+        ClaimIntLaunderedPtrTemps(mark.Ptrs, nullptr);
+        ReverseCxxStructTemps(pendingOwnedStructTemps, mark.Structs,
+            [&](const PendingOwnedStructTemp& temp) { return IsCxxRecord(temp.TypeName); });
+        auto held = std::make_shared<ScopeHeldTemps>();
+        std::optional<llvm::DominatorTree> domTree;
+        auto dominates = [&](llvm::BasicBlock* bb) {
+            return OwnedTempDominatesHere(bb, builder->GetInsertBlock(), domTree);
+        };
+        for (size_t i = mark.Strings; i < pendingOwnedStringTemps.size(); ++i)
+            if (pendingOwnedStringTemps[i].first != nullptr && dominates(pendingOwnedStringTemps[i].second))
+                held->Strings.push_back(pendingOwnedStringTemps[i]);
+        for (size_t i = mark.Closures; i < pendingOwnedClosureTemps.size(); ++i)
+            if (pendingOwnedClosureTemps[i].first != nullptr && dominates(pendingOwnedClosureTemps[i].second))
+                held->Closures.push_back(pendingOwnedClosureTemps[i]);
+        for (size_t i = mark.Structs; i < pendingOwnedStructTemps.size(); ++i)
+            if (pendingOwnedStructTemps[i].Alloca != nullptr && dominates(pendingOwnedStructTemps[i].Block))
+                held->Structs.push_back(pendingOwnedStructTemps[i]);
+        for (size_t i = mark.Ptrs; i < pendingOwnedPtrTemps.size(); ++i)
+            if (pendingOwnedPtrTemps[i].Value != nullptr && dominates(pendingOwnedPtrTemps[i].Block))
+                held->Ptrs.push_back(pendingOwnedPtrTemps[i]);
+        pendingOwnedStringTemps.resize(std::min(mark.Strings, pendingOwnedStringTemps.size()));
+        pendingOwnedClosureTemps.resize(std::min(mark.Closures, pendingOwnedClosureTemps.size()));
+        pendingOwnedStructTemps.erase(pendingOwnedStructTemps.begin()
+            + std::min(mark.Structs, pendingOwnedStructTemps.size()), pendingOwnedStructTemps.end());
+        pendingOwnedPtrTemps.erase(pendingOwnedPtrTemps.begin()
+            + std::min(mark.Ptrs, pendingOwnedPtrTemps.size()), pendingOwnedPtrTemps.end());
+        if (held->Strings.empty() && held->Closures.empty() && held->Structs.empty() && held->Ptrs.empty())
+            return;
+        stackNamedVariable[frame].heldTemps = std::move(held);
+    }
+
+void LLVMBackend::EmitScopeHeldTemps(const ScopeHeldTemps& held)
+{
+        for (const auto& [value, bb] : held.Strings)
+            if (IsInsertBlockLive()) EmitOwnedStringTempFree(value);
+        for (const auto& [value, bb] : held.Closures)
+            if (IsInsertBlockLive()) EmitOwnedClosureTempFree(value);
+        for (const auto& t : held.Structs)
+            if (IsInsertBlockLive()) EmitOwnedStructTempFree(t);
+        // Last: a pointer free opens blocks.
+        for (const auto& t : held.Ptrs)
+        {
+            if (!IsInsertBlockLive()) break;
+            if (t.ConditionalSlot != nullptr) EmitOwnedConditionalPtrTempFree(t);
+            else EmitOwnedPtrTempFree(t.Value, t.TypeName, t.AllocAlign, t.RawArrayCount, t.ReleaseGate);
+        }
+    }
+
 void LLVMBackend::FlushOwnedPtrTemps()
 {
         if (pendingOwnedPtrTemps.empty()) return;
@@ -12547,13 +12624,145 @@ bool LLVMBackend::BorrowedOwningStructTempQualifies(const NamedVariable& arg, bo
         return GetType(arg.TypeAndValue) == arg.BaseType;
     }
 
-void LLVMBackend::RegisterBorrowedOwningStructTemp(const NamedVariable& arg, bool fromTernaryArm)
+// The home of a temporary operator receiver: a lowered C++-field holder's sret slot, which the
+// by-value call path hands to the callee, else a copy.
+llvm::Value* LLVMBackend::OperatorReceiverTempSlot(const NamedVariable& arg)
 {
-        if (!BorrowedOwningStructTempQualifies(arg, fromTernaryArm)) return;
+    if (!BorrowedOwningStructTempQualifies(arg, true)) return nullptr;
+    const std::string& typeName = arg.TypeAndValue.TypeName;
+    if (IsLoweredCFlatOnlyStruct(typeName) && HasForeignNontrivialCxxField(typeName))
+        if (auto* result = LoweredSretTempOf(arg.Primary, arg.BaseType))
+            return result;
+    auto* tempAlloca = AllocaAtEntry(arg.BaseType, nullptr, "argtemp");
+    builder->CreateStore(arg.Primary, tempAlloca);
+    return tempAlloca;
+}
+
+void LLVMBackend::OwnOperatorReceiverTemp(llvm::Value* slot, const std::string& typeName)
+{
+    if (slot != nullptr && std::none_of(pendingOwnedStructTemps.begin(), pendingOwnedStructTemps.end(),
+            [&](const PendingOwnedStructTemp& e) { return e.Alloca == slot; }))
+        RegisterOwnedStructTemp(slot, typeName);
+}
+
+bool LLVMBackend::IsNativeOperandStruct(const std::string& typeName)
+{
+    if (typeName.empty()) return false;
+    const std::string resolved = ResolveTypeAlias(typeName);
+    return resolved != "string" && resolved != "__closure_fat_ptr" && resolved != "__iface_fat_ptr"
+        && dataStructures.count(resolved) != 0 && !IsCxxRecord(resolved)
+        && !IsLoweredCFlatOnlyStruct(resolved);
+}
+
+void LLVMBackend::NoteOperandSource(llvm::Value* value, const NamedVariable& source)
+{
+    if (value == nullptr || !value->getType()->isStructTy() || llvm::isa<llvm::Constant>(value)
+        || source.TypeAndValue.Pointer || !IsNativeOperandStruct(source.TypeAndValue.TypeName))
+        return;
+    // The innermost expression that produced the value is its source: a wrapper (parentheses) does
+    // not replace it, as a call argument's parentheses are transparent. A written `move` does.
+    OperandSourceMap& sources = OperandSources();
+    auto found = sources.find(value);
+    if (found != sources.end() && (found->second.IsExplicitMove || !source.IsExplicitMove))
+        return;
+    sources[value] = source;
+}
+
+void LLVMBackend::NoteOperandTempRegistered(llvm::Value* value, const std::string& typeName)
+{
+    if (value == nullptr || !IsNativeOperandStruct(typeName)) return;
+    NamedVariable& source = OperandSources()[value];
+    source.TypeAndValue.TypeName = typeName;
+    source.TernaryTempAlreadyRegistered = true;
+}
+
+// The ownership facts of one expression result, as both a function-call argument and an operator
+// operand carry them into CreateOverloadedFunctionCall.
+void LLVMBackend::CopyArgumentOwnershipFacts(NamedVariable& argument, const NamedVariable& source)
+{
+    argument.FromOwningTempField = source.FromOwningTempField;
+    argument.OwningTempParent = source.OwningTempParent;
+    argument.MovableTempField = source.MovableTempField;
+    if (source.RarePtrs.engaged() || argument.RarePtrs.engaged())
+    {
+        argument.RarePtrs.mut().MoveTempStructAlloca = source.RarePtrs.get().MoveTempStructAlloca;
+        argument.RarePtrs.mut().MoveTempStructType = source.RarePtrs.get().MoveTempStructType;
+        argument.RarePtrs.mut().MoveTempFieldIndex = source.RarePtrs.get().MoveTempFieldIndex;
+        argument.RarePtrs.mut().NullConditionalBorrowStorage = source.RarePtrs.get().NullConditionalBorrowStorage;
+    }
+    argument.TernaryTempAlreadyRegistered = source.TernaryTempAlreadyRegistered;
+    argument.ConditionalMoveSources = source.ConditionalMoveSources;
+    argument.RootIsBorrowedThisField = source.RootIsBorrowedThisField;
+    argument.ThisFieldPath = source.ThisFieldPath;
+    argument.CallerName = source.CallerName;
+    argument.PointeeMove = source.IsExplicitMove && source.PointeeMove;
+    // The field name and moved set mark only the moved sub-path, not the whole base variable.
+    argument.FieldName = source.FieldName;
+    argument.MovePathKey = source.MovePathKey;
+    argument.MovePathHasDynamicIndex = source.MovePathHasDynamicIndex;
+    argument.FieldPathText = source.FieldPathText;
+    argument.FieldPathRoot = source.FieldPathRoot;
+    argument.IsNullConditionalOwningValue = source.IsNullConditionalOwningValue;
+    argument.MovedFields = source.MovedFields;
+    // Storage and ownership so move-param zeroing works at the call site.
+    argument.Storage = source.Storage;
+    argument.IsStaticLocal = source.IsStaticLocal;
+    if (source.RareFields.engaged() || argument.RareFields.engaged())
+        argument.RareFields.mut().MoveSourcePathKey = source.RareFields.get().MoveSourcePathKey;
+    argument.IsOwning = source.IsOwning;
+    argument.OwnsInterfaceBox = source.OwnsInterfaceBox;
+    argument.IsAdoptable = source.IsAdoptable;
+    argument.IsOwningString = source.IsOwningString;
+    argument.IsOwningStruct = source.IsOwningStruct;
+    argument.AllocatedByRawNewArray = source.AllocatedByRawNewArray;
+    argument.IsCoreUniqueRelease = source.IsCoreUniqueRelease;
+    // Explicit 'move' at the call site: move-overload selection and the borrow-param diagnostic.
+    argument.IsExplicitMove = source.IsExplicitMove;
+    argument.IsDirectMoveCall = source.IsDirectMoveCall;
+    argument.IsMoveCallResultJoin = source.IsMoveCallResultJoin;
+    argument.IsMovedArmCallResultJoin = source.IsMovedArmCallResultJoin;
+    argument.IsRvalue = source.IsRvalue;
+}
+
+void LLVMBackend::ApplyOperandSource(NamedVariable& argument)
+{
+    llvm::Value* value = argument.Primary;
+    if (value == nullptr || !value->getType()->isStructTy()
+        || !IsNativeOperandStruct(argument.TypeAndValue.TypeName))
+        return;
+    // A lowering that already spilled and registered this temporary owns it.
+    if (argument.TernaryTempAlreadyRegistered && argument.Storage != nullptr) return;
+    llvm::Value* const loweredStorage = argument.Storage;
+    const bool produced = IsProducedTempValue(value);
+    OperandSourceMap& sources = OperandSources();
+    auto found = sources.find(value);
+    if (found != sources.end()
+        && ResolveTypeAlias(found->second.TypeAndValue.TypeName) == ResolveTypeAlias(argument.TypeAndValue.TypeName))
+    {
+        const bool explicitMove = argument.IsExplicitMove;
+        const std::string callerName = argument.CallerName;
+        CopyArgumentOwnershipFacts(argument, found->second);
+        argument.IsBorrowed = false;    // the right operand's spill mark; a call argument carries none
+        argument.IsExplicitMove = argument.IsExplicitMove || explicitMove;
+        if (argument.CallerName.empty()) argument.CallerName = callerName;
+    }
+    else if (produced)
+        argument.IsRvalue = true;
+    // A produced value has no home but the one its source named, or a slot already owned (a temporary
+    // receiver): any other spill made while lowering the operator is not storage.
+    if (found == sources.end() || found->second.Storage == nullptr)
+        argument.Storage = produced && !IsOwnedStructTempSince(OwnedTempMark{}, loweredStorage)
+            ? nullptr : loweredStorage;
+}
+
+llvm::Value* LLVMBackend::RegisterBorrowedOwningStructTemp(const NamedVariable& arg, bool fromTernaryArm)
+{
+        if (!BorrowedOwningStructTempQualifies(arg, fromTernaryArm)) return nullptr;
 
         auto* tempAlloca = AllocaAtEntry(arg.BaseType, nullptr, "argtemp");
         builder->CreateStore(arg.Primary, tempAlloca);
         RegisterOwnedStructTemp(tempAlloca, arg.TypeAndValue.TypeName);
+        return tempAlloca;
     }
 
 bool LLVMBackend::RegisterBorrowedInterfaceArgTemp(const NamedVariable& arg, const TypeAndValue& param,
@@ -12714,6 +12923,16 @@ bool LLVMBackend::ExtendCxxStructTempsToScopeSince(const OwnedTempMark& mark,
         return extended;
     }
 
+// A ternary arm's block is still open while its temp is hoisted (the join branch comes later), so
+// there is no terminator to insert before: append to the block instead.
+static void SetInsertBeforeTerminatorOrEnd(llvm::IRBuilderBase& ir, llvm::BasicBlock* block)
+{
+        if (auto* term = cflat_llvm::GetTerminatorOrNull(block))
+            ir.SetInsertPoint(term);
+        else
+            ir.SetInsertPoint(block);
+}
+
 void LLVMBackend::HoistOwnedPtrTempsForAddress(const OwnedTempMark& mark, llvm::Value* address,
                                                 llvm::BasicBlock* hoistTo, bool includeBareNew)
 {
@@ -12743,7 +12962,7 @@ void LLVMBackend::HoistOwnedPtrTempsForAddress(const OwnedTempMark& mark, llvm::
                 temp.ConditionalSlot = AllocaAtEntry(ptrTy, nullptr, "tmpptr.arm");
             {
                 llvm::IRBuilderBase::InsertPointGuard guard(*builder);
-                builder->SetInsertPoint(cflat_llvm::GetTerminatorOrNull(hoistTo));
+                SetInsertBeforeTerminatorOrEnd(*builder, hoistTo);
                 builder->CreateStore(llvm::ConstantPointerNull::get(ptrTy), temp.ConditionalSlot);
             }
             if (!wasHoisted)
@@ -12752,14 +12971,14 @@ void LLVMBackend::HoistOwnedPtrTempsForAddress(const OwnedTempMark& mark, llvm::
                 if (auto* invoke = llvm::dyn_cast_or_null<llvm::InvokeInst>(valueInst))
                 {
                     llvm::IRBuilderBase::InsertPointGuard guard(*builder);
-                    builder->SetInsertPoint(cflat_llvm::GetTerminatorOrNull(invoke->getNormalDest()));
+                    SetInsertBeforeTerminatorOrEnd(*builder, invoke->getNormalDest());
                     builder->CreateStore(temp.Value, temp.ConditionalSlot);
                 }
                 else if (valueInst != nullptr && valueInst->getParent() != builder->GetInsertBlock()
                     && cflat_llvm::GetTerminatorOrNull(valueInst->getParent()) != nullptr)
                 {
                     llvm::IRBuilderBase::InsertPointGuard guard(*builder);
-                    builder->SetInsertPoint(cflat_llvm::GetTerminatorOrNull(valueInst->getParent()));
+                    SetInsertBeforeTerminatorOrEnd(*builder, valueInst->getParent());
                     builder->CreateStore(temp.Value, temp.ConditionalSlot);
                 }
                 else builder->CreateStore(temp.Value, temp.ConditionalSlot);
@@ -13507,6 +13726,7 @@ void LLVMBackend::EmitDestructorsForScope(const StackState& frame)
 
 void LLVMBackend::EmitScopeArgumentAndLockCleanups(const StackState& frame)
 {
+        if (frame.heldTemps) EmitScopeHeldTemps(*frame.heldTemps);
         // Clean up owning function parameters (move params)
         for (const auto& [varName, namedVar] : frame.functionArgument)
         {
@@ -13906,7 +14126,7 @@ bool LLVMBackend::FrameOwesUnwindCleanup()
         }
         for (auto it = stackNamedVariable.rbegin(); it != stackNamedVariable.rend(); ++it)
         {
-            if (!it->lockCleanups.empty()) return true;
+            if (!it->lockCleanups.empty() || it->heldTemps) return true;
             const uint64_t floor = UnwindInitFloorForDepth((size_t)(stackNamedVariable.rend() - it));
             for (const auto& [name, nv] : it->namedVariable)
                 if (nv.DeclSequence < floor && OwnsDroppableResource(nv)) return true;
@@ -14101,6 +14321,8 @@ void LLVMBackend::CollectScopeCleanupUnits(std::vector<CleanupUnit>& units, bool
             const StackState* frame = &*it;
             std::string key = context + "F";
             for (const auto& [name, arg] : frame->functionArgument) AppendCleanupKey(key, arg);
+            if (const ScopeHeldTemps* held = frame->heldTemps.get())
+                key.append(reinterpret_cast<const char*>(&held), sizeof(held));
             for (const auto& lock : frame->lockCleanups)
             {
                 key.append(reinterpret_cast<const char*>(&lock.UnlockFn), sizeof(lock.UnlockFn));
@@ -15155,6 +15377,10 @@ struct LLVMBackend::MoveIfaceProof
             return IsMoveParam(argument) && Owns(argument->getParent(), argument->getArgNo());
         auto* inst = llvm::cast<llvm::Instruction>(value);
         if (backend.IsCoreUniqueReleaseResult(inst)) return true;
+        // Moved or consumed out of a field, element or global: owned as `move C*` owns it.
+        if (inst->getMetadata(kTakenPointerMD) != nullptr) return true;
+        // A fresh `new` stored into a binding (`A* x = new A`) is the owner a moved slot hands on.
+        if (backend.IsRawNewResult(inst)) return !KeptByConstructor(inst);
         for (auto* insert = llvm::dyn_cast<llvm::InsertValueInst>(value); insert != nullptr;
              insert = llvm::dyn_cast<llvm::InsertValueInst>(insert->getAggregateOperand()))
             if (insert->getNumIndices() == 1 && insert->getIndices()[0] == 1)
@@ -15164,7 +15390,13 @@ struct LLVMBackend::MoveIfaceProof
                 if (backend.IsRawNewResult(object)) return !KeptByConstructor(object);
                 auto* taken = llvm::dyn_cast<llvm::ExtractValueInst>(object);
                 if (taken != nullptr) return Value(taken->getAggregateOperand(), handed, seen);
-                return lenient && Value(object, handed, seen);
+                // A slot the hand-over empties right after the load: its stores are the whole proof.
+                if (auto* load = llvm::dyn_cast<llvm::LoadInst>(object);
+                    load != nullptr && llvm::isa<llvm::AllocaInst>(load->getPointerOperand())
+                    && MovedOut(load))
+                    return Slot(llvm::cast<llvm::AllocaInst>(load->getPointerOperand()), nullptr, seen);
+                // Otherwise the box holds a pointer the way `move C*` does: proven by its slot or call.
+                return Value(object, handed, seen);
             }
         if (auto* call = llvm::dyn_cast<llvm::CallBase>(value))
         {
@@ -15178,7 +15410,9 @@ struct LLVMBackend::MoveIfaceProof
         if (auto* load = llvm::dyn_cast<llvm::LoadInst>(value))
         {
             auto* slot = llvm::dyn_cast<llvm::AllocaInst>(load->getPointerOperand());
-            return slot != nullptr ? Slot(slot, handed, seen) : lenient;
+            // A moved-out pointer (a `?:` arm) hands over as `move C*` does; a box keeps its view walk.
+            const bool moved = slot != nullptr && load->getType()->isPointerTy() && MovedOut(load);
+            return slot != nullptr ? Slot(slot, moved ? nullptr : handed, seen) : lenient;
         }
         if (auto* phi = llvm::dyn_cast<llvm::PHINode>(value))
             return llvm::all_of(phi->incoming_values(),
@@ -15272,6 +15506,9 @@ struct LLVMBackend::MoveIfaceProof
             {
                 if (!Stored(store, slot, handed, seen)) return false;
             }
+            else if (auto* select = llvm::dyn_cast<llvm::StoreInst>(user);
+                     select != nullptr && IsMoveSourceSlot(select->getPointerOperand()))
+                continue;   // a `?:` arm names this slot only to empty it
             else if (auto* field = llvm::dyn_cast<llvm::GetElementPtrInst>(user))
             {
                 for (llvm::User* use : field->users())
@@ -15289,6 +15526,12 @@ struct LLVMBackend::MoveIfaceProof
         return llvm::none_of(loads, [&](llvm::LoadInst* load) {
             return load->getMetadata("cflat.own-cleanup") == nullptr
                 && Reached(load, slot, handed, walked, false); });
+    }
+
+    static bool IsMoveSourceSlot(const llvm::Value* pointer)
+    {
+        auto* holder = llvm::dyn_cast<llvm::AllocaInst>(pointer);
+        return holder != nullptr && holder->getMetadata(kMoveSourceSlotMD) != nullptr;
     }
 
     static bool NullOrSame(llvm::Value* value, llvm::AllocaInst* slot)
@@ -15554,6 +15797,64 @@ struct LLVMBackend::MoveIfaceProof
         }
     }
 };
+
+void LLVMBackend::NoteTakenPointer(const llvm::Value* place, llvm::Value* taken)
+{
+        // A whole local is proven from its stores instead, which tells a borrow apart.
+        if (place == nullptr || llvm::isa<llvm::AllocaInst>(place)) return;
+        // A lambda's capture slot keeps its copy for the next call, so a load of one never hands over.
+        for (const llvm::Value* part = place; auto* field = llvm::dyn_cast<llvm::GetElementPtrInst>(part);
+             part = field->getPointerOperand())
+            if (field->getMetadata(kCaptureSlotMD) != nullptr) return;
+        auto* load = llvm::dyn_cast_or_null<llvm::LoadInst>(taken);
+        if (load != nullptr && load->getType()->isPointerTy() && load->getPointerOperand() == place)
+            load->setMetadata(kTakenPointerMD, llvm::MDNode::get(*context, {}));
+}
+
+/*
+ * Marks the loads a call really hands over: those inside each moved argument's own operand.
+ * Call before the sources are nulled. Another load of the same place stays a plain copy.
+ */
+void LLVMBackend::NoteTakenBoxes(const std::vector<NamedVariable>& args,
+                                 const std::vector<llvm::Value*>& operands)
+{
+        for (size_t i = 0; i < args.size() && i < operands.size(); ++i)
+        {
+            const NamedVariable& arg = args[i];
+            if (!arg.IsExplicitMove && arg.ConditionalMoveSources.empty()) continue;
+            std::vector<llvm::Value*> work{ operands[i] };
+            llvm::SmallPtrSet<llvm::Value*, 8> seen;
+            while (!work.empty())
+            {
+                llvm::Value* value = work.back();
+                work.pop_back();
+                if (value == nullptr || !seen.insert(value).second) continue;
+                if (auto* box = llvm::dyn_cast<llvm::InsertValueInst>(value))
+                {
+                    work.push_back(box->getInsertedValueOperand());
+                    work.push_back(box->getAggregateOperand());
+                }
+                else if (auto* phi = llvm::dyn_cast<llvm::PHINode>(value))
+                    for (llvm::Value* incoming : phi->incoming_values()) work.push_back(incoming);
+                else if (auto* select = llvm::dyn_cast<llvm::SelectInst>(value))
+                {
+                    work.push_back(select->getTrueValue());
+                    work.push_back(select->getFalseValue());
+                }
+                else if (auto* load = llvm::dyn_cast<llvm::LoadInst>(value))
+                {
+                    // An implicit pass or an implicit arm stays unproven.
+                    const llvm::Value* place = load->getPointerOperand();
+                    bool moved = arg.IsExplicitMove && arg.Storage == place;
+                    for (const auto& source : arg.ConditionalMoveSources)
+                        moved = moved || ((source.IsExplicitMove || arg.IsExplicitMove)
+                            && !source.BorrowedPointer && source.Storage == place
+                            && source.ArmBlock == load->getParent());
+                    if (moved) NoteTakenPointer(place, load);
+                }
+            }
+        }
+}
 
 void LLVMBackend::NoteMoveIfaceDowncast(llvm::Value* pointer)
 {

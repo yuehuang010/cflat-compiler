@@ -26,6 +26,13 @@ expect_error("calling convention cannot be repaired") {
     struct Never { long a; long b; long c; };
 }
 
+// STRUCTORD: the receiver of a later by-value result has no layout here, so the call is refused.
+expect_error("is incomplete here, so it cannot be passed by value or returned");
+int soRcvGo() { return soRcvMk().g(); }
+const double soRcvPD = 2.5;
+class SoRcvB { if const (soRcvPD > 1.0) { int zz = 7; } ~SoRcvB() { } int g() { return zz; } };
+SoRcvB soRcvMk() { SoRcvB b; return b; }
+
 expect_error("t354OuterMissing") {
     expect_error("t354InnerMissing") { int t354Inner = t354InnerMissing; }
     int t354Outer = t354OuterMissing;

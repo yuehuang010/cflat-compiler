@@ -7571,6 +7571,7 @@ void LLVMBackend::RegisterCxxClassMembers(const CRecordEntry& r, const std::stri
             info.paramDestroyedInCallee = r.paramDestroyedInCallee;
             info.canPassInRegisters = r.canPassInRegisters;
             info.isEmptyRecord = r.isEmptyRecord;
+            info.passedInFpRegisters = r.passedInFpRegisters;
             info.hasDeletedDefaultCtor = r.hasDeletedDefaultCtor;
             info.hasDeletedCopyCtor    = r.hasDeletedCopyCtor;
             info.hasDefaultCtor        = r.hasDefaultCtor;

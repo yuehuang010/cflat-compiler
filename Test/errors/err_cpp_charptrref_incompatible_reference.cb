@@ -114,5 +114,23 @@ extern int main()
     expect_error("ambiguous call") {
         cpp_charptrref_r6.b6(nullptr);
     }
+    // CVNULL r2: a reference to a pointer binds a pointer or a null pointer constant only.
+    expect_error("is a reference to a pointer and cannot bind a value that is not a pointer") {
+        char ch = 65;
+        cpp_charptrref.mutable_ref_slot(ch);
+    }
+    expect_error("is a reference to a pointer and cannot bind a value that is not a pointer") {
+        cpp_charptrref.mutable_rvalue_ref(1);
+    }
+    expect_error("is a reference to a pointer and cannot bind a value that is not a pointer") {
+        cpp_charptrref.mutable_rvalue_ref(false);
+    }
+    expect_error("is a reference to a pointer and cannot bind a value that is not a pointer") {
+        cpp_charptrref.mutable_rvalue_ref('\0');
+    }
+    expect_error("no overload of 'cpp_charptrref.mutable_rvalue_ref' matches the given arguments") {
+        int i = 3;
+        cpp_charptrref.mutable_rvalue_ref(i + 1);
+    }
     return 0;
 }

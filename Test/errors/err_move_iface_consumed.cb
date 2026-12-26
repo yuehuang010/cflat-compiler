@@ -1,0 +1,228 @@
+// IFACEPARM: a name handed to a `move` / `unique` interface parameter is consumed, as into `move C*`.
+import "cruntime.cb";
+
+interface IMvConsumed { int v(); };
+
+class MvConsumed : IMvConsumed
+{
+    int id = 0;
+    MvConsumed(int i) { this.id = i; }
+    int v() { return this.id; }
+};
+
+int mvcEat(move IMvConsumed a) { return a.v(); }
+int mvcEatUnique(unique IMvConsumed a) { return a.v(); }
+
+expect_error("use of moved variable 'i'") {
+    int mvcNewBox()
+    {
+        IMvConsumed i = new MvConsumed(1);
+        mvcEat(i);
+        return i.v();
+    }
+}
+
+expect_error("use of moved variable 'i'") {
+    int mvcAdoptedBox()
+    {
+        MvConsumed* x = new MvConsumed(1);
+        IMvConsumed i = x;
+        mvcEat(i);
+        return i.v();
+    }
+}
+
+expect_error("use of moved variable 'i'") {
+    int mvcAssignedBox()
+    {
+        IMvConsumed i = nullptr;
+        i = new MvConsumed(1);
+        mvcEat(move i);
+        return i.v();
+    }
+}
+
+expect_error("use of moved variable 'i'") {
+    int mvcBranch(int k)
+    {
+        IMvConsumed i = new MvConsumed(1);
+        if (k > 0) { mvcEat(i); }
+        return i.v();
+    }
+}
+
+expect_error("use of moved variable 'a'") {
+    int mvcParameter(move IMvConsumed a)
+    {
+        mvcEat(a);
+        return a.v();
+    }
+}
+
+expect_error("use of moved variable 'x'") {
+    int mvcUniqueSource()
+    {
+        unique MvConsumed* x = new MvConsumed(1);
+        mvcEat(x);
+        return x.id;
+    }
+}
+
+expect_error("use of moved variable 'x'") {
+    int mvcUniqueIntoUnique()
+    {
+        unique MvConsumed* x = new MvConsumed(1);
+        mvcEatUnique(move x);
+        return x.id;
+    }
+}
+
+// An arm that falls into the next one hands its move on; every arm that ends reaches the code after.
+expect_error("use of moved variable 'i'") {
+    int mvcSwitchFall(int k)
+    {
+        IMvConsumed i = new MvConsumed(1);
+        switch (k)
+        {
+            case 1: mvcEat(i);
+            case 2: return i.v();
+            default: return 0;
+        }
+        return 1;
+    }
+}
+
+expect_error("use of moved variable 'i'") {
+    int mvcSwitchAfter(int k)
+    {
+        IMvConsumed i = new MvConsumed(1);
+        switch (k)
+        {
+            case 1: mvcEat(i); break;
+            case 2: break;
+            default: break;
+        }
+        return i.v();
+    }
+}
+
+expect_error("use of moved variable 'i'") {
+    int mvcSwitchNested(int k)
+    {
+        IMvConsumed i = new MvConsumed(1);
+        switch (k)
+        {
+            case 1:
+                switch (k) { case 1: mvcEat(i); break; default: break; }
+            case 2: return i.v();
+            default: return 0;
+        }
+        return 1;
+    }
+}
+
+expect_error("use of moved variable 'i'") {
+    int mvcSwitchCondBreak(int k)
+    {
+        IMvConsumed i = new MvConsumed(1);
+        switch (k)
+        {
+            case 1: mvcEat(i); if (k > 9) break;
+            case 2: return i.v();
+            default: return 0;
+        }
+        return 1;
+    }
+}
+
+expect_error("use of moved variable 'i'") {
+    int mvcSwitchBefore(int k)
+    {
+        IMvConsumed i = new MvConsumed(1);
+        mvcEat(i);
+        switch (k)
+        {
+            case 1: return 1;
+            default: return 2;
+        }
+        return i.v();
+    }
+}
+
+expect_error("use of moved variable 'i'") {
+    int mvcSwitchArrow(int k)
+    {
+        IMvConsumed i = new MvConsumed(1);
+        switch (k)
+        {
+            case 1 => mvcEat(i);
+            default => k = 4;
+        }
+        return i.v();
+    }
+}
+
+expect_error("use of moved variable 'i'") {
+    int mvcSwitchString(string k)
+    {
+        IMvConsumed i = new MvConsumed(1);
+        switch (k)
+        {
+            case "a": mvcEat(i); break;
+            default: break;
+        }
+        return i.v();
+    }
+}
+
+expect_error("use of moved variable 'i'") {
+    int mvcSwitchType(IMvConsumed k)
+    {
+        IMvConsumed i = new MvConsumed(1);
+        switch (k)
+        {
+            case MvConsumed: mvcEat(i);
+            default: return i.v();
+        }
+        return 1;
+    }
+}
+
+// A `break` leaves its switch arm, not the `if` around the switch: the arm's move still counts.
+expect_error("use of moved variable 'x'") {
+    int mvcSwitchInIf(int k)
+    {
+        int r = 0;
+        MvConsumed* x = new MvConsumed(1);
+        if (k > 0) { switch (k) { case 1: r = mvcEat(move x); break; default: r = x->v(); } }
+        return r + x->v();
+    }
+}
+
+expect_error("use of moved variable 'x'") {
+    int mvcSwitchInElse(int k)
+    {
+        int r = 0;
+        MvConsumed* x = new MvConsumed(1);
+        if (k > 5) { r = 2; }
+        else { switch (k) { case 1: r = mvcEat(move x); break; case 2: r = 1; break; } r += 1; }
+        return r + x->v();
+    }
+}
+
+expect_error("a 'move' interface parameter cannot default to 'nullptr'") {
+    int mvcNullDefault(int k, move IMvConsumed a = nullptr) { return k; }
+}
+
+expect_error("use of moved variable 'i' (moved on an earlier loop iteration)");
+void mvcLoop()
+{
+    MvConsumed* x = new MvConsumed(1);
+    IMvConsumed i = x;
+    for (int k = 0; k < 2; k++) { mvcEat(i); }
+}
+
+extern int main()
+{
+    return 0;
+}

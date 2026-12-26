@@ -1056,9 +1056,9 @@ namespace cflat_cinterop
 
         /*
          * Per wrapper parameter, how the callee clang selected binds it ('.' if no call argument is
-         * that parameter): 'v' by value, 'r' by reference; upper case when the argument is the
-         * parameter dereferenced (`*static_cast<T *>(pK)`, a caller slot). A move of a function value
-         * nulls its source only for a by-value binding (T414). A parameter bound twice keeps 'r'/'R'.
+         * that parameter): 'v' by value, 'r' by reference ('k' when it is a `T *const &`); 'V'/'R' when
+         * the argument is the parameter dereferenced (`*static_cast<T *>(pK)`, a caller slot). A move of
+         * a function value nulls its source only for a by-value binding (T414). 'r'/'R' win over the rest.
          */
         std::string WrapperParameterBindKinds(const FunctionDecl* fd)
         {
@@ -1108,9 +1108,17 @@ namespace cflat_cinterop
                     const unsigned index = parm->getFunctionScopeIndex();
                     if (index >= kinds.size()) continue;
                     if (parameterCopy != nullptr) parameterCopies.insert(parameterCopy);
-                    const bool reference = callee->getParamDecl(i - skip)->getType()->isReferenceType();
-                    const char kind = slot ? (reference ? 'R' : 'V') : (reference ? 'r' : 'v');
-                    if (kinds[index] == '.' || kind == 'r' || kind == 'R') kinds[index] = kind;
+                    const clang::QualType declared = callee->getParamDecl(i - skip)->getType();
+                    const bool reference = declared->isReferenceType();
+                    // 'k': `T *const &`, which only reads the pointer and never takes it.
+                    const bool constPointerReference = declared->isLValueReferenceType()
+                        && declared.getNonReferenceType()->isPointerType()
+                        && declared.getNonReferenceType().isConstQualified();
+                    const char kind = slot ? (reference ? 'R' : 'V')
+                        : reference ? (constPointerReference ? 'k' : 'r') : 'v';
+                    if (kinds[index] == '.' || kind == 'r' || kind == 'R'
+                        || (kind == 'k' && kinds[index] != 'r' && kinds[index] != 'R'))
+                        kinds[index] = kind;
                 }
             };
             auto visit = [&](auto&& self, const Stmt* s) -> void {
@@ -5764,6 +5772,76 @@ namespace cflat_cinterop
                     && LosesToMoreConstrainedTwin(st.ci->getSema(), md, methods);
             }
 
+            using AbiLeaves = std::vector<std::pair<QualType, uint64_t>>;   // scalar type, bit offset
+
+            static void CollectAbiLeaves(const ASTContext& ctx, QualType type, uint64_t offset, AbiLeaves& out)
+            {
+                const QualType t = type.getCanonicalType().getUnqualifiedType();
+                if (const auto* array = ctx.getAsConstantArrayType(t))
+                {
+                    const uint64_t count = std::min<uint64_t>(array->getSize().getZExtValue(), 64);
+                    for (uint64_t i = 0; i < count; ++i)
+                        CollectAbiLeaves(ctx, array->getElementType(),
+                                         offset + i * ctx.getTypeSize(array->getElementType()), out);
+                    return;
+                }
+                if (const auto* complex = t->getAs<ComplexType>())   // two members of its element type
+                {
+                    CollectAbiLeaves(ctx, complex->getElementType(), offset, out);
+                    CollectAbiLeaves(ctx, complex->getElementType(),
+                                     offset + ctx.getTypeSize(complex->getElementType()), out);
+                    return;
+                }
+                const CXXRecordDecl* rd = t->getAsCXXRecordDecl();
+                if (rd == nullptr) { out.emplace_back(t, offset); return; }
+                CollectRecordLeaves(ctx, rd->getDefinition(), offset, out);
+            }
+
+            static void CollectRecordLeaves(const ASTContext& ctx, const CXXRecordDecl* rd, uint64_t offset,
+                                            AbiLeaves& out)
+            {
+                if (rd == nullptr || rd->isInvalidDecl() || rd->isDependentContext()) return;
+                const ASTRecordLayout& layout = ctx.getASTRecordLayout(rd);
+                for (const CXXBaseSpecifier& base : rd->bases())
+                    if (const CXXRecordDecl* bd = base.getType()->getAsCXXRecordDecl(); bd != nullptr && !base.isVirtual())
+                        CollectRecordLeaves(ctx, bd->getDefinition(),
+                                            offset + ctx.toBits(layout.getBaseClassOffset(bd)), out);
+                for (const FieldDecl* field : rd->fields())
+                    CollectAbiLeaves(ctx, field->getType(), offset + layout.getFieldOffset(field->getFieldIndex()), out);
+            }
+
+            // True when clang passes this class by value in floating-point registers: an arm64 HFA, or a
+            // SysV eightbyte holding only floating members. Integer storage cannot reproduce that.
+            static bool PassedInFpRegisters(const CXXRecordDecl* cxx)
+            {
+                const ASTContext& ctx = cxx->getASTContext();
+                const llvm::Triple& triple = ctx.getTargetInfo().getTriple();
+                if (triple.isOSWindows() && !triple.isAArch64()) return false;
+                const CXXRecordDecl* rd = cxx->getDefinition();
+                if (rd == nullptr || rd->isInvalidDecl() || rd->isDependentContext()) return false;
+                AbiLeaves leaves;
+                CollectRecordLeaves(ctx, rd, 0, leaves);
+                if (leaves.empty()) return false;
+                const uint64_t size = ctx.toBits(ctx.getASTRecordLayout(rd).getSize());
+                auto floating = [](QualType t) { return t->isFloatingType() || t->isVectorType(); };
+                if (triple.isAArch64())
+                {
+                    const QualType first = leaves.front().first;
+                    return floating(first) && size <= 4 * ctx.getTypeSize(first)
+                        && std::all_of(leaves.begin(), leaves.end(),
+                                       [&](const auto& leaf) { return leaf.first == first; });
+                }
+                if (size > 128) return false;
+                for (uint64_t word = 0; word < 2; ++word)
+                {
+                    bool any = false, all = true;
+                    for (const auto& [type, offset] : leaves)
+                        if (offset / 64 == word) { any = true; all = all && floating(type); }
+                    if (any && all) return true;
+                }
+                return false;
+            }
+
             void CollectCxxMembers(const CXXRecordDecl* cxx, RawRecord& rec,
                                    std::vector<const CXXMethodDecl*>& outDecls)
             {
@@ -5819,6 +5897,7 @@ namespace cflat_cinterop
                 rec.paramDestroyedInCallee = cxx->isParamDestroyedInCallee();
                 rec.canPassInRegisters = cxx->canPassInRegisters();
                 rec.isEmptyRecord = cxx->isEmpty();
+                rec.passedInFpRegisters = PassedInFpRegisters(cxx);
                 rec.copyCtorRefusedMask = ResolveSameClassCopyCtorMask(cxx);
                 rec.hasDefaultCtor = cxx->hasDefaultConstructor();
                 rec.hasCopyCtor = cxx->hasCopyConstructorWithConstParam()

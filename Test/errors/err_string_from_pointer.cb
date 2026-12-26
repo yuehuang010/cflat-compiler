@@ -1,0 +1,201 @@
+// STRPTR: a pointer, array or view whose element is not char is never read as text, as a
+// conversion to string or as an operand of an operator taking string or const char*.
+import "list.cb";
+struct StrHolder { string str; };
+struct StrRec { int k; };
+enum StrKind : int { First = 1, Second = 2 };
+
+extern int main()
+{
+    expect_error("cannot convert 'string*' to 'string' implicitly") {
+        string s0 = "hi";
+        string* q = &s0;
+        list<string> l = { q };
+    }
+    expect_error("cannot convert 'string*' to 'string' implicitly") {
+        string s0 = "hi";
+        string* q = &s0;
+        string[2] arr = { q, "b" };
+    }
+    expect_error("cannot convert 'string*' to 'string' implicitly") {
+        string s0 = "hi";
+        string* q = &s0;
+        StrHolder h = { .str = q };
+    }
+    expect_error("cannot convert 'string*' to 'string' implicitly") {
+        string[2] x = { "a", "b" };
+        string a = x;
+    }
+    expect_error("cannot convert 'string*' to 'string' implicitly") {
+        string[2] x = { "a", "b" };
+        string[] view = x;
+        string a = view;
+    }
+    expect_error("cannot convert 'char**' to 'string' implicitly") {
+        char*[2] x;
+        string a = x;
+    }
+    expect_error("cannot convert 'int*' to 'string' implicitly") {
+        int n = 1;
+        int* p = &n;
+        list<string> l = { p };
+    }
+
+    // Operators: a literal or string beside a string pointer, void*, int*, enum or struct pointer.
+    expect_error("no overload of 'operator+' matches the given arguments") {
+        string s0 = "hi";
+        string* q = &s0;
+        string a = "z" + q;
+    }
+    expect_error("no overload of 'operator+' matches the given arguments") {
+        string s0 = "hi";
+        string* q = &s0;
+        string a = s0 + q;
+    }
+    expect_error("no overload of 'operator+' matches the given arguments") {
+        string s0 = "hi";
+        string* q = &s0;
+        string a = "k";
+        a += q;
+    }
+    expect_error("no overload of 'operator==' matches the given arguments") {
+        string s0 = "hi";
+        string* q = &s0;
+        bool b = s0 == q;
+    }
+    expect_error("no overload of 'operator!=' matches the given arguments") {
+        string s0 = "hi";
+        string* q = &s0;
+        bool b = "hi" != q;
+    }
+    expect_error("no overload of 'operator<' matches the given arguments") {
+        string s0 = "hi";
+        string* q = &s0;
+        bool b = s0 < q;
+    }
+    expect_error("no overload of 'operator+' matches the given arguments") {
+        string s0 = "hi";
+        void* p = (void*)&s0;
+        string a = "z" + p;
+    }
+    expect_error("no overload of 'operator+' matches the given arguments") {
+        StrKind e = StrKind.Second;
+        StrKind* p = &e;
+        string s0 = "hi";
+        string a = s0 + p;
+    }
+    expect_error("no overload of 'operator+' matches the given arguments") {
+        StrRec r = default;
+        StrRec* p = &r;
+        string s0 = "hi";
+        string a = s0 + p;
+    }
+
+    // Operators: arrays, views and rows of a 2-D array decay to the same non-char pointer.
+    expect_error("no overload of 'operator+' matches the given arguments") {
+        string[2] x = { "a", "b" };
+        string s0 = "hi";
+        string a = s0 + x;
+    }
+    expect_error("no overload of 'operator+' matches the given arguments") {
+        string[2] x = { "a", "b" };
+        string[] view = x;
+        string s0 = "hi";
+        string a = s0 + view;
+    }
+    expect_error("no overload of 'operator!=' matches the given arguments") {
+        string[2] x = { "a", "b" };
+        string[] view = x;
+        string s0 = "hi";
+        bool b = s0 != view;
+    }
+    expect_error("no overload of 'operator==' matches the given arguments") {
+        string[2] x = { "a", "b" };
+        string s0 = "hi";
+        bool b = s0 == x;
+    }
+    expect_error("no overload of 'operator+' matches the given arguments") {
+        string[2] x = { "a", "b" };
+        string a = "k";
+        a += x;
+    }
+    expect_error("no overload of 'operator+' matches the given arguments") {
+        string[2][2] m;
+        string s0 = "hi";
+        string a = s0 + m[1];
+    }
+    expect_error("no overload of 'operator+' matches the given arguments") {
+        int[] view = new int[2];
+        string s0 = "hi";
+        string a = s0 + view;
+    }
+
+    // A call through a function value binds its parameters as a call does.
+    expect_error("cannot convert 'string*' to 'string' implicitly") {
+        string s0 = "hi";
+        string* q = &s0;
+        function<void(string)> f = (string s) => { };
+        f(q);
+    }
+    expect_error("cannot convert 'string*' to 'string' implicitly") {
+        string s0 = "hi";
+        string* q = &s0;
+        Lambda<void(string)> f = (string s) => { };
+        f(q);
+    }
+
+    // A store through operator[] converts like a store into the value.
+    expect_error("cannot convert 'StrRec*' to 'string' implicitly") {
+        StrRec r = default;
+        StrRec* p = &r;
+        list<string> l = { "a" };
+        l[0] = p;
+    }
+    expect_error("cannot convert 'StrRec*' to 'string' implicitly") {
+        StrRec r = default;
+        StrRec* p = &r;
+        list<string> l = { "a" };
+        l[0] = p ?? p;
+    }
+    expect_error("cannot convert 'void*' to 'string' implicitly") {
+        int n = 65;
+        void* p = (void*)&n;
+        list<string> l = { "a" };
+        list<string>* q = &l;
+        (*q)[0] = p;
+    }
+
+    // A `?:` or `??` join of non-char pointers keeps its pointee.
+    expect_error("cannot convert 'StrRec*' to 'string' implicitly") {
+        StrRec r = default;
+        StrRec* p = &r;
+        bool c = true;
+        string t = c ? p : p;
+    }
+    expect_error("cannot convert 'StrKind*' to 'string' implicitly") {
+        StrKind e = StrKind.Second;
+        StrKind* p = &e;
+        bool c = true;
+        string t = "k";
+        t = c ? p : p;
+    }
+    expect_error("cannot convert 'void*' to 'string' implicitly") {
+        int n = 65;
+        void* p = (void*)&n;
+        bool c = true;
+        StrHolder h = { .str = c ? p : p };
+    }
+    expect_error("cannot convert 'StrRec*' to 'string' implicitly") {
+        StrRec r = default;
+        StrRec* p = &r;
+        StrRec* n = nullptr;
+        string t = p ?? n;
+    }
+    expect_error("ternary branches have incompatible types 'string' and 'pointer'") {
+        StrRec r = default;
+        StrRec* p = &r;
+        bool c = false;
+        string s0 = "abc";
+        string t = c ? s0 : p;
+    }
+}

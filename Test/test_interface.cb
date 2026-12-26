@@ -4227,6 +4227,16 @@ bool testGiMultiTypeArgPair()
     return Test("gen_iface_leg10_multi_typearg", sumPair_leg10(p), 7) == 1;
 }
 
+// Interface held behind a pointer: an array, an array view, and the address of an interface.
+interface RsbI { int v(); };
+class RsbA : RsbI { int a = 1; int v() { return a; } };
+int rsbArr() { RsbA a = default; RsbI[2] z = {&a, &a}; int hit = 0;
+    switch (z) { case RsbA* k => hit = k->a + 10; default => hit = 0; } return hit; }
+int rsbView(RsbI[] v) { int hit = 0;
+    switch (v) { case RsbA* k => hit = k->a + 20; default => hit = -1; } return hit; }
+int rsbAddr() { RsbA a = default; RsbI x = &a; int hit = 0;
+    switch (&x) { case RsbA* k => hit = k->a + 30; default => hit = -1; } return hit; }
+
 bool testGenericTypeSwitchLabels()
 {
     bool ok = true;
@@ -4302,6 +4312,11 @@ bool testGenericTypeSwitchLabels()
         default => hit = 0;
     }
     ok &= Test("typeswitch_generic_pointer_arm", hit, 4);
+    ok &= Test("typeswitch_raw_iface_array_bind", rsbArr(), 11);
+    RsbA rsbLive = default;
+    RsbI[2] rsbArrLive = {&rsbLive, &rsbLive};
+    ok &= Test("typeswitch_raw_iface_view_bind", rsbView(rsbArrLive), 21);
+    ok &= Test("typeswitch_raw_iface_addr_bind", rsbAddr(), 31);
     return ok;
 }
 
@@ -8230,6 +8245,311 @@ bool testIsOnNullInterface()
     return result;
 }
 
+// STRUCTORD: a generic interface and its implementer declared in order, below functions.
+interface ISoGen<T> { T soGet(); };
+class SoGenImpl<T> : ISoGen<T> { T g = default; T soGet() { return g; } };
+struct SoGenHeld { SoGenImpl<int> a = default; };
+// The holder first.
+struct SoGenHeld2 { SoGenImpl2<int> a = default; int go() { ISoGen2<int> i = &a; return i.soGet2(); } };
+class SoGenImpl2<T> : ISoGen2<T> { T g = default; T soGet2() { return g + 1; } };
+interface ISoGen2<T> { T soGet2(); };
+
+bool testGenericInterfaceInOrder()
+{
+    bool result = true;
+    SoGenHeld h = default;
+    h.a.g = 7;
+    result &= Test("instance of a generic interface's class held in order", h.a.soGet(), 7);
+    SoGenHeld2 h2 = default;
+    h2.a.g = 7;
+    result &= Test("holder above a generic interface and its class", h2.go(), 8);
+    return result;
+}
+
+// IFACEPARM: a raw or unique owning pointer local moved into a `move IV` parameter, and a
+// borrowed raw pointer boxed into one, must hand the callee ownership exactly as the
+// `move C*` spelling does (a leaked box would leave the live count at 1).
+int gMvOwnProofLive = 0;
+
+interface IMvOwnProof { int v(); };
+
+class MvOwnProof : IMvOwnProof
+{
+    int id = 0;
+    MvOwnProof(int i) { this.id = i; gMvOwnProofLive++; }
+    ~MvOwnProof() { gMvOwnProofLive--; }
+    int v() { return this.id; }
+};
+
+int mvopEatI(move IMvOwnProof a) { return a.v(); }
+
+bool testMoveIfaceOwnedLocalProof()
+{
+    bool result = true;
+    gMvOwnProofLive = 0;
+    int r = 0;
+    {
+        MvOwnProof* x = new MvOwnProof(3);
+        r = mvopEatI(move x);
+    }
+    result &= Test("mvop_raw_local_value", r, 3);
+    result &= Test("mvop_raw_local_live", gMvOwnProofLive, 0);
+    {
+        unique MvOwnProof* x = new MvOwnProof(5);
+        r = mvopEatI(move x);
+    }
+    result &= Test("mvop_unique_local_value", r, 5);
+    result &= Test("mvop_unique_local_live", gMvOwnProofLive, 0);
+    {
+        MvOwnProof* x = new MvOwnProof(7);
+        r = mvopEatI(x);
+        delete x;
+    }
+    result &= Test("mvop_borrowed_boxed_value", r, 7);
+    result &= Test("mvop_borrowed_boxed_live", gMvOwnProofLive, 0);
+    return result;
+}
+
+// IFACEPARM: a class pointer moved out of a field, global, element or `?:` arm with `move`, or a
+// `unique C*`, into a `move IV` / `unique IV` parameter hands ownership over as into `move C*`.
+int gMvPlaceLive = 0;
+
+interface IMvPlace { int v(); };
+
+class MvPlace : IMvPlace
+{
+    int id = 0;
+    MvPlace(int i) { this.id = i; gMvPlaceLive++; }
+    ~MvPlace() { gMvPlaceLive--; }
+    int v() { return this.id; }
+};
+
+struct MvPlaceHolder { MvPlace* f = nullptr; };
+
+interface IMvPlaceSink { int mvplTake(move IMvPlace a); };
+class MvPlaceSink : IMvPlaceSink { int mvplTake(move IMvPlace a) { return a.v(); } };
+
+MvPlace* gMvPlace = nullptr;
+
+int mvplEat(move IMvPlace a) { return a.v(); }
+int mvplEatUnique(unique IMvPlace a) { return a.v(); }
+// Its one caller passes a view, so this callee must never free.
+int mvplEatView(move IMvPlace a) { return a.v(); }
+int mvplEatCapture(move IMvPlace a) { return a.v(); }
+int mvplEatAgain(move IMvPlace a) { return a.v(); }
+// Its callers pass a field, element or global without `move`, so this callee must never free.
+int mvplEatBorrow(move IMvPlace a) { return a.v(); }
+
+bool testMoveIfacePlaceSources()
+{
+    bool result = true;
+    gMvPlaceLive = 0;
+    int r = 0;
+    {
+        MvPlaceHolder h = default;
+        h.f = new MvPlace(3);
+        r = mvplEat(move h.f);
+        result &= Test("mvpl_field_live", gMvPlaceLive, 0);
+        h.f = new MvPlace(5);
+        MvPlace* x = move h.f;
+        r += mvplEat(move x);
+        result &= Test("mvpl_local_from_field_live", gMvPlaceLive, 0);
+    }
+    result &= Test("mvpl_field_value", r, 8);
+    gMvPlace = new MvPlace(6);
+    r = mvplEat(move gMvPlace);
+    result &= Test("mvpl_global_value", r, 6);
+    result &= Test("mvpl_global_live", gMvPlaceLive, 0);
+    {
+        MvPlace*[2] v = default;
+        v[0] = new MvPlace(7);
+        v[1] = new MvPlace(8);
+        r = mvplEat(move v[0]) * 10 + mvplEat(move v[1]);
+    }
+    result &= Test("mvpl_element_value", r, 78);
+    result &= Test("mvpl_element_live", gMvPlaceLive, 0);
+    {
+        MvPlace* x = new MvPlace(1);
+        MvPlace* y = new MvPlace(2);
+        r = mvplEat(gMvPlaceLive > 0 ? move x : move y);
+        result &= Test("mvpl_ternary_live", gMvPlaceLive, 1);
+    }
+    result &= Test("mvpl_ternary_value", r, 1);
+    result &= Test("mvpl_ternary_end_live", gMvPlaceLive, 0);
+    {
+        MvPlaceHolder h = default;
+        h.f = new MvPlace(3);
+        MvPlace* y = new MvPlace(4);
+        r = mvplEat(gMvPlaceLive > 0 ? move h.f : move y);
+    }
+    result &= Test("mvpl_ternary_place_value", r, 3);
+    result &= Test("mvpl_ternary_place_live", gMvPlaceLive, 0);
+    {
+        MvPlace* x = new MvPlace(9);
+        IMvPlace i = x;
+        r = mvplEat(i);
+    }
+    result &= Test("mvpl_adopted_box_value", r, 9);
+    result &= Test("mvpl_adopted_box_live", gMvPlaceLive, 0);
+    {
+        MvPlace* x = new MvPlace(9);
+        IMvPlace i = x;
+        r = mvplEatAgain(i);
+        i = new MvPlace(2);
+        r = r * 10 + i.v();   // re-assigned: usable again
+        delete i;
+    }
+    result &= Test("mvpl_reassigned_box_value", r, 92);
+    gMvPlaceLive = 0;   // the re-assigned box stays unproven, so that caller keeps leaking
+    {
+        unique MvPlace* x = new MvPlace(1);
+        r = mvplEat(move x);
+        unique MvPlace* y = new MvPlace(2);
+        r = r * 10 + mvplEat(y);
+        unique MvPlace* z = new MvPlace(3);
+        r = r * 10 + mvplEatUnique(move z);
+        unique MvPlace* w = new MvPlace(4);
+        r = r * 10 + mvplEatUnique(w);
+        result &= Test("mvpl_unique_source_live", gMvPlaceLive, 0);
+        unique MvPlace* u = new MvPlace(5);
+        function<int(move IMvPlace)> f = mvplEat;
+        r = r * 10 + f(move u);
+        result &= Test("mvpl_unique_fnptr_live", gMvPlaceLive, 0);
+    }
+    result &= Test("mvpl_unique_source_value", r, 12345);
+    {
+        MvPlaceSink sink;
+        IMvPlaceSink k = &sink;
+        unique MvPlace* x = new MvPlace(1);
+        r = k.mvplTake(move x);
+        unique MvPlace* y = new MvPlace(2);
+        r = r * 10 + k.mvplTake(y);
+    }
+    result &= Test("mvpl_unique_method_value", r, 12);
+    gMvPlaceLive = 0;   // a method sink stays unproven in this file, as for `new`
+    {
+        unique IMvPlace owner = new MvPlace(6);
+        IMvPlace view = owner;
+        r = mvplEatView(view) * 10 + view.v();
+        result &= Test("mvpl_view_live", gMvPlaceLive, 1);
+    }
+    result &= Test("mvpl_view_value", r, 66);
+    result &= Test("mvpl_view_end_live", gMvPlaceLive, 0);
+    {
+        // A by-value capture is a copy: the outer pointer still owns, so the callee must not free.
+        MvPlace* x = new MvPlace(7);
+        auto capture = () => mvplEatCapture(move x);
+        r = capture();
+        result &= Test("mvpl_capture_live", gMvPlaceLive, 1);
+    }
+    result &= Test("mvpl_capture_value", r, 7);
+    result &= Test("mvpl_capture_end_live", gMvPlaceLive, 0);
+    {
+        MvPlace a = MvPlace(3);
+        MvPlaceHolder h = default;
+        h.f = &a;
+        r = mvplEatBorrow(h.f) * 10 + a.v();
+        result &= Test("mvpl_borrowed_field_live", gMvPlaceLive, 1);
+    }
+    result &= Test("mvpl_borrowed_field_value", r, 33);
+    result &= Test("mvpl_borrowed_field_end_live", gMvPlaceLive, 0);
+    {
+        MvPlace a = MvPlace(4);
+        MvPlace*[2] v = default;
+        v[0] = &a;
+        r = mvplEatBorrow(v[0]) * 10 + a.v();
+        result &= Test("mvpl_borrowed_element_live", gMvPlaceLive, 1);
+    }
+    result &= Test("mvpl_borrowed_element_value", r, 44);
+    result &= Test("mvpl_borrowed_element_end_live", gMvPlaceLive, 0);
+    {
+        MvPlace a = MvPlace(5);
+        gMvPlace = &a;
+        r = mvplEatBorrow(gMvPlace) * 10 + a.v();
+        result &= Test("mvpl_borrowed_global_live", gMvPlaceLive, 1);
+    }
+    result &= Test("mvpl_borrowed_global_value", r, 55);
+    result &= Test("mvpl_borrowed_global_end_live", gMvPlaceLive, 0);
+    return result;
+}
+
+// A class pointer copied out of a global before the global is moved stays the copy it was.
+int mvrvEatCopy(move IMvPlace a) { return a.v(); }
+int mvrvEatStale(move IMvPlace a) { return a.v(); }
+int mvrvPick(move IMvPlace a) { return 100 + a.v(); }
+int mvrvPick(move MvPlace* a) { return 200 + a.v(); }
+int mvrvPickRev(move MvPlace* a) { return 200 + a.v(); }
+int mvrvPickRev(move IMvPlace a) { return 100 + a.v(); }
+int mvrvGeneric<T>(T a) { return 200; }
+int mvrvGeneric(move IMvPlace a) { return 100 + a.v(); }
+int mvrvEatArm(move IMvPlace a) { return a.v(); }
+int mvrvEatSwitched(move IMvPlace a) { return a.v(); }
+
+// An arm that ends with `return` hands nothing to the next one.
+int mvrvArms(move IMvPlace a, int k)
+{
+    switch (k)
+    {
+        case 1: return mvrvEatSwitched(a);
+        case 2: return a.v() * 2;
+        default: return 0;
+    }
+}
+
+bool testMoveIfaceLastResort()
+{
+    bool result = true;
+    gMvPlaceLive = 0;
+    int r = 0;
+    {
+        gMvPlace = new MvPlace(3);
+        MvPlace* y = gMvPlace;
+        r = mvrvEatCopy(y);
+        MvPlace* z = move gMvPlace;
+        r = r * 10 + z.v();
+        delete z;
+    }
+    result &= Test("mvrv_copy_before_move", r, 33);
+    result &= Test("mvrv_copy_before_move_live", gMvPlaceLive, 0);
+    {
+        MvPlace a = MvPlace(5);
+        gMvPlace = &a;
+        MvPlace* y = gMvPlace;
+        gMvPlace = new MvPlace(4);
+        MvPlace* z = move gMvPlace;
+        r = z.v() * 100 + mvrvEatStale(y) * 10 + a.v();
+        delete z;
+    }
+    result &= Test("mvrv_stack_copy_before_move", r, 455);
+    result &= Test("mvrv_stack_copy_before_move_live", gMvPlaceLive, 0);
+    {
+        unique MvPlace* x = new MvPlace(3);
+        r = mvrvPick(move x);
+        unique MvPlace* w = new MvPlace(4);
+        r = r * 1000 + mvrvPickRev(move w);
+        unique MvPlace* g = new MvPlace(5);
+        r = r * 1000 + mvrvGeneric(move g);
+    }
+    result &= Test("mvrv_box_ranks_last", r, 203204200);
+    result &= Test("mvrv_box_ranks_last_live", gMvPlaceLive, 0);
+    {
+        int k = 1;
+        IMvPlace i = new MvPlace(3);
+        switch (k)
+        {
+            case 1: r = mvrvEatArm(i); break;
+            default: r = i.v(); break;
+        }
+    }
+    result &= Test("mvrv_exclusive_case", r, 3);
+    result &= Test("mvrv_exclusive_case_live", gMvPlaceLive, 0);
+    r = mvrvArms(new MvPlace(3), 1) * 10;
+    r += mvrvArms(new MvPlace(3), 2);
+    result &= Test("mvrv_returning_case", r, 36);
+    result &= Test("mvrv_returning_case_live", gMvPlaceLive, 0);
+    return result;
+}
+
 extern int main()
 {
     int passed = 0;
@@ -8264,6 +8584,9 @@ extern int main()
     total++; passed += testStringInterfaceChannel()      ? 1 : 0;
     total++; passed += testStringFieldThroughInterface() ? 1 : 0;
     total++; passed += testStringFieldMoveInterface()    ? 1 : 0;
+    total++; passed += testMoveIfaceOwnedLocalProof()     ? 1 : 0;
+    total++; passed += testMoveIfacePlaceSources()        ? 1 : 0;
+    total++; passed += testMoveIfaceLastResort()          ? 1 : 0;
     total++; passed += testStackOwningValueBoxedToInterface() ? 1 : 0;
     total++; passed += testInterfaceFieldString()        ? 1 : 0;
     total++; passed += testDowncastCallResultBorrow()    ? 1 : 0;
@@ -8365,6 +8688,7 @@ extern int main()
     total++; passed += testMoveIfaceEscapes()                            ? 1 : 0;
     total++; passed += testMoveIfaceUnprovenCallers()                    ? 1 : 0;
     total++; passed += testMoveIfaceHeldBoxes()                          ? 1 : 0;
+    total++; passed += testGenericInterfaceInOrder()                     ? 1 : 0;
 
     printf("Interface/is/as tests: %d/%d passed.\n", passed, total);
     return passed == total ? 0 : 1;

@@ -146,6 +146,319 @@ class Sq : IShape
     ~Sq() { g_dtor = g_dtor + 1; }
 };
 
+// --- for-in element conversions (FORPTR) ----------------------------------------
+// A get()-based loop binds its element as `T x = l.get(i);` converts it; each leg asserts the value.
+// Mismatched loop variables are refused in Test/errors/err_foreach_get_element_type.cb.
+struct FpS { int n = 3; };
+int FpLive = 0;
+class FpD { int n; FpD(int a) { n = a; FpLive++; } ~FpD() { FpLive--; } };
+interface FpIV { int v(); };
+class FpA : FpIV { int a = 2; FpA(int x) { a = x; } int v() { return a; } };
+class FpUB { list<FpS> items = default; int count() { return items.count(); } alias FpS get(int i) { return items[i]; } };
+class FpGB<T> { list<T> items = default; int count() { return items.count(); } alias T get(int i) { return items[i]; } };
+int fpSumP<T>(list<T> l) { int s = 0; for (T x in l) s++; return s; }
+
+int fpExact() { list<FpS> l = default; FpS a = default; a.n = 9; l.add(a); int t = 0; for (FpS x in l) t += x.n; return t; }
+int fpConstExact() { list<FpS> l = default; FpS a = default; a.n = 9; l.add(a); int t = 0; for (const FpS x in l) t += x.n; return t; }
+int fpAliasWrite() { list<FpS> l = default; FpS a = default; l.add(a); for (alias FpS x in l) x.n++; return l[0].n; }
+int fpDoubleFromInt() { list<int> l = default; l.add(7); int t = 0; for (double x in l) t += (int)x; return t; }
+int fpRawFromUnique() { list<unique FpD*> l = default; l.add(new FpD(4)); int t = 0; for (FpD* x in l) t += x->n; return t; }
+int fpVoidFromUnique() { list<unique FpD*> l = default; l.add(new FpD(4)); int t = 0; for (void* x in l) t += (int)(x != nullptr); return t; }
+int fpBoolFromPointer() { list<FpS*> l = default; FpS a = default; l.add(&a); l.add(nullptr); int t = 0; for (bool x in l) t += (int)x; return t; }
+int fpIfaceFromUnique() { list<unique FpA*> l = default; l.add(new FpA(5)); int t = 0; for (FpIV x in l) t += x.v(); return t; }
+int fpUserGet() { FpUB b = default; FpS a = default; a.n = 9; b.items.add(a); int t = 0; for (FpS x in b) t += x.n; return t; }
+int fpUserGetAlias() { FpUB b = default; FpS a = default; b.items.add(a); for (alias FpS x in b) x.n++; return b.items[0].n; }
+int fpGenericBag() { FpGB<int> g = default; g.items.add(7); int t = 0; for (int x in g) t += x; return t; }
+int fpGenericPtrBag() { FpGB<FpS*> g = default; FpS a = default; a.n = 9; g.items.add(&a); int t = 0; for (FpS* x in g) t += x->n; return t; }
+int fpGenericCount() { list<FpS*> l = default; FpS a = default; l.add(&a); l.add(&a); return fpSumP(l); }
+int fpBreakContinue() { list<unique FpD*> l = default; l.add(new FpD(1)); l.add(new FpD(2)); l.add(new FpD(3)); int r = 0; for (FpD* x in l) { if (x->n == 2) continue; if (x->n == 3) break; r += x->n; } return r; }
+int fpFindReturn() { list<FpS> l = default; FpS a = default; a.n = 2; l.add(a); for (FpS x in l) { if (x.n == 2) return x.n; } return 0; }
+int fpNested() { list<FpS> a = default; list<FpS> b = default; FpS p = default; p.n = 2; a.add(p); b.add(p); int t = 0; for (FpS x in a) { for (FpS y in b) t += x.n * y.n; } return t; }
+int fpLambda() { function<int()> f = () => { list<FpS> l = default; FpS p = default; p.n = 6; l.add(p); int t = 0; for (FpS x in l) t += x.n; return t; }; return f(); }
+
+int fpAddOne(int a) { return a + 1; }
+struct FpFnSource { function<int(int)> f = fpAddOne; int count() { return 1; } function<int(int)> get(int i) { return f; } };
+class FpMoved { int v; FpMoved(int a) { v = a; } };
+move FpMoved* fpPass(move FpMoved* p) { return p; }
+int fpFunctionElements()
+{
+    list<function<int(int)>> plain = default;
+    plain.add(fpAddOne);
+    int sum = 0;
+    for (function<int(int)> f in plain) sum += f(1);
+    FpFnSource source = default;
+    for (function<int(int)> f in source) sum += f(10);
+    list<function<move FpMoved*(move FpMoved*)>> moving = default;
+    moving.add(fpPass);
+    for (function<move FpMoved*(move FpMoved*)> f in moving) { unique FpMoved* q = f(new FpMoved(100)); sum += q->v; }
+    return sum;
+}
+int fpClosureElements()
+{
+    int k = 5;
+    list<Lambda<int(int)>> l = default;
+    l.add((int q) => q + k);
+    int sum = 0;
+    for (Lambda<int(int)> f in l) sum += f(1);
+    return sum;
+}
+int fpIfaceOwnedDirect() { list<unique FpIV> l = default; l.add(new FpA(6)); int t = 0; for (FpIV x in l) t += x.v(); return t; }
+int fpCanonicalPrimitive() { list<int*> l = default; int v = 4; l.add(&v); int t = 0; for (i32* x in l) t += *x; return t; }
+int fpCanonicalArray() { int v = 4; int*[1] a = {&v}; int t = 0; for (i32* x in a) t += *x; return t; }
+int fpTwoArg(long long a, int b) { return (int)a + b; }
+int fpSignatureNames() { list<function<int(long long, int)>> l = default; l.add(fpTwoArg); int t = 0; for (function<int(i64, int)> x in l) t += x(1, 2); return t; }
+int fpIfaceCollection(IEnumerable<FpS> e) { int t = 0; for (FpS x in e) t += x.n; return t; }
+int fpIfaceCollectionRun() { list<FpS> l = default; FpS a = default; a.n = 9; l.add(a); return fpIfaceCollection(l); }
+
+int fpTimesTen(int a) { return a * 10; }
+int fpGenericCallable(IEnumerable<function<int(int)>> e) { int t = 0; for (function<int(int)> f in e) t += f(1); return t; }
+int fpGenericClosure(IEnumerable<Lambda<int(int)>> e) { int t = 0; for (Lambda<int(int)> f in e) t += f(1); return t; }
+int fpGenericCallableRun()
+{
+    list<function<int(int)>> l = default;
+    l.add(fpAddOne);
+    int k = 40;
+    list<Lambda<int(int)>> c = default;
+    c.add((int q) => q + k);
+    return fpGenericCallable(l) * 100 + fpGenericClosure(c);
+}
+// The loop checks the get() it calls, not the first one-parameter get() of the interface.
+interface FpKeyed { int count(); string get(string key); FpS get(int i); };
+class FpKeys : FpKeyed { FpS s = default; int count() { return 2; } string get(string key) { return key; } FpS get(int i) { FpS r = default; r.n = 20 + i; return r; } };
+int fpOverloadWalk(FpKeyed k) { int t = 0; for (FpS x in k) t += x.n; return t; }
+int fpOverloadedGet() { FpKeys k = default; return fpOverloadWalk(k); }
+int fpFunctionPointerElements()
+{
+    function<int(int)> a = fpAddOne;
+    function<int(int)> b = fpTimesTen;
+    list<function<int(int)>*> l = default;
+    l.add(&a);
+    l.add(&b);
+    int t = 0;
+    for (function<int(int)>* x in l) t += (*x)(2);
+    for (void* x in l) t += (int)(x != nullptr) * 100;
+    for (bool x in l) t += (int)x * 1000;
+    return t;
+}
+// alias get() results convert from the element type, as the list path does.
+int fpIfaceBox(IEnumerable<unique FpA*> e) { int t = 0; for (FpIV x in e) t += x.v(); for (bool b in e) t += (int)b * 100; return t; }
+int fpIfaceBoxList(IList<unique FpA*> e) { int t = 0; for (FpIV x in e) t += x.v(); return t; }
+int fpIfaceBoxRun() { list<unique FpA*> l = default; l.add(new FpA(3)); l.add(new FpA(4)); return fpIfaceBox(l) * 10 + fpIfaceBoxList(l); }
+class FpUA { list<unique FpA*> items = default; int count() { return items.count(); } alias unique FpA* get(int i) { return items[i]; } };
+int fpUserAliasBox() { FpUA u = default; u.items.add(new FpA(6)); int t = 0; for (FpIV x in u) t += x.v(); for (bool b in u) t += (int)b * 100; return t; }
+int fpWiden(IEnumerable<int> e) { int t = 0; for (double x in e) t += (int)x; for (bool b in e) t += (int)b * 1000; return t; }
+int fpWidenRun() { list<int> l = default; l.add(300); return fpWiden(l); }
+int fpShorts(IEnumerable<i16> e) { int t = 0; for (int x in e) t = t * 10 + x; return t; }
+int fpShortsRun() { list<i16> l = default; l.add((i16)3); l.add((i16)4); return fpShorts(l); }
+struct FpBytes { u8 a = (u8)200; int count() { return 1; } u8 get(int i) { return a; } };
+int fpByteByValue() { FpBytes b = default; int t = 0; for (int x in b) t += x; return t; }
+
+// Owning get() results (FORMOVE): each loop variable owns its element for one iteration. Every leg adds
+// FmLive * 100 after the loop, so a leaked element shows as a wrong value.
+int FmLive = 0;
+class FmD { int n; FmD(int a) { n = a; FmLive++; } ~FmD() { FmLive--; } };
+interface FmIV { int v(); };
+class FmI : FmIV { int a = 2; FmI(int x) { a = x; FmLive++; } ~FmI() { FmLive--; } int v() { return a; } };
+struct FmRaw { int count() { return 3; } move FmD* get(int i) { return new FmD(i + 1); } };
+struct FmUniq { int count() { return 3; } move unique FmD* get(int i) { return new FmD(i + 1); } };
+struct FmUnique { int count() { return 3; } unique FmD* get(int i) { return new FmD(i + 1); } };
+struct FmValue { int count() { return 3; } unique<FmD> get(int i) { return new FmD(i + 1); } };
+struct FmIface { int count() { return 3; } move FmIV get(int i) { return new FmI(i + 1); } };
+int fmRawRead() { int t = 0; FmRaw u = default; for (FmD* x in u) t += x->n; return t + FmLive * 100; }
+int fmRawConst() { int t = 0; FmRaw u = default; for (const FmD* x in u) t += x->n; return t + FmLive * 100; }
+int fmRawBreak()
+{
+    int t = 0;
+    FmRaw u = default;
+    for (FmD* x in u) { if (x->n == 2) continue; t += x->n; if (x->n == 3) break; }
+    return t + FmLive * 100;
+}
+int fmFirstAtLeast(int want) { FmRaw u = default; for (FmD* x in u) { if (x->n >= want) return x->n; } return 0; }
+int fmReturnLive() { int r = fmFirstAtLeast(2); return r + FmLive * 100; }
+int fmUniqueSink()
+{
+    list<unique FmD*> keep = default;
+    FmRaw u = default;
+    for (unique FmD* x in u) keep.add(move x);
+    return keep.count() * 10 + FmLive;
+}
+int fmUniqueSinkRun() { int t = fmUniqueSink(); return t * 100 + FmLive; }
+int fmDelete() { int t = 0; FmRaw u = default; for (FmD* x in u) { t += x->n; delete x; } return t + FmLive * 100; }
+int fmBoolForm() { int t = 0; FmRaw u = default; for (bool b in u) t += (int)b; return t + FmLive * 100; }
+int fmIfaceValue() { int t = 0; FmIface s = default; for (FmIV x in s) t += x.v(); return t + FmLive * 100; }
+int fmAutoRaw() { int t = 0; FmRaw u = default; for (auto x in u) t += x->n; return t + FmLive * 100; }
+int fmAutoUnique() { int t = 0; FmUniq u = default; for (auto x in u) t += x->n; return t + FmLive * 100; }
+int fmAutoIface() { int t = 0; FmIface s = default; for (auto x in s) t += x.v(); return t + FmLive * 100; }
+int fmUniqueGet() { int t = 0; FmUnique u = default; for (unique FmD* x in u) t += x->n; return t + FmLive * 100; }
+int fmValueGet() { int t = 0; FmValue u = default; for (unique FmD* x in u) t += x->n; return t + FmLive * 100; }
+int fmMoveUniqueGet() { int t = 0; FmUniq u = default; for (unique FmD* x in u) t += x->n; return t + FmLive * 100; }
+
+// A class value from get() is a local of its iteration too: a unique field, `auto`, `move` and `=`.
+struct FmHold { unique FmD* p = nullptr; };
+struct FmHolds { int count() { return 3; } FmHold get(int i) { FmHold h = default; h.p = new FmD(i + 1); return h; } };
+struct FmStrs { int count() { return 3; } string get(int i) { string r = "a string long enough "; r += "for the heap"; return r; } };
+int fmHoldValue() { int t = 0; FmHolds u = default; for (FmHold x in u) { t += x.p->n; t += x.p->n; } return t + FmLive * 100; }
+int fmHoldAuto() { int t = 0; FmHolds u = default; for (auto x in u) { if (x.p->n == 2) continue; t += x.p->n; } return t + FmLive * 100; }
+int fmHoldSink()
+{
+    int t = 0;
+    {
+        list<FmHold> keep = default;
+        FmHolds u = default;
+        for (FmHold x in u) { keep.add(move x); }
+        t = FmLive * 10 + keep.count();
+    }
+    return t * 100 + FmLive;
+}
+int fmUniqueListSink()
+{
+    int t = 0;
+    {
+        list<unique FmD*> keep = default;
+        FmUniq u = default;
+        for (unique FmD* x in u) { keep.add(move x); }
+        t = FmLive * 10 + keep.count();
+    }
+    return t * 100 + FmLive;
+}
+int fmStrAuto() { int t = 0; FmStrs u = default; for (auto x in u) t += (int)x.length(); return t; }
+int fmStrAssign() { int t = 0; FmStrs u = default; for (string x in u) { t += (int)x.length(); x = "ab"; t += (int)x.length(); } return t; }
+
+// The header's temporaries live until the loop is left, and are freed once on every way out.
+int FmTags = 0;
+class FmTag { int n = 0; ~FmTag() { FmTags--; } };
+FmTag fmTag() { FmTag t = FmTag(); FmTags++; return t; }
+struct FmStrGet { int count() { return 3; } string get(int i) { string r = "a string long enough "; r += "for the heap"; return r; } };
+struct FmPtrGet { int count() { return 3; } move FmD* get(int i) { return new FmD(i + 1); } };
+FmStrGet* fmPickStr(FmStrGet* u, FmTag t, string s) { return u; }
+FmPtrGet* fmPickPtr(FmPtrGet* u, FmTag t, string s) { return u; }
+class FmColl { int count() { return 3; } int get(int i) { return i + 1; } FmColl() { FmLive++; } ~FmColl() { FmLive--; } };
+move FmColl* fmMakeColl() { return new FmColl(); }
+interface IFmColl { int count(); int get(int i); };
+class FmIfaceColl : IFmColl { int count() { return 3; } int get(int i) { return i + 1; } FmIfaceColl() { FmLive++; } ~FmIfaceColl() { FmLive--; } };
+move IFmColl fmMakeIface() { return new FmIfaceColl(); }
+int fmHeaderEmpty()
+{
+    FmStrGet u = default;
+    string a = "abc long enough to be on the heap, really";
+    for (string x in *fmPickStr(&u, fmTag(), a + "z")) { }
+    return FmTags;
+}
+int fmHeaderStatements()
+{
+    int t = 0;
+    FmPtrGet u = default;
+    string a = "abc long enough to be on the heap, really";
+    for (FmD* x in *fmPickPtr(&u, fmTag(), a + "z")) { t += x->n; t += FmTags * 10; }
+    return t * 100 + FmLive + FmTags;
+}
+int fmHeaderBreak()
+{
+    int t = 0;
+    FmPtrGet u = default;
+    string a = "abc long enough to be on the heap, really";
+    for (FmD* x in *fmPickPtr(&u, fmTag(), a + "z")) { t += FmTags; break; }
+    return t * 100 + FmLive + FmTags;
+}
+int fmHeaderReturnFrom()
+{
+    FmStrGet u = default;
+    string a = "abc long enough to be on the heap, really";
+    for (string x in *fmPickStr(&u, fmTag(), a + "z")) { if (FmTags == 1) return (int)x.length(); }
+    return 0;
+}
+int fmHeaderReturn() { int t = fmHeaderReturnFrom(); return t * 100 + FmTags; }
+int fmHeaderOwnedPointer() { int t = 0; for (int x in fmMakeColl()) { t += x; } for (int y in new FmColl()) { t += y; } return t * 100 + FmLive; }
+struct FmHeld { unique FmStrGet* s = default; };
+int fmHeldCollection()
+{
+    int t = 0;
+    unique FmStrGet* p = new FmStrGet();
+    for (string x in p) { t += (int)x.length(); }
+    FmHeld h = default;
+    h.s = new FmStrGet();
+    for (string x in h.s) { t += (int)x.length(); }
+    unique FmPtrGet* q = new FmPtrGet();
+    for (FmD* x in q) { t += x->n * 1000; }
+    return t * 10 + FmLive;
+}
+struct FmClosures { int count() { return 2; } Lambda<int()> get(int i) { int z = i + 5; return () => z; } };
+int fmClosureElement()
+{
+    int t = 0;
+    FmClosures u = default;
+    for (Lambda<int()> f in u) { t += f(); t += f(); }
+    for (auto f in u) { t += f(); t += f(); }
+    return t;
+}
+int fmHeaderInterface() { int t = 0; for (int x in fmMakeIface()) { t += x; } return t * 100 + FmLive; }
+
+int testForElementConversions()
+{
+    int passed = 0;
+    passed += Test("for-in exact struct element", fpExact(), 9);
+    passed += Test("for-in const struct element", fpConstExact(), 9);
+    passed += Test("for-in alias element writes the slot", fpAliasWrite(), 4);
+    passed += Test("for-in double over int element converts", fpDoubleFromInt(), 7);
+    passed += Test("for-in function<> elements, list and get()", fpFunctionElements(), 113);
+    passed += Test("for-in Lambda<> elements", fpClosureElements(), 6);
+    passed += Test("for-in raw pointer over unique element", fpRawFromUnique(), 4);
+    passed += Test("for-in void* over unique element", fpVoidFromUnique(), 1);
+    passed += Test("for-in bool over pointer elements tests non-null", fpBoolFromPointer(), 1);
+    passed += Test("for-in interface over unique pointer boxes it", fpIfaceFromUnique(), 5);
+    passed += Test("for-in user get() struct element", fpUserGet(), 9);
+    passed += Test("for-in alias over user get() writes through", fpUserGetAlias(), 4);
+    passed += Test("for-in generic bag of int", fpGenericBag(), 7);
+    passed += Test("for-in generic bag of struct pointers", fpGenericPtrBag(), 9);
+    passed += Test("generic for-in with T = struct pointer", fpGenericCount(), 2);
+    passed += Test("for-in unique break and continue", fpBreakContinue(), 1);
+    passed += Test("for-in return from the loop", fpFindReturn(), 2);
+    passed += Test("nested for-in over struct lists", fpNested(), 4);
+    passed += Test("for-in inside a lambda", fpLambda(), 6);
+    passed += Test("for-in owned interface element, list<unique IV>", fpIfaceOwnedDirect(), 6);
+    passed += Test("for-in i32* over int* elements (canonical name)", fpCanonicalPrimitive(), 4);
+    passed += Test("for-in i32* over int*[1] array (canonical name)", fpCanonicalArray(), 4);
+    passed += Test("for-in function<i64> over function<long long> elements", fpSignatureNames(), 3);
+    passed += Test("for-in IEnumerable<S> element", fpIfaceCollectionRun(), 9);
+    passed += Test("for-in function<>/Lambda<> over IEnumerable<T>", fpGenericCallableRun(), 241);
+    passed += Test("for-in checks the get() it calls on an overloaded interface", fpOverloadedGet(), 41);
+    passed += Test("for-in function<>* elements: call, void*, bool", fpFunctionPointerElements(), 2223);
+    passed += Test("for-in interface and bool over alias get() of unique pointers", fpIfaceBoxRun(), 2077);
+    passed += Test("for-in interface and bool over user alias get()", fpUserAliasBox(), 106);
+    passed += Test("for-in double and bool over IEnumerable<int> convert", fpWidenRun(), 1300);
+    passed += Test("for-in int over IEnumerable<i16> reads each element", fpShortsRun(), 34);
+    passed += Test("for-in int over u8 get() by value", fpByteByValue(), 200);
+    passed += Test("for-in raw loop var owns a move get() element", fmRawRead(), 6);
+    passed += Test("for-in const raw loop var owns a move get() element", fmRawConst(), 6);
+    passed += Test("for-in owned element: continue and break free each", fmRawBreak(), 4);
+    passed += Test("for-in owned element: return frees the element", fmReturnLive(), 2);
+    passed += Test("for-in unique loop var sinks an owned element", fmUniqueSinkRun(), 3300);
+    passed += Test("for-in raw loop var: delete ends the element", fmDelete(), 6);
+    passed += Test("for-in bool over move get() frees each element", fmBoolForm(), 3);
+    passed += Test("for-in interface over move interface get()", fmIfaceValue(), 6);
+    passed += Test("for-in auto over move get() takes the result type", fmAutoRaw(), 6);
+    passed += Test("for-in auto over move unique get() owns the element", fmAutoUnique(), 6);
+    passed += Test("for-in auto over move interface get() owns the box", fmAutoIface(), 6);
+    passed += Test("for-in unique loop var over unique get()", fmUniqueGet(), 6);
+    passed += Test("for-in unique loop var over unique<T> get()", fmValueGet(), 6);
+    passed += Test("for-in unique loop var over move unique get()", fmMoveUniqueGet(), 6);
+    passed += Test("for-in struct with a unique field by value from get()", fmHoldValue(), 12);
+    passed += Test("for-in auto over a struct with a unique field", fmHoldAuto(), 4);
+    passed += Test("for-in move of a struct element into a list", fmHoldSink(), 3300);
+    passed += Test("for-in move of a unique element into a list", fmUniqueListSink(), 3300);
+    passed += Test("for-in auto over a string get()", fmStrAuto(), 99);
+    passed += Test("for-in assignment to a string element is local", fmStrAssign(), 105);
+    passed += Test("for-in header temporaries, empty body", fmHeaderEmpty(), 0);
+    passed += Test("for-in header temporaries live through the body", fmHeaderStatements(), 3600);
+    passed += Test("for-in header temporaries, break", fmHeaderBreak(), 100);
+    passed += Test("for-in header temporaries, return", fmHeaderReturn(), 3300);
+    passed += Test("for-in over an owned pointer result", fmHeaderOwnedPointer(), 1200);
+    passed += Test("for-in over an owned interface result", fmHeaderInterface(), 600);
+    passed += Test("for-in over a collection a unique pointer holds", fmHeldCollection(), 61980);
+    passed += Test("for-in closure element lives for its iteration", fmClosureElement(), 44);
+    return passed;
+}
+
 // --- primitives -----------------------------------------------------------------
 
 int testPrimitives()
@@ -2177,6 +2490,7 @@ extern int main()
     total += 9;  passed += testAliasLvalueSemantics();
     total += 14; passed += testAliasOwnerStoreAccepted();
     total += 2;  passed += testAliasOwnerGlobalStore();
+    total += 60; passed += testForElementConversions();
     total += 30; passed += testAliasParameterBorrows();
     total += 12; passed += testAliasParameterTempsDestruct();
     total += 7;  passed += testAliasLvalueAssignDropsOldOwner();

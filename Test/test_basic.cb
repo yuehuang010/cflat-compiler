@@ -4705,6 +4705,24 @@ bool testNullConditional()
     return result;
 }
 
+// '??' with a fixed array right side: a pointer left side decays the array to its element pointer.
+bool testCoalesceArrayRhs()
+{
+    bool result = true;
+
+    int[4] ia = default;
+    ia[1] = 7;
+    char[4] ca = default;
+    ca[2] = 'q';
+    int* ip = nullptr;
+    char* cp = nullptr;
+    int* ir = ip ?? ia;
+    char* cr = cp ?? ca;
+    result &= Test("coalesce_int_array_rhs",  ir[1], 7);
+    result &= Test("coalesce_char_array_rhs", (int)cr[2], (int)'q');
+    return result;
+}
+
 const char* tryGetName(bool found)
 {
     if (found) return "Alice";
@@ -12392,6 +12410,7 @@ extern int main()
     total++; passed += testNegativeGlobalInit()          ? 1 : 0;
     total++; passed += testConstGlobalIsNotAMacro()      ? 1 : 0;
     total++; passed += testNullConditional()             ? 1 : 0;
+    total++; passed += testCoalesceArrayRhs()            ? 1 : 0;
     total++; passed += testNullCoalescing()              ? 1 : 0;
     total++; passed += testNullCoalescingAssignment()    ? 1 : 0;
     total++; passed += testDefault()                     ? 1 : 0;
@@ -12506,7 +12525,9 @@ extern int main()
     total++; passed += testNestedStaticRound3() ? 1 : 0;
     total++; passed += testNestedStaticRound4() ? 1 : 0;
     total++; passed += testNestedStaticRound5() ? 1 : 0;
+    total++; passed += testStringNullptrConcatAccept() ? 1 : 0;
     total++; passed += testStaticStorageRules() ? 1 : 0;
+    total++; passed += testDefinitionOrder() ? 1 : 0;
     printf("%d/%d tests passed.\n", passed, total);
     return passed == total ? 0 : 1;
 }
@@ -20572,6 +20593,308 @@ struct SsrText { int k = 1; SsrText(const char* z) { k = 9; } };
 struct SsrNum { int k = 1; SsrNum(int z) { k = z; } };
 struct SsrConvKept { static SsrText t = "abc"; static SsrText u = ssrName; int x = 0; };
 struct SsrConvShared { static SsrNum n = 5; static SsrNum v = ssrFive; int x = 0; };
+
+// STRUCTORD: a holder declared above the types it holds by value. Master refused each holder
+// ("Unknown identifier" / "is incomplete here") once a body between them looked into the type.
+int soDtors = 0;
+struct SoHold { SoPlain p = default; SoClass c = default; SoPair<SoLeaf> g = default; int sum() { return p.q * 100 + c.r * 10 + g.b.v; } };
+struct SoHoldArr { SoElem[3] a = default; int at() { return a[2].q; } };
+struct SoHoldGen { SoWrap<SoDeep> w = default; int get() { return w.t.d; } };
+struct SoHoldSize { char[sizeof(SoSized)] pad = default; int n() { return (int)sizeof(SoHoldSize); } };
+struct SoNest { struct N { M m = default; int g() { return m.q; } }; struct M { int q = 8; }; N n = default; };
+struct SoArg { SoByArg p = default; };
+int soAbove(SoArg h) { return h.p.q * 10 + 1; }
+struct SoPlain { int q = 3; };
+class SoClass { int r = 4; ~SoClass() { soDtors++; } };
+struct SoPair<T> { T a = default; T b = default; };
+struct SoLeaf { int v = 5; };
+struct SoElem { int q = 6; };
+struct SoWrap<T> { T t = default; };
+struct SoDeep { int d = 7; };
+struct SoSized { i64 x = default; i64 y = default; };
+struct SoByArg { int q = 9; };
+struct SoLateGen { SoGenP<SoGenArg> p = default; };
+struct SoGenP<T> { T v = default; SoGenQ<T> q = default; };
+struct SoGenArg { int k = 6; };
+struct SoGenQ<T> { T w = default; int n = 4; };
+struct SoStatUser { int go() { SoStat.c++; return SoStat.c; } };
+int soStatBump() { SoStat.c++; return SoStat.c; }
+struct SoStat { static int c = 5; int a = 1; };
+int soReadHold() { SoFaHold h; return h.a.k; }
+int soFaBase = 4;
+struct SoFaHold { SoFa a = default; };
+struct SoFa { int k = soFaBase; };
+
+// Master: "type 'SoSibs.Second' is incomplete here".
+struct SoSibs { struct First { int go() { Second b; return b.k; } }; struct Second { int k = 3; int back() { First a; return a.go(); } }; int z = 0; };
+
+// Bodies above what they use: every later aggregate is laid out before the first of them.
+int soResDtors = 0;
+int soIfMade = 0;
+struct SoResUser { void go() { _ = soMkRes(); _ = soMkResOwned(); } };
+class SoRes { int k = 4; ~SoRes() { soResDtors += k; } };
+SoRes soMkRes() { SoRes r; r.k = 9; return r; }
+unique SoRes* soMkResOwned() { return new SoRes(); }
+int soEarlySize() { SoEarlyV v; return v.q; }
+struct SoEarlyV { int q = (int)sizeof(SoEarlyZ); };
+struct SoEarlyZ { i64 a = 1; i64 b = 2; };
+int soNullZ(SoNullB? b) { return b?.z ?? 5; }
+class SoNullB { int z = 4; };
+struct SoCastH { int f(void* q) { return ((SoCastA*)q).k; } };
+struct SoListH { list<SoCastA*> l = default; int g(SoCastA* q) { l.add(q); return l[0].k; } };
+struct SoCastA { int k = 4; };
+int soIfGet() { SoIfIn i = default; return i.f(); }
+if const (true) { struct SoIfIn { int q = 3; int f() { return q; } SoIfIn() { soIfMade++; } }; }
+struct SoIfMemH { SoIfMem a = default; int f() { return a.k + (int)a.e; } };
+const int soIfMemPick = 1;
+struct SoIfMem { int k = 3; if const (soIfMemPick == 1) { i64 e = 4; } };
+struct SoTenH { SoG9<SoTenV> g = default; int f() { return g.a.a.a.a.a.a.a.a.a.t.k; } };
+struct SoTenV { int k = 3; };
+struct SoG9<T> { SoG8<T> a = default; };
+struct SoG8<T> { SoG7<T> a = default; };
+struct SoG7<T> { SoG6<T> a = default; };
+struct SoG6<T> { SoG5<T> a = default; };
+struct SoG5<T> { SoG4<T> a = default; };
+struct SoG4<T> { SoG3<T> a = default; };
+struct SoG3<T> { SoG2<T> a = default; };
+struct SoG2<T> { SoG1<T> a = default; };
+struct SoG1<T> { SoG0<T> a = default; };
+struct SoG0<T> { T t = default; };
+
+int soAliasSize() { SoAliasRows p = default; return (int)sizeof(p); }
+using SoRow3 = int[3];
+struct SoAliasRows { SoRow3[2] rows = default; };
+
+// `as`, `is` and a type switch see a class declared below them.
+interface SoIfaceA { int soA(); };
+interface SoIfaceB { int soB(); };
+int soCrossCast(SoIfaceA x) { SoIfaceB b = x as SoIfaceB; return b == nullptr ? -1 : b.soB(); }
+bool soCrossIs(SoIfaceA x) { return x is SoIfaceB; }
+int soCrossSwitch(SoIfaceA x) { switch (x) { case SoIfaceB: return 1; default: return 0; } }
+class SoLaterBoth : SoIfaceA, SoIfaceB { int soA() { return 1; } int soB() { return 5; } };
+
+struct SoUnionW { union { SoUnionF a; int i = 0; }; };
+union SoUnion { SoUnionF a; int i; };
+struct SoUnionF { int x = 0; float y = 0.0f; };
+
+// STRUCTORD r4: declarations written in order stay usable below a function, and a class passed or
+// dropped above its declaration is still destroyed.
+int soDrops = 0;
+int soDropFn() { _ = soMkFn(); return soDrops; }
+int soDropSz() { _ = soMkSz(); return soDrops; }
+const double soPD = 2.5;
+class SoIfDbl { if const (soPD > 1.0) { int k = 5; } };
+interface SoIA { if const (soPD > 1.0) { int ia(); } };
+interface SoIB : SoIA { };
+class SoIC : SoIB { int ia() { return 4; } };
+const int soWidth = 3;
+struct SoBits { u32 a : soWidth; u32 b : soWidth; };
+struct SoTplG<T> { T v = default; int f() { return soTplN + 1; } };
+const int soTplN = 5;
+struct SoTplH { SoTplG<int> g = default; };
+struct SoTplIf<T> { T v = default; if const (soPD > 1.0) { int z = 3; } };
+struct SoTplIfH { SoTplIf<int> g = default; };
+using SoFp = function<int(int)>;
+class SoFnHeld { SoFp f = default; ~SoFnHeld() { soDrops += 1; } };
+SoFnHeld soMkFn() { SoFnHeld h; return h; }
+struct SoSzElem { i64 a = 1; i64 b = 2; };
+const int soSzN = sizeof(SoSzElem);
+const int soSzTwice = soSzN * 2;
+class SoSzHeld { u8[soSzTwice] p = default; ~SoSzHeld() { soDrops += (int)sizeof(this->p); } };
+SoSzHeld soMkSz() { SoSzHeld h; return h; }
+
+struct SoHeldRef { SoRef<SoRefB> r = default; int n = 1; };
+struct SoRef<T> { T* p = nullptr; };
+struct SoRefB { SoHeldRef a = default; int q = 2; };
+
+// STRUCTORD r5: statics run where their declarations stand, also when a later type is laid out early.
+i64 soTrace = 0;
+int soTk(int n) { soTrace = soTrace * 10 + (i64)n; return n; }
+int soG0 = soTk(3);
+struct SoStPlain { static int c = soTk(5); };
+struct SoStG<T> { static int d = soTk(6); T v = default; };
+int soG1 = soTk(4);
+struct SoStU { SoStG<int> a = default; };
+int soG2 = soTk(7);
+struct SoStAbove { static int e = soG2 + 1; };
+struct SoStNames { static int f = SoStPlain.c * 2; };
+struct SoStUse<T> { static int h = SoStNames.f + 1; T v = default; };
+struct SoStU2 { SoStUse<int> a = default; };
+// A chain of later constants sizes a field of a struct held above them.
+struct SoChHold { SoChA a = default; int f() { return (int)sizeof(SoChA); } };
+struct SoChZ { i64 x = 1; char c = 2; };
+const int soChN1 = sizeof(SoChZ);
+const int soChN2 = soChN1 + (int)alignof(SoChZ);
+const int soChN3 = soChN2 / 4;
+struct SoChA { int[soChN3] v = default; };
+
+// STRUCTORD r6: a file in declared order takes the walk's own way, whatever stands above it.
+i64 soMbTrace = 0;
+int soMbTk(int n) { soMbTrace = soMbTrace * 10 + (i64)n; return n; }
+int soMbG0 = 4;
+struct SoMbG<T> { static int d = soMbTk(soMbG0 + 1); T v = default; };
+struct SoMbW<T> { int k() { SoMbG<T> a = default; return a.d; } };
+struct SoMbU { SoMbW<int> a = default; static int e = soMbTk(6); };
+// An instance whose own body names the struct that holds it, and siblings that name each other.
+struct SoSelfT<T> { int go() { return SoSelfH().n; } };
+struct SoSelfH { SoSelfT<int>* f = nullptr; int n = 5; };
+struct SoMnO {
+    struct A { B* b = nullptr; int k = 2; int go() { return b == nullptr ? k : b.k; } };
+    struct B { A* a = nullptr; int k = 3; int go() { return a == nullptr ? k : a.k; } };
+    A a = default; B b = default;
+    int run() { a.b = &b; b.a = &a; return a.go() * 10 + b.go(); }
+};
+// A nested body reading a field of the struct around it.
+struct SoEncO { struct In { int g(SoEncO* up) { return up.z; } }; In i = default; int z = 4; int run() { return i.g(this); } };
+// A template testing its type argument, called above the class that implements it.
+int soIsT<T>(SoIfaceA p) { return p is T ? 1 : 0; }
+int soIsLater(SoIfaceA p) { return soIsT<SoIfaceC>(p); }
+class SoLaterC : SoIfaceA, SoIfaceC { int soA() { return 1; } };
+interface SoIfaceC { };
+// A class above the interface it implements and the struct both return.
+int soRetGo() { SoRetD d; return d.mk().v; }
+class SoRetD : SoRetI { int z = 1; SoRetR mk() { SoRetR r; return r; } };
+interface SoRetI { SoRetR mk(); };
+struct SoRetR { int v = 9; };
+// Constants chained through a namespace that hides one, and through unsigned and wider types.
+int soCcSize() { SoCcA a = default; return (int)sizeof(a); }
+struct SoCcZ { int a = 1; int b = 2; int c = 3; };
+const int soCcQ = 3;
+namespace soCc { const int soCcQ = sizeof(SoCcZ); const int N2 = soCcQ / 4; }
+const int soCcN1 = soCc.N2 + soCcQ;
+const uint soCcU = 40 + sizeof(SoCcZ);
+const i64 soCcL = soCcU;
+const int soCcN3 = soCcL > 50 ? 3 : 5;
+struct SoCcA { int[soCcN1] v = default; int[soCcN3] w = default; };
+
+// STRUCTORD r7: a class named above it holds a list of a type declared below it.
+int soR7Show(SoR7Doc* d) { return d == nullptr ? 0 : 1; }
+struct SoR7Doc { list<SoR7Grp> gs = default; };
+struct SoR7Grp { i64 k = 1; };
+// Its elements cannot be copied, and nothing copies them.
+struct SoR7Items { list<unique int*> items = default; };
+int soR7Peek(SoR7Own* d) { return d == nullptr ? 0 : 1; }
+class SoR7Own { list<SoR7Items> gs = default; };
+// A template body that reads a member of what its argument returns; a qualified name in a string.
+int soR7Get<T>(T* x) { return x.get(1).z; }
+int soR7Go() { SoR7Lt t = default; return soR7Get<SoR7Lt>(&t); }
+struct SoR7D { int z = 7; };
+struct SoR7Lt { SoR7D get(int i) { SoR7D d = default; return d; } };
+namespace soR7.b { struct S { int go() { string s = "{soR7.n.mk().k}"; return mk().q + (int)s.length(); } soR7.b.c.T mk() { return c.make(); } }; }
+namespace soR7.b.c { struct T { int q = 2; }; T make() { T t = default; t.q = 9; return t; } }
+namespace soR7.n { struct W { int k = 21; }; W mk() { W w = default; return w; } }
+
+bool testDefinitionOrder()
+{
+    bool result = true;
+    {
+        SoHold h;
+        result &= Test("holder declared above a plain struct, a class and a generic struct", h.sum(), 345);
+    }
+    result &= Test("the class held above its declaration is destroyed once", soDtors, 1);
+    SoIfaceA crossed = new SoLaterBoth();
+    result &= Test("`as` finds a class declared below it", soCrossCast(crossed), 5);
+    result &= Test("`is` finds a class declared below it", soCrossIs(crossed), true);
+    result &= Test("a type switch finds a class declared below it", soCrossSwitch(crossed), 1);
+    delete crossed;
+    SoHoldArr a;
+    result &= Test("holder declared above the element of its fixed array", a.at(), 6);
+    soDrops = 0;
+    result &= Test("class with a later function alias field dropped above it", soDropFn(), 1);
+    soDrops = 0;
+    result &= Test("class sized by a later `sizeof` const dropped above it", soDropSz(), 32);
+    SoIfDbl ifDbl;
+    SoIC ic;
+    result &= Test("member `if const` on a floating constant", ifDbl.k * 10 + ic.ia(), 54);
+    SoBits bits = default;
+    bits.a = 5;
+    result &= Test("bit-field width from a constant above its struct", (int)bits.a, 5);
+    SoTplH tplH;
+    SoTplIfH tplIf;
+    result &= Test("template naming a constant declared below it", tplH.g.f() * 10 + tplIf.g.z, 63);
+    SoHoldGen g;
+    result &= Test("holder declared above a generic struct and its argument", g.get(), 7);
+    SoHoldSize z;
+    result &= Test("array size by sizeof of a later struct", z.n(), 16);
+    SoNest n;
+    result &= Test("nested struct declared above the sibling it holds", n.n.g(), 8);
+    SoArg arg;
+    result &= Test("function between a holder and the struct it holds", soAbove(arg), 91);
+    SoLateGen lg;
+    result &= Test("generic struct whose template holds a later generic struct", lg.p.q.n + lg.p.q.w.k, 10);
+    SoStatUser su;
+    result &= Test("static members used by bodies above their struct", su.go() * 100 + soStatBump(), 607);
+    SoSibs.Second second;
+    result &= Test("nested siblings whose methods use each other", second.back(), 3);
+    result &= Test("field default naming a global declared below a function above", soReadHold(), 4);
+    SoResUser ru;
+    ru.go();
+    result &= Test("discarded results of later functions are destroyed", soResDtors, 13);
+    result &= Test("function above a struct whose default takes a later sizeof", soEarlySize(), 16);
+    SoNullB nb;
+    result &= Test("nullable parameter of a later class", soNullZ(&nb), 4);
+    SoCastA ca;
+    ca.k = 7;
+    SoCastH ch;
+    SoListH lh;
+    result &= Test("later struct reached through a cast and a list element", ch.f(&ca) * 10 + lh.g(&ca), 77);
+    result &= Test("`if const` struct methods and constructor used above it", soIfGet() * 10 + soIfMade, 31);
+    SoIfMemH im;
+    result &= Test("member `if const` naming a constant declared below the holder", im.f(), 7);
+    SoTenH th;
+    result &= Test("ten nested later templates", th.f(), 3);
+    result &= Test("array alias dims of a later struct", soAliasSize(), 24);
+    result &= Test("unions declared above their member struct", (int)sizeof(SoUnion) + (int)sizeof(SoUnionW), 16);
+    SoHeldRef soHeld = default;
+    SoRefB soRefB = default;
+    result &= Test("held later template over a later struct", soHeld.n * 10 + soRefB.q, 12);
+    result &= Test("statics of a plain struct and a generic instance run in declaration order", soTrace, (i64)35467);
+    result &= Test("static of a later generic instance names a global and a class above",
+        SoStAbove.e * 100 + SoStUse<int>.h, 811);
+    SoChHold chain;
+    result &= Test("chain of later constants sizes a held array", chain.f(), 24);
+    SoMbU mb = default;
+    result &= Test("static of a generic first named in an instance's member body", mb.a.k(), 5);
+    result &= Test("that static runs after those of the struct holding the instance", soMbTrace, (i64)65);
+    SoSelfH selfH;
+    SoMnO mn = default;
+    result &= Test("instance body naming its holder", selfH.f->go(), 5);
+    result &= Test("nested siblings naming each other's fields", mn.run(), 32);
+    SoEncO enc = default;
+    result &= Test("nested body reading a field of the enclosing struct", enc.run(), 4);
+    SoIfaceA laterC = new SoLaterC();
+    result &= Test("template testing for an interface of a class below it", soIsLater(laterC), 1);
+    delete laterC;
+    result &= Test("class above its interface and the struct both return", soRetGo(), 9);
+    result &= Test("later constants through a namespace and unsigned types", soCcSize(), 36);
+    SoR7Doc doc = default;
+    doc.gs.add(SoR7Grp());
+    result &= Test("list of a later struct in a class named above it", soR7Show(&doc) * 10 + (int)doc.gs.count(), 11);
+    SoR7Own own = default;
+    result &= Test("uncopyable list elements in a class named above it", soR7Peek(&own), 1);
+    result &= Test("template body naming a member of a later return type", soR7Go(), 7);
+    soR7.b.S rel = default;
+    result &= Test("later namespace named in a string", rel.go(), 11);
+    return result;
+}
+
+// Concatenation with a real string or char* keeps working; only a bare nullptr operand is refused.
+bool testStringNullptrConcatAccept()
+{
+    bool ok = true;
+    string s = "a";
+    string t = s + "b";
+    ok &= Test("string_concat_literal", t.length(), 2);
+    ok &= Test("string_concat_empty_literal", (s + "").length(), 1);
+    ok &= Test("string_concat_string", (s + t).length(), 3);
+    s += "x";
+    ok &= Test("string_compound_literal", s.length(), 2);
+    s += t;
+    ok &= Test("string_compound_string", s.length(), 4);
+    const char* p = "zz";
+    ok &= Test("string_concat_char_ptr", (s + p).length(), 6);
+    return ok;
+}
 
 bool testStaticStorageRules()
 {

@@ -2428,33 +2428,61 @@ std::string LLVMBackend::FunctionPointerAbiKey(const TypeAndValue& ret,
 void LLVMBackend::RegisterCxxFunctionPointerAbis(
     const std::vector<cflat_cinterop::RawFunctionPointerAbi>& plans)
 {
+        // A register-passed class (std::complex, HFA, empty) passed by value is requested like a
+        // signature's, or the plan drops it and the C rules pass it wrong. An indirect slot (any
+        // nontrivial class) is left alone, and so is a pointer or reference: its pointee needs no layout.
+        auto requestedSpellings = [](const cflat_cinterop::RawFunctionPointerAbi& raw) {
+            auto byValueSlot = [&raw](const cflat_cinterop::RawAbiSlot& slot, const std::string& spelling) {
+                const size_t last = spelling.find_last_not_of(' ');
+                // Requesting a unique_ptr-naming spelling would give unique_ptr a second identity.
+                return raw.abi.valid && slot.kind != cflat_cinterop::RawAbiSlot::Indirect
+                    && slot.kind != cflat_cinterop::RawAbiSlot::IndirectAliased
+                    && last != std::string::npos && spelling[last] != '*' && spelling[last] != '&'
+                    && spelling[last] != ')' && spelling.find("unique_ptr<") == std::string::npos;
+            };
+            cflat_cinterop::RawSig requested;
+            requested.isCxx = true;
+            if (byValueSlot(raw.abi.ret, raw.retType)) requested.retType = raw.retType;
+            for (size_t i = 0; i < raw.paramTypes.size() && i < raw.abi.params.size(); ++i)
+                if (byValueSlot(raw.abi.params[i], raw.paramTypes[i])) requested.paramTypes.push_back(raw.paramTypes[i]);
+            return requested;
+        };
+        // Note what maps BEFORE any request below: that is what the registry held without them.
+        for (const auto& raw : plans)
+        {
+            const cflat_cinterop::RawSig requested = requestedSpellings(raw);
+            TypeAndValue mapped;
+            if (!requested.retType.empty() && !MapCTypeToTypeAndValue(requested.retType, mapped, true))
+                cxxCallbackRequestedSpellings_.insert(requested.retType);
+            for (const auto& spelling : requested.paramTypes)
+                if (!MapCTypeToTypeAndValue(spelling, mapped, true))
+                    cxxCallbackRequestedSpellings_.insert(spelling);
+        }
         for (const auto& raw : plans)
         {
             CxxFunctionPointerAbiPlan plan;
-            if (!MapCTypeToTypeAndValue(raw.retType, plan.ret, true)) continue;
-            for (const auto& spelling : raw.paramTypes)
+            const cflat_cinterop::RawSig requested = requestedSpellings(raw);
+            if (!requested.retType.empty() || !requested.paramTypes.empty())
+                RequestCxxSignatureTypes(requested, nullptr);
+            // A plan only our request completed, beside a nontrivial by-value class, stays out of the
+            // registry (its refusals would hit a callback that works bare); it still classifies slots.
+            auto nontrivialValue = [this](const TypeAndValue& tv) {
+                return !tv.Pointer && IsForeignNontrivialCxxClass(tv.TypeName);
+            };
+            auto neededRequest = [this](const std::string& spelling) {
+                return cxxCallbackRequestedSpellings_.count(spelling) != 0;
+            };
+            if (!MapCxxFunctionPointerAbi(raw, plan)
+                || ((neededRequest(raw.retType)
+                        || std::any_of(raw.paramTypes.begin(), raw.paramTypes.end(), neededRequest))
+                    && (nontrivialValue(plan.ret)
+                        || std::any_of(plan.params.begin(), plan.params.end(), nontrivialValue))))
             {
-                TypeAndValue p;
-                if (!MapCTypeToTypeAndValue(spelling, p, true)) { plan.params.clear(); break; }
-                // C++ callback references map to CFlat pointers because both are pointer ABI slots.
-                plan.params.push_back(std::move(p));
+                cxxPendingFunctionPointerAbis_.push_back(raw);
+                continue;
             }
-            if (plan.params.size() != raw.paramTypes.size()) continue;
-            // A callback plan only needs the by-value ABI of these records (destructor, copy/move),
-            // the same slice the by-value signature gate projects; the full ctor set stays lazy.
-            if (!plan.ret.Pointer && IsCxxRecord(plan.ret.TypeName))
-                EnsureCxxRecordProjected(plan.ret.TypeName, false, true);
-            for (const auto& param : plan.params)
-                if (!param.Pointer && IsCxxRecord(param.TypeName))
-                    EnsureCxxRecordProjected(param.TypeName, false, true);
-            // A callback ABI plan describes a function POINTER type, not a declaration a CFlat
-            // call site can name, so there is nothing to attach a refusal to. Route the refusal
-            // into a local sink: the unsupported plan stays out of the registry and the import
-            // survives instead of failing the whole header.
             std::string abiMismatch;
-            CxxAbiPlanScope abiPlan(*this, &raw.abi, &abiMismatch);
-            if (!BuildAbiRecipeFromClangPlan(raw.signature, raw.abi, plan.ret, plan.params,
-                                             plan.recipe))
+            if (!BuildCxxFunctionPointerAbi(raw, plan, abiMismatch))
             {
                 if (verbose && !abiMismatch.empty())
                     std::cout << std::format("[verbose]   C++ callback {} not bound: {}\n",
@@ -2470,6 +2498,37 @@ void LLVMBackend::RegisterCxxFunctionPointerAbis(
                 FunctionPointerAbiKey(plan.ret, plan.params), std::move(plan));
         }
     }
+
+bool LLVMBackend::MapCxxFunctionPointerAbi(const cflat_cinterop::RawFunctionPointerAbi& raw,
+                                           CxxFunctionPointerAbiPlan& plan)
+{
+        if (!MapCTypeToTypeAndValue(raw.retType, plan.ret, true)) return false;
+        for (const auto& spelling : raw.paramTypes)
+        {
+            TypeAndValue p;
+            if (!MapCTypeToTypeAndValue(spelling, p, true)) return false;
+            // C++ callback references map to CFlat pointers because both are pointer ABI slots.
+            plan.params.push_back(std::move(p));
+        }
+        return true;
+}
+
+bool LLVMBackend::BuildCxxFunctionPointerAbi(const cflat_cinterop::RawFunctionPointerAbi& raw,
+                                             CxxFunctionPointerAbiPlan& plan, std::string& mismatch)
+{
+        // A callback plan only needs the by-value ABI of these records (destructor, copy/move),
+        // the same slice the by-value signature gate projects; the full ctor set stays lazy.
+        if (!plan.ret.Pointer && IsCxxRecord(plan.ret.TypeName))
+            EnsureCxxRecordProjected(plan.ret.TypeName, false, true);
+        for (const auto& param : plan.params)
+            if (!param.Pointer && IsCxxRecord(param.TypeName))
+                EnsureCxxRecordProjected(param.TypeName, false, true);
+        // A callback ABI plan describes a function POINTER type, not a declaration a CFlat call
+        // site can name, so there is nothing to attach a refusal to. Route the refusal into a
+        // local sink: the unsupported plan stays out of the registry and the import survives.
+        CxxAbiPlanScope abiPlan(*this, &raw.abi, &mismatch);
+        return BuildAbiRecipeFromClangPlan(raw.signature, raw.abi, plan.ret, plan.params, plan.recipe);
+}
 
 bool LLVMBackend::MapRawGlobal(const cflat_cinterop::RawGlobalVar& r, CGlobalEntry& e,
                                bool cxxBoundary)
@@ -3268,6 +3327,7 @@ void LLVMBackend::MapRawRecords(const cflat_cinterop::ExtractResult& raw, std::v
             rec.paramDestroyedInCallee = r.paramDestroyedInCallee;
             rec.canPassInRegisters = r.canPassInRegisters;
             rec.isEmptyRecord = r.isEmptyRecord;
+            rec.passedInFpRegisters = r.passedInFpRegisters;
             rec.hasDeletedDefaultCtor = r.hasDeletedDefaultCtor;
             rec.hasDeletedCopyCtor = r.hasDeletedCopyCtor;
             rec.hasDefaultCtor = r.hasDefaultCtor; rec.hasCopyCtor = r.hasCopyCtor;

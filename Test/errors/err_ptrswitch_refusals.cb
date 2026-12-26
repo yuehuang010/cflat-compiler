@@ -1,0 +1,53 @@
+import "cruntime.cb";
+import "string.cb";
+
+struct PsErrA { int v = 1; };
+struct PsErrB { int v = 2; };
+struct PsErrH { PsErrA* f; };
+
+extern int main()
+{
+    // A type switch needs an interface subject: a raw struct pointer is refused, even for its own type.
+    expect_error("type switch expression must be interface-typed (fat pointer)") {
+        PsErrA* p = nullptr;
+        int r = 0;
+        switch (p) { case PsErrA* k => r = k.v; default => r = 1; }
+    }
+
+    // A raw pointer to a second type is refused the same way.
+    expect_error("type switch expression must be interface-typed (fat pointer)") {
+        PsErrA a = default;
+        PsErrA* p = &a;
+        int r = 0;
+        switch (p) { case PsErrB* k => r = k.v; default => r = 1; }
+    }
+
+    // A pointer field is a raw pointer subject too.
+    expect_error("type switch expression must be interface-typed (fat pointer)") {
+        PsErrH h = default;
+        int r = 0;
+        switch (h.f) { case PsErrA* => r = 1; default => r = 2; }
+    }
+
+    // A ternary of pointers is not an interface and must not reach the interface dispatch.
+    expect_error("type switch expression must be interface-typed (fat pointer)") {
+        PsErrA a = default;
+        PsErrA* pa = &a;
+        PsErrA* pn = nullptr;
+        int r = 0;
+        switch (pa != nullptr ? pa : pn) { case PsErrA* k => r = k.v; default => r = 1; }
+    }
+
+    // Concatenating a string with a bare nullptr is refused, like comparing one.
+    expect_error("a 'string' is a value type and cannot be concatenated with nullptr") {
+        string s = "a";
+        string r = s + nullptr;
+    }
+
+    expect_error("a 'string' is a value type and cannot be concatenated with nullptr") {
+        string s = "a";
+        s += nullptr;
+    }
+
+    return 0;
+}

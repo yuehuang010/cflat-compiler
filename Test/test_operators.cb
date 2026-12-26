@@ -2415,6 +2415,10 @@ extern int main()
     if (slScalarLhsR2Legs() != 0) return 107;
     int slR3Code = slScalarLhsR3Legs();
     if (slR3Code != 0) return slR3Code;
+    int opSelfCode = OpSelfLegs();
+    if (opSelfCode != 0) return opSelfCode;
+    if (StrptrOperatorLegs() != 0) return 108;
+    if (OpownLegs() != 0) return 109;
     return (callPassed == 12 && terPassed == 23 && ptrOpPassed == 8 && uPassed == 3
         && unsignedLiteralPassed == 8 && unsignedAcceptPassed == 7
         && chainPassed == 11 && softPassed == 1 && promoPassed == 11
@@ -4912,5 +4916,664 @@ int slScalarLhsR3Legs()
     SlR9 f = default;
     ES sa = ES.SA;
     if (sa - f != 1) return 301111;
+    return 0;
+}
+
+// OPSELF: a binary member operator on an lvalue left operand binds that object (C++ never copies
+// for `this`); a temporary keeps its own object, destroyed once; by-value parameters still copy.
+struct OsL { int n = 0; void operator<<(int s) { n += s; } int operator-(int s) { n += s; return n; }
+    int operator*(int s) { n += s; return 1; } bool operator==(int s) { n += s; return true; }
+    OsL* operator>>(int s) { n += s; return this; } int operator&(int s) { n += s; return 1; }
+    int operator%(int s) { n += s; return 2; } };
+struct OsH { OsL l = default; };
+struct OsF { int n = 0; };
+void operator<<(OsF* f, int s) { f->n += s; }
+struct OsR { int n = 0; };
+void operator<<(OsR r, int s) { r.n += s; }
+struct OsV { int n = 0; int operator-(OsV o) { n += 1; return n - o.n; } };
+struct OsM { int n = 0; void operator*=(int s) { n *= s; } void operator%=(int s) { n = n % s; }
+    void operator^=(int s) { n = n ^ s; } void operator|=(int s) { n = n | s; }
+    int operator^(int s) { n += s; return 0; } };
+struct OsEq { int n = 0; bool operator==(int s) { n += s; return true; } };
+struct OsSp { int n = 0; int operator<=>(int s) { n += s; return 0; } };
+struct OsG<T> { int n = 0; void operator<<(int s) { n += s; } };
+struct OsS { string s = default; int n = 0; int operator-(int x) { n += x; return n; } };
+struct OsO { OsL l = default; void go() { this.l << 3; } };
+int osDtors = 0;
+int osDtorSum = 0;
+struct OsD { int n = 0; void operator<<(int s) { n += s; } int operator-(int s) { n += s; return n; }
+    ~OsD() { osDtors = osDtors + 1; osDtorSum = osDtorSum + n; } };
+OsD osMake() { OsD r = default; r.n = 4; return r; }
+int osLocalDtor() { OsD d = default; d << 3; return d.n; }
+int osStatic() { static OsL s = default; s << 3; return s.n; }
+int osParam(OsL p) { p << 3; return p.n; }
+OsL osGlobal = default;
+OsL[3] osArr = default;
+// Operand is what the name resolves to here, not a same-named global; `?.` receivers and shift chains.
+struct OsSv { int n = 0; void operator<<(int k) { n += k; } OsSv* operator>>(int k) { n += k; return this; } };
+struct OsSw { int z = 9; int n = 0; void operator<<(int k) { n += 100 * k; } };
+OsSv osShade = default;
+OsSw osOtherShade = default;
+int osShadeParam(OsSv osShade) { osShade << 1; OsSv* r = osShade >> 2; return r->n; }
+int osShadeAlias(alias OsSv osShade) { osShade << 1; return osShade.n; }
+int osShadeRight(int osShade) { return (osShade << 2) + (1 << osShade); }
+struct OsShadeHolder
+{
+    OsSv osShade = default;
+    OsSv osOtherShade = default;
+    int go() { osShade << 1; return osShade.n; }
+    int goTyped() { osOtherShade << 1; return osOtherShade.n; }
+};
+class OsQ
+{
+    int n = 0;
+    string s = "ab";
+    ~OsQ() { osDtors++; }
+    void operator<<(int k) { n += k; }
+    int operator-(int k) { n += k; return n; }
+    int operator*(int k) { n += k; return n; }
+    OsQ* operator>>(int k) { n += k; return this; }
+};
+struct OsQHolder { OsQ o = default; };
+int osChainLive = 0;
+class OsChain
+{
+    int n = 0;
+    int alive = 0;
+    string s = "ab";
+    OsChain() { alive = 1; osChainLive++; s = s + " and a heap string long enough"; }
+    ~OsChain() { if (alive != 0) osChainLive--; }
+    OsChain operator>>(int k) { OsChain r = OsChain(); r.n = n + k; return move r; }
+    OsChain operator<<(int k) { OsChain r = OsChain(); r.n = n * 10 + k; return move r; }
+    int operator-(int k) { n -= k; return n; }
+};
+
+int osShadowLegs()
+{
+    OsSv x = default;
+    x << 6;
+    if (osShadeParam(x) != 9 || x.n != 6 || osShade.n != 0) return 920140;
+    if (osShadeAlias(x) != 7 || x.n != 7 || osShade.n != 0) return 920141;
+    OsShadeHolder h = default;
+    if (h.go() != 1 || h.osShade.n != 1 || osShade.n != 0) return 920142;
+    // The field's own operator, not the one of the same-named global's type.
+    if (h.goTyped() != 1 || h.osOtherShade.n != 1 || osOtherShade.n != 0) return 920143;
+    if (osShadeRight(3) != 20) return 920144;
+    return 0;
+}
+
+int osNullSafeLegs()
+{
+    osDtors = 0;
+    {
+        OsQHolder h = default;
+        h.o.s = h.o.s + " and a heap string long enough";
+        OsQHolder* p = &h;
+        p?.o << 1;
+        int a = p?.o - 1;
+        int m = p?.o * 1;
+        (p?.o) << 1;
+        OsQ* r = p?.o >> 1;
+        if (a != 2 || m != 3 || h.o.n != 5) return 920145;
+        if (r != &h.o || r->s.length() != h.o.s.length()) return 920146;
+        if (osDtors != 0) return 920147;
+    }
+    if (osDtors != 1) return 920148;
+    osDtors = 0;
+    {
+        OsQHolder* z = nullptr;
+        z?.o << 1;
+        if (z?.o - 2 != 2) return 920149;
+    }
+    // A null receiver is a zero temporary, one per operator, each destroyed once.
+    if (osDtors != 2) return 920150;
+    return 0;
+}
+
+int osChainLegs()
+{
+    {
+        OsChain o = OsChain();
+        OsChain a = o >> 1 << 2;
+        OsChain b = (o >> 1) << 3;
+        int c = (o >> 1 >> 2) - 1;
+        if (a.n != 12 || b.n != 13 || c != 2 || o.n != 0) return 920151;
+        if (osChainLive != 3) return 920152;
+    }
+    if (osChainLive != 0) return 920153;
+    return 0;
+}
+
+// TERNRECV: an operator on `(c ? a : b)` of two lvalues runs on the chosen object, as in C++.
+struct OsT { int n = 0; void operator<<(int s) { n += s; } int operator-(int s) { n += s; return n; }
+    bool operator==(int s) { n += s; return true; } int operator[](int s) { n += s; return n; }
+    int operator()(int s) { n += s; return n; } int operator-() { n += 100; return n; }
+    bool operator!() { n += 200; return false; } int operator~() { n += 300; return n; } };
+struct OsTIn { int x = 0; };
+struct OsTAr { OsTIn inner = default; int hits = 0; OsTIn* operator->() { hits += 1; return &inner; } };
+struct OsTH { OsT t = default; OsT u = default; int go(bool c) { (c ? this.t : this.u) << 1; return t.n * 10 + u.n; } };
+OsT osTernGlobal = default;
+int osTernPicks = 0;
+bool osTernPick() { osTernPicks = osTernPicks + 1; return true; }
+int osTernIndex() { osTernPicks = osTernPicks + 10; return 1; }
+int osTernTake(int v) { return v; }
+OsT osTernMake() { OsT r = default; r.n = 50; return r; }
+void osTernAlias(bool c, alias OsT a, alias OsT b) { (c ? a : b) - 5; }
+int osTernObjects(bool c)
+{
+    OsT a = default;
+    OsT b = default;
+    (c ? a : b) << 3;
+    if (a.n != 3 || b.n != 0) return 920201;
+    (!c ? a : b) << 4;
+    if (a.n != 3 || b.n != 4) return 920202;
+    int r = (c ? a : b) - 1;
+    if (r != 4 || a.n != 4) return 920203;
+    if (!((c ? a : b) == 1) || a.n != 5) return 920204;
+    int z = 0;
+    z = (c ? a : b)[2];
+    if (z != 7 || a.n != 7) return 920205;
+    if (osTernTake((c ? a : b)(3)) != 10 || a.n != 10) return 920206;
+    if (-(c ? a : b) != 110 || a.n != 110) return 920207;
+    if (!(c ? a : b) || a.n != 310) return 920208;
+    if (~(c ? a : b) != 610 || a.n != 610) return 920209;
+    OsTAr m = default;
+    OsTAr k = default;
+    (c ? m : k)->x = 7;
+    int w = (c ? m : k)->x;
+    if (w != 7 || m.hits != 2 || m.inner.x != 7 || k.hits != 0 || b.n != 4) return 920210;
+
+    OsTH h = default;
+    OsTH g = default;
+    (c ? h.t : g.t) - 1;
+    OsT[3] arr = default;
+    (c ? arr[1] : arr[2]) - 2;
+    OsT* p = &b;
+    (c ? *p : a) << 1;
+    ((c ? (!c ? a : b) : a)) - 1;
+    osTernGlobal.n = 0;
+    (c ? osTernGlobal : a) - 7;
+    if (h.t.n != 1 || g.t.n != 0 || arr[1].n != 2 || arr[2].n != 0) return 920211;
+    if (b.n != 6 || a.n != 610 || osTernGlobal.n != 7) return 920212;
+    if (h.go(c) != 20 || h.t.n != 2) return 920213;
+
+    OsT x = default;
+    OsT y = default;
+    osTernAlias(c, x, y);
+    OsT? none = nullptr;
+    (none ?? y) << 2;
+    if (x.n != 5 || y.n != 2) return 920214;
+    osTernPicks = 0;
+    (osTernPick() ? arr[osTernIndex()] : x) - 4;
+    if (osTernPicks != 11 || arr[1].n != 6 || x.n != 5) return 920215;
+    // A temporary or cast arm makes the `?:` a value: the lvalue arm is not touched.
+    int t = (c ? x : osTernMake()) - 1;
+    int u = (!c ? x : osTernMake()) - 1;
+    (c ? (OsT)x : y) << 9;
+    if (t != 6 || u != 51 || x.n != 5 || y.n != 2) return 920216;
+    return 0;
+}
+int osTernOwning(bool c)
+{
+    osDtors = 0;
+    osDtorSum = 0;
+    {
+        OsD x = default;
+        OsD y = default;
+        (c ? x : y) << 3;
+        int r = (c ? x : y) - 2;
+        if (r != 5 || x.n != 5 || y.n != 0 || osDtors != 0) return 920217;
+    }
+    if (osDtors != 2 || osDtorSum != 5) return 920218;
+    OsS s = default;
+    OsS t = default;
+    s.s = "a string long enough to live on the heap".copy();
+    t.s = "another string long enough to live on the heap".copy();
+    (c ? s : t) - 6;
+    if (s.n != 6 || t.n != 0 || s.s.length() != 40) return 920219;
+    return 0;
+}
+int OpSelfLegs()
+{
+    OsL l = default;
+    l << 3;
+    if (l.n != 3) return 920101;
+    int r = l - 2;
+    if (r != 5 || l.n != 5) return 920102;
+    r = l * 4;
+    if (r != 1 || l.n != 9) return 920103;
+    r = l & 1;
+    if (r != 1 || l.n != 10) return 920104;
+    bool b = l == 5;
+    if (!b || l.n != 15) return 920105;
+    osGlobal << 3;
+    if (osGlobal.n != 3) return 920106;
+    if (osGlobal - 1 != 4 || osGlobal.n != 4) return 920107;
+    OsH h = default;
+    h.l << 3;
+    if (h.l.n != 3) return 920108;
+    OsL* p = &l;
+    l.n = 0;
+    *p << 2;
+    if (l.n != 2) return 920109;
+    int i = 2;
+    osArr[i] << 3;
+    if (osArr[i].n != 3) return 920110;
+    OsF f = default;
+    f << 3;
+    if (f.n != 3) return 920111;
+    OsR rv = default;
+    rv << 3;
+    if (rv.n != 0) return 920112;
+    OsL q0 = default;
+    OsL* q = q0 >> 3;
+    if (q != &q0 || q0.n != 3) return 920113;
+    OsL la = default;
+    int ra = la - osAliasSet(&la);
+    if (ra != 101 || la.n != 101) return 920114;
+    OsV va = default;
+    int rv2 = va - va;
+    if (rv2 != 1 || va.n != 1) return 920115;
+    OsV vb = default;
+    vb.n = 5;
+    rv2 = va - vb;
+    if (rv2 != -3 || va.n != 2) return 920116;
+    OsL lb = default;
+    lb.n = 4;
+    int rb = lb - lb.n;
+    if (rb != 8 || lb.n != 8) return 920117;
+    OsL lc = default;
+    int rc = (lc - 1) + (lc - 1);
+    if (rc != 3 || lc.n != 2) return 920118;
+    OsM lm = default;
+    lm.n = 3;
+    lm *= 4;
+    if (lm.n != 12) return 920119;
+    lm %= 5;
+    lm ^= 6;
+    lm |= 8;
+    if (lm.n != 12) return 920120;
+    int xr = lm ^ 1;
+    if (xr != 0 || lm.n != 13) return 920121;
+    OsEq e = default;
+    if (e != 5 || e.n != 5) return 920122;
+    OsSp sp = default;
+    if (sp < 5 || sp.n != 5) return 920123;
+    OsG<int> g = default;
+    g << 3;
+    if (g.n != 3) return 920124;
+    OsS qs = default;
+    int rs = qs - 3;
+    if (rs != 3 || qs.n != 3) return 920125;
+    OsL lm1 = default;
+    OsL mv = move lm1;
+    mv << 3;
+    if (mv.n != 3) return 920126;
+    OsL nl = default;
+    OsL? nq = &nl;
+    nq << 3;
+    if (nl.n != 3) return 920127;
+    OsO oo = default;
+    oo.go();
+    if (oo.l.n != 3) return 920128;
+    if (osStatic() != 3 || osStatic() != 6) return 920129;
+    OsL pass = default;
+    if (osParam(pass) != 3 || pass.n != 0) return 920130;
+    OsL lo = default;
+    for (int k = 0; k < 3; k++) lo << 1;
+    if (lo.n != 3) return 920131;
+    osDtors = 0;
+    osDtorSum = 0;
+    osMake() << 3;
+    int tr = osMake() - 2;
+    if (tr != 6 || osDtors != 2 || osDtorSum != 13) return 920132;
+    osDtors = 0;
+    osDtorSum = 0;
+    if (osLocalDtor() != 3 || osDtors != 1 || osDtorSum != 3) return 920133;
+    int shadowCode = osShadowLegs();
+    if (shadowCode != 0) return shadowCode;
+    int nullSafeCode = osNullSafeLegs();
+    if (nullSafeCode != 0) return nullSafeCode;
+    int chainCode = osChainLegs();
+    if (chainCode != 0) return chainCode;
+    int ternCode = osTernObjects(true);
+    if (ternCode != 0) return ternCode;
+    int ternOwnCode = osTernOwning(true);
+    if (ternOwnCode != 0) return ternOwnCode;
+    expect_error("cannot call non-const member 'operator<<' on 'c'") {
+        const OsL c = default;
+        c << 3;
+    }
+    expect_error("cannot call non-const member 'operator<<' on 'fixedArm'") {
+        const OsL fixedArm = default;
+        OsL other = default;
+        (l.n > 0 ? fixedArm : other) << 3;
+    }
+    return 0;
+}
+int osAliasSet(OsL* p) { p->n = 100; return 1; }
+// STRPTR: the program's own operator for a non-char pointer operand wins over the text ones.
+struct StrptrRec { int k = 3; };
+struct StrptrOther { int k = 4; };
+enum StrptrKind : int { First = 1, Second = 2 };
+string operator+(string a, StrptrRec* p) { return a + (p->k == 3 ? string("three") : string("x")); }
+string operator+(string a, StrptrKind* p) { if (*p == StrptrKind.Second) return a + "second"; return a + "first"; }
+string operator+(string a, string* p) { return a + "ptr:" + *p; }
+string operator+(string a, StrptrOther* p) { return a + (p->k == 4 ? string("four") : string("x")); }
+bool operator==(string a, StrptrRec* p) { return p->k == 3; }
+bool operator==(StrptrRec* p, string a) { return p->k == 3; }
+class StrptrText : IString { string ToString() { return string("text"); } };
+struct StrptrSink { int k = 0; };
+int operator+(StrptrSink t, const char* s) { return (int)s[0]; }
+
+int StrptrOperatorLegs()
+{
+    StrptrRec r = default;
+    StrptrRec* p = &r;
+    StrptrKind e = StrptrKind.Second;
+    StrptrKind* ep = &e;
+    string s = "a";
+    string a = s + p;
+    if (a != "athree") return 1;
+    string b = s + ep;
+    if (b != "asecond") return 2;
+    string[2] xs = { "x1", "x2" };
+    string c = s + xs;
+    if (c != "aptr:x1") return 3;
+    string[] view = xs;
+    string d = s + view;
+    if (d != "aptr:x1") return 4;
+    if (!(s == p)) return 5;
+    if (!(p == s)) return 6;
+    string f = "k";
+    f += p;
+    if (f != "kthree") return 7;
+    StrptrOther o = default;
+    string g = s + &o;
+    if (g != "afour") return 8;
+    // A literal beside a class pointer calls ToString, as a string does.
+    StrptrText* text = new StrptrText();
+    string h = "l" + text;
+    if (h != "ltext") return 9;
+    // With no string involved a void* binds a const char* parameter, as at a plain call.
+    StrptrSink sink = default;
+    void* raw = (void*)"A";
+    if (sink + raw != 65) return 10;
+    return 0;
+}
+
+// OPOWN: an owned temporary receiver, a `move` operand and an owned rhs temporary passed by
+// address are each destroyed exactly once (live count). Each operator form sits beside a call twin.
+int opownLive = 0;
+class OpownN { int id = 0; OpownN(int i) { this.id = i; opownLive++; } ~OpownN() { opownLive--; } };
+struct OpownO { int a = 1; unique OpownN* p = nullptr; int operator[](int i) { this.a += i; return this.a; } };
+OpownO OpownMk(int a) { OpownO s = default; s.a = a; s.p = new OpownN(a); return s; }
+int operator%(move OpownO x, int k) { return x.a + k; }
+int operator/(OpownO* o, OpownO* p) { return o->a + p->a; }
+int OpownTake(move OpownO x) { return x.a + 3; }
+int OpownDvB(OpownO* o, alias OpownO p) { return o->a + p.a; }
+
+int OpownLegs()
+{
+    int r = OpownMk(5)[1];                  // a4: temp receiver of own operator[]
+    if (r != 6 || opownLive != 0) return 1;
+    {
+        OpownO a = OpownMk(2);
+        r = a % 3;                          // b1: move operand; twin OpownTake(a)
+        if (r != 5 || opownLive != 0) return 2;
+    }
+    {
+        OpownO b = OpownMk(2);
+        r = OpownTake(b);
+        if (r != 5 || opownLive != 0) return 3;
+    }
+    {
+        OpownO a = OpownMk(5);
+        r = a / OpownMk(7);                 // b7: owned rhs temp by address; twin OpownDvB
+        if (r != 12 || opownLive != 1) return 4;
+    }
+    {
+        OpownO a = OpownMk(5);
+        r = OpownDvB(&a, OpownMk(7));
+        if (r != 12 || opownLive != 1) return 5;
+    }
+    r = OpownMk(5) / OpownMk(7);            // b8: both operands are owned temporaries
+    if (r != 12 || opownLive != 0) return 6;
+    r = OpownPlaces();
+    if (r != 0 || opownLive != 0) return r + 100;
+    r = OpownTemps(1);
+    if (r != 0 || opownLive != 0) return r + 200;
+    r = OpownBorrows(1);
+    if (r != 0 || opownLive != 0) return r + 300;
+    r = OpownMixed(1);
+    if (r != 0 || opownLive != 0) return r + 400;
+    r = OpownCallKeeps();
+    if (r != 0 || opownLive != 0) return r + 500;
+    r = OpownSelected(1);
+    if (r != 0) return r + 600;
+    r = OpownCxxField();
+    if (r != 0) return r + 700;
+    r = OpownTempCall();
+    if (r != 0) return r + 800;
+    return 0;
+}
+
+struct OpownM { int a = 1; unique OpownN* p = nullptr; int operator++() { this.a += 1; return this.a; } };
+OpownM OpownMkM(int a) { OpownM s = default; s.a = a; s.p = new OpownN(a); return s; }
+struct OpownA { int a = 1; unique OpownN* p = nullptr; void operator+=(int k) { this.p = new OpownN(this.a + k); } };
+OpownA OpownMkA(int a) { OpownA s = default; s.a = a; s.p = new OpownN(a); return s; }
+struct OpownQ { OpownO o = default; };
+OpownQ OpownMkQ() { OpownQ q = default; q.o = OpownMk(5); return q; }
+int operator<<(move OpownO x, int k) { return x.a + k; }
+struct OpownU { int k = 1; int operator[](OpownO* o) { return o->a; } int operator<<(OpownO* o) { return o->a + 1; } };
+struct OpownP { int a = 1; };
+struct OpownH { int k = 0; void operator+=(OpownP* o) { this.k += o->a; } int operator()(OpownP* o) { return o->a; } };
+int operator*(int k, alias OpownO o) { return o.a + k * 100; }
+int operator-(int k, OpownO* o) { return o->a + k * 100; }
+int operator~(OpownO* o) { return o->a; }
+
+// A member operator beside a free one of the same symbol: the free overload picked for a
+// binary use takes the left operand (value or `alias`) like a call argument.
+struct OpownX
+{
+    int a = 1;
+    unique OpownN* p = nullptr;
+    int operator-() { return -this.a; }
+    int operator*() { return this.a; }
+    void operator+=(int k) { this.a += k; }
+    void operator-=(int k) { this.a -= k; }
+};
+OpownX OpownMkX(int a) { OpownX s = default; s.a = a; s.p = new OpownN(a); return s; }
+int operator-(OpownX x, OpownX y) { return x.a * 10 + y.a; }
+int operator*(alias OpownX x, OpownX y) { return x.a * 100 + y.a; }
+void operator+=(alias OpownX x, OpownX y) { x.a += y.a; }
+void operator-=(OpownX x, OpownX y) { }
+struct OpownKeepH { OpownO* p = nullptr; };
+void OpownKeep(OpownKeepH* h, OpownO* o) { h->p = o; }
+
+// An operand that is a place (`*p`, field, field of a temporary) moves like the call argument.
+int OpownPlaces()
+{
+    {
+        OpownO a = OpownMk(2);
+        OpownO* pa = &a;
+        if ((*pa) % 3 != 5) return 1;
+    }
+    if (opownLive != 0) return 2;
+    {
+        OpownQ q = OpownMkQ();
+        if (q.o % 3 != 8) return 3;
+    }
+    if (opownLive != 0) return 4;
+    int m = OpownMkQ().o % 3;
+    if (m != 8 || opownLive != 0) return 5;
+    {
+        OpownO a = OpownMk(2);
+        if (((move a)) << 1 != 3) return 6;
+        if (opownLive != 0) return 7;
+    }
+    {
+        OpownO a = OpownMk(5);
+        OpownO b = OpownMk(6);
+        OpownO* u = &a;
+        OpownO* w = &b;
+        OpownO y = *(opownLive > 0 ? u : w);        // moves out, as `*u` does
+        OpownO x = (opownLive > 9 ? u : w)[0];      // and as `w[0]` does
+        if (y.a != 5 || x.a != 6) return 8;
+    }
+    return opownLive != 0 ? 9 : 0;
+}
+
+// Temporary receivers and `?:` temporaries are freed like a method receiver / call argument.
+int OpownTemps(int c)
+{
+    int r = (OpownMk(5))[1];
+    if (r != 6 || opownLive != 0) return 1;
+    r = (c > 0 ? OpownMk(3) : OpownMk(4))[1];
+    if (r != 4 || opownLive != 0) return 2;
+    OpownMkM(5)++;
+    if (opownLive != 0) return 3;
+    (OpownMkM(5))++;
+    if (opownLive != 0) return 4;
+    (c > 0 ? OpownMkM(3) : OpownMkM(4))++;
+    if (opownLive != 0) return 5;
+    (OpownMkA(5)) += 2;                 // the receiver is the temporary, not a copy of it
+    if (opownLive != 0) return 8;
+    ((OpownMkA(6))) += 1;
+    if (opownLive != 0) return 9;
+    OpownU u = default;
+    r = u[(c > 0 ? OpownMk(3) : OpownMk(4))];
+    if (r != 3 || opownLive != 0) return 6;
+    r = u << (c > 0 ? OpownMk(3) : OpownMk(4));
+    if (r != 4 || opownLive != 0) return 7;
+    return 0;
+}
+
+int OpownMixed(int c)
+{
+    OpownX a = OpownMkX(5);
+    OpownX b = OpownMkX(6);
+    int r = OpownMkX(3) - b;
+    if (r != 36 || opownLive != 2) return 1;
+    r = (a - b) * 2 + (OpownMkX(2) - OpownMkX(1));
+    if (r != 133 || opownLive != 2) return 2;
+    r = (c > 0 ? OpownMkX(3) : OpownMkX(4)) - (OpownMkX(2));
+    if (r != 32 || opownLive != 2) return 3;
+    r = OpownMkX(3) * b;                // `alias` left operand: temporary
+    if (r != 306 || opownLive != 2) return 4;
+    r = a * b;                          // `alias` left operand: variable
+    if (r != 506 || opownLive != 2) return 5;
+    a += b;                             // writes `a` through `alias`
+    if (a.a != 11 || opownLive != 2) return 6;
+    a -= b;                             // by-value left operand is borrowed
+    a += OpownMkX(4);
+    if (a.a != 15 || opownLive != 2) return 7;
+    return 0;
+}
+
+// An ordinary call's `T*` argument is not an operator operand: the temporary stays, as before.
+int OpownCallKeeps()
+{
+    OpownKeepH h = default;
+    OpownKeep(&h, OpownMk(3));
+    if (h.p->p->id != 3 || opownLive != 1) return 1;
+    opownLive -= 1;                     // that temporary is never destroyed
+    return 0;
+}
+
+// The overload that wins beside another of the same symbol owns the temporary.
+struct OpownW { int a = 1; unique OpownN* p = nullptr; int operator-(int k) { return this.a - k; } int operator-() { return -this.a; } };
+OpownW OpownMkW(int a) { OpownW s = default; s.a = a; s.p = new OpownN(a); return s; }
+int operator-(move OpownW x, OpownW y) { return x.a * 10 + y.a; }
+void operator+=(alias OpownW x, OpownW y) { x.a += y.a * 10; }
+void operator<<=(alias OpownW x, int k) { x.a = x.a * 10 + k; }
+struct OpownWH { OpownW w = default; };
+struct OpownF { int a = 1; unique OpownN* p = nullptr; cppunw.Tr t = default; int operator-(int k) { return this.a - k; } int operator~() { return this.a; } };
+OpownF OpownMkF(int a) { OpownF s = default; s.a = a; s.p = new OpownN(a); return s; }
+int operator-(OpownF x, OpownF y) { return x.a * 10 + y.a; }
+
+int OpownSelected(int c)
+{
+    OpownW w = OpownMkW(2);
+    int r = OpownMkW(3) - 1;             // member wins beside the free `move` overload
+    if (r != 2 || opownLive != 1) return 1;
+    r = -OpownMkW(3);
+    if (r != -3 || opownLive != 1) return 2;
+    r = (c > 0 ? OpownMkW(5) : OpownMkW(6)) - 1;
+    if (r != 4 || opownLive != 1) return 3;
+    r = OpownMkW(3) - w;                 // the free `move` overload takes the temporary
+    if (r != 32 || opownLive != 1) return 4;
+    OpownWH h = default;
+    h.w = OpownMkW(4);
+    OpownW* pw = &w;
+    w += h.w;                            // `alias` left parameter of a compound writes the operand
+    (w) += h.w;
+    *pw += h.w;
+    if (w.a != 122 || opownLive != 2) return 5;
+    h.w += w;
+    h.w <<= 7;
+    if (h.w.a != 12247 || opownLive != 2) return 6;
+    return 0;
+}
+
+int OpownCxxField()
+{
+    int tracked = cppunw.live();
+    {
+        OpownF b = OpownMkF(2);
+        int r = OpownMkF(3) - b;         // by value beside a member: one owner
+        if (r != 32 || opownLive != 0) return 1;
+        r = OpownMkF(3) - OpownMkF(4);
+        if (r != 34 || opownLive != 0) return 2;
+        r = OpownMkF(3) - 1;             // the member borrows the same temporary
+        if (r != 2 || opownLive != 0) return 3;
+        r = ~OpownMkF(6);
+        if (r != 6 || opownLive != 0) return 4;
+    }
+    if (opownLive != 0 || cppunw.live() != tracked) return 5;
+    return 0;
+}
+
+// `operator()` / `operator[]` on a temporary run on the temporary itself, which is freed once.
+struct OpownCl { int a = 1; unique OpownN* p = nullptr; string s = ""; list<int> l = default;
+    int operator()(int k) { for (int i = 0; i < 40; i++) this.l.add(k); this.s = this.s + "-more appended text"; return this.l.count(); }
+    int operator[](int k) { this.p = new OpownN(this.a + k); return this.p->id; } };
+OpownCl OpownMkCl(int a) { OpownCl c = default; c.a = a; c.p = new OpownN(a); c.s = "a heap string long enough " + "x"; c.l.add(a); return c; }
+struct OpownDf { int a = 1; unique OpownN* p = nullptr; int operator()(int k, OpownDf z = OpownMkDf(2)) { return this.a * k + z.a; } };
+OpownDf OpownMkDf(int a) { OpownDf d = default; d.a = a; d.p = new OpownN(a); return d; }
+
+int OpownTempCall()
+{
+    int r = OpownMkCl(3)(4);             // the body grows an owned list and string
+    if (r != 41 || opownLive != 0) return 1;
+    r = (OpownMkCl(3))(5);
+    if (r != 41 || opownLive != 0) return 2;
+    r = OpownMkCl(3)[4];                 // the body replaces an owned pointer
+    if (r != 7 || opownLive != 0) return 3;
+    r = (OpownMkCl(3))[5];
+    if (r != 8 || opownLive != 0) return 4;
+    r = OpownMkDf(3)(2);                 // with a temporary default argument
+    if (r != 8 || opownLive != 0) return 5;
+    return 0;
+}
+
+// Borrowing parameters bind an operand as a call does: scalar left side, `move` into `T*`, `?.`.
+int OpownBorrows(int c)
+{
+    OpownO a = OpownMk(5);
+    if (2 * a != 205 || 3 - a != 305) return 1;
+    int r = 2 * (c > 0 ? OpownMk(3) : OpownMk(4));
+    if (r != 203 || opownLive != 1) return 2;
+    OpownP p = default;
+    p.a = 4;
+    OpownH h = default;
+    h += (move p);                      // a `T*` parameter takes nothing over
+    if (h.k != 4) return 3;
+    p.a = 6;
+    if (h((move p)) != 6) return 4;
+    OpownQ q = OpownMkQ();
+    OpownQ* pq = &q;
+    int n = ~pq?.o;
+    if (n != 5 || opownLive != 2) return 5;
     return 0;
 }

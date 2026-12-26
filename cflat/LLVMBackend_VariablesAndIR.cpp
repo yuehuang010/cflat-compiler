@@ -235,7 +235,17 @@ llvm::GlobalVariable* LLVMBackend::CreateGlobalVariable(TypeAndValue typeValue, 
                 {
                     gVar->setInitializer(initValue);
                     gVar->setMetadata("cflat.forward_definition", nullptr);
+                    gVar->setMetadata("cflat.early_static", nullptr);
                 }
+            }
+            // Bodies above were compiled against the early storage; a second one would leave them behind.
+            else if (it != globalNamedVariable.end() && it->second->getMetadata("cflat.early_static"))
+            {
+                if (!it->second->use_empty())
+                    LogError(std::format("'{}' is used above its declaration, which its type does not allow; "
+                                         "declare the owning type earlier", typeValue.VariableName));
+                it->second->eraseFromParent();
+                globalNamedVariable.erase(it);
             }
         }
         if (!externalDecl && gVar == nullptr)
@@ -387,6 +397,9 @@ llvm::AllocaInst* LLVMBackend::AllocaAtEntry(llvm::Type* type, llvm::Value* arra
 
 void LLVMBackend::NoteStructBodySet(llvm::StructType* type)
 {
+        // A call returning this type while opaque may have cached an empty layout for it.
+        if (!opaqueReturnDiscardSites_.empty())
+            module->setDataLayout(llvm::DataLayout(module->getDataLayout().getStringRepresentation()));
         if (!type->isSized())
         {
             unsizedStructBodies_.push_back(type);
@@ -700,12 +713,12 @@ llvm::Value* LLVMBackend::CreateLocalVariable(const TypeAndValue& typeValue, llv
 
 
 
-        if (symbolSink_ && !typeValue.VariableName.empty())
+        if (symbolSink_ && !typeValue.VariableName.empty() && !declaringHiddenLocal_)
             symbolSink_->RegisterVariable(typeValue.VariableName, typeValue.TypeName,
                                           GetSourceFilePath(), (int)line, 0,
                                           SpellTypeForSymbolDump(*this, typeValue));
 
-        if (diBuilder && currentSubprogram && (unsigned)line > 0)
+        if (diBuilder && currentSubprogram && (unsigned)line > 0 && !declaringHiddenLocal_)
         {
             auto diType = GetDIType(typeValue);
             llvm::DIFile* locFile = currentSubprogram->getFile();

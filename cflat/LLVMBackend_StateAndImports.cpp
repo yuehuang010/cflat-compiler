@@ -367,6 +367,24 @@ bool LLVMBackend::IsConstantTruthy(llvm::Value* v)
         return false;
     }
 
+bool LLVMBackend::CurrentBlockCanFallThrough()
+{
+        if (!IsInsertBlockLive() || IsCurrentBlockUnreachable()) return false;
+        for (llvm::Instruction& inst : *builder->GetInsertBlock())
+        {
+            auto* call = llvm::dyn_cast<llvm::CallBase>(&inst);
+            if (call == nullptr) continue;
+            if (call->doesNotReturn()) return false;
+            const llvm::Function* callee = call->getCalledFunction();
+            // This compiler never sets noreturn on its own externs, so the libc names stand in.
+            if (callee != nullptr && callee->isDeclaration()
+                && (callee->getName() == "exit" || callee->getName() == "abort"
+                    || callee->getName() == "_Exit" || callee->getName() == "quick_exit"))
+                return false;
+        }
+        return true;
+    }
+
 bool LLVMBackend::IsCurrentBlockUnreachable()
 {
         auto* bb = builder->GetInsertBlock();
@@ -3485,6 +3503,7 @@ nlohmann::json LLVMBackend::RecordToJson(const CRecordEntry& r, CCachePathTable*
         if (r.paramDestroyedInCallee) j["pdc"] = true;
         if (r.canPassInRegisters) j["cpr"] = true;
         if (r.isEmptyRecord) j["emp"] = true;
+        if (r.passedInFpRegisters) j["fpr"] = true;
         if (r.hasDeletedDefaultCtor) j["ddc"] = true;
         if (r.hasDeletedCopyCtor)    j["dcc"] = true;
         if (r.hasDefaultCtor)        j["hdc"] = true;
@@ -3683,6 +3702,7 @@ LLVMBackend::CRecordEntry LLVMBackend::RecordFromJson(const SjVal& j, const CCac
         r.paramDestroyedInCallee = j.value("pdc", false);
         r.canPassInRegisters = j.value("cpr", false);
         r.isEmptyRecord = j.value("emp", false);
+        r.passedInFpRegisters = j.value("fpr", false);
         r.hasDeletedDefaultCtor = j.value("ddc", false);
         r.hasDeletedCopyCtor    = j.value("dcc", false);
         r.hasDefaultCtor        = j.value("hdc", false);

@@ -1151,6 +1151,9 @@ std::string ResolveCastTypeNameForScanner(
 
 std::unordered_set<std::string> CollectFunctionLocalEnumNames(
     CFlatParser::FunctionDefinitionContext* function, antlr4::BufferedTokenStream* tokens = nullptr);
+// The same over a bare block: a destructor body has no FunctionDefinitionContext.
+std::unordered_set<std::string> CollectBodyLocalEnumNames(
+    CFlatParser::CompoundStatementContext* body, antlr4::BufferedTokenStream* tokens = nullptr);
 
 bool TypeArgumentNamesFunctionLocalEnum(
     CFlatParser::TypeParameterEntryContext* entry,
@@ -3670,6 +3673,14 @@ private:
         bool additionalOwnedProof = false);
     const std::unordered_set<std::string>& FunctionLocalEnumNames(
         CFlatParser::FunctionDefinitionContext* function);
+    // The same over a destructor body (a body with no FunctionDefinitionContext).
+    std::unordered_map<const antlr4::ParserRuleContext*, std::unordered_set<std::string>> bodyLocalEnumNamesCache_;
+    const std::unordered_set<std::string>& BodyLocalEnumNamesOf(CFlatParser::CompoundStatementContext* body);
+    // Names declared anywhere in the file that holds an `if const` (see ConditionNamesDeclaredName).
+    std::unordered_map<const antlr4::tree::ParseTree*, std::unordered_set<std::string>> declaredNamesCache_;
+    // True when the condition of `sel` spells a name its file declares: a body local or a
+    // parameter may shadow the file-scope name it folds to, so the scan must not decide the arm.
+    bool ConditionNamesDeclaredName(CFlatParser::SelectionStatementContext* sel);
 
 public:
     // Annotation values are decoded by free helpers without a compiler; validate their escapes here.
@@ -4204,9 +4215,14 @@ private:
         bool waitForEnclosingLayout = false;
         TypeSubstitutionMap typeSubstitutions;
         EmptyFastMap<std::string, std::string> valueSubstitutions;
+        // Declared type of each value substitution (captured with the macro tags; "" = untyped).
+        EmptyFastMap<std::string, std::string> valueTypes;
         EmptyFastMap<std::string, std::vector<std::string>> packSubstitutions;
         // The generic instance chain the body was deferred under: its own instantiations extend it.
         GenericTemplateState::Chain typeChain;
+        GenericTemplateState::ActiveInstantiationOrigin origin;
+        std::string sourceFile;
+        std::string enumSpecialization;
         // Generic instances enclosing the member (definition, instance name).
         std::vector<std::pair<const antlr4::ParserRuleContext*, std::string>> enclosingInstances;
         // Deferred only because of the recursion depth (see CompileDepthDeferredBodies).
@@ -4215,7 +4231,7 @@ private:
         bool waitForNestStatics = false;
         std::function<void()> defaultConstructor;
     };
-    std::vector<DeferredGenericMemberBody> deferredGenericMemberBodies_;
+    std::deque<DeferredGenericMemberBody> deferredGenericMemberBodies_;
     // Past this many active instances of one generic (a recursion), its member bodies queue as deferred
     // bodies and pointer-only records wait for the outer drain, so the stack does not grow per level.
     size_t runningInstanceDrains_ = 0;  // instance bodies being drained now; 0 = no outer drain to wait for
@@ -4298,7 +4314,158 @@ private:
     // Source aggregate definitions whose layout/template registration is completed before codegen.
     EmptyFastSet<const CFlatParser::StructDefinitionContext*> preparsedAggregateDefinitions_;
     EmptyFastSet<const CFlatParser::ClassDefinitionContext*> preparsedAggregateClassDefinitions_;
+    // Methods the file scan has not declared yet, and the classes laid out before it does.
+    std::unordered_set<const CFlatParser::FunctionDefinitionContext*> undeclaredMethods_;
+    std::unordered_map<std::string, std::vector<std::string>> uncheckedInterfaces_;
     EmptyFastSet<const CFlatParser::InterfaceDefinitionContext*> preparsedInterfaceDefinitions_;
+
+    // Every struct / class / union of this file: one held by value is completed before its holder.
+    struct FileAggregate
+    {
+        CFlatParser::StructDefinitionContext* Struct = nullptr;
+        CFlatParser::ClassDefinitionContext* Class = nullptr;
+        std::string Namespace;
+        size_t SourceIndex = 0;
+        std::string Root;   // the outermost aggregate that declares this one (itself when not nested)
+        antlr4::ParserRuleContext* Context() const
+        {
+            return Struct != nullptr ? static_cast<antlr4::ParserRuleContext*>(Struct) : Class;
+        }
+        bool IsGeneric() const
+        {
+            return Struct != nullptr ? Struct->genericTypeParameters() != nullptr
+                                     : Class->genericTypeParameters() != nullptr;
+        }
+    };
+    std::unordered_map<std::string, FileAggregate> fileAggregates_;
+    std::unordered_map<std::string,
+        std::pair<CFlatParser::InterfaceDefinitionContext*, std::string>> fileInterfaces_;
+    std::unordered_set<std::string> completingAggregates_;  // cycle guard
+    std::unordered_set<std::string> completingInterfaces_;
+    std::unordered_set<std::string> registeredFileTemplates_;
+    size_t lastLaterNeedStart_ = 0;   // of the last aggregate, or signature naming a tuple, generic or `unique`: nothing below it to need
+    // Set while the walk completes a later aggregate: its default ctor and statics wait for its position.
+    bool completingAhead_ = false;
+    // True for the whole layout ahead of the walk, instances it drains included.
+    bool layingOutAhead_ = false;
+    // What the walk still has to ask for on behalf of an aggregate or instance built ahead:
+    // Before is drained ahead of its statics (when something in it drains), After is only queued.
+    struct AheadRequests { std::vector<PendingInstantiation> Before, After; bool DrainsFirst = false; };
+    std::unordered_map<std::string, AheadRequests> aheadRequests_;
+    std::string aheadRequestOwner_;
+    bool aheadPastStatics_ = false;
+    bool aheadOwnerIsInstance_ = false;
+    // Statics of instances built ahead, not yet created.
+    llvm::MapVector<std::string, DeferredGenericMemberBody, std::unordered_map<std::string, unsigned>>
+        pendingInstanceStatics_;
+    // Aggregates whose own statics wait among the deferred bodies.
+    std::unordered_set<std::string> aheadDeferredStatics_;
+    void NoteInstanceRequest(const std::string& templateName, const std::vector<std::string>& typeArgs,
+        const std::string& mangledName, antlr4::ParserRuleContext* site, bool pointerOnly);
+    void QueueAheadRequests(const std::vector<PendingInstantiation>& requests, bool drain);
+    void NoteAheadDrain();
+    void CreateAheadStatics(const std::string& owner);
+    void CompilePreparsedAggregate(const std::string& name);
+    void QueueAheadRequestsAfter(const std::string& name);
+    bool HasPendingInstanceStatics(const std::string& owner) const;
+    size_t completingHolderStart_ = 0;
+    const std::unordered_map<std::string, size_t>* nestedSiblings_ = nullptr;
+
+    // Names an aggregate holds by value: what has to be laid out before it.
+    std::unordered_map<const antlr4::ParserRuleContext*, std::vector<std::string>> heldAggregates_;
+    // By root aggregate, itself and what is nested in it.
+    std::unordered_map<std::string, std::vector<std::string>> fileNests_;
+
+    // The file-scope names of this file, for the question which later types a definition can reach.
+    struct FileName
+    {
+        antlr4::ParserRuleContext* Tree = nullptr;
+        std::string Path, Scope;   // Scope: the namespace or aggregate its own names resolve from
+        size_t Start = 0;
+        std::optional<std::vector<size_t>> Edges;   // what it names itself
+        bool Closed = false;             // it and all it leads to is done
+        size_t BlockedBy = SIZE_MAX;     // or something of that which is not
+        bool TestsTypeParameter = false;
+        bool IsAggregate() const;
+        bool WalkOnly() const;
+        bool Generic() const;
+    };
+    struct FileNameScan;
+    std::vector<FileName> fileNames_;
+    std::unordered_map<std::string, std::vector<size_t>> fileNamesByPath_, fileNamesByLast_, fileImplementers_;
+    std::unordered_set<std::string> closedLastNames_;   // names of NamesLeadFurtherDown that lead nowhere
+    size_t walkPosition_ = 0;
+    std::unordered_set<std::string> aheadComplete_;   // laid out ahead, static members declared
+    std::unordered_set<const CFlatParser::FunctionDefinitionContext*> aheadSignatures_;
+    // Operator functions: no name reaches them, so each is built ahead of every use above it.
+    std::vector<std::pair<CFlatParser::FunctionDefinitionContext*, std::string>> aheadOperators_;
+    void AddFileName(antlr4::ParserRuleContext* tree, const std::string& name, const std::string& scope);
+    void CollectFileImplementers();
+    const std::vector<size_t>& FileNameEdges(size_t index);
+    bool FileNameDone(const FileName& name);
+    bool FileNameClosed(size_t index);
+    bool NamesLeadFurtherDown(antlr4::ParserRuleContext* definition);
+    bool NestNeededFirst(antlr4::ParserRuleContext* definition, const std::string& rootName);
+    void LayOutLaterAggregates(antlr4::ParserRuleContext* definition, const std::string& rootName,
+        bool rootFirst, const std::vector<size_t>& needed,
+        const std::vector<std::pair<CFlatParser::FunctionDefinitionContext*, std::string>>& signatures);
+    bool LayoutReady(const std::string& typeName, size_t position, const std::string& waiting,
+                     std::unordered_map<std::string, int>& state);
+    bool HasLayout(const std::string& typeName);
+    bool NamesLaterDeclaration(antlr4::ParserRuleContext* definition, size_t position,
+                               bool defaultsToo = false, bool signaturesToo = false);
+    std::string QualifiedNameAt(antlr4::tree::TerminalNode* terminal);
+    std::string LaterWalkName(antlr4::tree::TerminalNode* terminal, size_t position);
+    bool FileInterfaceReady(const std::string& interfaceName, size_t position,
+                            std::unordered_set<std::string>& seen);
+    struct SizeofConst
+    {
+        CFlatParser::AssignmentExpressionContext* Value;
+        std::string Type;
+        std::string Namespace;
+    };
+    std::unordered_map<std::string, SizeofConst> sizeofConsts_;
+    std::unordered_set<std::string> sizeofConstNames_;   // their last name segments
+    bool foldingLaterConst_ = false;
+    void RecordSizeofConst(CFlatParser::DeclarationContext* declaration,
+        CFlatParser::InitDeclaratorContext* init, const std::string& name, const std::string& namespaceName);
+    void FoldLaterSizeofConsts(antlr4::ParserRuleContext* definition, size_t position,
+                               const std::string& waiting, std::unordered_map<std::string, int>& state);
+    // Instances made by a layout done ahead whose member bodies still wait.
+    std::vector<std::pair<std::string, size_t>> waitingInstances_;   // owner, due position
+    void QueueWaitingInstances(size_t from, size_t due);
+    void CompileWaitingInstances(size_t position);
+    static bool NamesUnique(CFlatParser::FunctionDefinitionContext* function);
+    static bool NamesAheadSignature(CFlatParser::FunctionDefinitionContext* function);
+    void InstantiateLaterSignatures(
+        const std::vector<std::pair<CFlatParser::FunctionDefinitionContext*, std::string>>& signatures,
+        size_t position, std::unordered_map<std::string, int>& state);
+    // Creates the storage of a later type's shared statics, so a body above it can name them.
+    // The initializer and its place in the initialization order stay with the type.
+    bool DeclareLaterStatics(const std::string& owner);
+    int DecideMemberIfConst(CFlatParser::ExpressionContext* condition);
+    std::unordered_set<const antlr4::ParserRuleContext*> mutualNests_;  // nested bodies wait for all
+    std::string NominalAggregateName(CFlatParser::TypeSpecifierContext* type,
+                                     const std::string& namespaceName);
+    bool TemplateHoldsArgument(const std::string& templateName, size_t index,
+                               std::set<std::pair<std::string, size_t>>& visited);
+    void AddAggregateTypeNames(CFlatParser::TypeSpecifierContext* type,
+                               const std::string& namespaceName, std::vector<std::string>& names,
+                               bool heldOnly = false);
+    std::vector<std::string> CollectHeldAggregates(antlr4::ParserRuleContext* root,
+                                                   const std::string& namespaceName);
+    bool MemberIfConstsDecidable(antlr4::ParserRuleContext* definition);
+    bool FoldsSilently(CFlatParser::ExpressionContext* condition);
+    std::vector<antlr4::ParserRuleContext*> OrderNestedDefinitions(
+        const std::vector<antlr4::ParserRuleContext*>& definitions, const std::string& ownerName,
+        const std::string& namespaceName);
+    void RegisterFileTemplate(const std::string& typeName);
+    void PreparseFileInterface(const std::string& interfaceName);
+    bool CompleteHeldAggregates(std::vector<std::string> names);
+    void CompleteAggregateLayout(const std::string& typeName);
+    void CompleteBeforeDefinition(CFlatParser::ExternalDeclarationContext* ctx,
+                                  const std::string& namespaceName);
+    static bool IsByValueTypeSpecifier(CFlatParser::DeclarationSpecifierContext* spec);
 
     // Set only while ParseDeclarationList parses a field's declarationSpecifiers. Pointer-form
     // `unique` fields desugar to core unique<T>; unique void* remains builtin.
@@ -4565,6 +4732,8 @@ private:
     struct RangeForContext
     {
         std::string variableName;
+        // FORMOVE: the loop variable is an ordinary local; its assignments are not set().
+        bool localElement = false;
         LLVMBackend::NamedVariable collection;
         llvm::Value* indexStorage = nullptr;
         llvm::Value* collectionStorage = nullptr;
@@ -4595,6 +4764,16 @@ private:
         llvm::Value* elementValue = nullptr;
     };
     std::vector<RangeForContext> rangeForStack_;
+    // Parse trees of the element declarations DeclareForInElement synthesizes.
+    struct ForInDeclParse {
+        std::unique_ptr<antlr4::ANTLRInputStream> input;
+        std::unique_ptr<CFlatLexer> lexer;
+        std::unique_ptr<antlr4::CommonTokenStream> tokens;
+        std::unique_ptr<CFlatParser> parser;
+    };
+    std::vector<std::unique_ptr<ForInDeclParse>> forInDeclParses_;
+    void DeclareForInElement(antlr4::ParserRuleContext* loop, antlr4::Token* name,
+                             CFlatParser::DeclarationSpecifiersContext* declSpec, const std::string& code);
 
     RangeForContext* FindActiveRangeForVariable(const LLVMBackend::NamedVariable& nv);
     bool IsActiveRangeCollectionElement(const LLVMBackend::NamedVariable& nv) const;
@@ -5304,9 +5483,22 @@ public:
             for (const auto& entry : values) Park(entry.first);
         }
 
-        void Bind(const std::string& name, int64_t value)
+        // A declared integral type (<= 64 bits) gives the macro that width and the tag "value:<type>":
+        // the fold and the emitted use then read the parameter as its declared C type.
+        void Bind(const std::string& name, int64_t value, const std::string& declaredType = {})
         {
             Record(name);
+            if (!declaredType.empty())
+            {
+                auto* type = llvm::dyn_cast_or_null<llvm::IntegerType>(
+                    compiler->GetType(LLVMBackend::TypeAndValue{ .TypeName = declaredType }));
+                if (type != nullptr && type->getBitWidth() <= 64)
+                {
+                    compiler->SetCompileTimeMacro(name,
+                        llvm::ConstantInt::get(type, (uint64_t)value, true, /*ImplicitTrunc=*/true), "value:" + declaredType);
+                    return;
+                }
+            }
             // A value outside int32 keeps all 64 bits; the "i64" tag lets the wide folder read it back.
             const bool wide = value < INT32_MIN || value > INT32_MAX;
             auto* intType = wide ? llvm::Type::getInt64Ty(*compiler->context)
@@ -5888,6 +6080,9 @@ public:
         const SharedStaticMembers& statics,
         const std::vector<LLVMBackend::DeclTypeAndValue>& fields,
         const std::vector<LLVMBackend::BitfieldInfo>& bitfields);
+    void DeferSharedStatics(antlr4::ParserRuleContext* owner, const std::string& ownerName,
+        const SharedStaticMembers& statics, const std::vector<LLVMBackend::DeclTypeAndValue>& fields,
+        const std::vector<LLVMBackend::BitfieldInfo>& bitfields, size_t position, bool instance);
     // One per aggregate parse that roots a nest: an outermost struct, or a generic instance with no
     // open frame around it.
     struct NestStaticFrame
@@ -6548,6 +6743,10 @@ public:
     llvm::Value* EmitCopyableOwnerCopy(
         const LLVMBackend::NamedVariable& rightNV,
         llvm::Value* right,
+        antlr4::ParserRuleContext* ctx);
+
+    void BindNullConditionalReceiver(
+        LLVMBackend::NamedVariable& value,
         antlr4::ParserRuleContext* ctx);
 
     // Turn a null-conditional owning read into an independent by-value result. Pointer-borrow
@@ -7522,6 +7721,8 @@ public:
     // expression does not pay this function's large stack frame.
     LLVM_ATTRIBUTE_NOINLINE llvm::Value* ParseAssignmentOperatorExpression(
         CFlatParser::AssignmentExpressionContext* ctx, LLVMBackend::NamedVariable* assignmentResult);
+    // `(c ? u : w)[i]`: one-index element of a pointer joined by `?:` / `??`.
+    static bool IsJoinedPointerElement(llvm::Value* storage);
     // R21 / N-COPY: an element read through a `T*` subscript whose slot provenance is unproven
     // copies. `anyOwningStruct` widens the value check from `string` to any struct value.
     bool IsDeclaredPointerSubscriptString(
@@ -8247,6 +8448,8 @@ public:
     // ENUMOPS: operand signedness the caller knows (values are signless); consumed on entry to the overload path.
     struct OverloadOperandSign { bool valid = false; bool lhs = false; bool rhs = false; };
     OverloadOperandSign overloadOperandSign_;
+    // DecayedPointerDepth of the operands (lhs, rhs); consumed like the sign hint.
+    std::pair<int, int> overloadOperandDecay_;
     int spaceshipProbeDepth_ = 0;
     int defaultedSpaceshipFieldDepth_ = 0;
     // > 0 while a compound assignment tries CFlat's `a = a op b` desugaring: that fallback keeps
@@ -9202,6 +9405,8 @@ public:
     // through single-child pass-through expression nodes only, so 'f(move a)' matches while
     // 'f(g(move a))' or 'f(move a + b)' does not.
     static bool IsDirectCallArgument(antlr4::ParserRuleContext* ctx);
+    // True when `ctx` is, through parentheses, an operand of a binary / prefix operator or a subscript.
+    static bool IsOperatorOperand(antlr4::ParserRuleContext* ctx);
     static bool IsCallArgumentThroughParens(antlr4::ParserRuleContext* ctx);
     // True when `ctx` is an operand arm of a '?:' that is the whole of a call argument (type-blind).
     static bool IsTernaryArmOfCallArgument(antlr4::ParserRuleContext* ctx);
@@ -9863,7 +10068,8 @@ public:
     // bind in source order and are discarded before the real walk registers them again.
     void ScanAndQueueGenericTypeUses(antlr4::RuleContext* ctx, bool topLevel = true,
         const std::unordered_set<std::string>* localEnumNames = nullptr,
-        bool insideScopedExpectation = false, bool afterBareExpectation = false);
+        bool insideScopedExpectation = false, bool afterBareExpectation = false,
+        bool takenIfConstArmsOnly = false);
 
     // Check if a declaration uses a generic type and queue it for instantiation if needed.
     // Instantiation is deferred to avoid interrupting code generation in the current context.

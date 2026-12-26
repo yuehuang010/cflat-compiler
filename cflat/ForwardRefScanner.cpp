@@ -4953,6 +4953,19 @@ void ForwardRefScanner::ScanUsingDeclaration(CFlatParser::UsingDeclarationContex
         std::string suffix(ctx->pointer() != nullptr ? ctx->pointer()->Star().size() : 0, '*');
         if (ctx->Const() != nullptr)
             targetConstMask = UsingWholeWordConstMask(compiler, target, suffix.size());
+        // A fixed array alias keeps its sizes: a layout may be made before the walk gets here.
+        if (auto* dimSpec = ArrayDimsOf(ctx); dimSpec != nullptr && ArrayPtrOf(ctx) == nullptr
+            && !DimSpecIsUnsizedMultiDim(dimSpec))
+        {
+            std::string arraySuffix;
+            for (auto* dim : dimSpec->assignmentExpression())
+            {
+                auto value = FoldCompileTimeIntWide(compiler, dim);
+                if (!value || static_cast<long long>(*value) <= 0) { arraySuffix.clear(); break; }
+                arraySuffix += "[" + std::to_string(static_cast<long long>(*value)) + "]";
+            }
+            suffix += arraySuffix;
+        }
 
         // Generic RHS (using IL = list<int>): mangle to list$int, pre-declare the shell +
         // default ctor to enqueue the instantiation (mirrors the use-site path at

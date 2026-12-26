@@ -1,0 +1,14 @@
+// PUSHNEW: a raw `new` pointer into std::vector<std::unique_ptr<T>>::push_back is refused, as clang
+// refuses it (unique_ptr's constructor from a raw pointer is explicit). Pre-fix it compiled and the
+// call aborted at run time.
+import cpp "vector";
+import cpp "memory";
+
+extern int main()
+{
+    expect_error("no overload of 'push_back' matches the given arguments") {
+        std.vector<std.unique_ptr<int>> v;
+        v.push_back(new int(4));
+    }
+    return 0;
+}

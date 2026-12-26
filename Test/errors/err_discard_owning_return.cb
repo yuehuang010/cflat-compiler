@@ -124,3 +124,18 @@ expect_error("'move' expression requires an addressable source") {
     move T355R4* t355MakeR4() { return new T355R4; }
     void t355MoveCallFor() { for (move t355MakeR4(); false; ) { } }
 }
+
+// A discarded '??' or ternary must not drop an owning arm: `new` arms and owned returns alike.
+expect_error("owning return value of 'discOwnMakeA' must not be discarded") {
+    class DiscOwnA { int id = default; };
+    move DiscOwnA* discOwnMakeA() { return new DiscOwnA; }
+    void discOwnUseA(DiscOwnA* z) { z ?? discOwnMakeA(); }
+}
+expect_error("owning return value of 'new' must not be discarded") {
+    class DiscOwnB { int id = default; };
+    void discOwnUseB(DiscOwnB* p, bool c) { (c ? new DiscOwnB() : p); }
+}
+expect_error("owning return value of 'new' must not be discarded") {
+    class DiscOwnC { int id = default; };
+    void discOwnUseC(bool c) { (c ? new DiscOwnC() : new DiscOwnC()); }
+}

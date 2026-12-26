@@ -120,6 +120,19 @@ extern int main()
     expect_error("ternary branches have incompatible types") {
         NullrefFlatValue* p = nullptr; NullrefFlatValue* q = p != nullptr ? p : nullrefFlatValue();
     }
+    expect_error("ternary branches have incompatible types 'pointer' and 'i8'") {
+        void* z = nullptr; auto r = z ?? 7;
+    }
+    expect_error("ternary branches have incompatible types 'pointer' and 'i8'") {
+        double* z = nullptr; auto r = z ?? 'c';
+    }
+    expect_error("ternary branches have incompatible types 'pointer' and 'i1'") {
+        int** z = nullptr; auto r = z ?? true;
+    }
+    expect_error("the pointee types differ") {
+        T410JoinT* z = nullptr; int* ip = nullptr; bool c = true;
+        z ?? (c ? ip : ip);
+    }
     return 0;
 }
 

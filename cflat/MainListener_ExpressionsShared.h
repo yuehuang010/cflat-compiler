@@ -656,6 +656,71 @@ inline bool TernaryIsMemberReceiver(CFlatParser::ConditionalExpressionContext* c
     }
     return false;
 }
+// The storage PHI of a native-record `?:` whose arm the enclosing operator runs on; its value PHI
+// is a borrowed copy, so the operator takes the storage and nothing registers the copy.
+inline constexpr const char* kOperatorReceiverJoin = "cflat.receiver.join";
+inline void MarkOperatorReceiverJoin(llvm::PHINode* storage)
+{
+    storage->setMetadata(kOperatorReceiverJoin, llvm::MDNode::get(storage->getContext(), {}));
+}
+inline bool IsOperatorReceiverJoin(const llvm::Value* storage)
+{
+    const auto* phi = llvm::dyn_cast_or_null<llvm::PHINode>(storage);
+    return phi != nullptr && phi->getMetadata(kOperatorReceiverJoin) != nullptr;
+}
+// True when the `?:` is the object an operator runs on: the left operand of a binary, shift or
+// comparison operator, the operand of a unary one, or the base of `[]`, `()`, `->`, `++`, `--`.
+inline bool TernaryIsOperatorReceiver(CFlatParser::ConditionalExpressionContext* ctx)
+{
+    if (ctx == nullptr || ctx->Question() == nullptr) return false;
+    antlr4::tree::ParseTree* from = ctx;
+    bool sawParens = false;
+    for (antlr4::tree::ParseTree* node = ctx->parent;
+         node != nullptr; from = node, node = node->parent)
+    {
+        if (node->children.size() == 1) continue;
+        if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node))
+        {
+            if (primary->expression() == nullptr || primary->LeftParen() == nullptr) return false;
+            sawParens = true;
+            continue;
+        }
+        if (auto* cond = RuleAs<CFlatParser::ConditionalExpressionContext>(node))
+        {
+            if (cond->Question() == nullptr || cond->children[0] == from) return false;
+            sawParens = false; // the arm needs its own parentheses again
+            continue;
+        }
+        if (!sawParens) return false;
+        if (auto* postfix = RuleAs<CFlatParser::PostfixExpressionContext>(node))
+        {
+            auto* op = TreeAs<antlr4::tree::TerminalNode>(postfix->children[1]);
+            if (op == nullptr || postfix->children[0] != from) return false;
+            const size_t type = op->getSymbol()->getType();
+            return type == CFlatParser::LeftBracket || type == CFlatParser::LeftParen
+                || type == CFlatParser::PlusPlus || type == CFlatParser::MinusMinus
+                || type == CFlatParser::Arrow; // `->` calls a struct's operator->
+        }
+        if (auto* unary = RuleAs<CFlatParser::UnaryExpressionContext>(node))
+        {
+            auto* op = unary->children.size() == 2
+                ? RuleAs<CFlatParser::UnaryOperatorContext>(unary->children[0]) : nullptr;
+            return op != nullptr && op->getStart()->getType() != CFlatParser::And;
+        }
+        if (RuleAs<CFlatParser::MultiplicativeExpressionContext>(node) != nullptr
+            || RuleAs<CFlatParser::AdditiveExpressionContext>(node) != nullptr
+            || RuleAs<CFlatParser::ShiftExpressionContext>(node) != nullptr
+            || RuleAs<CFlatParser::SpaceshipExpressionContext>(node) != nullptr
+            || RuleAs<CFlatParser::RelationalExpressionContext>(node) != nullptr
+            || RuleAs<CFlatParser::EqualityExpressionContext>(node) != nullptr
+            || RuleAs<CFlatParser::AndExpressionContext>(node) != nullptr
+            || RuleAs<CFlatParser::ExclusiveOrExpressionContext>(node) != nullptr
+            || RuleAs<CFlatParser::InclusiveOrExpressionContext>(node) != nullptr)
+            return node->children[0] == from;
+        return false;
+    }
+    return false;
+}
 inline bool TernaryMemberReceiverIsAssignmentTarget(
     LLVMBackend* compiler, CFlatParser::ConditionalExpressionContext* ctx, llvm::Type* ternaryType)
 {

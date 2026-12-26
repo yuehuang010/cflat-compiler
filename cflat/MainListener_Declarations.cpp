@@ -1251,6 +1251,7 @@ void MainListener::QueueGenericInstantiation(const std::string& baseName,
         if (instantiatedGenerics.count(resolvedName))
         {
             if (!pointerOnly) PromotePointerOnlyInstantiation(resolvedName);
+            NoteInstanceRequest(resolvedBase, typeArgs, resolvedName, site, pointerOnly);
             return;
         }
         bool isInterface = genericInterfaceTemplates.count(resolvedBase);
@@ -1258,6 +1259,7 @@ void MainListener::QueueGenericInstantiation(const std::string& baseName,
             return;
         QueuePendingInstantiation(resolvedBase, typeArgs, resolvedName, site, pointerOnly);
         instantiatedGenerics.insert(resolvedName);
+        NoteInstanceRequest(resolvedBase, typeArgs, resolvedName, site, pointerOnly);
         // One predicate for "is this base an interface name", shared with the three scanner sites.
         if (compiler->IsGenericInterfaceTemplateName(resolvedBase))
             compiler->gts.genericInterfaceInstances.insert(resolvedName);
@@ -2221,6 +2223,9 @@ LLVMBackend::DeclTypeAndValue MainListener::ParseDeclarationSpecifiers(CFlatPars
                             }
                         }
                     }
+                    if (!activeTypeSubstitutions.empty() && instantiatedGenerics.count(mangledName))
+                        NoteInstanceRequest(baseName, typeArgs, mangledName, genParams,
+                                            IsPointerOnlyTypeUse(typeSpec));
                 }
                 else if (auto* fit = Compiler(declSpecs)->NativeTypeShadowsFunctionAlias(typeSpec->getText())
                                          ? nullptr : Compiler(declSpecs)->FindOrRequestFunctionTypeAlias(typeSpec->getText());
@@ -5761,16 +5766,23 @@ void MainListener::ParseExternalDeclaration(CFlatParser::ExternalDeclarationCont
         }
         else if (decl != nullptr)
         {
+            CompleteBeforeDefinition(ctx, namespaceName);
+            // A global initializer names generic instances the way a function body does: queue
+            // them before the initializer is lowered (LowerDynamicGlobalInitializer emits it).
+            ScanAndQueueGenericTypeUses(decl, true, nullptr, false, false, true);
+            ProcessPendingInstantiations();
             ParseDeclaration(decl, namespaceName);
         }
         else if (func != nullptr)
         {
+            CompleteBeforeDefinition(ctx, namespaceName);
             global_scope = false;
             ParseFunctionDefinition(func, {}, namespaceName);
             global_scope = true;
         }
         else if (dataStruct != nullptr)
         {
+            CompleteBeforeDefinition(ctx, namespaceName);
             if (preparsedCppStructDefinitions_.erase(dataStruct) == 0)
             {
                 if (preparsedAggregateDefinitions_.erase(dataStruct) != 0)
@@ -5778,7 +5790,7 @@ void MainListener::ParseExternalDeclaration(CFlatParser::ExternalDeclarationCont
                     const std::string name = namespaceName.empty()
                         ? dataStruct->directDeclarator()->getText()
                         : namespaceName + "." + dataStruct->directDeclarator()->getText();
-                    ProcessDeferredGenericMemberBodies(0, false, name);
+                    CompilePreparsedAggregate(name);
                 }
                 else
                 ParseStructDefinition(dataStruct, {}, namespaceName);
@@ -5786,6 +5798,7 @@ void MainListener::ParseExternalDeclaration(CFlatParser::ExternalDeclarationCont
         }
         else if (classDef != nullptr)
         {
+            CompleteBeforeDefinition(ctx, namespaceName);
             if (preparsedAggregateClassDefinitions_.erase(classDef) == 0)
                 ParseClassDefinition(classDef, {}, namespaceName);
             else
@@ -5793,11 +5806,12 @@ void MainListener::ParseExternalDeclaration(CFlatParser::ExternalDeclarationCont
                 const std::string name = namespaceName.empty()
                     ? classDef->directDeclarator()->getText()
                     : namespaceName + "." + classDef->directDeclarator()->getText();
-                ProcessDeferredGenericMemberBodies(0, false, name);
+                CompilePreparsedAggregate(name);
             }
         }
         else if (auto progDef = ctx->programDefinition())
         {
+            CompleteBeforeDefinition(ctx, namespaceName);
             ParseProgramDefinition(progDef);
         }
         else if (auto* lfg = ctx->lockFieldGroup())
@@ -5991,7 +6005,7 @@ void MainListener::AppendResolvedMembers(const std::vector<CFlatParser::Aggregat
 
 void MainListener::AppendIfConstMembers(CFlatParser::IfConstMemberContext* ctx,
                               std::vector<CFlatParser::AggregateMemberContext*>& out) {
-        int decision = DecideIfConstCondition(ctx->expression());
+        int decision = DecideMemberIfConst(ctx->expression());
         if (decision < 0)
         {
             LogErrorContext(ctx, "'if const' condition must be a compile-time constant expression");
@@ -6029,6 +6043,14 @@ void MainListener::AppendIfConstMembers(CFlatParser::IfConstMemberContext* ctx,
         }
     }
 
+// Laid out ahead, a const global declared further down is only known to the folder.
+int MainListener::DecideMemberIfConst(CFlatParser::ExpressionContext* condition) {
+        if (preparsingAggregateLayouts_)
+            if (auto value = FoldCompileTimeIntWide(Compiler(condition), condition))
+                return *value != 0 ? 1 : 0;
+        return DecideIfConstCondition(condition);
+    }
+
 void MainListener::AppendResolvedInterfaceMembers(const std::vector<CFlatParser::InterfaceMemberContext*>& members,
                                         std::vector<CFlatParser::InterfaceMemberContext*>& out) {
         for (auto* m : members)
@@ -6040,7 +6062,7 @@ void MainListener::AppendResolvedInterfaceMembers(const std::vector<CFlatParser:
 
 void MainListener::AppendIfConstInterfaceMembers(CFlatParser::IfConstInterfaceMemberContext* ctx,
                                        std::vector<CFlatParser::InterfaceMemberContext*>& out) {
-        int decision = DecideIfConstCondition(ctx->expression());
+        int decision = DecideMemberIfConst(ctx->expression());
         if (decision < 0)
         {
             LogErrorContext(ctx, "'if const' condition must be a compile-time constant expression");
@@ -6811,11 +6833,11 @@ void MainListener::ParseFunctionDefinition(CFlatParser::FunctionDefinitionContex
         // list$string before the body references its methods. It runs before the 'alias'
         // return inference below, which reads the fields of a generic instance (`G<T> f(G<T> w)`).
         const auto& functionLocalEnumNames = FunctionLocalEnumNames(func);
-        ScanAndQueueGenericTypeUses(func->declarationSpecifiers(), true, &functionLocalEnumNames);
+        ScanAndQueueGenericTypeUses(func->declarationSpecifiers(), true, &functionLocalEnumNames, false, false, true);
         if (auto* paramTypeList = func->parameterTypeList())
-            ScanAndQueueGenericTypeUses(paramTypeList, true, &functionLocalEnumNames);
+            ScanAndQueueGenericTypeUses(paramTypeList, true, &functionLocalEnumNames, false, false, true);
         if (auto* blockItemList = func->compoundStatement()->blockItemList())
-            ScanAndQueueGenericTypeUses(blockItemList, true, &functionLocalEnumNames);
+            ScanAndQueueGenericTypeUses(blockItemList, true, &functionLocalEnumNames, false, false, true);
         ProcessPendingInstantiations();
 
         // Struct fields are registered during this walk, not the forward-ref scan, so the
@@ -13318,6 +13340,9 @@ bool MainListener::EmitCxxParenConstructorArgs(const std::string& typeName,
         // nontrivial C++ class parameter passed BY VALUE must be copy- or move-constructed
         // into the caller-owned temp, so the constructor call needs each argument's address.
         std::vector<LLVMBackend::NamedVariable> ctorArgumentAddresses;
+        // BORROWSINK: a moved borrow's source name, cleared while the ctor is chosen; restored
+        // below only for a plain T* parameter, which consumes the source as a method call does.
+        std::map<size_t, std::string> keptBorrowNames;
         std::vector<LLVMBackend::CxxBraceArgument> braceArguments;
         auto isIntegerLiteral = [](const std::string& text) {
             if (text.empty()) return false;
@@ -13939,7 +13964,12 @@ bool MainListener::EmitCxxParenConstructorArgs(const std::string& typeName,
             const bool movedKeepsName = compiler->IsCxxMovedScalarBraceObject(addressVar)
                 || compiler->IsCxxMovedConstScalarObject(addressVar)
                 || compiler->IsCxxMovedBorrowedPointerObject(addressVar);
-            if (movedKeepsName) addressVar.CallerName.clear();
+            if (movedKeepsName)
+            {
+                if (compiler->IsCxxMovedBorrowedPointerObject(addressVar))
+                    keptBorrowNames.emplace(ctorArgumentAddresses.size(), addressVar.CallerName);
+                addressVar.CallerName.clear();
+            }
             ctorArgumentAddresses.push_back(std::move(addressVar));
             LLVMBackend::NamedVariable argVar = nv;
             argVar.Primary = argValue;
@@ -14299,6 +14329,16 @@ bool MainListener::EmitCxxParenConstructorArgs(const std::string& typeName,
         for (size_t i = 0; i < argValues.size() && i < selectedByValue.size(); ++i)
             if (selectedByValue[i])
                 argValues[i] = LoadNamedVariable(ctorArgumentAddresses[i]);
+        // BORROWSINK: a plain T* parameter (not T*&&, T*&, T* const&, forwarding) names its
+        // moved borrow again, so the move retires or refuses it exactly as a method call does.
+        for (const auto& [index, name] : keptBorrowNames)
+        {
+            if (index + 1 >= ctor->params.size()) continue;
+            const auto& parameter = ctor->params[index + 1];
+            if (parameter.Pointer && !parameter.IsAlias && !parameter.IsRvalueRef
+                && !parameter.IsCxxRefToPointer && !parameter.CxxConstRef())
+                ctorArgumentAddresses[index].CallerName = name;
+        }
         compiler->SetCurrentDebugLocation(line);
         ctorArgumentPostfix.Flush();
         compiler->EmitCxxStructorCall(typeName, *ctor, slotValue, argValues,
@@ -20712,7 +20752,8 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                         if (!sameSite
                             && existingGlobal != compiler->globalNamedVariable.end()
                             && existingGlobal->second != nullptr
-                            && !existingGlobal->second->isDeclaration())
+                            && !existingGlobal->second->isDeclaration()
+                            && !existingGlobal->second->getMetadata("cflat.early_static"))
                             LogErrorContext(direct, std::format(
                                 "redeclaration of global '{}' in the same scope; use a different name or assign to the existing variable", name));
                         compiler->globalDeclSite[name] = curSite;
@@ -22761,6 +22802,10 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                             && !borrowMoveKeepsBorrow && haveInitializerSourceNV)
                             compiler->RecordUniqueOwnerLoopSink(initializerSourceNV,
                                 SpellType(*compiler, typeAndValue), name, false, false);
+                        if (const auto* adopted = typeAndValue.Pointer ? nullptr
+                                : compiler->FindInterfaceBoxByFatValue(right);
+                            adopted != nullptr && adopted->OwnershipTransferred && !global_scope)
+                            compiler->SetVariableAdoptedInterfaceBox(name, true);
                         if (initResultOwns)
                         {
                             // ParseMoveExpression sets lastOwningResult unconditionally and records the
@@ -25311,7 +25356,8 @@ bool MainListener::RejectOwningValueCopyIntoField(
         // `*(k ? pa : pb)` / `*(p ?? q)`: a pointee reached through a loaded, unnamed pointer is
         // storage the destination does not own. Native structs only (C++ classes copy elsewhere).
         const bool unnamedDerefLvalue = !rightNV.IsRvalue && rightNV.CallerName.empty()
-            && llvm::isa_and_nonnull<llvm::LoadInst>(rightNV.Storage)
+            && (llvm::isa_and_nonnull<llvm::LoadInst>(rightNV.Storage)
+                || IsJoinedPointerElement(rightNV.Storage))
             && rightNV.Storage->getType()->isPointerTy()
             && compiler->dataStructures.count(rightNV.TypeAndValue.TypeName) != 0
             && !compiler->IsCxxRecord(rightNV.TypeAndValue.TypeName)
@@ -26001,7 +26047,7 @@ bool MainListener::EnsureAggregateAliases(const std::string& owner) {
                 if (i < valueParams.size() && !valueParams[i].empty())
                 {
                     activeValueSubstitutions[typeParams[i]] = typeArgs[i];
-                    valueMacros.Bind(typeParams[i], ParseValueArg(typeArgs[i]));
+                    valueMacros.Bind(typeParams[i], ParseValueArg(typeArgs[i]), valueParams[i]);
                 }
                 else
                     activeTypeSubstitutions.Bind(typeParams[i], typeArgs[i]);

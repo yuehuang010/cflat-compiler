@@ -1,4 +1,5 @@
 import cpp "cpp_interop_basic.h";
+import cpp "cpp_interop_t520_callable.h";
 
 expect_error("callback parameter of nontrivial C++ class type by value is not supported") {
     int bad_callback(cppi.Tracked value) { return value.value(); }
@@ -7,4 +8,18 @@ expect_error("callback parameter of nontrivial C++ class type by value is not su
     {
         return cppi.apply_tracked_by_value(bad_callback);
     }
+}
+
+// No header function pointer type has this shape, and the C rules would misread std.complex.
+expect_error("by value is not supported here: the header declares no function pointer type with this signature") {
+    extern int main()
+    {
+        return thinabi.cf_plain_call((std.complex<float> c, int k, int j) => k + j);
+    }
+}
+
+// The same for a union of floats: clang passes its members in floating-point registers.
+int thinabiFloatUnionCb(thinabi.FloatU u, int k) { return k; }
+expect_error("by value is not supported here: the header declares no function pointer type with this signature") {
+    int thinabiFloatUnionUse() { return thinabi.float_union_tpl(thinabiFloatUnionCb); }
 }

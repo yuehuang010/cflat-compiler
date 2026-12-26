@@ -2945,6 +2945,46 @@ bool MainListener::IsDirectCallArgument(antlr4::ParserRuleContext* ctx) {
         return false;
     }
 
+bool MainListener::IsOperatorOperand(antlr4::ParserRuleContext* ctx) {
+        antlr4::ParserRuleContext* child = ctx;
+        for (auto* node = ctx->parent; node != nullptr; node = child->parent)
+        {
+            auto* rule = TreeAs<antlr4::ParserRuleContext>(node);
+            if (rule == nullptr) return false;
+            if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(rule))
+            {
+                if (primary->expression() == nullptr || primary->LeftParen() == nullptr
+                    || primary->NameOf() != nullptr || primary->TypeOf() != nullptr)
+                    return false;
+            }
+            else if (RuleAs<CFlatParser::UnaryExpressionContext>(rule) != nullptr && rule->children.size() > 1)
+                return static_cast<CFlatParser::UnaryExpressionContext*>(rule)->unaryOperator() != nullptr;
+            else if (RuleAs<CFlatParser::PostfixExpressionContext>(rule) != nullptr)
+            {
+                // Only the parentheses' own primary passes through; an index is an operand itself.
+                if (rule->children.size() != 1)
+                    return RuleAs<CFlatParser::ExpressionContext>(child) != nullptr;
+            }
+            else if (auto* assign = RuleAs<CFlatParser::AssignmentExpressionContext>(rule);
+                     assign != nullptr && rule->children.size() > 1)
+                // The right side of `a += b` is the argument of `a.operator+=(b)`; plain `=` is not.
+                return assign->assignmentOperator() != nullptr
+                    && assign->assignmentOperator()->getStart()->getType() != CFlatParser::Assign
+                    && child == assign->assignmentExpression();
+            else if (rule->children.size() > 1)
+                return RuleAs<CFlatParser::MultiplicativeExpressionContext>(rule) != nullptr
+                    || RuleAs<CFlatParser::AdditiveExpressionContext>(rule) != nullptr
+                    || RuleAs<CFlatParser::ShiftExpressionContext>(rule) != nullptr
+                    || RuleAs<CFlatParser::RelationalExpressionContext>(rule) != nullptr
+                    || RuleAs<CFlatParser::EqualityExpressionContext>(rule) != nullptr
+                    || RuleAs<CFlatParser::AndExpressionContext>(rule) != nullptr
+                    || RuleAs<CFlatParser::ExclusiveOrExpressionContext>(rule) != nullptr
+                    || RuleAs<CFlatParser::InclusiveOrExpressionContext>(rule) != nullptr;
+            child = rule;
+        }
+        return false;
+    }
+
 bool MainListener::IsDirectConditionalArm(antlr4::ParserRuleContext* ctx) {
         for (auto* node = ctx->parent; node != nullptr; )
         {
@@ -3792,6 +3832,14 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
             && compiler->ScopedLocalOrArgumentStorage(moveOperandText) == nullptr
             && compiler->HasImplicitThisField(moveOperandText)
             && compiler->FunctionArgumentValue("this") != nullptr;
+        // A pointer field moved by its bare name keeps the name, as `move this.p` does: the
+        // callee-side transfer then nulls the field instead of reading an unnamed slot.
+        if (namesImplicitThisField && argNV.TypeAndValue.Pointer && argNV.CallerName.get().empty())
+            argNV.CallerName = moveOperandText;
+        // An explicit `move` of a pointer field read through `this` takes its value: the field
+        // read's borrow mark goes, so the callee-side transfer nulls the field too.
+        if (argNV.TypeAndValue.Pointer && argNV.RootIsBorrowedThisField)
+            argNV.IsBorrowed = false;
         // Implicit-this `data` names the same member as `this->data`: same refusal, decided before the copy path.
         if (!wholeArrayMove && namesImplicitThisField && (argNV.TypeAndValue.ConstArraySize > 0
                 || argNV.TypeAndValue.IsFlexibleArrayMember || argNV.TypeAndValue.IsZeroLengthArrayMember))
@@ -4553,7 +4601,10 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
                 // An ELEMENT access (`move a->keys[i]`) is excluded: the deferred path keeps
                 // CallerName, and the move-tracking it drives marks the WHOLE field moved even
                 // though only one element left. Keep the eager behavior there.
-                if (IsDirectCallArgument(ctx) && !argNV.IsElementAccess)
+                // A CFlat struct operand is an operator call's argument: the same deferred hand-off.
+                if ((IsDirectCallArgument(ctx)
+                     || (IsOperatorOperand(ctx) && compiler->IsNativeOperandStruct(argNV.TypeAndValue.TypeName)))
+                    && !argNV.IsElementAccess)
                 {
                     if (NamedVarIsString(argNV))
                         argNV.IsOwningString = argNV.IsOwningString
@@ -4674,6 +4725,8 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
                 if (argNV.IsElementAccess)
                     compiler->lastMovedFromContainerSlot = true;
 
+                // The source is zeroed now: an operator call must not read it as the operand's place.
+                compiler->ForgetOperandSource(ptrVal);
                 LLVMBackend::NamedVariable result;
                 result.Primary      = ptrVal;       // original value captured before zeroing
                 result.Storage      = nullptr;      // prevent re-load from zeroed storage
@@ -4841,6 +4894,8 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
         // Null the source (field GEP or local alloca) to transfer ownership.
         if (auto* ptrTy = llvm::dyn_cast<llvm::PointerType>(ptrVal->getType()))
         {
+            if (!argNV.IsBorrowed && !argNV.IsAliasBorrow)
+                compiler->NoteTakenPointer(argNV.Storage, ptrVal);
             compiler->builder->CreateStore(llvm::ConstantPointerNull::get(ptrTy), argNV.Storage);
             compiler->NoteOwnSlotLeavingLoad(ptrVal);
         }

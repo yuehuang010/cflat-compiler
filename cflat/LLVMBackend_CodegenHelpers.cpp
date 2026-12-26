@@ -94,6 +94,7 @@ void LLVMBackend::createFunctionBlock(llvm::Function* fn, const std::string& fri
         // answer a lookup here (see interfaceBoxRecords_).
         interfaceBoxRecords_.clear();
         nullCoalesceJoins_.clear();
+        rrefSpillValues_.clear();
         // Orphan slots are per-function allocas; a nested body only loses an adoption (a leak).
         ownOrphanSlots_.clear();
         joinArmOccurrences_.clear();
@@ -436,6 +437,7 @@ void LLVMBackend::createFunctionBlock(llvm::Function* fn, const std::string& fri
 
         currentFunction = fn;
         autoVaListAlloca = nullptr;
+        operandSources_.reset();   // the finished body's entries; a nested build parked its own
         // Deferred loop-delete records belong to one function; a new function starts with none.
         deferredOwnedElementDeletes_.erase(fn);
         // Per-function call state: a stale value from the last function must not match this one.

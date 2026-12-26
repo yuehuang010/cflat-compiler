@@ -413,7 +413,11 @@ void LLVMBackend::RejectImplicitPointeePointerStore(const NamedVariable& from, c
         && to.Rare.get().ConstInnerDimensions.empty();
     if (plainDestination && from.AddressOfObjectDepthRefuses(to))
         LogError(ImplicitIntegerPointeeConversionText(source, to));
-    if (TypeAndValue shown; IsNonCharPointerValueIntoString(from, to, &shown))
+    // A store through `alias V operator[]` converts like a store into the value itself; there
+    // byte pointers have always been text.
+    TypeAndValue slot = to;
+    slot.IsAlias = false;
+    if (TypeAndValue shown; IsNonCharPointerValueIntoString(from, slot, &shown, to.IsAlias))
         LogError(NonCharPointerIntoStringText(shown));
     std::optional<TypeAndValue> rowStorage;
     const TypeAndValue& row = RowAsFixedArrayRef(source, rowStorage);
@@ -437,15 +441,43 @@ bool LLVMBackend::IsNonCharPointerIntoString(const TypeAndValue& from, const Typ
     return ResolveTypeAlias(from.TypeName) != "char" || from.ValuePointerDepth() != 1;
 }
 
+bool LLVMBackend::IsTextElementName(const std::string& name) const
+{
+    const std::string element = ResolveTypeAlias(name);
+    return element == "char" || element == "u8" || element == "i8" || element == "c8";
+}
+
 bool LLVMBackend::IsNonCharPointerValueIntoString(const NamedVariable& from, const TypeAndValue& to,
-                                                  TypeAndValue* shown) const
+                                                  TypeAndValue* shown, bool bytePointersAreText) const
 {
     if (from.IsStringLiteral || IsStringLiteralGlobal(from.Primary)) return false;
+    const TypeAndValue& operand = from.RareFields.get().OperatorOperandData;
+    if (!operand.TypeName.empty())
+    {
+        const bool charPointer = to.TypeName == "char" && to.Pointer && to.PointerDepth == 1
+            && !to.ElemPointer && !to.IsArrayView && !to.IsAlias && to.ConstArraySize == 0;
+        if (!charPointer && !IsNonCharPointerIntoString(operand, to)) return false;
+        if (charPointer && from.RareFields.get().OperatorOperandVoidBinds) return false;
+        if (shown != nullptr) *shown = operand;
+        return true;
+    }
     // A call argument may carry its pointee only as the inferred source name.
-        TypeAndValue source = from.HasOriginalArgumentType ? from.OriginalArgumentType.get() : from.TypeAndValue;
+    TypeAndValue source = from.HasOriginalArgumentType ? from.OriginalArgumentType.get() : from.TypeAndValue;
     if (source.Pointer && source.TypeName.empty() && !from.InferSourceTypeName.empty())
         source.TypeName = from.InferSourceTypeName;
+    // An array or view decays to a pointer to its element: `string a = x` with `string[2] x`.
+    const int decayed = source.DecayedPointerDepth();
+    if (decayed > 0)
+    {
+        source.Pointer = true;
+        source.PointerDepth = decayed;
+        source.ConstArraySize = 0;
+        source.IsArrayView = false;
+    }
     if (!IsNonCharPointerIntoString(source, to)) return false;
+    // Byte arrays and views still convert, and so does a byte pointer where it was never refused.
+    if ((decayed > 0 || bytePointersAreText) && source.ValuePointerDepth() == 1 && IsTextElementName(source.TypeName))
+        return false;
     if (shown != nullptr) *shown = source;
     return true;
 }
@@ -3364,6 +3396,40 @@ bool LLVMBackend::IsCxxRawPointerToClassReference(const NamedVariable& arg, cons
         return referentRecord != dataStructures.end() && referentRecord->second.StructType != nullptr;
 }
 
+// CVNULL r2: a reference to a pointer (T*& or T*&&) binds a pointer value or a null pointer
+// constant only. A class value has no Pointer flag; a null, literal or `?:` pointer is judged by
+// its LLVM value. A converting constructor never builds a temporary for such a parameter (r3).
+bool LLVMBackend::IsCxxNonPointerForPointerReference(const NamedVariable& arg, const TypeAndValue& param,
+                                                     bool referenceToPointer) const
+{
+        if (!(referenceToPointer || param.IsCxxRefToPointer || (param.IsRvalueRef && param.ElemPointer))
+            || param.IsFunctionPointer || param.IsArrayView || param.IsCxxNullptrT)
+            return false;
+        const TypeAndValue& at = arg.TypeAndValue;
+        if (IsNullPointerConstantArgument(arg, true) || IsCxxNullTypedArgument(arg) || arg.IsStringLiteral
+            || arg.IsCxxAddressOfPointerValue || at.ConstArraySize != 0 || at.IsArrayView
+            || at.IsFunctionPointer || at.IsCxxNullptrT || at.PointerDepth > 0 || at.ElemPointer)
+            return false;
+        // A class value is not Pointer-flagged; `new T`, `&o` and `&v[0]` are, so they stay pointers.
+        const std::string name = at.TypeName.empty() ? arg.InferSourceTypeName.get() : at.TypeName;
+        if (IsCxxRecord(name) || dataStructures.count(name) != 0)
+            return !at.Pointer;
+        if (at.Pointer || (arg.Primary != nullptr && arg.Primary->getType()->isPointerTy()))
+            return false;
+        return true;
+}
+
+// CVNULL r3: a C++ reference to a pointer, decided by the declared spelling: a record member or a
+// free `T*&&` can lose the TypeAndValue flag. Such a parameter never takes a converting constructor.
+bool LLVMBackend::CxxParamDeclaredPointerReference(const FunctionSymbol& candidate, size_t index) const
+{
+        if (!candidate.IsCxx)
+            return false;
+        CxxReferenceKind kind = CxxReferenceKind::None;
+        const std::string bare = CxxSpellingWithoutRef(CxxReferenceParameterSpelling(candidate, index), &kind);
+        return kind != CxxReferenceKind::None && !bare.empty() && bare.back() == '*';
+}
+
 std::vector<LLVMBackend::CxxConversionRank> LLVMBackend::RankCxxConversionSequences(
         const std::vector<NamedVariable>& arguments, const FunctionSymbol& candidate,
         bool allowTemplateClassConversion)
@@ -3732,6 +3798,22 @@ std::vector<LLVMBackend::CxxConversionRank> LLVMBackend::RankCxxConversionSequen
                     out.from = nullConstant ? "nullptr" : "pointer";
                     continue;
                 }
+            }
+            // CVNULL r2: a reference to a pointer binds no int, char, bool or class value. The declared
+            // spelling also tells: a record member's `T*&&` arrives with a non-pointer type.
+            CxxReferenceKind declaredRefKind = CxxReferenceKind::None;
+            const std::string declaredBare = candidate.IsCxx
+                ? CxxSpellingWithoutRef(CxxReferenceParameterSpelling(candidate, i), &declaredRefKind)
+                : std::string();
+            const bool declaredPointerRef = declaredRefKind != CxxReferenceKind::None
+                && !declaredBare.empty() && declaredBare.back() == '*';
+            if (candidate.IsCxx && !(candidate.IsMethod && i == 0)
+                && IsCxxNonPointerForPointerReference(arg, param, declaredPointerRef))
+            {
+                out.rank = kCxxNonViableRank;
+                out.cxxViable = false;
+                out.from = arg.TypeAndValue.TypeName.empty() ? arg.InferSourceTypeName.get() : arg.TypeAndValue.TypeName;
+                continue;
             }
             if (candidate.IsCxx)
             {
@@ -4540,7 +4622,7 @@ std::vector<LLVMBackend::CxxConversionRank> LLVMBackend::RankCxxConversionSequen
                 }
                 continue;
             }
-            if (IsCxxRecord(param.TypeName)
+            if (IsCxxRecord(param.TypeName) && !CxxParamDeclaredPointerReference(candidate, i)
                 && CanImplicitlyConstructCxxClass(arg, param,
                                                   cxxByValueParam || cxxIndirectValueParam,
                                                   allowTemplateClassConversion))
@@ -5083,6 +5165,24 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
         bool rankEnumToIntegerAsConversion, bool rankNativeMemberFreeOperators)
 {
         if (selectedPerfectOut != nullptr) *selectedPerfectOut = false;
+        // Boxing a unique class value is a last resort: the candidates that take every argument
+        // as it is are chosen among first, so boxing never changes a call that already resolves.
+        auto boxesUnique = [this](const std::pair<std::vector<NamedVariable>, FunctionSymbol>& pair) {
+            const auto& [args, symbol] = pair;
+            for (size_t i = 0; i < args.size() && i < symbol.Parameters.size(); ++i)
+                if (IsCoreUniqueToImplementor(args[i], symbol.Parameters[i])) return true;
+            return false;
+        };
+        if (const auto boxing = std::count_if(candidates.begin(), candidates.end(), boxesUnique);
+            boxing != 0 && static_cast<size_t>(boxing) != candidates.size())
+        {
+            std::vector<std::pair<std::vector<NamedVariable>, FunctionSymbol>> unboxed;
+            std::remove_copy_if(candidates.begin(), candidates.end(), std::back_inserter(unboxed), boxesUnique);
+            auto picked = ComputeOverloadFunction(unboxed, tiedOut, preferredOut, selectedPerfectOut,
+                reportNullPointerTemplateAmbiguity, rankEnumToIntegerAsConversion, rankNativeMemberFreeOperators);
+            if (!picked.second.UniqueName.empty() || (tiedOut != nullptr && !tiedOut->empty()))
+                return picked;
+        }
         if (!candidates.empty() && candidates.front().first.size() == 1)
         {
             const NamedVariable& source = candidates.front().first.front();
@@ -5912,6 +6012,8 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                     // A blessed core unique value is implicitly convertible to its raw pointee.
                     bool coreUniqueToRawPointer = !tmpArg.Pointer
                         && IsCoreUniqueToRawPointer(arg, tmpParam);
+                    // A unique<C> value into a by-value interface parameter boxes its owned C.
+                    bool coreUniqueToImplementor = IsCoreUniqueToImplementor(arg, tmpParam);
                     // A `unique<X>*` OUT-parameter accepts a pointer to X: the wrapper is a
                     // single-slot value of the same layout, so the callee's copy-out lands in
                     // the caller's slot as the borrow the builtin spelling handed back.
@@ -5958,6 +6060,7 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                                                               candidates.size() > 1));
                     cxxUserCtorConversion = !cxxReceiverParam && !cflatDerivedToBaseValue
                         && !pointerShadowedByBool(arg, paramIndex)
+                        && !CxxParamDeclaredPointerReference(candidate, paramIndex)
                         && (CanImplicitlyConstructCxxClass(arg, *candidateParamItr,
                                 cxxByValueParam || cxxIndirectValueParam, candidates.size() > 1)
                             || (!candidate.IsCxx
@@ -6016,7 +6119,7 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                     else if (coreUniqueAddressToRawSlot)
                         result = 1;
                     else if (coreUniqueValueReceiver || rawPointerToCoreUnique || coreUniqueToRawPointer
-                        || coreUniqueOutParam
+                        || coreUniqueToImplementor || coreUniqueOutParam
                         || IsStackValueToCoreUniqueInterface(arg, tmpParam))
                         result = 0;
                     else if (tmpParamPointerRef.IsReference
@@ -6379,6 +6482,7 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                                                && paramIndex == 0;
                     bool viaSourceOperator = false;
                     if (!cxxReceiverParam && !pointerShadowedByBool(arg, paramIndex)
+                        && !CxxParamDeclaredPointerReference(candidate, paramIndex)
                         && (CanImplicitlyConstructCxxClass(arg, *candidateParamItr,
                                 cxxByValueParam || cxxIndirectValueParam, candidates.size() > 1)
                             || (!candidate.IsCxx
@@ -6531,6 +6635,13 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                         && !IsNonCharPointerValueIntoString(arg, *candidateParamItr))
                         result = 1;
                 }
+                // A proven non-char pointer, array or view never matches a text parameter. A named
+                // argument is judged only as an operator operand: a receiver keeps its binding.
+                if (result >= 0
+                    && (arg.TypeAndValue.TypeName.empty()
+                        || !arg.RareFields.get().OperatorOperandData.TypeName.empty())
+                    && IsNonCharPointerValueIntoString(arg, *candidateParamItr))
+                    result = -1;
 
                 // C++ converts any object pointer to bool by value, but does not bind that
                 // pointer as a bool&. A const bool& instead binds a converted bool temporary.
@@ -8265,7 +8376,8 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
             if (winner == nullptr || winner->cxxCallbackNotViable)
                 return Result{};
             if (selectedPerfectOut != nullptr)
-                *selectedPerfectOut = winner->perfectMatch && !winner->enumToIntegerConversion;
+                *selectedPerfectOut = winner->perfectMatch && !winner->enumToIntegerConversion
+                    && !boxesUnique(*winner->pair);   // a generic that takes the value wins
             if (const Result* rival = nativeNarrowingRival(*winner); rival != nullptr && tiedOut != nullptr)
             {
                 tiedOut->push_back(winner->pair->second);
@@ -9795,7 +9907,7 @@ bool LLVMBackend::IsCxxMovedConstScalarObject(const NamedVariable& arg) const
 
 // FWDTPL: `move p` of a named non-owning raw pointer at a C++ constructor thunk transfers no
 // ownership; like a moved scalar it retires no name (explicit move leaves the source readable).
-bool LLVMBackend::IsCxxMovedBorrowedPointerObject(const NamedVariable& arg) const
+bool LLVMBackend::IsCxxMovedBorrowedPointerObject(const NamedVariable& arg)
 {
         const TypeAndValue& type = arg.TypeAndValue;
         if (!arg.IsExplicitMove || !type.Pointer || type.ElemPointer || type.IsUnique || type.IsFunctionPointer
@@ -9806,7 +9918,9 @@ bool LLVMBackend::IsCxxMovedBorrowedPointerObject(const NamedVariable& arg) cons
         if (auto* slot = llvm::dyn_cast_or_null<llvm::AllocaInst>(arg.Storage);
             slot != nullptr && !slot->getAllocatedType()->isPointerTy())
             return false;
-        return !arg.CallerName.empty() && !IsVariableOwning(arg.CallerName);
+        // A field moved by its bare name is never proven borrowed.
+        return !arg.CallerName.empty() && !IsVariableOwning(arg.CallerName)
+            && !NamesImplicitThisField(arg.CallerName);
 }
 
 // RVMOVE: a direct-brace element `move x` over a mutable arithmetic object binds x itself as an
@@ -10611,6 +10725,38 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                 && !argument.Primary->getType()->isIntegerTy(1)
                 && argument.Primary->getType()->getIntegerBitWidth() < 32)
                 argument.BaseType = argument.Primary->getType();
+        // An operator's operands are call arguments: give them the same ownership facts.
+        const size_t lastDot = functionNameIn.rfind('.');
+        const std::string shortName = functionNameIn.substr(lastDot == std::string::npos ? 0 : lastDot + 1);
+        const bool operatorCall = shortName.starts_with("operator") && shortName.size() > 8
+            && !std::isalnum(static_cast<unsigned char>(shortName[8]))
+            && shortName[8] != ' ' && shortName[8] != '_';
+        std::optional<NamedVariable> operatorValueReceiver;
+        std::optional<NamedVariable> operatorConsumingReceiver;
+        const PendingOperatorReceiver deferredReceiver = std::exchange(pendingOperatorReceiver_, {});
+        auto isDeferredConsumer = [&](const FunctionSymbol& c) {
+            return std::find(deferredReceiver.Consumers.begin(), deferredReceiver.Consumers.end(),
+                             c.UniqueName) != deferredReceiver.Consumers.end();
+        };
+        if (operatorCall)
+        {
+            for (NamedVariable& argument : arguments) ApplyOperandSource(argument);
+            // The same left operand as a value, for a free candidate beside a member `this` one.
+            if (nativeOperatorFreeReceiver != nullptr)
+            {
+                operatorValueReceiver = *nativeOperatorFreeReceiver;
+                if (deferredReceiver.Slot != nullptr)
+                {
+                    // A consuming overload takes the temporary as a call argument does: no owned slot.
+                    operatorConsumingReceiver = operatorValueReceiver;
+                    operatorConsumingReceiver->Storage = nullptr;
+                    operatorConsumingReceiver->TernaryTempAlreadyRegistered = false;
+                    ApplyOperandSource(*operatorConsumingReceiver);
+                }
+                ApplyOperandSource(*operatorValueReceiver);
+                nativeOperatorFreeReceiver = &*operatorValueReceiver;
+            }
+        }
         // These describe only the call being lowered. Clear them before overload probing so a
         // later non-C++ call cannot make a chained result reuse an earlier sret temporary.
         lastCxxRetTemp_ = nullptr;
@@ -11652,9 +11798,9 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                 && ResolveTypeAlias(candidate.Parameters.front().TypeName)
                     == ResolveTypeAlias(nativeOperatorFreeReceiver->TypeAndValue.TypeName)
                 && !candidate.Parameters.front().Pointer
-                && !candidate.Parameters.front().IsAlias
                 && !candidate.Parameters.front().IsRvalueRef)
-                candidateArguments.front() = *nativeOperatorFreeReceiver;
+                candidateArguments.front() = operatorConsumingReceiver.has_value() && isDeferredConsumer(candidate)
+                    ? *operatorConsumingReceiver : *nativeOperatorFreeReceiver;
             if (usesImplicitReceiver(candidate))
                 candidateArguments.insert(candidateArguments.begin(), *implicitReceiver);
             if (!activeCFlatDefaultArgumentEvaluations.empty()
@@ -11820,6 +11966,8 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
             }
         }
         auto& [matched, candidate] = selection;
+        if (deferredReceiver.Slot != nullptr && candidate.Function != nullptr && !isDeferredConsumer(candidate))
+            OwnOperatorReceiverTemp(deferredReceiver.Slot, deferredReceiver.TypeName);
         // A ranked winner's identical member/free twin is a real operator tie.
         if (detectNativeMemberFreeOperatorTie && !nativeOperatorForDiagnostic.empty()
             && candidate.Function != nullptr && !candidate.IsCxx
@@ -14589,6 +14737,13 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
             if (candidate.IsCxx && matched[i].RarePtrs.get().CxxEarlyCopySlot != nullptr && matched[i].IsExplicitMove
                 && RetargetCxxEarlyMoveSlot(matched[i], candidate.Parameters[i], candidates.size() > 1))
                 continue;
+            // CVNULL r3: a C++ pointer parameter (by value or a reference to a pointer) takes a pointer
+            // or null as it is; a converting constructor would build a temporary and pass its address.
+            const TypeAndValue& paramSlot = candidate.Parameters[i];
+            const bool byValuePointer = paramSlot.Pointer && !paramSlot.IsAlias && !paramSlot.IsRvalueRef;
+            if (candidate.IsCxx && (CxxParamDeclaredPointerReference(candidate, i) || byValuePointer)
+                && (matched[i].TypeAndValue.Pointer || !IsCxxRecord(matched[i].TypeAndValue.TypeName)))
+                continue;
             if (!MaterializeImplicitCxxClassArgument(matched[i], candidate.Parameters[i], nullptr,
                                                       candidates.size() > 1))
                 LogErrorMessage("cannot materialize implicit C++ class argument for '{}'",
@@ -14738,6 +14893,30 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
         // #8: a native method on a const receiver must be read-only (inferred from its body).
         if (!matched.empty() && IsNativeReceiverMethod(candidate))
             RefuseConstReceiverMethodCall(candidate, matched.front(), functionName, receiverText);
+        // A generated C++ wrapper: clang's SELECTED callee decides how each argument binds
+        // (CSigEntry::paramBindKinds; a method's object is parameter 0).
+        std::string bindKinds;
+        const bool slotWrapper = candidate.IsCxx && candidate.UniqueName.starts_with("__cflat_");
+        if (slotWrapper)
+        {
+            // A thunk registers under its own name; a wrapper under the call name, keyed by linkage.
+            for (const std::string& key : { candidate.UniqueName, functionName })
+                if (auto sigs = cxxFunctionSignatures_.find(key);
+                    bindKinds.empty() && sigs != cxxFunctionSignatures_.end())
+                    for (auto sig = sigs->second.rbegin(); sig != sigs->second.rend(); ++sig)
+                        if (sig->linkageName == candidate.UniqueName || key == candidate.UniqueName)
+                        {
+                            bindKinds = sig->paramBindKinds;
+                            break;
+                        }
+        }
+        // 'k' is a `T *const &`, which only reads: `move p` into it leaves the source an owner.
+        for (size_t i = 0; i < matched.size() && i < bindKinds.size(); ++i)
+            if (bindKinds[i] == 'k' && matched[i].IsExplicitMove && matched[i].TypeAndValue.Pointer)
+            {
+                matched[i].Storage = nullptr;
+                matched[i].CallerName.clear();
+            }
         auto candParamItr = candidate.Parameters.begin();
         size_t argIndex = 0;
         std::vector<VariadicDiagnostic> variadicDiagnostics;
@@ -15218,6 +15397,18 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
 
             const std::string cxxReferenceSpelling = candidate.IsCxx
                 ? CxxReferenceParameterSpelling(candidate, argIndex) : std::string();
+            // CVNULL r2: a single C++ candidate skips overload ranking, so the refusal is repeated here.
+            CxxReferenceKind referenceKind = CxxReferenceKind::None;
+            const std::string referenceBare = candidate.IsCxx
+                ? CxxSpellingWithoutRef(cxxReferenceSpelling, &referenceKind) : std::string();
+            if (candidate.IsCxx && !inVariadicRange
+                && IsCxxNonPointerForPointerReference(arg, *candParamItr, referenceKind != CxxReferenceKind::None
+                    && !referenceBare.empty() && referenceBare.back() == '*'))
+            {
+                LogErrorMessage("the parameter '{}' is a reference to a pointer and cannot bind a value "
+                    "that is not a pointer", { candParamItr->VariableName });
+                return nullptr;
+            }
             const bool cxxNullptrReference = !inVariadicRange && candidate.IsCxx
                 && (candParamItr->IsCxxNullptrT || CxxSpellingIsNullptrT(cxxReferenceSpelling))
                 && cxxReferenceSpelling.find('&') != std::string::npos;
@@ -15236,6 +15427,14 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                           && (IsCxxFunctionDesignatorArgument(arg) || IsCxxFunctionCallResultArgument(arg))))
             {
                 argList.push_back(LowerRvalueRefArg(arg, *candParamItr, candidate.IsCxx));
+            }
+            // A unique<C> value into an owning interface or `unique <interface>` parameter.
+            else if (!inVariadicRange && !candParamItr->IsArrayView
+                     && IsCoreUniqueToImplementor(arg, *candParamItr))
+            {
+                llvm::Value* boxed = BoxCoreUniqueImplementor(arg, *candParamItr);
+                if (boxed == nullptr) return nullptr;
+                argList.push_back(boxed);
             }
             // A blessed unique<IFace> wrapper is not an implementor: borrow the fat value it
             // holds through get() rather than boxing the wrapper struct itself.
@@ -15634,7 +15833,17 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                 else if (!arg.TypeAndValue.Pointer && arg.Storage == nullptr
                          && arg.Primary != nullptr && arg.Primary->getType()->isStructTy())
                 {
-                    argList.push_back(LowerPointerParamArg(arg));
+                    // A prvalue bound by address to a free OPERATOR's `T*` (`a / mk(7)`) is a statement
+                    // temporary. Ordinary calls, member `this`, C++ classes and `move` sinks do not change.
+                    llvm::Value* address = LowerPointerParamArg(arg);
+                    // A `?:` operand was not parsed as a call argument, so its joined temporary has no
+                    // per-arm owner: this spill is the owner. The receiver is registered by its own path.
+                    const bool operatorTernary = operatorCall && llvm::isa<llvm::PHINode>(arg.Primary)
+                        && !arg.TernaryTempAlreadyRegistered && !(candidate.IsMethod && argIndex == 0);
+                    if (operatorCall && (!candidate.IsMethod || operatorTernary) && !candParamItr->IsMove
+                        && !IsCxxRecord(arg.TypeAndValue.TypeName))
+                        RegisterBorrowedOwningStructTempAt(arg, address, operatorTernary);
+                    argList.push_back(address);
                 }
                 else
                 {
@@ -15869,6 +16078,17 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                         || (OwningSinkConsumesConcrete(*candParamItr)
                             && (candParamItr->TypeName == "string" || IsOwningValueType(candParamItr->TypeName)));
                 }
+                if (inVariadicRange || (!paramTakesOwnership && !candParamItr->Pointer && !candParamItr->IsAlias
+                        && !OwningSinkConsumesConcrete(*candParamItr)))
+                    MarkOpaqueReturnBorrow(arg.Primary);
+                // A by-value parameter without a layout cannot be repaired: stop at the call.
+                if (!inVariadicRange && !candidate.IsCxx && !candidate.External && !candParamItr->Pointer
+                    && !candParamItr->IsAlias)
+                    if (auto* param = llvm::dyn_cast_or_null<llvm::StructType>(GetType(*candParamItr));
+                        param != nullptr && param->isOpaque())
+                        LogError(std::format(
+                            "type '{}' is incomplete here, so it cannot be passed by value or returned",
+                            SpellType(*this, TypeAndValue{ .TypeName = candParamItr->TypeName })));
                 // `f(c ? mk(1) : mk(2))` into a sink: the callee frees the joined value, so the arm
                 // temps the parse registered leave the ledger (a plain prvalue never enters it).
                 if (paramTakesOwnership && !aliasSlotParam)
@@ -16584,20 +16804,8 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
          * reference ('r'/'R') or an unknown binding forwards the source untouched, as C++ does.
          */
         std::vector<LLVMBackend::NamedVariable> slotBefore;
-        const bool slotWrapper = candidate.IsCxx && candidate.UniqueName.starts_with("__cflat_");
         if (slotWrapper)
         {
-            // A thunk registers under its own name; a wrapper under the call name, keyed by linkage.
-            std::string bindKinds;
-            for (const std::string& key : { candidate.UniqueName, functionName })
-                if (auto sigs = cxxFunctionSignatures_.find(key);
-                    bindKinds.empty() && sigs != cxxFunctionSignatures_.end())
-                    for (auto sig = sigs->second.rbegin(); sig != sigs->second.rend(); ++sig)
-                        if (sig->linkageName == candidate.UniqueName || key == candidate.UniqueName)
-                        {
-                            bindKinds = sig->paramBindKinds;
-                            break;
-                        }
             // T518: a trivially copyable early snapshot is the argument only for a by-value selection.
             // (A non-trivially-copyable early copy is decided by SwitchCxxDirectByValueCall; unset
             // here, it stays unconstructed.)
@@ -16765,6 +16973,7 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                                      "argument that cannot be forwarded", diagnosticFunctionName));
                 return nullptr;
             }
+        NoteTakenBoxes(matched, argList);
         OwnMoveTupleArguments(*transferParams, matched, argList);
         ApplyMoveParamTransfer(functionName, *transferParams, slotWrapper ? slotBefore : matched,
                                true, candidate.IsMethod, true, candidate.IsCxx);
@@ -17432,6 +17641,7 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                                                  "cxx.closure.result");
             argList.push_back(cxxClosureResultSlot);
         }
+        if (candidate.IsCxx) RefuseUnplannedCallbackArguments(argList);
         llvm::Value* result = candidate.Recipe.hasLowering || callRecipe != nullptr
             ? EmitAbiLoweredCall(candidate, argList, cxxSretDest,
                                  cxxIndirectArgAddrs.empty() ? nullptr : &cxxIndirectArgAddrs,
@@ -18536,6 +18746,11 @@ bool LLVMBackend::HasImplicitThisField(const std::string& name)
         return FindImplicitThisField(name, nullptr, nullptr) != nullptr;
 }
 
+bool LLVMBackend::NamesImplicitThisField(const std::string& name)
+{
+        return !name.empty() && ScopedLocalOrArgumentStorage(name) == nullptr && HasImplicitThisField(name);
+}
+
 bool LLVMBackend::HasMemberVariable(const std::string& name, const std::string& lexicalOwner)
 {
         if (HasImplicitThisField(name)) return true;
@@ -18754,6 +18969,43 @@ bool LLVMBackend::IsCoreBufferOwnerType(const std::string& typeName) const
 bool LLVMBackend::IsMoveOrCoreUniqueValue(const TypeAndValue& t) const
 {
         return t.IsMove || (!t.Pointer && IsCoreUniqueType(t.TypeName));
+}
+
+bool LLVMBackend::IsCoreUniqueToImplementor(const NamedVariable& arg, const TypeAndValue& param) const
+{
+        // Only an ownership sink takes the box; a plain interface parameter keeps its refusal.
+        if (arg.TypeAndValue.Pointer || param.Pointer || arg.IsBorrowed || arg.IsAliasBorrow
+            || arg.TypeAndValue.IsAlias || !IsCoreUniqueType(arg.TypeAndValue.TypeName))
+            return false;
+        std::string iface;
+        if ((param.IsMove || param.IsUnique) && param.IsFatInterfaceValue())
+            iface = param.TypeName;
+        else if (!param.IsAlias && IsCoreUniqueType(param.TypeName))
+            iface = MangledGenericArgument(*this, param.TypeName);
+        if (iface.empty() || !IsInterfaceType(iface)) return false;
+        const std::string pointee = MangledGenericArgument(*this, arg.TypeAndValue.TypeName);
+        return !pointee.empty() && !IsInterfaceType(pointee) && StructImplementsInterface(pointee, iface);
+}
+
+llvm::Value* LLVMBackend::BoxCoreUniqueImplementor(const NamedVariable& arg, const TypeAndValue& param)
+{
+        NamedVariable released = arg;
+        released.IsExplicitMove = true;   // the sink consumes it with or without the spelled `move`
+        released.CallerName = std::string();   // the call's transfer marks it moved, as for `move C*`
+        TypeAndValue rawParam;
+        rawParam.TypeName = MangledGenericArgument(*this, arg.TypeAndValue.TypeName);
+        rawParam.Pointer = true;
+        rawParam.IsMove = true;
+        llvm::Value* rawPointer = CreateCoreUniqueRawPointerCall(released, rawParam, false);
+        if (rawPointer == nullptr) return nullptr;
+        if (!IsCoreUniqueType(param.TypeName))
+            return BuildInterfaceFatValue(GetOrCreateVTable(rawParam.TypeName, param.TypeName), rawPointer);
+        NamedVariable pointer;
+        pointer.Primary = rawPointer;
+        pointer.BaseType = rawPointer->getType();
+        pointer.TypeAndValue = rawParam;
+        pointer.TypeAndValue.IsMove = false;
+        return CreateCoreUniqueFromRawPointerCall(pointer, param);
 }
 
 bool LLVMBackend::IsCoreUniqueToRawPointer(const NamedVariable& arg, const TypeAndValue& param) const

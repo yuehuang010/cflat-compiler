@@ -3058,10 +3058,10 @@ const char* LLVMBackend::CxxClosureWrapperPreamble()
                "template <class R> struct __cflat_closure_return { using type = R; "
                "static R convert(R value) { return value; } };\n"
                "template <> struct __cflat_closure_return<void> { using type = void; };\n"
-               "template <class P> class __cflat_closure;\n"
+               "template <class P, void (*E)() = nullptr> class __cflat_closure;\n"
                "template <class T> struct __cflat_is_closure_value : std::false_type {};\n"
-               "template <class P> struct __cflat_is_closure_value<__cflat_closure<P>> : std::true_type {};\n"
-               "template <class R, class... A> class __cflat_closure<R (*)(A...)> {\n"
+               "template <class P, void (*E)()> struct __cflat_is_closure_value<__cflat_closure<P, E>> : std::true_type {};\n"
+               "template <class R, class... A, void (*E)()> class __cflat_closure<R (*)(A...), E> {\n"
                "    // Same layout as the CFlat closure pair {code, env}: a CFlat closure variable IS this\n"
                "    // object, so `F &` binds the caller's own slot. Ownership is the env's tag bit.\n"
                "    void* code_; void* env_;\n"
@@ -3079,7 +3079,21 @@ const char* LLVMBackend::CxxClosureWrapperPreamble()
                "    template <class... U> typename __cflat_closure_return<R>::type operator()(U&&... a) const {\n"
                "        void* env = reinterpret_cast<void*>(\n"
                "            reinterpret_cast<__UINTPTR_TYPE__>(env_) & ~static_cast<__UINTPTR_TYPE__>(1));\n"
-               "        if constexpr ((__cflat_closure_arg<A>::split || ... || false)) {\n"
+               // E is the CFlat ABI entry (args..., env, code) for by-value class signatures.
+               "        if constexpr (E != nullptr) {\n"
+               "            if constexpr ((__cflat_closure_arg<A>::split || ... || false)) {\n"
+               "                auto lowered = std::tuple_cat(__cflat_closure_arg<A>::lower(static_cast<U&&>(a))..., std::tuple<void*, void*>(env, code_));\n"
+               "                return std::apply([](auto&&... v) -> typename __cflat_closure_return<R>::type {\n"
+               "                    auto call = reinterpret_cast<R (*)(std::remove_reference_t<decltype(v)>...)>(E);\n"
+               "                    if constexpr (std::is_void_v<R>) { call(static_cast<decltype(v)&&>(v)...); }\n"
+               "                    else return __cflat_closure_return<R>::convert(call(static_cast<decltype(v)&&>(v)...));\n"
+               "                }, std::move(lowered));\n"
+               "            } else {\n"
+               "            auto call = reinterpret_cast<R (*)(typename __cflat_closure_arg<A>::type..., void*, void*)>(E);\n"
+               "            if constexpr (std::is_void_v<R>) { call(__cflat_closure_arg<A>::make(static_cast<U&&>(a))..., env, code_); }\n"
+               "            else return __cflat_closure_return<R>::convert(call(__cflat_closure_arg<A>::make(static_cast<U&&>(a))..., env, code_));\n"
+               "            }\n"
+               "        } else if constexpr ((__cflat_closure_arg<A>::split || ... || false)) {\n"
                "            auto lowered = std::tuple_cat(__cflat_closure_arg<A>::lower(static_cast<U&&>(a))..., std::tuple<void*>(env));\n"
                "            return std::apply([this](auto&&... v) -> typename __cflat_closure_return<R>::type {\n"
                "                auto call = reinterpret_cast<R (*)(std::remove_reference_t<decltype(v)>...)>(code_);\n"
@@ -3700,6 +3714,9 @@ std::string LLVMBackend::CxxClosureArgumentRefusal(NamedVariable& arg, const std
             slot = temp;
         }
         EnsureCxxClosureEnvHelpers();
+        // By-value classes: the C++ object calls through an ABI entry, named in its type.
+        if (const std::string entry = GetOrCreateCxxClosureAbiEntry(signature, ret, params); !entry.empty())
+            signature += ", &" + entry;
         NamedVariable wrapped;
         wrapped.Primary = slot;
         wrapped.BaseType = slot->getType();

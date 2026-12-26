@@ -1110,12 +1110,29 @@ bool LLVMBackend::EmitCxxStructorCall(const std::string& typeName,
             }
         // The argument values are loaded: a by-value `move f` nulls its source BEFORE the call, so
         // a write the constructor makes to the source survives (no after-call pass nulls it).
-        if (callArgVars != nullptr)
-            for (size_t i = 0; i < callArgVars->size() && i + 1 < st.params.size(); ++i)
-                NullExplicitFunctionMoveToValue(st.params[i + 1], (*callArgVars)[i]);
+        // The before-call transfer pass, as a C++ method call runs it: a `move p` into a `T*`
+        // parameter is consumed here, not only after the call.
+        std::vector<NamedVariable> transferArgs;
+        if (callArgVars != nullptr && !callArgVars->empty())
+        {
+            NamedVariable self;
+            self.Primary = slot;
+            self.Storage = slot;
+            self.BaseType = slot->getType();
+            if (!st.params.empty()) self.TypeAndValue = st.params.front();
+            transferArgs.reserve(callArgVars->size() + 1);
+            transferArgs.push_back(std::move(self));
+            transferArgs.insert(transferArgs.end(), callArgVars->begin(), callArgVars->end());
+            ApplyMoveParamTransfer(typeName, st.params, transferArgs,
+                                   /*paramsCarryAllocAlign=*/false,
+                                   /*calleeIsMethod=*/false,
+                                   /*beforeCall=*/true,
+                                   /*calleeIsCxx=*/true);
+        }
         // A constructor or assignment without noexcept can throw into this frame's cleanup.
         const bool mayUnwind = CalleeMayUnwind(sym);
         HandOverCxxRegisterArguments(sym, indirectArgAddrs, args);
+        RefuseUnplannedCallbackArguments(args);
         if (recipe.hasLowering)
             EmitAbiLoweredCall(sym, args, assignmentResultTemp,
                                indirectArgAddrs.empty() ? nullptr : &indirectArgAddrs,
@@ -1132,22 +1149,12 @@ bool LLVMBackend::EmitCxxStructorCall(const std::string& typeName,
             if (assignmentResultLiveFlag != nullptr)
                 builder->CreateStore(builder->getInt1(true), assignmentResultLiveFlag);
         }
-        if (callArgVars != nullptr && !callArgVars->empty())
-        {
-            NamedVariable self;
-            self.Primary = slot;
-            self.Storage = slot;
-            self.BaseType = slot->getType();
-            if (!st.params.empty()) self.TypeAndValue = st.params.front();
-            std::vector<NamedVariable> transferArgs;
-            transferArgs.reserve(callArgVars->size() + 1);
-            transferArgs.push_back(std::move(self));
-            transferArgs.insert(transferArgs.end(), callArgVars->begin(), callArgVars->end());
+        if (!transferArgs.empty())
             ApplyMoveParamTransfer(typeName, st.params, transferArgs,
                                    /*paramsCarryAllocAlign=*/false,
                                    /*calleeIsMethod=*/false,
-                                   /*beforeCall=*/false);
-        }
+                                   /*beforeCall=*/false,
+                                   /*calleeIsCxx=*/true);
         return true;
     }
 
