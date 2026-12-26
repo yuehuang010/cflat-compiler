@@ -50,6 +50,11 @@ move DelelemR1Tracked** delppMakeOwned()
 int delresR1DtorCount = 0;
 struct DelresR1Tracked { int v = 0; ~DelresR1Tracked() { delresR1DtorCount++; } };
 
+// CTORIN2: a string temporary passed to a constructor that borrows it dies with the full expression.
+string ctorArgText(int n) { return "a constructor argument long enough to allocate {n}"; }
+struct CtorArgText { int n = 0; CtorArgText(string s, int x) { n = (int)s.length() + x; } };
+struct CtorArgHolder { CtorArgText k = default; CtorArgHolder(int a) : k(ctorArgText(a), 2) { } };
+
 struct T451ConstFieldValue
 {
     const int id = 0;
@@ -1529,6 +1534,60 @@ int _chainEscArray() {
     delete[1] h;
     return got;
 }
+// HOLDESC: a chained store into a holder that escapes (returned, copied out, stored outside) keeps the block alive.
+// _rawEscProbeAfter reuses a freed block for its probe, so a use-after-free reads 99 instead of the stored value.
+struct HoldHolder { int pad = 0; RawEscNode* p = nullptr; };
+struct HoldWrap { int pad = 0; HoldHolder inn = default; };
+RawEscNode* _holdGlobal = nullptr;
+void _holdPut(RawEscNode** out, RawEscNode* v) { *out = v; }
+HoldHolder _holdRetStruct() { HoldHolder h = default; RawEscNode* x = nullptr; h.p = x = new RawEscNode(); x->v = 41; return h; }
+RawEscNode* _holdRawRet() { RawEscNode* a = new RawEscNode(); RawEscNode* b = nullptr; a->next = b = new RawEscNode(); b->v = 42; return a; }
+HoldWrap _holdRetNested() { HoldWrap w = default; RawEscNode* x = nullptr; w.inn.p = x = new RawEscNode(); x->v = 43; return w; }
+RawEscNode* _holdRetArray() { RawEscNode* arr[2] = default; RawEscNode* x = nullptr; arr[1] = x = new RawEscNode(); x->v = 44; return arr[1]; }
+int _holdGlobalCopy() { HoldHolder h = default; RawEscNode* x = nullptr; h.p = x = new RawEscNode(); x->v = 45; _holdGlobal = h.p; return 0; }
+RawEscNode* _holdRelayLocal() { HoldHolder h = default; RawEscNode* x = nullptr; h.p = x = new RawEscNode(); x->v = 46; RawEscNode* t = h.p; return t; }
+int _holdOutParam() { RawEscNode* res = nullptr; { HoldHolder h = default; RawEscNode* x = nullptr; h.p = x = new RawEscNode(); x->v = 47; _holdPut(&res, h.p); } int got = _rawEscProbeAfter(res); delete res; return got; }
+int _holdFieldCopy() { HoldHolder keep = default; { HoldHolder h = default; RawEscNode* x = nullptr; h.p = x = new RawEscNode(); x->v = 48; keep.p = h.p; } int got = _rawEscProbeAfter(keep.p); RawEscNode* f = move keep.p; delete f; return got; }
+// HOLDESC r2: the release is given up only when the holder's block can still be reached, or is already freed.
+int _holdLive = 0;
+struct HoldNode { int v = 0; HoldNode* next = nullptr; HoldNode() { _holdLive = _holdLive + 1; } ~HoldNode() { _holdLive = _holdLive - 1; } };
+HoldNode* _holdSink = nullptr;
+int _holdProbeAfter(HoldNode* held) { HoldNode* probe = new HoldNode(); probe->v = 99; int got = held->v; delete probe; return got; }
+struct HoldList {
+    HoldNode* head = nullptr; HoldNode* tail = nullptr; int count = 0; string name = default;
+    int first() { return head.v; }
+    void drain() { HoldNode* p = move head; while (p != nullptr) { HoldNode* n = p.next; delete p; p = n; } }
+    HoldNode* take() { return move head; }
+    void publish() { _holdSink = head; }
+    void rotate() { tail = head; count = count + 1; }
+};
+struct HoldOwner { int pad = 0; HoldNode* head = nullptr; ~HoldOwner() { HoldNode* p = move head; if (p != nullptr) delete p; } };
+struct HoldOwnerWrap { int pad = 0; HoldOwner inner = default; };
+int _holdPeek(HoldNode* p) { return p.v; }
+int _holdSum(HoldNode* h) { int s = 0; for (HoldNode* p = h; p != nullptr; p = p.next) { s = s * 10 + p.v; } return s; }
+void _holdPublish(HoldList* l) { _holdSink = l.head; }
+int _holdMethodResult() { HoldList h = default; h.name = "nm"; HoldNode* x = nullptr; h.head = x = new HoldNode(); x.v = 4; int n = (int)h.name.length(); return h.first() * 10 + n; }
+int _holdBorrowedArgs() { HoldList h = default; HoldNode* x = nullptr; h.head = x = new HoldNode(); x.v = 4; int seen = _holdPeek(h.head); h.rotate(); return seen * 10 + h.head.v; }
+int _holdWalkRawList() { HoldNode* a = new HoldNode(); a.v = 1; HoldNode* b = nullptr; a.next = b = new HoldNode(); b.v = 4; int s = _holdSum(a); delete a; return s; }
+int _holdFiveDeep() { HoldNode* a = new HoldNode(); HoldNode* b = nullptr; HoldNode* c = nullptr; HoldNode* d = nullptr; HoldNode* e = nullptr; a.next = b = new HoldNode(); b.next = c = new HoldNode(); c.next = d = new HoldNode(); d.next = e = new HoldNode(); e.v = 9; return a.next.next.next.next.v; }
+HoldNode* _holdThreeReturned() { HoldNode* a = new HoldNode(); HoldNode* b = nullptr; HoldNode* c = nullptr; a.next = b = new HoldNode(); b.next = c = new HoldNode(); c.v = 8; return a; }
+HoldList _holdPathReturned() { HoldList l = default; HoldNode* a = nullptr; l.head = a = new HoldNode(); HoldNode* b = nullptr; l.head.next = b = new HoldNode(); HoldNode* c = nullptr; l.head.next.next = c = new HoldNode(); c.v = 6; return l; }
+struct HoldPlain { HoldNode* head = nullptr; HoldNode* tail = nullptr; };
+int _holdPathSummed() { HoldPlain l = default; HoldNode* a = nullptr; l.head = a = new HoldNode(); a.v = 1; HoldNode* b = nullptr; l.head.next = b = new HoldNode(); b.v = 2; return _holdSum(l.head); }
+int _holdDrained() { HoldList h = default; HoldNode* x = nullptr; h.head = x = new HoldNode(); x.v = 4; int r = h.first(); h.drain(); return r; }
+int _holdTaken() { HoldList h = default; HoldNode* x = nullptr; h.head = x = new HoldNode(); x.v = 5; HoldNode* t = h.take(); int r = t.v; delete t; return r; }
+int _holdMovedOut() { HoldList h = default; HoldNode* x = nullptr; h.head = x = new HoldNode(); x.v = 6; HoldNode* t = move h.head; int r = t.v; delete t; return r; }
+int _holdPopLoop() { HoldList h = default; HoldNode* x = nullptr; h.head = x = new HoldNode(); x.v = 7; int r = 0; while (h.head != nullptr) { HoldNode* t = move h.head; r = r + t.v; h.head = t.next; delete t; } return r; }
+int _holdPublished() { HoldList h = default; HoldNode* x = nullptr; h.head = x = new HoldNode(); x.v = 8; h.publish(); return 0; }
+int _holdPublishedByAddress() { HoldList h = default; HoldNode* x = nullptr; h.head = x = new HoldNode(); x.v = 9; _holdPublish(&h); return 0; }
+int _holdOwnedByDtor() { HoldOwner h = default; HoldNode* x = nullptr; h.head = x = new HoldNode(); x.v = 2; return h.head.v; }
+int _holdOwnedByNestedDtor() { HoldOwnerWrap h = default; HoldNode* x = nullptr; h.inner.head = x = new HoldNode(); x.v = 3; return h.inner.head.v; }
+int _holdOwnedByHeapDtor() { HoldOwner* h = new HoldOwner(); HoldNode* x = nullptr; h.head = x = new HoldNode(); x.v = 4; int r = h.head.v; delete h; return r; }
+int _holdOwnedInList() { list<HoldOwner> h = default; { HoldOwner e = default; h.add(move e); } HoldNode* x = nullptr; h[0].head = x = new HoldNode(); x.v = 5; return h[0].head.v; }
+// The leaked block is freed through its address, which is not a way the block is kept.
+i64 _holdParamAddress = 0;
+int _holdIntoParam(HoldNode* p) { { HoldList h = default; HoldNode* x = nullptr; h.head = x = new HoldNode(); x.v = 6; p = h.head; } int got = _holdProbeAfter(p); _holdParamAddress = (i64)p; return got; }
+dictionary<int, HoldList> _holdRetDictionary() { dictionary<int, HoldList> h = default; { HoldList e = default; h[1] = move e; } HoldNode* x = nullptr; h[1].head = x = new HoldNode(); x.v = 7; dictionary<int, HoldList> t = h; return t; }
 // CHAINESC controls: the destination dies with the local, so the local still frees its block exactly once.
 struct ChainEscProbeHolder { int pad = 0; NewTempProbe* p = nullptr; };
 struct ChainEscOuterHolder { int pad = 0; ChainEscProbeHolder* h = nullptr; };
@@ -3285,12 +3344,12 @@ extern int main()
     // R22: bare reads must retain the field provenance used by explicit member access.
     total++; passed += Test("r22_implicit_declaration_copy", r22Clean(r22DeclCase, 92, 2u), true);
     total++; passed += Test("r22_implicit_auto_copy", r22Clean(r22AutoCase, 92, 2u), true);
-    total++; passed += Test("r22_implicit_assignment_borrow", r22Clean(r22AssignCase, 92, 2u), true);
+    total++; passed += Test("r22_implicit_assignment_copy", r22Clean(r22AssignCase, 92, 3u), true);
     total++; passed += Test("r22_implicit_list_index_declaration", r22Clean(r22ListIndexDeclCase, 46, 2u), true);
     total++; passed += Test("r22_implicit_list_index_assignment", r22Clean(r22ListIndexAssignCase, 46, 3u), true);
-    total++; passed += Test("r22_reassign_implicit_field", r22Clean(r22ImplicitFieldReassignCase, 47, 2u), true);
-    total++; passed += Test("r22_reassign_explicit_this_field", r22Clean(r22ExplicitFieldReassignCase, 47, 2u), true);
-    total++; passed += Test("r22_reassign_external_field", r22Clean(r22ExternalFieldReassignCase, 47, 2u), true);
+    total++; passed += Test("r22_reassign_implicit_field", r22Clean(r22ImplicitFieldReassignCase, 47, 3u), true);
+    total++; passed += Test("r22_reassign_explicit_this_field", r22Clean(r22ExplicitFieldReassignCase, 47, 3u), true);
+    total++; passed += Test("r22_reassign_external_field", r22Clean(r22ExternalFieldReassignCase, 47, 3u), true);
     total++; passed += Test("r22_value_receiver_copy", r22Clean(r22ValueReceiverCase, 92, 2u), true);
     total++; passed += Test("r22_pointer_receiver_copy", r22Clean(r22PointerReceiverCase, 92, 2u), true);
     total++; passed += Test("r22_generic_string_field_copy", r22Clean(r22GenericCase, 92, 2u), true);
@@ -3321,11 +3380,11 @@ extern int main()
     total++; passed += Test("r22_lambda_implicit_this_copy", r22Clean(r22LambdaCase, 92, 3u), true);
     // Accept-set: existing spellings and adjacent consumers keep their independently measured values/counts.
     total++; passed += Test("r22_explicit_this_accept", r22Clean(r22ExplicitCase, 92, 2u), true);
-    total++; passed += Test("r22_explicit_this_assignment_accept", r22Clean(r22ExplicitAssignCase, 92, 2u), true);
+    total++; passed += Test("r22_explicit_this_assignment_accept", r22Clean(r22ExplicitAssignCase, 92, 3u), true);
     total++; passed += Test("r22_field_store_implicit_accept", r22Clean(r22FieldStoreCase, 92, 2u), true);
     total++; passed += Test("r22_field_store_explicit_accept", r22Clean(r22FieldStoreExplicitCase, 92, 2u), true);
     total++; passed += Test("r22_external_field_accept", r22Clean(r22ExternalFieldCase, 92, 2u), true);
-    total++; passed += Test("r22_external_field_assignment_accept", r22Clean(r22ExternalAssignCase, 92, 2u), true);
+    total++; passed += Test("r22_external_field_assignment_accept", r22Clean(r22ExternalAssignCase, 92, 3u), true);
     total++; passed += Test("r22_by_value_argument_accept", r22Clean(r22ArgCase, 92, 1u), true);
     total++; passed += Test("r22_return_field_accept", r22Clean(r22ReturnCase, 92, 1u), true);
     total++; passed += Test("r22_brace_field_accept", r22Clean(r22BraceCase, 92, 2u), true);
@@ -3339,7 +3398,7 @@ extern int main()
     total++; passed += Test("r22_parameter_shadow_accept", r22Clean(r22ParameterShadowCase, 46, 3u), true);
     total++; passed += Test("r23_explicit_this_list_index_copy_frees", r22Clean(r23ThisCase, 46, 2u), true);
     total++; passed += Test("r23_external_list_index_copy_frees", r22Clean(r23ExternalCase, 46, 2u), true);
-    total++; passed += Test("r23_borrowed_param_field_assign_copy", r22Clean(r23AssignCase, 92, 2u), true);
+    total++; passed += Test("r23_borrowed_param_field_assign_copy", r22Clean(r23AssignCase, 92, 3u), true);
     {
         u64 before = HeapAudit.reportLeaks();
         int dtorBefore = t352UniqueDtor;
@@ -8459,6 +8518,67 @@ extern int main()
         _chainEscLoopSame();
         total++; passed += Test("CHAINESC r4 same-scope destination in a loop body frees once", _newTempProbeNews * 10 + _newTempProbeDtors, 11);
 
+        // HOLDESC: the chained store into an escaping holder keeps the block the holder hands out (value read after the escape).
+        { HoldHolder r = _holdRetStruct(); int got = _rawEscProbeAfter(r.p); RawEscNode* f = move r.p; delete f; total++; passed += Test("HOLDESC struct holder returned value", got, 41); }
+        { RawEscNode* a = _holdRawRet(); int got = _rawEscProbeAfter(a->next); RawEscNode* f = move a->next; delete f; delete a; total++; passed += Test("HOLDESC raw holder returned value", got, 42); }
+        { HoldWrap w = _holdRetNested(); int got = _rawEscProbeAfter(w.inn.p); RawEscNode* f = move w.inn.p; delete f; total++; passed += Test("HOLDESC nested holder returned value", got, 43); }
+        { RawEscNode* e = _holdRetArray(); int got = _rawEscProbeAfter(e); delete e; total++; passed += Test("HOLDESC array element holder returned value", got, 44); }
+        _holdGlobalCopy();
+        { int got = _rawEscProbeAfter(_holdGlobal); delete _holdGlobal; _holdGlobal = nullptr; total++; passed += Test("HOLDESC holder copied to a global value", got, 45); }
+        { RawEscNode* t = _holdRelayLocal(); int got = _rawEscProbeAfter(t); delete t; total++; passed += Test("HOLDESC holder copied to a local then returned value", got, 46); }
+        total++; passed += Test("HOLDESC holder copied out through an out parameter value", _holdOutParam(), 47);
+        total++; passed += Test("HOLDESC holder copied into an outer field value", _holdFieldCopy(), 48);
+        _holdLive = 0;
+        total++; passed += Test("HOLDESC method result and another field value", _holdMethodResult(), 42);
+        total++; passed += Test("HOLDESC method result and another field live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("HOLDESC borrowing callee and field copy in the holder value", _holdBorrowedArgs(), 44);
+        total++; passed += Test("HOLDESC borrowing callee and field copy in the holder live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("HOLDESC walked raw list value", _holdWalkRawList(), 14);
+        total++; passed += Test("HOLDESC walked raw list live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("HOLDESC five chained blocks value", _holdFiveDeep(), 9);
+        total++; passed += Test("HOLDESC five chained blocks live", _holdLive, 0);
+        { HoldNode* a = _holdThreeReturned(); HoldNode* b = a.next; HoldNode* c = b.next; int got = _holdProbeAfter(c); delete c; delete b; delete a; total++; passed += Test("HOLDESC three chained blocks returned by the root", got, 8); }
+        _holdLive = 0;
+        { HoldList l = _holdPathReturned(); HoldNode* a = l.head; HoldNode* b = a.next; HoldNode* c = b.next; int got = _holdProbeAfter(c); delete c; delete b; delete a; total++; passed += Test("HOLDESC chains by path through a returned holder", got, 6); }
+        _holdLive = 0;
+        total++; passed += Test("HOLDESC chains by path summed value", _holdPathSummed(), 12);
+        total++; passed += Test("HOLDESC chains by path summed live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("HOLDESC method that frees the block value", _holdDrained(), 4);
+        total++; passed += Test("HOLDESC method that frees the block live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("HOLDESC block taken by a method and deleted value", _holdTaken(), 5);
+        total++; passed += Test("HOLDESC block taken by a method and deleted live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("HOLDESC block moved out and deleted value", _holdMovedOut(), 6);
+        total++; passed += Test("HOLDESC block moved out and deleted live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("HOLDESC pop loop value", _holdPopLoop(), 7);
+        total++; passed += Test("HOLDESC pop loop live", _holdLive, 0);
+        _holdPublished();
+        { int got = _holdProbeAfter(_holdSink); delete _holdSink; _holdSink = nullptr; total++; passed += Test("HOLDESC method that stores the block value", got, 8); }
+        _holdPublishedByAddress();
+        { int got = _holdProbeAfter(_holdSink); delete _holdSink; _holdSink = nullptr; total++; passed += Test("HOLDESC callee given the holder address stores the block value", got, 9); }
+        _holdLive = 0;
+        total++; passed += Test("HOLDESC holder destructor owns the field value", _holdOwnedByDtor(), 2);
+        total++; passed += Test("HOLDESC holder destructor owns the field live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("HOLDESC nested holder destructor owns the field value", _holdOwnedByNestedDtor(), 3);
+        total++; passed += Test("HOLDESC nested holder destructor owns the field live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("HOLDESC heap holder destructor owns the field value", _holdOwnedByHeapDtor(), 4);
+        total++; passed += Test("HOLDESC heap holder destructor owns the field live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("HOLDESC list element destructor owns the field value", _holdOwnedInList(), 5);
+        total++; passed += Test("HOLDESC list element destructor owns the field live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("HOLDESC holder copied into a parameter value", _holdIntoParam(nullptr), 6);
+        { HoldNode* f = (HoldNode*)_holdParamAddress; delete f; }
+        { dictionary<int, HoldList> d = _holdRetDictionary(); int got = _holdProbeAfter(d[1].head); HoldNode* f = d[1].head; d[1].head = nullptr; delete f; total++; passed += Test("HOLDESC returned dictionary holder value", got, 7); }
+
         // T222: `?.` chains on owned temps. The count legs fail on the pre-T222 build (the receiver leaked);
         // a pointer result into the receiver stays a leak like `->`, so those legs pin the value only.
         _chainNews = 0; _chainDtors = 0;
@@ -9135,6 +9255,30 @@ extern int main()
         }
         bool ok = selectedOnce && delresR1DtorCount == 2 && HeapAudit.reportLeaks() == before;
         total++; passed += Test("delete_nonnull_coalesce_left_owner", ok, true);
+    }
+
+    {
+        u64 before = HeapAudit.reportLeaks();
+        int seen = 0;
+        {
+            CtorArgHolder h = CtorArgHolder(1);
+            seen = h.k.n;
+        }
+        bool ok = seen == 50 && HeapAudit.reportLeaks() == before;
+        total++; passed += Test("ctor_list_string_temporary_argument", ok, true);
+    }
+
+    {
+        u64 before = HeapAudit.reportLeaks();
+        int seen = 0;
+        {
+            string text = ctorArgText(1);
+            CtorArgText* p = new CtorArgText(move text, 2);
+            seen = p.n;
+            delete p;
+        }
+        bool ok = seen == 50 && HeapAudit.reportLeaks() == before;
+        total++; passed += Test("new_moved_string_argument", ok, true);
     }
 
     if (passed == total)

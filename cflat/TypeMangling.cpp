@@ -1299,6 +1299,13 @@ bool DemangleFunctionSymbol(const LLVMBackend& compiler, std::string_view symbol
     return false;
 }
 
+std::string_view StripConstTwinSuffix(std::string_view name)
+{
+    if (name.ends_with(ConstTwinSymbolSuffix))
+        name.remove_suffix(ConstTwinSymbolSuffix.size());
+    return name;
+}
+
 std::string SpellFunctionSymbol(const LLVMBackend& compiler, std::string_view symbol)
 {
     FunctionSymbolSpelling spelling;
@@ -1309,14 +1316,16 @@ std::string SpellFunctionSymbol(const LLVMBackend& compiler, std::string_view sy
             return PrintTypeSpelling(compiler, type);
         return std::string(symbol);
     }
-    std::string result = spelling.name + "(";
+    const std::string_view base = StripConstTwinSuffix(spelling.name);
+    std::string result = std::string(base) + "(";
     for (size_t i = 0; i < spelling.parameters.size(); i++)
     {
         if (i != 0) result += ", ";
         if (i < spelling.move.size() && spelling.move[i]) result += "move ";
         result += PrintTypeSpelling(compiler, spelling.parameters[i]);
     }
-    return result + ")";
+    result += ")";
+    return base.size() != spelling.name.size() ? result + " const" : result;
 }
 
 // A C++ class-template static member is keyed `Owner$args.member`: the owner goes through

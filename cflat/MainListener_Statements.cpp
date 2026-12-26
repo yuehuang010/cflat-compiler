@@ -5263,6 +5263,11 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
             compiler->lastOwningResult = false;
             returnNV = ParseAssignmentExpressionNamed(assignExpr, ResultUse::ReturnOperand);
             trivialCxxMoveSite_ = nullptr;
+            // `return s` of a local a leaving closure took would hand back an emptied value.
+            if (returnNV.Storage != nullptr && returnNV.FieldName.empty() && !returnNV.IsElementAccess)
+                if (auto* source = compiler->FindStackVariableByStorage(returnNV.Storage);
+                    source != nullptr && source->MovedByLeavingClosure && source->IsMoved)
+                    LogMovedUse(assignExpr, compiler->FindVariableNameByStorage(returnNV.Storage));
             if (!compiler->currentFunctionReturnTV.IsAlias && compiler->currentFunction != nullptr
                 && compiler->currentFunction->getReturnType()
                     == llvm::StructType::getTypeByName(*compiler->context, "string"))
@@ -7566,25 +7571,28 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
 
         // Bond return check: bonded value may only be returned if all its sources
         // are 'bond' parameters of the current function (not locals).
-        auto checkBondSources = [&](const std::vector<std::string>& sources) {
+        auto checkBondSources = [&](const std::vector<std::string>& sources, bool closure) {
             for (const auto& source : sources)
             {
                 auto funcArg = compiler->GetFunctionArgument(source);
                 if (funcArg.GetValue() == nullptr || !funcArg.TypeAndValue.IsBond)
-                    LogErrorContext(errCtx, std::format("returning bonded value whose source '{}' is not a 'bond' parameter - bonded values cannot escape their source's scope", source));
+                    LogErrorContext(errCtx, std::format("returning bonded value whose source '{}' is not a 'bond' parameter - bonded values cannot escape their source's scope{}",
+                        source, closure ? compiler->BondedCopyHint({ source }) : std::string()));
             }
         };
         auto checkBondedReturn = [&](auto&& self,
                 const LLVMBackend::NamedVariable& value) -> void {
             if (value.IsBonded)
-                checkBondSources(value.RareFields.get().BondedSources);
+                checkBondSources(value.RareFields.get().BondedSources,
+                    value.TypeAndValue.TypeName == "__closure_fat_ptr");
             if (value.IsTupleLiteral)
                 for (const auto& element : value.RareFields.get().TupleLiteralElements)
                     self(self, element);
         };
         checkBondedReturn(checkBondedReturn, returnNV);
         if (compiler->lastCallIsBonded)
-            checkBondSources(compiler->lastCallBondedSources);
+            checkBondSources(compiler->lastCallBondedSources,
+                returnNV.TypeAndValue.TypeName == "__closure_fat_ptr");
 
         // Returning an owning field of a by-value temp (`return makeToken().text;`).
         if (returnNV.FromOwningTempField
@@ -8564,6 +8572,8 @@ void MainListener::NoteCompiledBody(CFlatParser::FunctionDefinitionContext* func
 
 void MainListener::ReleaseCompiledBodies()
 {
+        closureUses_.clear();
+        bodyHoldsLambda_.clear();
         for (const auto& pending : pendingInstantiations) compilerLLVM->HoldBodyOf(pending.site);
         for (auto* body : compiledBodies_)
             if (!compilerLLVM->IsBodyHeld(body)) parser->ReleaseBody(body);
@@ -8619,6 +8629,15 @@ void MainListener::ParseStatement(CFlatParser::StatementContext* statement) {
         } flushAtEnd{ compiler };
         if (statement->iterationStatement() == nullptr && statement->vectorizeStatement() == nullptr)
         {
+            // A loop body: locals it declares are fresh every iteration.
+            const bool loopBody = RuleAs<CFlatParser::IterationStatementContext>(statement->parent) != nullptr;
+            if (loopBody)
+                loopBodyDeclFloors_.emplace_back(statement->parent, compiler->PeekDeclSequence());
+            struct PopLoopFloor
+            {
+                decltype(loopBodyDeclFloors_)* floors;
+                ~PopLoopFloor() { if (floors != nullptr) floors->pop_back(); }
+            } popFloor{ loopBody ? &loopBodyDeclFloors_ : nullptr };
             ParseStatementBody(statement);
             return;
         }

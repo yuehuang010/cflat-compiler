@@ -1267,6 +1267,22 @@ void ForwardRefScanner::ScanFunctionDefinition(CFlatParser::FunctionDefinitionCo
                 defaultContexts[i] = { params[i].DefaultValue, namespaceName, contextParams, {}, {} };
         compiler->CreateFunctionDeclaration(name, returnType, allParams, returnType.external, varargs,
                                             returnsOwned, isMethod, returnType.CallConv, linkageName);
+        // A closure argument asks this body whether the parameter is only called: keep it. Not a core
+        // body: the compiler cache has none, and the answer must not depend on the cache.
+        const bool takesClosure = func->compoundStatement() != nullptr
+            && !compiler->CurrentSourceIsCoreLibrary() && std::ranges::any_of(params,
+            [&](const auto& param) { return param.TypeName == "__closure_fat_ptr"
+                || compiler->GetEncodedClosureType(param.TypeName) != nullptr; });
+        const auto recordClosureBody = [&](const std::string& symbolName) {
+            if (auto functions = compiler->functionTable.find(name); functions != compiler->functionTable.end())
+                for (auto& symbol : functions->second)
+                    if (symbol.UniqueName == symbolName && symbol.Function != nullptr && !symbol.IsCxx)
+                        compiler->closureTakingBodies[symbol.Function] = func; };
+        if (takesClosure)
+        {
+            compiler->HoldBodyOf(func->compoundStatement());
+            recordClosureBody(uniqueName);
+        }
         if (!returnType.external && structName.empty() && namespaceName.empty())
             if (const int identity = IdentityReturnParamIndex(func, params, returnType); identity >= 0)
                 if (auto functions = compiler->functionTable.find(name); functions != compiler->functionTable.end())
@@ -1586,6 +1602,7 @@ void ForwardRefScanner::ScanFunctionDefinition(CFlatParser::FunctionDefinitionCo
             compiler->CreateFunctionDeclaration(name, returnType, wrapperParams, false, false);
             const std::string wrapperUniqueName = compiler->ComputeMangledName(
                 name, returnType, wrapperParams, false);
+            if (takesClosure) recordClosureBody(wrapperUniqueName);
             if (auto table = compiler->functionTable.find(name); table != compiler->functionTable.end())
                 for (auto& symbol : table->second)
                     if (symbol.UniqueName == wrapperUniqueName && !symbol.IsCxx)

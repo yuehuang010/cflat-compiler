@@ -1,0 +1,4 @@
+// $cursor line=0 col=50
+// $expect hover contains="int CiHov.width"
+struct CiHov { int width = 0; CiHov(int value) : width(value) { } };
+extern int main() { CiHov h = CiHov(2); return h.width - 2; }

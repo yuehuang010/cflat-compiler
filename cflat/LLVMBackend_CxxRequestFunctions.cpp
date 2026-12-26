@@ -1341,6 +1341,7 @@ bool LLVMBackend::HasUnavailableNestedCxxDefault(const std::string& typeName,
         }
         if (GetFunction(typeName) == nullptr)
             return false;
+        if (HasNoArgListConstructor(typeName)) return false;
         for (const auto& field : GetDataStructure(typeName).StructFields)
         {
             if (field.Pointer || field.BraceInitializer != nullptr
@@ -1927,7 +1928,13 @@ std::string LLVMBackend::CxxSameClassAssignmentRefusal(const std::string& typeNa
         std::string ownerSpelling;
         auto groupIt = cxxTypeOwnerGroup_.find(typeName);
         if (groupIt == cxxTypeOwnerGroup_.end() || !CxxSpellingForCflatType(typeName, ownerSpelling))
+        {
+            // An unnamed member type has no spelling to ask clang with: the recorded verdict decides.
+            if (typeName.find("__anon") != std::string::npos && CxxSameClassAssignmentRefused(typeName, kinds))
+                refusal = std::format("cannot assign '{}': C++ deletes its assignment (a const or "
+                    "non-copyable member); assign its fields instead", DisplayCxxClassName(typeName));
             return refusal;
+        }
         CxxRequestGroup group = MakeCxxClassRequestGroup(groupIt->second, typeName);
         if (group.headers.empty()) return refusal;
         const bool constSource = (kind & (cflat_cinterop::CxxAssignRefusedConstLvalue

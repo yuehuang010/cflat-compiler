@@ -1,0 +1,49 @@
+// A '?:' / '??' brace source is refused wherever the assignment `h.f = <source>` is refused.
+interface Shape { int v(); };
+class Box : Shape { int k = 0; Box(int x) { k = x; } int v() { return k; } };
+struct Owner { unique Shape a = default; };
+struct Held { unique Box* f = nullptr; };
+
+expect_error("cannot store borrowed parameter 'g1' into unique field 'Owner.a'") {
+    void borrowedClassArms(bool c, Box* g1, Box* g2) {
+        Owner h = { a = c ? g1 : g2 };
+    }
+}
+expect_error("cannot assign a borrowed value to unique interface field 'Owner.a'") {
+    void borrowedInterfaceArms(bool c, Shape i1, Shape i2) {
+        Owner h = { a = c ? i1 : i2 };
+    }
+}
+expect_error("cannot store the address of a stack or global value into unique field 'Held.f'") {
+    void stackArm(bool c) {
+        Box s = Box(1);
+        unique Box* q = new Box(2);
+        Held h = { f = c ? &s : q };
+    }
+}
+expect_error("cannot cast an aggregate value - cannot initialize or assign") {
+    void valueArms(bool c) {
+        Box s1 = Box(1);
+        Box s2 = Box(2);
+        Owner h = { a = c ? s1 : s2 };
+    }
+}
+
+// An earlier field's owning call does not vouch for a later borrowed join; a borrowed 'move' hands nothing over.
+move Shape makeShape(int x) { return new Box(x); }
+struct Two { Shape a = nullptr; unique Shape u = nullptr; };
+expect_error("cannot assign a borrowed value to unique interface field 'Two.u'") {
+    void staleOwnedFlag(bool c, Shape i, Shape j) {
+        Two h = { a = makeShape(4), u = c ? i : j };
+    }
+}
+expect_error("cannot assign a borrowed value to unique interface field 'Two.u'") {
+    void staleOwnedFlagList(bool c, Shape i) {
+        Two h = { a = makeShape(4), u = c ? i : nullptr };
+    }
+}
+expect_error("cannot assign a borrowed value to unique interface field 'Owner.a'") {
+    void borrowedMoveArm(bool c, Shape i) {
+        Owner h = { a = c ? move i : nullptr };
+    }
+}

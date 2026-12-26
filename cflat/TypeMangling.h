@@ -68,6 +68,11 @@ const std::vector<std::string>* GenericValueDefaultsFor(const LLVMBackend& compi
                                                         std::string_view base);
 bool IsThinMangledClosure(std::string_view mangled);
 
+// A native const twin (`get() const` beside `get()`) mangles as "get$const": the const this is not
+// in the parameter spelling, so the suffix is the only thing that tells the two symbols apart.
+inline constexpr std::string_view ConstTwinSymbolSuffix = "$const";
+// The source function name of a symbol name, without a ConstTwinSymbolSuffix.
+std::string_view StripConstTwinSuffix(std::string_view name);
 std::string MangleFunctionSymbol(const LLVMBackend& compiler, std::string_view name,
                                  const LLVMBackend::TypeAndValue& returnType,
                                  const std::vector<LLVMBackend::TypeAndValue>& parameters,

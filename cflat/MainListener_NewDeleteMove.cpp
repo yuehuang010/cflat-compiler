@@ -1458,9 +1458,12 @@ LLVMBackend::NamedVariable MainListener::ParseNewExpression(CFlatParser::NewExpr
                     {
                         const std::string namedParam = namedArg->Identifier() != nullptr
                             ? namedArg->Identifier()->getText() : std::string();
+                        BraceArgShape shape;
+                        shape.arity = namedArgs.size();
+                        shape.braceList = namedArg->initializerList();
                         const std::string structType = ResolveInitializerArgType(
                             namedArg, typeName, namedParam.empty() ? static_cast<int>(argIndex) : -1,
-                            namedParam);
+                            namedParam, shape);
                         if (structType.empty()) break;
                         if (compiler->IsCxxRecord(structType))
                         {
@@ -2940,7 +2943,7 @@ LLVMBackend::NamedVariable MainListener::ParseDeleteOperand(
 bool MainListener::IsDirectCallArgument(antlr4::ParserRuleContext* ctx) {
         for (auto* node = ctx->parent; node != nullptr; )
         {
-            if (RuleAs<CFlatParser::ArgumentNamedExpressionContext>(node) != nullptr)
+            if (IsCallArgumentNode(node))
                 return true;
             auto* rule = TreeAs<antlr4::ParserRuleContext>(node);
             if (rule == nullptr || rule->children.size() != 1) return false;

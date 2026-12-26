@@ -5424,7 +5424,9 @@ std::string getFunctionSignatureText(CFlatParser::FunctionDefinitionContext* ctx
     if (!body || !startTok) return getFunctionName(ctx);
     auto* input = startTok->getInputStream();
     size_t a = startTok->getStartIndex();
-    size_t b = body->getStart()->getStartIndex();
+    auto* initializers = ctx->constructorInitializerList();
+    size_t b = initializers != nullptr ? initializers->getStart()->getStartIndex()
+                                       : body->getStart()->getStartIndex();
     if (!input || b <= a) return getFunctionName(ctx);
 
     std::string raw = input->getText(antlr4::misc::Interval(a, b - 1));
@@ -5969,12 +5971,26 @@ bool IsLastBareUseInScope(antlr4::ParserRuleContext* useCtx, const std::string& 
         for (auto* child : node->children) self(self, child);
     };
     collect(collect, body);
+    // A constructor's list runs before its body, in field order rather than token order: a use in
+    // the list is the last one only when the name occurs nowhere else in the list or the body.
+    for (antlr4::tree::ParseTree* node = useCtx; node != nullptr && node != body; node = node->parent)
+        if (auto* fn = RuleAs<CFlatParser::FunctionDefinitionContext>(node->parent))
+        {
+            if (node != fn->constructorInitializerList()) break;
+            collect(collect, node);
+            if (occurrences.size() > 1) return false;
+            break;
+        }
 
     const size_t useToken = (size_t)useCtx->getStart()->getTokenIndex();
+    // Later at run time: lexically later, or in the destination of a right-first assignment.
+    auto isLater = [&](size_t token) {
+        return token > useToken || IsReadByOpenRightFirstDestination(useCtx, token);
+    };
     auto occursIn = [&](antlr4::tree::ParseTree* node) {
         const auto interval = node->getSourceInterval();
         for (const auto& occurrence : occurrences)
-            if (occurrence.token > useToken && (ssize_t)occurrence.token >= interval.a
+            if (isLater(occurrence.token) && (ssize_t)occurrence.token >= interval.a
                 && (ssize_t)occurrence.token <= interval.b)
                 return true;
         return false;
@@ -6079,7 +6095,7 @@ bool IsLastBareUseInScope(antlr4::ParserRuleContext* useCtx, const std::string& 
                 bool inLambda = false;
                 for (auto* parent = primary->parent; parent != nullptr && parent != scope; parent = parent->parent)
                     if (RuleAs<CFlatParser::LambdaExpressionContext>(parent) != nullptr) inLambda = true;
-                if (open == nullptr || open->getText() != "(" || inLambda || token > useToken) safe = false;
+                if (open == nullptr || open->getText() != "(" || inLambda || isLater(token)) safe = false;
                 return;
             }
             for (auto* child : node->children) self(self, child);
@@ -6099,12 +6115,12 @@ bool IsLastBareUseInScope(antlr4::ParserRuleContext* useCtx, const std::string& 
         }
         if (occurrence.inNestedLambda)
         {
-            if (occurrence.token > useToken || occurrence.lambdaDepth != 1
+            if (isLater(occurrence.token) || occurrence.lambdaDepth != 1
                 || !closureDeadAfterUse(occurrence.lambda))
                 return false;
             continue;
         }
-        if (occurrence.token > useToken) later = true;
+        if (isLater(occurrence.token)) later = true;
     }
     if (!found) return false;
     return !later || (returnEndsPath && returnGuarded());
@@ -6440,7 +6456,7 @@ static bool IsCallCalleeIdentifier(antlr4::tree::ParseTree* identifier);
 struct NamedLambdaLeaveScanner
 {
     using Declaration = CFlatParser::InitDeclaratorContext;
-    struct Event { size_t token; bool uncertain; };
+    struct Event { size_t token; bool uncertain; ClosureLeave leave = {}; };
     struct Reference
     {
         size_t token;
@@ -6645,15 +6661,41 @@ struct NamedLambdaLeaveScanner
         if (identifier == nullptr) return;
         if (Declaration* declaration = Resolve(identifier->getText()))
         {
-            leaves[declaration].push_back({ Token(value), Uncertain(value) });
+            leaves[declaration].push_back({ Token(value), Uncertain(value), { value } });
         }
     }
 
-    void MarkIdentifier(antlr4::tree::TerminalNode* identifier)
+    // The by-value local whose method is called with `argument` (`l.add(move f)`, `w.l.add(move f)`).
+    Declaration* ReceiverOf(antlr4::tree::ParseTree* argument) const
+    {
+        auto* call = argument->parent == nullptr ? nullptr
+            : RuleAs<CFlatParser::PostfixExpressionContext>(argument->parent->parent);
+        if (call == nullptr || call->children.size() < 3) return nullptr;
+        for (auto* part : call->children)
+        {
+            if (part == argument->parent) break;
+            if (NamedLambdaContainsToken(part, CFlatParser::Arrow)) return nullptr;
+        }
+        bool moved = false;
+        auto* root = NamedLambdaValueIdentifier(call->children.front(), false, moved);
+        // A plain call has the callee's name there, not a receiver.
+        if (root == nullptr || NamedLambdaContainsToken(call->children[1], CFlatParser::LeftParen)) return nullptr;
+        Declaration* declaration = Resolve(root->getText());
+        auto* list = declaration == nullptr ? nullptr
+            : RuleAs<CFlatParser::InitDeclaratorListContext>(declaration->parent);
+        auto* statement = list == nullptr ? nullptr : RuleAs<CFlatParser::DeclarationContext>(list->parent);
+        if (statement == nullptr || staticDeclarations.contains(declaration)) return nullptr;
+        for (auto* specifier : statement->declarationSpecifiers()->declarationSpecifier())
+            if (specifier->pointer() != nullptr) return nullptr;
+        return declaration;
+    }
+
+    void MarkIdentifier(antlr4::tree::TerminalNode* identifier, antlr4::tree::ParseTree* argument)
     {
         if (loopDepth == 0 && identifier != nullptr)
             if (Declaration* declaration = Resolve(identifier->getText()))
-                leaves[declaration].push_back({ Token(identifier->parent), Uncertain(identifier) });
+                leaves[declaration].push_back({ Token(identifier->parent), Uncertain(identifier),
+                    { identifier, ReceiverOf(argument) } });
     }
 
     static bool IsPlainRebindTarget(const Reference& reference)
@@ -6774,12 +6816,12 @@ struct NamedLambdaLeaveScanner
             auto* value = argument->assignmentExpression();
             bool moved = false;
             auto* identifier = NamedLambdaValueIdentifier(value, true, moved);
-            if (moved && identifier != nullptr) MarkIdentifier(identifier);
+            if (moved && identifier != nullptr) MarkIdentifier(identifier, argument);
             else if (NamedLambdaContainsToken(value, CFlatParser::Move))
             {
                 std::vector<antlr4::tree::TerminalNode*> identifiers;
                 NamedLambdaCollectIdentifiers(value, identifiers);
-                if (identifiers.size() == 1) MarkIdentifier(identifiers.front());
+                if (identifiers.size() == 1) MarkIdentifier(identifiers.front(), argument);
             }
         }
         if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node))
@@ -6819,7 +6861,7 @@ void MainListener::ScanNamedLambdaLeaves(CFlatParser::FunctionDefinitionContext*
         const auto [declaration, bindingToken] = binding;
         const auto leaves = scan.leaves.find(declaration);
         if (leaves == scan.leaves.end()) continue;
-        bool moves = false;
+        std::vector<ClosureLeave> sites;
         size_t leaveToken = 0;
         const auto rebindEvents = scan.rebinds.find(declaration);
         const bool uncertainRebind = rebindEvents != scan.rebinds.end()
@@ -6837,8 +6879,11 @@ void MainListener::ScanNamedLambdaLeaves(CFlatParser::FunctionDefinitionContext*
                 for (const auto& rebind : rebindEvents->second)
                     if (rebind.token > bindingToken && rebind.token < leave.token)
                     { blocked = true; break; }
-            if (!blocked) { moves = true; leaveToken = leave.token; break; }
+            if (blocked) continue;
+            if (sites.empty()) leaveToken = leave.token;
+            sites.push_back(leave.leave);
         }
+        bool moves = !sites.empty();
         if (moves)
             for (auto* source : scan.captures[lambda])
                 if (std::ranges::any_of(scan.references, [&](const auto& reference) {
@@ -6850,7 +6895,7 @@ void MainListener::ScanNamedLambdaLeaves(CFlatParser::FunctionDefinitionContext*
                     break;
                 }
         const std::string location = NamedLambdaLeaveScanner::Location(lambda);
-        if (moves) namedLambdaLeaves_[location] = true;
+        if (moves) namedLambdaLeaves_[location] = std::move(sites);
         if (moves)
             for (auto* source : scan.captures[lambda])
                 leavingLambdas.push_back({ lambda, source, bindingToken });
@@ -6859,10 +6904,11 @@ void MainListener::ScanNamedLambdaLeaves(CFlatParser::FunctionDefinitionContext*
         for (auto* source : scan.captures[lambda])
             leavingLambdas.push_back({ lambda, source, token });
 
-    for (const auto& leaving : leavingLambdas)
+    // Would moving `leaving.source` into `leaving.lambda` strand an earlier closure? Collects its later uses.
+    auto strandsEarlierClosure = [&](const LeavingLambda& leaving,
+        std::vector<const NamedLambdaLeaveScanner::Reference*>& laterUses) -> bool
     {
         bool escapedBeforeMove = false;
-        std::vector<const NamedLambdaLeaveScanner::Reference*> laterUses;
         for (const auto& [otherLambda, otherBinding] : scan.bindings)
         {
             const auto [otherDeclaration, otherToken] = otherBinding;
@@ -6926,8 +6972,13 @@ void MainListener::ScanNamedLambdaLeaves(CFlatParser::FunctionDefinitionContext*
                 break;
             }
         }
+        return escapedBeforeMove;
+    };
+    for (const auto& leaving : leavingLambdas)
+    {
+        std::vector<const NamedLambdaLeaveScanner::Reference*> laterUses;
         const std::string location = NamedLambdaLeaveScanner::Location(leaving.lambda);
-        if (escapedBeforeMove)
+        if (strandsEarlierClosure(leaving, laterUses))
         {
             namedLambdaMoveBlocked_.insert(location);
             continue;
@@ -6935,6 +6986,27 @@ void MainListener::ScanNamedLambdaLeaves(CFlatParser::FunctionDefinitionContext*
         const std::string sourceName = getDirectDeclName(leaving.source->declarator()->directDeclarator());
         for (const auto* reference : laterUses)
             namedLambdaInvalidUses_.try_emplace(reference->location, sourceName);
+    }
+    // The same answer for every literal, kept for a leave only codegen can see.
+    for (const auto& [lambda, sources] : scan.captures)
+    {
+        const std::string location = NamedLambdaLeaveScanner::Location(lambda);
+        namedLambdaCandidateBlocked_.erase(location);
+        namedLambdaCandidateUses_.erase(location);
+        for (auto* source : sources)
+        {
+            std::vector<const NamedLambdaLeaveScanner::Reference*> laterUses;
+            const size_t token = NamedLambdaLeaveScanner::Token(
+                const_cast<CFlatParser::LambdaExpressionContext*>(lambda));
+            if (strandsEarlierClosure({ lambda, source, token }, laterUses))
+            {
+                namedLambdaCandidateBlocked_.insert(location);
+                continue;
+            }
+            const std::string sourceName = getDirectDeclName(source->declarator()->directDeclarator());
+            for (const auto* reference : laterUses)
+                namedLambdaCandidateUses_[location].emplace_back(reference->location, sourceName);
+        }
     }
 }
 
@@ -8606,7 +8678,8 @@ void ApplyOwningSinkInferenceToBody(const LLVMBackend* compiler,
                                      antlr4::tree::ParseTree* body,
                                      std::vector<LLVMBackend::TypeAndValue>& allParams,
                                      const IfConstEvaluator& evalIfConst,
-                                     const CFlatParser::LambdaExpressionContext* functionLambda)
+                                     const CFlatParser::LambdaExpressionContext* functionLambda,
+                                     CFlatParser::ConstructorInitializerListContext* ctorList)
 {
     if (body == nullptr) return;
     if (std::any_of(allParams.begin(), allParams.end(), [](const auto& p) {
@@ -8621,6 +8694,8 @@ void ApplyOwningSinkInferenceToBody(const LLVMBackend* compiler,
     ReturnScanMemo returnScanMemo;
     if (BodyMayContain(body, "move"))
         CollectUnconditionalMovedNames(body, movedNames, evalIfConst, &returnScanMemo);
+    if (ctorList != nullptr && BodyMayContain(ctorList, "move"))
+        CollectUnconditionalMovedNames(ctorList, movedNames, evalIfConst, &returnScanMemo);
     std::unordered_set<std::string> consumedNames;
     WrappedSourceNames wrappedConsumed;
     std::unordered_set<std::string> explicitMoves;
@@ -8630,6 +8705,16 @@ void ApplyOwningSinkInferenceToBody(const LLVMBackend* compiler,
     CollectConsumedStoreNames(body, consumedNames, &wrappedConsumed, &returnedNames, &wrappedReturned,
                               &writtenNames, functionLambda, &explicitMoves, evalIfConst);
     CollectWholeNameStoreDestinations(body, writtenNames, false, functionLambda);
+    if (ctorList != nullptr)
+        for (auto* entry : ctorList->constructorInitializer())
+        {
+            CollectConsumedStoreNames(entry->argumentExpressionList(), consumedNames, &wrappedConsumed,
+                &returnedNames, &wrappedReturned, &writtenNames, functionLambda, &explicitMoves, evalIfConst);
+            // `field(p)` hands `p` over as the store `field = p` does.
+            const auto args = entry->argumentExpressionList()->argumentNamedExpression();
+            if (args.size() == 1 && args[0]->assignmentExpression() != nullptr)
+                RecordConsumeSourceName(args[0]->assignmentExpression(), consumedNames, &wrappedConsumed);
+        }
 
     CollectAddressAliasWholeNameStores(body, allParams, writtenNames, false, functionLambda);
     for (auto& p : allParams)
@@ -8716,7 +8801,8 @@ void ApplyOwningSinkInference(const LLVMBackend* compiler,
                                      std::vector<LLVMBackend::TypeAndValue>& allParams,
                                      const IfConstEvaluator& evalIfConst)
 {
-    ApplyOwningSinkInferenceToBody(compiler, func->compoundStatement(), allParams, evalIfConst);
+    ApplyOwningSinkInferenceToBody(compiler, func->compoundStatement(), allParams, evalIfConst,
+                                   nullptr, func->constructorInitializerList());
 }
 std::string RecordReceiverScan(LLVMBackend* compiler, CFlatParser::FunctionDefinitionContext* func,
                                       const std::string& name, const LLVMBackend::DeclTypeAndValue& returnType,

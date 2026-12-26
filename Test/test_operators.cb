@@ -1,5 +1,7 @@
 // cflat-twin-args: -O2
 import cpp "compare";
+import cpp "library/cpp_asgord_throw.h";
+import cpp "library/cpp_asgord_class.h";
 
 // ── Vec2: 2D vector with full arithmetic ────────────────────────────────────
 
@@ -1578,8 +1580,182 @@ int DynCxxGlobalLegs()
     return 0;
 }
 
+// C++ const twins: `get()` and `get() const` are two overloads; the const one serves a const receiver.
+struct CTwGet { int get() { return 1; } int get() const { return 2; } };
+int CTwViaConst(const CTwGet* p) { return p->get(); }
+int CTwViaMut(CTwGet* p) { return p->get(); }
+struct CTwConstOnly { int get() const { return 5; } };
+class CTwClass { int get() { return 3; } int get() const { return 4; } };
+struct CTwGen<T> { T v = default; T get() { return v; } T get() const { return v + 1; } };
+struct CTwIdx { int operator[](int i) { return 1; } int operator[](int i) const { return 2; } };
+struct CTwTarget { int x = 7; };
+struct CTwArrow { CTwTarget q; CTwTarget* operator->() { return &q; } const CTwTarget* operator->() const { return &q; } };
+struct CTwInner
+{
+    int get() { return 1; }
+    int get() const { return 2; }
+    int viaMut() { return get(); }
+    int viaConst() const { return get(); }
+};
+
+struct CTwPtr { int w = 5; int k = 9; int* ptr() { return &w; } const int* ptr() const { return &k; } };
+struct CTwRet { int n = 0; void f() { n = 1; } int f() const { return 2; } };
+struct CTwSink { int n = 0; void put(move CTwTarget b) { n = 1; } void put(move CTwTarget b) const { } };
+
+int CTwinLegs()
+{
+    CTwGet m = default;
+    const CTwGet c = default;
+    const CTwGet* cp = &c;
+    CTwGet* mp = &m;
+    if (m.get() != 1) return 330001;
+    if (c.get() != 2) return 330002;
+    if (cp->get() != 2) return 330003;
+    if (mp->get() != 1) return 330004;
+    if (CTwViaConst(&c) != 2) return 330005;
+    if (CTwViaMut(&m) != 1) return 330006;
+    const CTwConstOnly k = default;
+    if (k.get() != 5) return 330007;
+    CTwClass cl = default;
+    const CTwClass clc = default;
+    if (cl.get() != 3) return 330008;
+    if (clc.get() != 4) return 330009;
+    CTwGen<int> g = default;
+    const CTwGen<int> gc = default;
+    if (g.get() != 0) return 330010;
+    if (gc.get() != 1) return 330011;
+    CTwIdx ix = default;
+    const CTwIdx ixc = default;
+    if (ix[0] != 1) return 330012;
+    if (ixc[0] != 2) return 330013;
+    CTwArrow ar = default;
+    const CTwArrow arc = default;
+    if (ar->x != 7) return 330014;
+    if (arc->x != 7) return 330015;
+    CTwInner inn = default;
+    const CTwInner inc = default;
+    if (inn.viaMut() != 1) return 330016;
+    if (inc.viaConst() != 2) return 330017;
+    CTwPtr pt = default;
+    const CTwPtr ptc = default;
+    if (*pt.ptr() != 5) return 330018;
+    if (*ptc.ptr() != 9) return 330019;
+    CTwRet rt = default;
+    const CTwRet rtc = default;
+    rt.f();
+    if (rt.n != 1) return 330020;
+    if (rtc.f() != 2) return 330021;
+    CTwSink sk = default;
+    const CTwSink skc = default;
+    sk.put(CTwTarget());
+    if (sk.n != 1) return 330022;
+    skc.put(CTwTarget());
+    return 0;
+}
+
+// Const receivers of operator twins, both declaration orders, and fields through a const method's this.
+struct CTwOpC
+{
+    int operator+(int i) const { return 2; }   int operator+(int i) { return 1; }
+    bool operator==(int i) const { return i == 2; }   bool operator==(int i) { return i == 1; }
+    int operator-() const { return 2; }   int operator-() { return 1; }
+    int operator*() const { return 2; }   int operator*() { return 1; }
+};
+struct CTwOpM
+{
+    int operator+(int i) { return 1; }   int operator+(int i) const { return 2; }
+    bool operator==(int i) { return i == 1; }   bool operator==(int i) const { return i == 2; }
+    int operator-() { return 1; }   int operator-() const { return 2; }
+    int operator*() { return 1; }   int operator*() const { return 2; }
+};
+struct CTwField
+{
+    CTwGet one = default;
+    CTwGet[2] many = default;
+    CTwOpC op = default;
+    CTwGet* ptr = nullptr;
+    CTwOpM* opPtr = nullptr;
+    int bare() const { return one.get() * 100 + many[1].get() * 10 + (op + 1); }
+    int pointee() const { return ptr.get() * 10 + (*opPtr + 1); }
+    int mutableBare() { return one.get() * 100 + many[1].get() * 10 + (op + 1); }
+};
+int CTwOpViaConstC(const CTwOpC* p) { return (*p + 1) * 1000 + (-*p) * 100 + (**p) * 10 + (*p == 2 ? 2 : 1); }
+int CTwOpViaConstM(const CTwOpM* p) { return (*p + 1) * 1000 + (-*p) * 100 + (**p) * 10 + (*p == 2 ? 2 : 1); }
+
+struct CTwBump { int n = 0; int bump() { n++; return n; } int bump() const { return 100; } int operator+(int i) { n++; return n; } int operator+(int i) const { return 200; } int operator-() { n++; return n; } int operator-() const { return 300; } };
+struct CTwBumpHolder { CTwBump s = default; };
+struct CTwCount { int n = 0; int bump() { n++; return n; } };
+int CTwCastArg(const CTwBump* p) { return ((CTwBump*)p)->bump(); }
+int CTwCastConstArg(CTwBump* p) { return ((const CTwBump*)p)->bump(); }
+struct CTwCastField { CTwBump s; int a() const { return ((CTwBump*)&this->s)->bump(); } };
+
+int CTwBumpParam(CTwBump x) { alias const CTwBump c = x; int r = x.bump(); return r * 1000 + c.bump(); }
+
+int CTwinReceiverLegs()
+{
+    const CTwOpC cc = default;
+    CTwOpC cm = default;
+    const CTwOpM mc = default;
+    CTwOpM mm = default;
+    if (cc + 1 != 2) return 330030;
+    if (!(cc == 2)) return 330031;
+    if (-cc != 2) return 330032;
+    if (*cc != 2) return 330033;
+    if (mc + 1 != 2) return 330034;
+    if (!(mc == 2)) return 330035;
+    if (-mc != 2) return 330036;
+    if (*mc != 2) return 330037;
+    if (cm + 1 != 1 || !(cm == 1) || -cm != 1 || *cm != 1) return 330038;
+    if (mm + 1 != 1 || !(mm == 1) || -mm != 1 || *mm != 1) return 330039;
+    if (CTwOpViaConstC(&cm) != 2222) return 330040;
+    if (CTwOpViaConstM(&mm) != 2222) return 330041;
+    CTwGet target = default;
+    CTwField f = default;
+    f.ptr = &target;
+    f.opPtr = &mm;
+    if (f.bare() != 222) return 330042;
+    if (f.mutableBare() != 111) return 330043;
+    if (f.pointee() != 11) return 330044;
+    const CTwField cf = f;
+    if (cf.one.get() != 2 || cf.op + 1 != 2) return 330045;
+    if (cf.ptr.get() != 1 || *cf.opPtr + 1 != 1) return 330046;
+    // An explicit cast on the receiver decides, whatever the pointer was read from.
+    CTwBump b = default;
+    if (CTwCastArg(&b) != 1 || b.n != 1) return 330047;
+    if (CTwCastConstArg(&b) != 100 || b.n != 1) return 330048;
+    CTwCastField castField = default;
+    if (castField.a() != 1 || castField.s.n != 1) return 330049;
+    // A const alias does not make the object it names const.
+    alias const CTwBump rb = b;
+    if (b.bump() != 2 || rb.bump() != 100 || b.n != 2) return 330050;
+    CTwCount count = default;
+    alias const CTwCount rcount = count;
+    if (count.bump() != 1 || rcount.n != 1) return 330051;
+    CTwBump b2 = default;
+    alias CTwBump mb = b2;
+    alias const CTwBump rmb = mb;
+    if (mb.bump() != 1 || rmb.bump() != 100 || b2.n != 1) return 330052;
+    if (rmb + 1 != 200 || mb + 1 != 2 || b2 + 1 != 3 || -b2 != 4 || -rmb != 300 || b2.n != 4) return 330053;
+    if (CTwBumpParam(b) != (b.n + 1) * 1000 + 100) return 330055;
+    CTwBumpHolder holder = default;
+    alias const CTwBumpHolder rholder = holder;
+    if (holder.s.bump() != 1 || rholder.s.bump() != 100 || holder.s.n != 1) return 330054;
+    return 0;
+}
+
+int AsgOrdLegs();
+int AsgCxxLegs();
+
 extern int main()
 {
+    int asgOrdCode = AsgOrdLegs();
+    if (asgOrdCode != 0) return asgOrdCode;
+    int asgCxxCode = AsgCxxLegs();
+    if (asgCxxCode != 0) return asgCxxCode;
+    int ctwinReceiverCode = CTwinReceiverLegs();
+    if (ctwinReceiverCode != 0) return ctwinReceiverCode;
+    int ctwinCode = CTwinLegs();
+    if (ctwinCode != 0) return ctwinCode;
     int dynCxxCode = DynCxxGlobalLegs();
     if (dynCxxCode != 0) return dynCxxCode;
     int wideidCode = WideIdNativeLegs();
@@ -5834,5 +6010,507 @@ int TmpcallMixedLegs()
     if (!(tmpcallMlq().l[0].s == "ab")) return 7;
     if (tmpcallMlq().l[0].li.count() != 1) return 8;
     if (tmpcallMlq().l[0].p.id != 5) return 9;
+    return 0;
+}
+
+// ASGORD: the right operand runs before a destination whose address a call can change (C++17).
+import "dictionary.cb";
+int asgOrdT = 0;
+int asgOrdS(int d, int v) { asgOrdT = asgOrdT * 10 + d; return v; }
+struct AsgOrdH { int f = 0; };
+struct AsgOrdV { int[] view; };
+AsgOrdH asgOrdH;
+int[4] asgOrdArr;
+int* asgOrdGp = nullptr;
+alias AsgOrdH asgOrdCur() { asgOrdS(1, 0); return asgOrdH; }
+int* asgOrdPtr() { asgOrdS(1, 0); return asgOrdGp; }
+string asgOrdKey() { asgOrdS(1, 0); return "k".copy(); }
+
+int asgOrdDropLive = 0;
+struct AsgOrdD { int* p = nullptr; ~AsgOrdD() { if (this.p != nullptr) { delete this.p; asgOrdDropLive--; } } };
+AsgOrdD asgOrdMkD() { AsgOrdD d; d.p = new int; asgOrdDropLive++; return d; }
+int asgOrdThrowD() { list<AsgOrdD> l; AsgOrdD seed; l.add(seed); l[asgOrdThrow(7)] = asgOrdMkD(); return 0; }
+int asgOrdThrowS() { list<string> l; l.add("q".copy()); l[asgOrdThrow(8)] = asgOrdKey(); return 0; }
+
+// A destination that throws releases every fresh right-side value, whatever its spelling, once.
+int asgOrdNLive = 0;
+struct AsgOrdN { int n = 0; AsgOrdN() { asgOrdNLive++; } ~AsgOrdN() { asgOrdNLive--; } };
+Lambda<int()> asgOrdClosure(int k) { return () => { return k; }; }
+int asgOrdThrowClosure() { Lambda<int()>[2] a = default; a[asgOrdThrow(9)] = asgOrdClosure(3); return 0; }
+int asgOrdThrowPick() { AsgOrdN*[2] a = default; a[asgOrdThrow(10)] = asgOrdNLive > 100 ? nullptr : new AsgOrdN(); return 0; }
+int asgOrdThrowNew() { AsgOrdN*[2] a = default; a[asgOrdThrow(11)] = new AsgOrdN(); return 0; }
+int asgOrdClassLive = 0;
+struct AsgOrdO
+{
+    int n = 0;
+    void* operator new(i64 size) { asgOrdClassLive++; return malloc(size); }
+    void operator delete(void* p) { asgOrdClassLive--; free(p); }
+};
+int asgOrdThrowClassNew() { AsgOrdO*[2] a = default; a[asgOrdThrow(12)] = new AsgOrdO(); return 0; }
+// `&q->x` / `&p[i]` name a field or element, not the pointer itself.
+struct AsgOrdQ { list<int> items = default; int gate = 0; };
+int asgOrdGrow(list<int>* l) { for (int i = 0; i < 100; i++) l.add(i); return 77; }
+void asgOrdLock(int* m) { *m = 1; }
+void asgOrdArrow(AsgOrdQ* q) { asgOrdLock(&q->gate); q->items[0] = asgOrdGrow(&q->items); }
+// `.` through operator-> reads the proxy after the right side.
+struct AsgOrdPx { AsgOrdH* i = nullptr; AsgOrdH* operator->() { return i; } };
+AsgOrdH asgOrdPxA;
+AsgOrdH asgOrdPxB;
+int asgOrdSwap(AsgOrdPx* g, int v) { g.i = &asgOrdPxB; return v; }
+// A static local pointer, a field hiding a global array, a name passed by alias.
+int[4] asgOrdA;
+int[4] asgOrdB;
+int asgOrdStatic(int d)
+{
+    static int* sp = nullptr;
+    if (d == 1) { sp = &asgOrdB[0]; return 5; }
+    sp = &asgOrdA[0];
+    sp[1] = asgOrdStatic(1);
+    return 0;
+}
+int[4] asgOrdBuf;
+struct AsgOrdHide
+{
+    int* asgOrdBuf = nullptr;
+    int* other = nullptr;
+    int turn(int v) { asgOrdBuf = other; return v; }
+    void go() { asgOrdBuf[1] = turn(5); }
+};
+int asgOrdBump(alias int i) { i = 3; return 9; }
+
+struct AsgOrdMv { int n = 0; };
+struct AsgOrdMvPair { unique AsgOrdMv* a = nullptr; unique AsgOrdMv* b = nullptr; };
+unique AsgOrdMv* asgOrdPass(unique AsgOrdMv* x) { return move x; }
+int asgOrdEat(unique AsgOrdMv* p) { return p.n; }
+
+int AsgOrdR3Legs()
+{
+    if (asgOrdGuard(asgOrdThrowClosure) != -9) return 114;
+    if (asgOrdGuard(asgOrdThrowPick) != -10 || asgOrdNLive != 0) return 115;
+    if (asgOrdGuard(asgOrdThrowNew) != -11 || asgOrdNLive != 0) return 116;
+    if (asgOrdGuard(asgOrdThrowClassNew) != -12 || asgOrdClassLive != 0) return 117;
+    AsgOrdQ* q = new AsgOrdQ();
+    q.items.add(1);
+    asgOrdArrow(q);
+    int arrowed = q.items[0];
+    delete q;
+    if (arrowed != 77) return 118;
+    AsgOrdPx px = default;
+    px.i = &asgOrdPxA;
+    px.f = asgOrdSwap(&px, 6);
+    if (asgOrdPxA.f != 0 || asgOrdPxB.f != 6) return 119;
+    asgOrdStatic(0);
+    if (asgOrdA[1] != 0 || asgOrdB[1] != 5) return 120;
+    int[4] first = default;
+    int[4] second = default;
+    AsgOrdHide hide = default;
+    hide.asgOrdBuf = &first[0];
+    hide.other = &second[0];
+    hide.go();
+    if (first[1] != 0 || second[1] != 5 || asgOrdBuf[1] != 0) return 121;
+    int[4] cells = default;
+    int at = 1;
+    cells[at] = asgOrdBump(at);
+    if (cells[1] != 0 || cells[3] != 9) return 122;
+    // The right side revives t.a and moves t.b, which the destination reads: the old order stays.
+    AsgOrdMvPair t = default;
+    t.a = new AsgOrdMv();
+    t.b = new AsgOrdMv();
+    t.b.n = 2;
+    int eaten = asgOrdEat(move t.a);
+    AsgOrdMv*[4] held = default;
+    held[t.b.n] = t.a = asgOrdPass(t.b);
+    if (eaten != 0 || held[2] == nullptr || held[2].n != 2) return 123;
+    return AsgOrdR4Legs();
+}
+
+// STRIDX: a call inside interpolation, or a user operator, on the right side grows the destination's list.
+int asgOrdGrowList(list<string>* l) { for (int i = 0; i < 100; i++) l.add("x{i}"); return 5; }
+list<string>* asgOrdGp4 = nullptr;
+struct AsgOrdGx { int n = 0; string operator+(int x) { for (int i = 0; i < 100; i++) asgOrdGp4.add("y{i}"); return "k{x}"; } };
+struct AsgOrdHolder { list<string> items = default; };
+int AsgOrdR4Legs()
+{
+    list<string> l = default;
+    asgOrdGp4 = &l;
+    l.add("ab"); l.add("cd");
+    AsgOrdGx g = default;
+    AsgOrdHolder h = default;
+    h.items.add("ab");
+    l[0] = "v{asgOrdGrowList(&l)}";
+    if (!(l[0] == "v5")) return 124;
+    l[0] = "a{asgOrdGrowList(&l)}b{asgOrdGrowList(&l)}";
+    if (!(l[0] == "a5b5")) return 125;
+    l[0] = g + 4;
+    if (!(l[0] == "k4")) return 126;
+    l[1] = "v{g + 4}";
+    if (!(l[1] == "vk4")) return 127;
+    h.items[0] = g + 4;
+    if (!(h.items[0] == "k4")) return 128;
+    l[0] = "a" + "b";
+    if (!(l[0] == "ab")) return 129;
+    return AsgOrdR5Legs();
+}
+
+// STRIDX: an escaped pointer the callee only borrows (every callee form), and the other user operators.
+struct AsgOrdK { list<string> items = default; };
+void asgOrdMake(AsgOrdK** k) { *k = new AsgOrdK(); (*k).items.add("ab"); (*k).items.add("cd"); }
+string asgOrdFill(AsgOrdK* k) { for (int i = 0; i < 100; i++) k.items.add("x{i}"); return "nv"; }
+struct AsgOrdM
+{
+    int z = 0;
+    string g(AsgOrdK* k) { return asgOrdFill(k); }
+    static string s(AsgOrdK* k) { return asgOrdFill(k); }
+    bool run() { AsgOrdK* k = nullptr; asgOrdMake(&k); k.items[0] = this.g(k); bool ok = k.items[0] == "nv"; delete k; return ok; }
+};
+namespace AsgOrdNs { string g(AsgOrdK* k) { return asgOrdFill(k); } }
+string asgOrdGen<T>(T* k) { return asgOrdFill(k); }
+interface IAsgOrdFill { string g(AsgOrdK* k); };
+class AsgOrdIf : IAsgOrdFill { int z = 0; string g(AsgOrdK* k) { return asgOrdFill(k); } };
+AsgOrdK* asgOrdKept = nullptr;
+string asgOrdKeep(move AsgOrdK* k) { asgOrdKept = k; return "kv"; }
+struct AsgOrdOps
+{
+    AsgOrdK* t = nullptr;
+    string hit() { return asgOrdFill(t); }
+    string operator&(int x) { return hit(); }
+    string operator|(int x) { return hit(); }
+    string operator^(int x) { return hit(); }
+    string operator-() { return hit(); }
+    string operator~() { return hit(); }
+    string operator!() { return hit(); }
+    string operator[](int x) { return hit(); }
+    bool operator==(int x) { hit(); return false; }
+    int operator<=>(int x) { hit(); return 1; }
+};
+namespace AsgOrdNsOp { struct W { AsgOrdK* t = nullptr; }; string operator*(W w, int x) { return asgOrdFill(w.t); } }
+bool asgOrdOne(int form)
+{
+    AsgOrdK* k = nullptr;
+    asgOrdMake(&k);
+    AsgOrdM m = default;
+    AsgOrdM* mp = &m;
+    AsgOrdIf held = default;
+    IAsgOrdFill face = held;
+    function<string(AsgOrdK*)> pointer = asgOrdFill;
+    auto closure = (AsgOrdK* p) => { return asgOrdFill(p); };
+    AsgOrdOps o = default;
+    o.t = k;
+    AsgOrdNsOp.W w = default;
+    w.t = k;
+    string want = "nv";
+    switch (form)
+    {
+    case 0: k.items[0] = m.g(k); break;
+    case 1: k.items[0] = mp.g(k); break;
+    case 2: k.items[0] = AsgOrdM.s(k); break;
+    case 3: k.items[0] = AsgOrdNs.g(k); break;
+    case 4: k.items[0] = asgOrdGen(k); break;
+    case 5: k.items[0] = asgOrdGen<AsgOrdK>(k); break;
+    case 6: k.items[0] = pointer(k); break;
+    case 7: k.items[0] = closure(k); break;
+    case 8: k.items[0] = face.g(k); break;
+    case 9: k.items[0] = "n{asgOrdFill(k)}"; want = "nnv"; break;
+    case 10: k.items[0] = o & 1; break;
+    case 11: k.items[0] = o | 1; break;
+    case 12: k.items[0] = o ^ 1; break;
+    case 13: k.items[0] = -o; break;
+    case 14: k.items[0] = ~o; break;
+    case 15: k.items[0] = !o; break;
+    case 16: k.items[0] = o[1]; break;
+    case 17: k.items[0] = "n{o[1]}"; want = "nnv"; break;
+    case 18: k.items[0] = (o != 1) ? "nv" : "no"; break;
+    case 19: k.items[0] = (o <=> 1) > 0 ? "nv" : "no"; break;
+    case 20: k.items[0] = w * 1; break;
+    default: break;
+    }
+    bool ok = k.items[0] == want && k.items.count() == 102;
+    delete k;
+    return ok;
+}
+// A callee that takes the escaped pointer: the destination is still read first.
+bool asgOrdTaken(int form)
+{
+    AsgOrdK* k = nullptr;
+    asgOrdMake(&k);
+    function<string(move AsgOrdK*)> pointer = asgOrdKeep;
+    switch (form)
+    {
+    case 0: k.items[0] = asgOrdKeep(k); break;
+    case 1: k.items[0] = pointer(k); break;
+    case 2: k.items[0] = "{asgOrdKeep(k)}"; break;
+    default: break;
+    }
+    bool ok = asgOrdKept != nullptr && asgOrdKept.items[0] == "kv";
+    delete asgOrdKept;
+    asgOrdKept = nullptr;
+    return ok;
+}
+int AsgOrdR5Legs()
+{
+    for (int form = 0; form <= 20; form++)
+        if (!asgOrdOne(form)) return 130 + form;
+    AsgOrdM m = default;
+    if (!m.run()) return 151;
+    for (int form = 0; form <= 2; form++)
+        if (!asgOrdTaken(form)) return 152 + form;
+    // A name moved inside an interpolation is seen there too.
+    AsgOrdK* k = new AsgOrdK();
+    k.items.add("ab");
+    k.items[0] = "{asgOrdKeep(k)}";
+    bool moved = asgOrdKept.items[0] == "kv";
+    delete asgOrdKept;
+    asgOrdKept = nullptr;
+    if (!moved) return 155;
+    // Index arithmetic is stable only while the right side leaves its locals alone.
+    int[8] cells = default;
+    int at = 1;
+    cells[at + 1] = asgOrdBump(at);
+    if (cells[2] != 0 || cells[4] != 9) return 156;
+    int* walk = &cells[0];
+    walk[at * 2 - 1] = asgOrdBump(at);
+    if (cells[5] != 9) return 157;
+    return AsgOrdR6Legs();
+}
+
+// STRIDX: writes and `&` inside an interpolation are seen; operand kinds are read from declared types.
+extern void* realloc(void* p, u64 n);
+int asgOrdInc(int* p) { *p = *p + 1; return 7; }
+int asgOrdLen(string s) { return (int)s.length(); }
+int asgOrdRealloc(int** p) { *p = (int*)realloc((void*)*p, 400000); return 100000; }
+struct AsgOrdRb { int n = 0; string s = default; };
+int asgOrdRebind(AsgOrdRb** p) { AsgOrdRb* fresh = new AsgOrdRb(); delete *p; *p = fresh; return 5; }
+struct AsgOrdBag { AsgOrdOps o = default; AsgOrdOps[2] many = default; };
+struct AsgOrdSelf { AsgOrdOps o = default; void put(AsgOrdK* k) { k.items[0] = o & 1; } };
+void asgOrdView(AsgOrdK* seen, AsgOrdOps[] v, int at) { AsgOrdK* k = nullptr; asgOrdMake(&k); v[at].t = k; k.items[0] = v[at] & 1; seen.items[0] = k.items[0]; delete k; }
+struct AsgOrdRef { int n = 0; int operator+(alias int at) { at = at + 1; return 7; } };
+bool asgOrdOperand(int form)
+{
+    AsgOrdK* k = nullptr;
+    asgOrdMake(&k);
+    AsgOrdBag bag = default;
+    bag.o.t = k;
+    bag.many[1].t = k;
+    AsgOrdBag* bp = &bag;
+    AsgOrdOps* one = &bag.many[0];
+    AsgOrdOps[] view = bag.many;
+    list<AsgOrdOps> held = default;
+    held.add(bag.o);
+    AsgOrdSelf self = default;
+    self.o.t = k;
+    auto copy = bag.o;
+    switch (form)
+    {
+    case 0: k.items[0] = bag.many[1] & 1; break;
+    case 1: k.items[0] = view[1] & 1; break;
+    case 2: k.items[0] = one[1] & 1; break;
+    case 3: k.items[0] = bag.o & 1; break;
+    case 4: k.items[0] = bp.o & 1; break;
+    case 5: k.items[0] = *(one + 1) & 1; break;
+    case 6: k.items[0] = held[0] & 1; break;
+    case 7: self.put(k); break;
+    case 8: k.items[0] = (form > 0 ? copy : bag.o) & 1; break;
+    case 9: k.items[0] = bag.many[1][0]; break;
+    default: break;
+    }
+    bool ok = k.items[0] == "nv" && k.items.count() == 102;
+    delete k;
+    return ok;
+}
+int AsgOrdR6Legs()
+{
+    int[6] a = default;
+    int i = 0;
+    a[i + 1] = asgOrdLen("v{asgOrdInc(&i)}");
+    if (i != 1 || a[2] != 2 || a[1] != 0) return 158;
+    int j = 0;
+    a[j + 1] = asgOrdLen("vw{j++}");
+    if (a[2] != 3) return 159;
+    string[4] words = default;
+    int w = 0;
+    words[w + 1] = "v{w++}" + "w".copy();
+    if (!(words[2] == "v0w")) return 160;
+    int* grown = (int*)realloc(nullptr, 16);
+    int g = 0;
+    grown[g + 1] = asgOrdLen("v{asgOrdRealloc(&grown)}");
+    bool moved = grown[1] == 7;
+    free(grown);
+    if (!moved) return 161;
+    AsgOrdRb* rb = new AsgOrdRb();
+    rb.s = "v{asgOrdRebind(&rb)}";
+    bool rebound = rb.s == "v5";
+    delete rb;
+    if (!rebound) return 162;
+    for (int form = 0; form <= 9; form++)
+        if (!asgOrdOperand(form)) return 163 + form;
+    AsgOrdK* seen = nullptr;
+    asgOrdMake(&seen);
+    AsgOrdOps[2] ops = default;
+    asgOrdView(seen, ops, 1);
+    bool viewed = seen.items[0] == "nv";
+    delete seen;
+    if (!viewed) return 173;
+    AsgOrdRef byRef = default;
+    int[4] slots = default;
+    int r = 0;
+    slots[r] = byRef + r;
+    if (r != 1 || slots[1] != 7 || slots[0] != 0) return 174;
+    return 0;
+}
+
+int AsgOrdLegs()
+{
+    int[4] a;
+    asgOrdT = 0; a[asgOrdS(1, 1)] = asgOrdS(2, 5);
+    if (asgOrdT != 21 || a[1] != 5) return 101;
+    asgOrdT = 0; a[asgOrdS(1, 1)] += asgOrdS(2, 5);
+    if (asgOrdT != 21 || a[1] != 10) return 102;
+    asgOrdT = 0; asgOrdCur().f = asgOrdS(2, 6);
+    if (asgOrdT != 21 || asgOrdH.f != 6) return 103;
+    asgOrdGp = &asgOrdArr[0];
+    asgOrdT = 0; asgOrdPtr()[1] = asgOrdS(2, 7);
+    if (asgOrdT != 21 || asgOrdArr[1] != 7) return 104;
+    asgOrdT = 0; *asgOrdPtr() = asgOrdS(2, 8);
+    if (asgOrdT != 21 || asgOrdArr[0] != 8) return 105;
+    list<int> l; l.add(0); l.add(0); l.add(0);
+    asgOrdT = 0; l[asgOrdS(1, 1)] = asgOrdS(2, 3);
+    if (asgOrdT != 21 || l[1] != 3) return 106;
+    dictionary<string, int> d;
+    asgOrdT = 0; d[asgOrdKey()] = asgOrdS(2, 4);
+    if (asgOrdT != 21 || d["k"] != 4) return 107;
+    int[4][4] m;
+    asgOrdT = 0; m[asgOrdS(1, 1)][asgOrdS(2, 2)] = asgOrdS(3, 9);
+    if (asgOrdT != 312 || m[1][2] != 9) return 108;
+    asgOrdT = 0; a[asgOrdS(1, 1)] = a[asgOrdS(2, 2)] = asgOrdS(3, 7);
+    if (asgOrdT != 321 || a[1] != 7 || a[2] != 7) return 109;
+    // The right side's ++ is done before the destination reads the index.
+    int i = 1;
+    l[i] = asgOrdS(2, 5) + i++;
+    if (i != 2 || l[2] != 6 || l[1] != 3) return 110;
+    // A view field first met in a type-only query keeps its count slot.
+    asgOrdArr[0] = 9;
+    AsgOrdV[2] vs;
+    int size = (int)sizeof(vs[asgOrdS(1, 0)].view);
+    int[] x = asgOrdArr;
+    vs[asgOrdS(1, 0)].view = x;
+    int[] seen = vs[0].view;
+    if (size == 0 || seen[0] != 9) return 111;
+    // A destination that throws releases the right side's fresh value.
+    if (asgOrdGuard(asgOrdThrowD) != -7 || asgOrdDropLive != 0) return 112;
+    if (asgOrdGuard(asgOrdThrowS) != -8) return 113;
+    return AsgOrdR3Legs();
+}
+
+// ASGCXX: a C++ class destination takes the same order; every expected trace is clang++ -std=c++20's.
+struct AsgCxxHold { asgcxx.C c; int n = 0; };
+AsgCxxHold* asgCxxHold(AsgCxxHold* h, int digit) { asgcxx.note(digit, 0); return h; }
+int asgCxxThrowDest() { asgcxx.C[2] a; a[asgcxx.raise(1)] = asgcxx.make(2, 5); return 0; }
+int asgCxxThrowInt() { asgcxx.C[2] a; a[asgcxx.raise(1)] = asgcxx.note(2, 5); return 0; }
+int asgCxxThrowAdd() { asgcxx.C[2] a; a[asgcxx.raise(1)] += asgcxx.make(2, 5); return 0; }
+int asgCxxThrowSource() { asgcxx.C[2] a; a[asgcxx.note(1, 1)] = asgcxx.raiseClass(2); return 0; }
+int asgCxxStep(int form)
+{
+    asgcxx.C[4] a;
+    asgcxx.C[2] b;
+    AsgCxxHold h;
+    asgcxx.Quad[2] q;
+    int i = 0;
+    int k = 1;
+    asgcxx.reset();
+    switch (form)
+    {
+    case 0: a[asgcxx.note(1, 1)] = asgcxx.make(2, 5); return a[1].get();
+    case 1: a[asgcxx.note(1, 1)] = asgcxx.makeNoexcept(2, 5); return a[1].get();
+    case 2: a[asgcxx.note(1, 1)] += asgcxx.make(2, 5); return a[1].get();
+    case 3: a[asgcxx.note(1, 1)] += asgcxx.note(2, 5); return a[1].get();
+    case 4: a[asgcxx.note(1, 1)] = asgcxx.note(2, 5); return a[1].get();
+    case 5: a[asgcxx.note(1, 1)] = asgcxx.from(2, 5); return a[1].get();
+    case 6: *asgcxx.ptr(&b[0], 1) = asgcxx.make(2, 5); return b[0].get();
+    case 7: asgcxx.ref(&b[0], 1) = asgcxx.make(2, 5); return b[0].get();
+    case 8: asgCxxHold(&h, 1).c = asgcxx.make(2, 5); return h.c.get();
+    case 9: asgcxx.ref(&b[0], 1) = asgcxx.ref(&b[1], 2); return b[0].get() + 5;
+    case 10: a[asgcxx.note(1, 1)] = b[asgcxx.note(2, 1)] = asgcxx.make(3, 5); return a[1].get();
+    case 11: asgcxx.field(1).c = asgcxx.make(2, 5); return 5;
+    case 12: a[i] = asgcxx.bump(&i); return a[0].get() + a[1].get();
+    case 13: a[asgcxx.note(1, 1) + asgcxx.note(3, 2)] = asgcxx.make(2, 5); return a[3].get();
+    case 14: a[asgcxx.note(1, 1)] = k > 0 ? asgcxx.make(2, 5) : asgcxx.make(3, 6); return a[1].get();
+    case 15: return (a[asgcxx.note(1, 1)] = asgcxx.make(2, 5)).get();
+    case 16: q[asgcxx.note(1, 1)] = asgcxx.quad(2, 5); return q[1].a;
+    case 17: b[1] = asgcxx.make(3, 5); a[asgcxx.note(1, 1)] = move b[asgcxx.note(2, 1)]; return a[1].get();
+    }
+    return -1;
+}
+struct AsgStepBuf
+{
+    int[4] buf = default;
+    int len = 0;
+    int[2] ix = default;
+    void bare() { buf[len++] = 5 + len; }
+    void viaThis() { this.buf[this.len++] = 5 + this.len; }
+};
+struct AsgStepOuter { AsgStepBuf o; };
+// The destination steps a name the right side reads: the right side reads it first.
+int asgCxxStepped(int form)
+{
+    AsgStepBuf b;
+    asgcxx.C[3] c;
+    asgcxx.Quad[3] q;
+    int[3] n;
+    for (int k = 0; k < 3; k++) { c[k] = k + 1; q[k].a = k + 1; n[k] = k + 1; }
+    int i = 0;
+    switch (form)
+    {
+    case 0: c[i++] = c[i]; return c[0].get() * 10 + i;
+    case 1: c[i++] += c[i]; return c[0].get() * 10 + i;
+    case 2: q[i++] = q[i]; return q[0].a * 10 + i;
+    case 3: n[i++] = n[i]; return n[0] * 10 + i;
+    case 4: n[i++] += n[i]; return n[0] * 10 + i;
+    case 5: n[i++] = i; return n[0] * 10 + i;
+    case 6: { int* p = &n[0]; *p++ = *p + 4; return n[0] * 10 + *p; }
+    case 7: b.bare(); return b.buf[0] * 10 + b.len;
+    case 8: b.viaThis(); return b.buf[0] * 10 + b.len;
+    case 9: b.buf[b.len++] = 5 + b.len; return b.buf[0] * 10 + b.len;
+    case 10: { AsgStepOuter w; w.o.buf[w.o.len++] = 5 + w.o.len; return w.o.buf[0] * 10 + w.o.len; }
+    case 11: b.buf[b.ix[1]++] = 5 + b.ix[1]; return b.buf[0] * 10 + b.ix[1];
+    case 12: c[b.len++] = c[b.len]; return c[0].get() * 10 + b.len;
+    case 13: n[i += 1] = i; return n[1] * 10 + i;
+    case 14: { int* at = &i; n[(*at)++] = 5 + *at; return n[0] * 10 + i; }
+    case 15: n[(i)++] = 5 + i; return n[0] * 10 + i;
+    // The right side steps a name the destination reads.
+    case 16: n[i] = i++; return n[1] * 10 + n[0];
+    case 17: n[i] = i = 2; return n[2] * 10 + n[0];
+    case 18: n[i] += i++; return n[1] * 10 + n[0];
+    case 19: c[i] = c[i += 1]; return c[1].get() * 10 + c[0].get();
+    case 20: b.buf[b.len] = 5 + b.len++; return b.buf[1] * 10 + b.buf[0];
+    case 21: { int* p = &n[0]; *p = 5 + *p++; return n[1] * 10 + n[0]; }
+    case 22: { int* p = &n[0]; *p = p++[1]; return n[1] * 10 + n[0]; }
+    case 25: i = i++; return i;
+    case 23: { string[2] w = default; w[i] = "z{i++}"; return w[0].length() * 10 + w[1].length(); }
+    case 24: { string[2] w = default; w[0] = "ab"; w[1] = "c"; w[i] += w[i++]; return w[0].length() * 10 + w[1].length(); }
+    }
+    return -1;
+}
+int AsgCxxLegs()
+{
+    int[26] stepped = { 11, 21, 11, 11, 21, 1, 52, 51, 51, 51, 51, 51, 11, 1, 51, 51, 1, 21, 21, 21, 50, 61, 21, 2, 23, 0 };
+    for (int form = 0; form < 26; form++)
+        if (asgCxxStepped(form) != stepped[form]) return 336000 + form;
+    int[18] order = { 218, 218, 219, 219, 2618, 2618, 218, 218, 218, 217, 32817, 218, 28, 2138, 218, 218, 21, 38218 };
+    for (int form = 0; form < 18; form++)
+    {
+        // One copy where the source is an lvalue, none from a temporary.
+        if (asgCxxStep(form) != 5 || asgcxx.trace != order[form]) return 176 + form;
+        if (asgcxx.copies != (form == 9 || form == 10 ? 1 : 0)) return 194;
+    }
+    if (asgcxx.live != 0) return 195;
+    // Whichever side throws, every object dies once.
+    asgcxx.reset();
+    if (asgOrdGuard(asgCxxThrowDest) != -4 || asgcxx.trace != 21 || asgcxx.live != 0) return 196;
+    asgcxx.reset();
+    if (asgOrdGuard(asgCxxThrowInt) != -4 || asgcxx.trace != 261 || asgcxx.live != 0) return 197;
+    asgcxx.reset();
+    if (asgOrdGuard(asgCxxThrowAdd) != -4 || asgcxx.trace != 21 || asgcxx.live != 0) return 198;
+    asgcxx.reset();
+    if (asgOrdGuard(asgCxxThrowSource) != -5 || asgcxx.trace != 2 || asgcxx.live != 0) return 199;
     return 0;
 }

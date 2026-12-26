@@ -103,6 +103,8 @@ import cpp "library/cpp_interop_discard_move.h";
 import cpp "library/cpp_interop_b2adj.h";
 import cpp "library/cpp_interop_byvalstr.h";
 import cpp "library/cpp_ovrmove.hpp";
+import cpp "library/cpp_anonunion.hpp";
+import cpp "library/cpp_ctorinit.hpp";
 // The CFlat-defined [cpp] structs below derive from C++ class-template specializations, and
 // the make_shared checks register them through std::shared_ptr.
 import cpp "library/cpp_interop_tpl.h";
@@ -333,6 +335,7 @@ import cpp "library/cpp_rangefor_ptr.h";
 import cpp "library/cpp_convctor_value.h";
 import cpp "library/cpp_movcall.h";
 import cpp "library/cpp_constfold.hpp";
+import cpp "library/cpp_asgord_grow.hpp";
 import "library/cpp_interop_gfield_a.cb";
 import "library/cpp_interop_gfield_b.cb";
 import "test_helper.cb";
@@ -5763,6 +5766,42 @@ void constfoldPromotionLegs()
     bridge_check("CONSTFOLD enum difference in array extent", (int)(sizeof(promotedArr) / sizeof(int)), 3);
 }
 
+// ANONUNION: a C++ union with an unnamed struct member is trivially copyable; its copy, move and
+// by-value passing are bytewise, so the legs below must neither refuse nor read garbage.
+int anuCppFirst(AuQuat q) { return (int)(q.v[0] + q.v[3]); }
+
+void anonunionCppLegs()
+{
+    AuQuat q = auMakeQuat(3);
+    bridge_check("ANONUNION C++ quat return", (int)q.q.w, 6);
+    bridge_check("ANONUNION C++ quat param first", anuCppFirst(q), 9);
+    bridge_check("ANONUNION C++ quat param ninth", auNine(1, 2, 3, 4, 5, 6, 7, 8, q), 58);
+    bridge_check("ANONUNION C++ quat CFlat callback from C++", auCallQuat(anuCppFirst, q), 9);
+    function<int(AuQuat)> anuG = anuCppFirst;
+    bridge_check("ANONUNION C++ quat function value", anuG(q), 9);
+    AuHolder anuH = default;
+    anuH.q = q;
+    bridge_check("ANONUNION C++ quat struct field", (int)anuH.q.q.z, 5);
+    list<AuQuat> anuL = default;
+    anuL.add(q);
+    bridge_check("ANONUNION C++ quat list element", (int)anuL[0].q.x, 3);
+    AuQuat anuY = default;
+    anuY = q;
+    bridge_check("ANONUNION C++ quat assignment", (int)anuY.q.y, 4);
+    AuQuat anuD = default;
+    bridge_check("ANONUNION C++ quat default", (int)anuD.q.w, 0);
+    AuColor anuC = auMakeColor(5);
+    AuColor anuC2 = anuC;
+    bridge_check("ANONUNION C++ color copy", auColorSum(anuC2), 26);
+    AuVec2 anuV = auMakeVec2(2);
+    bridge_check("ANONUNION C++ vec2 return", (int)(anuV.p.x * 10.0), 25);
+    AuMixed anuM = default;
+    anuM.s.i = 4;
+    anuM.s.f = 2.5f;
+    AuMixed anuM2 = anuM;
+    bridge_check("ANONUNION C++ mixed copy", anuM2.s.i + (int)anuM2.s.f, 6);
+}
+
 void constfoldCppLegs()
 {
     bridge_check("CONSTFOLD unscoped enumerator widens", CfWidePA == (i64)60000 ? 1 : 0, 1);
@@ -5796,6 +5835,7 @@ extern int main(int argc, char** argv)
 
     b2aBaseRefLegs();
     constfoldCppLegs();
+    anonunionCppLegs();
     constfoldPromotionLegs();
     b2aR2Legs();
     b2aR3Legs();
@@ -11723,6 +11763,30 @@ extern int main(int argc, char** argv)
     bridge_check("TMPCALL operator on a temporary's std.string holder field", tmpcallcxx_leg4(), 30);
     bridge_check("TMPCALL free operator on a parenthesised temporary", tmpcallcxx_leg5(), 20);
     bridge_check("TMPCALL compound on a parenthesised temporary", tmpcallcxx_leg6(), 0);
+    // DEFSCOPE: a [cpp] field default ignores a same-named constructor parameter (old master: 103).
+    bridge_check("DEFSCOPE [cpp] field default ignores same-named ctor parameter", defscopeCppShadow(), 43);
+    // DEFSCOPE: a C++ class field default ignores it too (old master: 5 from the parameter).
+    bridge_check("DEFSCOPE C++ class field default reads the global", defscopeCxxField(), 3);
+    bridge_check("CTORINIT explicit ctor builds the field once", ctorInitExplicit(), 710);
+    bridge_check("CTORINIT a same-class value copies once", ctorInitName(), 410);
+    bridge_check("CTORINIT ?: of two objects copies once", ctorInitPick(), 210);
+    bridge_check("CTORINIT field without a default ctor", ctorInitNoDefault(), 3410);
+    bridge_check("CTORINIT std.string field and a later read of it", ctorInitText(), 55);
+    bridge_check("CTORINIT throwing second field destroys the first", ctorInitThrow(), 2000);
+    bridge_check("CTORINIT class field from a call or ?: of another type", ctorInitCallArgs(), 456);
+    bridge_check("CTORINIT vector sized by a call", ctorInitVector(), 4);
+    bridge_check("CTORINIT listed no-argument constructor builds every default form", ctorInitDefaults(), 99960);
+    // ASGCXX: the right side of a C++ class assignment runs before its destination.
+    for (int form = 0; form < 15; form++)
+        bridge_check("ASGCXX store into what the right side grew", asgCxxGrow(form) * 100 + form, 500 + form);
+    for (int form = 0; form < 5; form++)
+        bridge_check("ASGCXX a stepped index is read by the right side first", asgCxxStepped(form), form == 3 ? 21 : form == 4 ? 7 : 11);
+    bridge_check("ASGCXX map element made after the right side", asgCxxMapSize(), 14);
+    bridge_check("ASGCXX a throwing right side makes no map element", asgCxxMapThrown(), -50);
+    bridge_check("ASGCXX unique_ptr elements", asgCxxOwners(), 1);
+    bridge_check("ASGCXX every object dies once", asgcxx.live, 0);
+    bridge_check("CTORINIT C++ class field from two arguments, no copy or move", ctorInitTwoArgs(), 45610);
+    bridge_check("CTORINIT const std.string and std.vector fields from two arguments", ctorInitConstStd(), 4395);
     // ---- CXVAR r2: a CFlat callback stored into a C++ field, array element, static member or
     // global whose fn-pointer shape takes std.complex by value. Each store must reach the C++ ABI.
     int cxvarStartChecks = bridge_checks;
@@ -12181,3 +12245,191 @@ int tmpcallcxx_leg3() { int r = (tmpcallCxxSel > 0 ? tmpcallCxxMk() : tmpcallCxx
 int tmpcallcxx_leg4() { int r = tmpcallCxxMq().f - 3; return r * 10 + tmpcallCxxLive; }
 int tmpcallcxx_leg5() { int r = (tmpcallCxxMk()) / 2; return r * 10 + tmpcallCxxLive; }
 int tmpcallcxx_leg6() { (tmpcallCxxMk()) += 2; return tmpcallCxxLive; }
+
+// DEFSCOPE: a [cpp] field default reads its own field, never a same-named constructor parameter.
+[cpp] struct DefscopeCppShadow { int x = 3; int y = x + 1; DefscopeCppShadow(int x) { } };
+int defscopeCppShadow() { DefscopeCppShadow a = DefscopeCppShadow(9); return a.y * 10 + a.x; }
+
+int defscopeCxxN = 100;
+std.string defscopeCxxMk(int x) { return std.to_string(x); }
+struct DefscopeCxxStr { std.string s = defscopeCxxMk(defscopeCxxN); DefscopeCxxStr() { } DefscopeCxxStr(int defscopeCxxN) { } };
+int defscopeCxxField() { DefscopeCxxStr d = DefscopeCxxStr(12345); return (int)d.s.size(); }
+
+// CTORINIT: C++ class members built once by the constructor initializer list.
+struct CtorInitExplicit { ctorinit.Counted a; CtorInitExplicit(int x) : a(x) { } };
+struct CtorInitName { ctorinit.Counted a; CtorInitName(ctorinit.Counted* p) : a(*p) { } };
+struct CtorInitPick { ctorinit.Counted a; CtorInitPick(ctorinit.Counted* p, ctorinit.Counted* q, bool c) : a(c ? *p : *q) { } };
+struct CtorInitNoDefault { ctorinit.NoDefault a; int k = 0; CtorInitNoDefault(int x) : a(x), k(x + 1) { } };
+struct CtorInitText { std.string s; int n = 0; CtorInitText(std.string* p) : s(*p), n((int)s.size()) { } };
+struct CtorInitThrow { ctorinit.Throwing a; ctorinit.Throwing b; CtorInitThrow(int x) : a(1), b(x) { } };
+void ctorInitThrows() { CtorInitThrow t = CtorInitThrow(200); }
+int ctorInitExplicit()
+{
+    ctorinit.reset();
+    CtorInitExplicit e = CtorInitExplicit(7);
+    return e.a.v * 100 + ctorinit.live * 10 + ctorinit.copies + ctorinit.moves;
+}
+int ctorInitName()
+{
+    ctorinit.reset();
+    ctorinit.Counted c = ctorinit.Counted(4);
+    CtorInitName n = CtorInitName(&c);
+    return n.a.v * 100 + ctorinit.copies * 10 + ctorinit.moves;
+}
+int ctorInitPick()
+{
+    ctorinit.reset();
+    ctorinit.Counted c = ctorinit.Counted(1);
+    ctorinit.Counted d = ctorinit.Counted(2);
+    CtorInitPick p = CtorInitPick(&c, &d, false);
+    return p.a.v * 100 + ctorinit.copies * 10 + ctorinit.moves;
+}
+int ctorInitNoDefault()
+{
+    ctorinit.reset();
+    int seen = 0;
+    {
+        CtorInitNoDefault n = CtorInitNoDefault(3);
+        seen = n.a.v * 100 + n.k * 10 + ctorinit.live;
+    }
+    return seen * 10 + ctorinit.live;
+}
+int ctorInitText()
+{
+    std.string t = "abcde";
+    CtorInitText x = CtorInitText(&t);
+    return x.n * 10 + (int)t.size();
+}
+int ctorInitTwoArgs()
+{
+    ctorinit.reset();
+    int seen = 0;
+    {
+        CtorInitTwoArgs t = CtorInitTwoArgs(4);
+        seen = t.a.a * 100 + t.a.b * 10 + t.k;
+        seen = seen * 10 + ctorinit.live;
+    }
+    return seen * 10 + ctorinit.live;
+}
+int ctorInitNext(int x) { return x + 1; }
+struct CtorInitCall { ctorinit.NoDefault a; CtorInitCall(int x) : a(ctorInitNext(x)) { } };
+struct CtorInitTern { ctorinit.NoDefault a; CtorInitTern(bool c) : a(c ? 5 : 6) { } };
+struct CtorInitTwoArgs { ctorinit.NoCopy2 a; int k = 0; CtorInitTwoArgs(int x) : a(x, x + 1), k(x + 2) { } };
+struct CtorInitConstStd { const std.string s; const std.vector<int> v; CtorInitConstStd(int a) : s(a, (char)95), v(a - 1, 9) { } };
+int ctorInitConstStd()
+{
+    CtorInitConstStd c = CtorInitConstStd(4);
+    return (int)c.s.size() * 1000 + (int)c.v.size() * 100 + (int)c.s[3];
+}
+struct CtorInitVector { std.vector<int> v; CtorInitVector(int x) : v(ctorInitNext(x)) { } };
+int ctorInitCallArgs()
+{
+    ctorinit.reset();
+    int seen = 0;
+    {
+        CtorInitCall s = CtorInitCall(3);
+        CtorInitTern t = CtorInitTern(true);
+        CtorInitTern u = CtorInitTern(false);
+        seen = s.a.v * 100 + t.a.v * 10 + u.a.v;
+    }
+    return ctorinit.live == 0 ? seen : -1;
+}
+int ctorInitVector() { CtorInitVector s = CtorInitVector(3); return (int)s.v.size(); }
+struct CtorInitListed { ctorinit.NoDefault a; CtorInitListed() : a(9) { } };
+struct CtorInitDefaulted { ctorinit.NoDefault a; CtorInitDefaulted(int x = 6) : a(x) { } };
+struct CtorInitNested { CtorInitListed s; int k = 0; CtorInitNested(int x) : s(), k(x) { } };
+int ctorInitDefaults()
+{
+    ctorinit.reset();
+    int seen = 0;
+    {
+        CtorInitListed u;
+        CtorInitListed v = default;
+        CtorInitListed[2] w = default;
+        CtorInitDefaulted d;
+        CtorInitNested n = CtorInitNested(1);
+        seen = u.a.v * 1000 + v.a.v * 100 + w[1].a.v * 10 + d.a.v + (n.s.a.v == 9 ? 0 : 5000);
+    }
+    return seen * 10 + ctorinit.live;
+}
+int ctorInitThrow()
+{
+    ctorinit.reset();
+    int caught = ctorinit.caught(ctorInitThrows);
+    return caught * 10 + ctorinit.live;
+}
+
+asgcxx.C asgCxxGrowList(list<asgcxx.C>* l) { for (int i = 0; i < 40; i++) l.add(asgcxx.C(i)); return asgcxx.C(5); }
+struct AsgCxxNative
+{
+    asgcxx.Box box;
+    alias asgcxx.C operator[](int i) { return box.at(i); }
+    int run() { box.at(0) = asgcxx.grow(&box.items, 5); return box.at(0).get(); }
+};
+// The destination's address is taken after the right side ran, so a grown container takes the store.
+int asgCxxGrow(int form)
+{
+    std.vector<asgcxx.C> v;
+    v.push_back(asgcxx.C(1));
+    asgcxx.Box b;
+    switch (form)
+    {
+    case 0: v[0] = asgcxx.grow(&v, 5); return v[0].get();
+    case 1: v.at(0) = asgcxx.grow(&v, 5); return v[0].get();
+    case 2: v[0] += asgcxx.grow(&v, 4); return v[0].get();
+    case 3: v[0] += asgcxx.grow(&v, 4).v; return v[0].get();
+    case 4: v[0] = asgcxx.grow(&v, 5).v; return v[0].get();
+    case 5: v[0] = v[1] = asgcxx.grow(&v, 5); return v[0].get() + v[1].get() - 5;
+    case 6: b.at(0) = asgcxx.grow(&b.items, 5); return b[0].get();
+    case 7: b[0] = asgcxx.grow(&b.items, 5); return b[0].get();
+    case 8: *b = asgcxx.grow(&b.items, 5); return b[0].get();
+    case 9: { list<asgcxx.C> l; l.add(asgcxx.C(1)); l[0] = asgCxxGrowList(&l); return l[0].get(); }
+    case 10: { AsgCxxNative n; n[0] = asgcxx.grow(&n.box.items, 5); return n[0].get(); }
+    case 11: { AsgCxxNative n; return n.run(); }
+    case 12: { asgcxx.ProxyBox p; p[0] = asgcxx.grow(&p.box.items, 5); return p.box[0].get(); }
+    case 13: { std.vector<std.string> s; s.push_back("abc"); s[0] = asgcxx.growText(&s, 50); return (int)s[0].size() - 45; }
+    case 14: { std.vector<std.string> s; s.push_back("abc"); s[0] += asgcxx.growText(&s, 50); return (int)s[0].size() - 48; }
+    }
+    return -1;
+}
+// The new element is made after the right side read the size, and after it threw.
+int asgCxxMapSize()
+{
+    std.map<int, int> m;
+    m[0] = 9;
+    m[1] = (int)m.size();
+    std.map<int, asgcxx.C> c;
+    c[3] = asgcxx.C((int)c.size() + 4);
+    return m[1] * 10 + c[3].get();
+}
+std.map<int, asgcxx.C> asgCxxMap;
+int asgCxxMapThrows() { asgCxxMap[7] = asgcxx.raiseClass(2); return 0; }
+int asgCxxStepped(int form)
+{
+    std.vector<asgcxx.C> c;
+    std.vector<asgcxx.Quad> q;
+    std.vector<int> n;
+    c.resize(3); q.resize(3); n.resize(3);
+    for (int k = 0; k < 3; k++) { c[k] = asgcxx.C(k + 1); q[k].a = k + 1; n[k] = k + 1; }
+    int i = 0;
+    switch (form)
+    {
+    case 0: c[i++] = c[i]; return c[0].get() * 10 + i;
+    case 1: q[i++] = q[i]; return q[0].a * 10 + i;
+    case 2: n[i++] = n[i]; return n[0] * 10 + i;
+    case 3: c[i++] += c[i]; return c[0].get() * 10 + i;
+    // The element is named after the append moved the storage.
+    case 4: c[0] = asgcxx.C(7); for (int k = 0; k < 40; k++) asgcxx.append(c) = c[0]; return c[c.size() - 1].get();
+    }
+    return -1;
+}
+int asgCxxMapThrown() { int code = asgcxx.caught(asgCxxMapThrows); return code * 10 + (int)asgCxxMap.size(); }
+int asgCxxOwners()
+{
+    std.vector<std.unique_ptr<asgcxx.C>> u;
+    u.resize(2);
+    asgcxx.reset();
+    u[asgcxx.note(1, 1)] = std.make_unique<asgcxx.C>(asgcxx.note(2, 5));
+    u[asgcxx.note(3, 0)] = move u[asgcxx.note(4, 1)];
+    return asgcxx.trace == 26143 && (*u[0]).get() == 5 && asgcxx.copies == 0 ? 1 : asgcxx.trace;
+}

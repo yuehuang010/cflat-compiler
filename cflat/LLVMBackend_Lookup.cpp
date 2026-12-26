@@ -651,11 +651,10 @@ std::string LLVMBackend::CxxDeletedCopyMessage(const NamedVariable& arg,
         std::string shown = SpellDiagnosticType(*this, arg.TypeAndValue);
         if (arg.TypeAndValue.Rare.get().DiagnosticTypeName.empty() && !arg.CallerName.empty())
             for (auto frame = stackNamedVariable.rbegin(); frame != stackNamedVariable.rend(); ++frame)
-                if (auto it = frame->namedVariable.find(arg.CallerName);
-                    it != frame->namedVariable.end()
-                    && !it->second.TypeAndValue.Rare.get().DiagnosticTypeName.empty())
+                if (const auto* found = frame->FindVisibleLocal(arg.CallerName);
+                    found != nullptr && !found->TypeAndValue.Rare.get().DiagnosticTypeName.empty())
                 {
-                    shown = it->second.TypeAndValue.Rare.get().DiagnosticTypeName;
+                    shown = found->TypeAndValue.Rare.get().DiagnosticTypeName;
                     break;
                 }
         if (moveRemedy)
@@ -1076,9 +1075,10 @@ int LLVMBackend::ScoreMoveAgreement(const std::vector<NamedVariable>& arguments,
         for (const auto& arg : arguments)
         {
             if (pi == candidate.Parameters.end()) break;
-            // Explicit moves prefer consuming overloads; a temporary does too, but only where
-            // the borrow overload would deep-copy an aggregate for nothing.
-            bool argIsRValue = IsConsumableTemporary(arg) && !arg.TypeAndValue.Pointer
+            // Explicit moves and temporaries prefer consuming overloads where a borrow would copy an aggregate.
+            // A brace built for the call is a temporary too: `add({ ... })` takes `add(move T)`.
+            bool argIsRValue = (IsConsumableTemporary(arg) || arg.IsCFlatBraceInitTemp)
+                && !arg.TypeAndValue.Pointer
                 && (arg.IsOwningString || arg.IsOwningStruct
                     || IsDataStructure(arg.TypeAndValue.TypeName));
             bool argOwning = arg.IsExplicitMove || argIsRValue;

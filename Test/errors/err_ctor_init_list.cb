@@ -1,0 +1,103 @@
+// Refusals of a constructor initializer list `: field(value)`.
+import cpp "../library/cpp_ctorinit.hpp";
+
+struct Ci2 { int a = 0; int b = 0; };
+
+struct CiOnlyArg { ctorinit.NoDefault a; CiOnlyArg(int x) : a(x) { } };
+void ciNoArgCall()
+{
+    expect_error("C++ class 'ctorinit.NoDefault' has no default constructor") {
+        CiOnlyArg s = CiOnlyArg();
+    }
+}
+expect_error("C++ class 'ctorinit.NoDefault' has no default constructor") {
+    struct CiBodyBeside { ctorinit.NoDefault a; int n = 0; CiBodyBeside() : a(5) { } CiBodyBeside(int x) { n = x; } };
+}
+expect_error("C++ class 'ctorinit.NoDefault' has no default constructor") {
+    struct CiOmits { CiOnlyArg s; int k; CiOmits(int x) : k(x) { } };
+}
+
+expect_error("delegating constructors are not supported") {
+    struct CiDelegate { int a = 0; CiDelegate(int x) { a = x; } CiDelegate() : CiDelegate(1) { } };
+}
+
+expect_error("'CiNoField' has no field named 'q'; a base initializer is only valid in a [cpp] struct") {
+    struct CiNoField { int a = 0; CiNoField() : q(1) { } };
+}
+
+expect_error("a constructor initializer list is not supported on a union constructor") {
+    union CiUnion { int a; float f; CiUnion() : a(1) { } };
+}
+
+expect_error("a constructor initializer list cannot initialize the anonymous member field 'a' yet") {
+    struct CiAnon { union { int a; float f; }; CiAnon() : a(1) { } };
+}
+
+expect_error("Duplicate field initializer for 'a'") {
+    struct CiTwice { int a = 0; CiTwice() : a(1), a(2) { } };
+}
+
+expect_error("a constructor initializer list cannot initialize the fixed array field 'a' from a value; only 'a()' is supported") {
+    struct CiArray { int a[3]; CiArray(int x) : a(x) { } };
+}
+
+expect_error("field 'p' cannot be built from 2 arguments: 'Ci2' has no constructor taking 2 arguments") {
+    struct CiTwoArgs { Ci2 p; CiTwoArgs() : p(1, 2) { } };
+}
+
+expect_error("field 'a' takes exactly one initializer argument") {
+    struct CiTwoScalar { int a = 0; CiTwoScalar() : a(1, 2) { } };
+}
+
+expect_error("a named or braced initializer argument for field 'a' is not supported yet") {
+    struct CiNamed { int a = 0; CiNamed() : a(x: 1) { } };
+}
+
+expect_error("a named or braced initializer argument for field 'p' is not supported yet") {
+    struct CiBracedTwo { Ci2 p; CiBracedTwo() : p({ a: 1 }, 2) { } };
+}
+
+struct CiPair { int n = 0; CiPair(int a, int b) { n = a * 10 + b; } CiPair(string s, int b) { n = b; } };
+expect_error("an assignment cannot be used as a call argument; assign first, then pass 'a'") {
+    struct CiAssignArg { CiPair p = default; CiAssignArg(int a) : p(a = 3, a) { } };
+}
+
+expect_error("'a' is modified more than once in one argument list") {
+    struct CiTwiceArg { CiPair p = default; CiTwiceArg(int a) : p(a++, a++) { } };
+}
+
+expect_error("parameter 's' BORROWS its argument, so 'move t' transfers nothing") {
+    struct CiMoveArg { CiPair p = default; CiMoveArg(move string t) : p(move t, 2) { } };
+}
+
+expect_error("no overload of 'CiPair' matches the given arguments.") {
+    struct CiTypeArg { CiPair p = default; CiTypeArg(int* a) : p(a, 2) { } };
+}
+
+struct CiNoDef { ctorinit.NoDefault a; int n = 0; CiNoDef(int x, int y) { n = x + y; } };
+expect_error("C++ class 'ctorinit.NoDefault' has no default constructor") {
+    struct CiNoDefArg { CiNoDef p = default; CiNoDefArg(int x) : p(x, 2) { } };
+}
+
+// A diagnostic raised inside the entry names the field.
+expect_error("(initializing field 'p')") {
+    struct CiTypeNote { CiPair p = default; CiTypeNote(int* a) : p(a, 2) { } };
+}
+
+expect_error("a constructor initializer list is only valid on a constructor with a body") {
+    int ciFunction() : ciFunction(1) { return 0; }
+}
+
+expect_error("a constructor initializer list is only valid on a constructor with a body") {
+    struct CiDefaulted { int a = 0; CiDefaulted() : a(1) = default; };
+}
+
+expect_error("a constructor initializer list cannot initialize the [cpp] struct field 'a' yet") {
+    [cpp] struct CiCpp { int a = 0; CiCpp(int x) : a(x) { } };
+}
+
+expect_error("use of moved variable") {
+    struct CiMoved { string a; string b; CiMoved(move string s) : a(move s), b(s) { } };
+}
+
+extern int main() { return 0; }

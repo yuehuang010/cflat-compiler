@@ -743,18 +743,17 @@ int testAliasLvalueAssignDropsOldOwner()
     }
 
 
-    // Value element with a side-effecting destructor, OWNED TEMP source. This leg does NOT
-    // discriminate the leak fix (it counted 2 before it too): it is the tripwire for the
-    // OPPOSITE failure - widening the drop-old so the slot is destructed a second time, which
-    // is how an earlier attempt double-freed `list<Val>`. The two destructs here are the
-    // replaced element and the moved-out temp, in exactly that number.
+    // Value element with a side-effecting destructor, OWNED TEMP source. One destruct: the
+    // replaced element. The fresh value moves in and leaves nothing behind. This is the
+    // tripwire against a second destruct of the slot (an earlier attempt double-freed
+    // `list<Val>` that way), and it fails if a fresh value is copied and the original dropped.
     {
         g_dtor = 0;
         list<Val> l = default;
         l.add(makeVal(1));
         g_dtor = 0;
         l[0] = makeVal(2);
-        passed += Test("alias index assign temp destructs old value once", g_dtor, 2);
+        passed += Test("alias index assign temp destructs old value once", g_dtor, 1);
         passed += Test("alias index assign temp stores new value", l[0].id, 2);
     }
 
@@ -2853,6 +2852,335 @@ int testGenericHolderElementDtors()
     return passed;
 }
 
+// ASGORD: a right side that reallocates what the destination points into runs first, so the
+// store lands in the new storage; HeapAudit in main() pins one release per value.
+int asgOwnDtors = 0;
+struct AsgOwnR { int v = 0; int* p = nullptr; ~AsgOwnR() { if (this.p != nullptr) { delete this.p; asgOwnDtors++; } } };
+struct AsgOwnW { int n = 0; };
+struct AsgOwnB { int* data = nullptr; };
+AsgOwnW* asgOwnW = nullptr;
+AsgOwnW* asgOwnOldW = nullptr;
+list<AsgOwnW>* asgOwnHolder = nullptr;
+AsgOwnR asgOwnMk(int v) { AsgOwnR r; r.v = v; r.p = new int; return r; }
+AsgOwnR asgOwnWrap(move AsgOwnR r) { return asgOwnMk(r.v + 100); }
+int asgOwnGrow(list<int>* l) { for (int i = 0; i < 100; i++) { l->add(i); } return 77; }
+string asgOwnGrowS(list<string>* l) { for (int i = 0; i < 100; i++) { l->add("x".copy()); } return "seven".copy(); }
+unique<int> asgOwnGrowU(list<unique<int>>* l) { for (int i = 0; i < 100; i++) { l->add(new int(i)); } return new int(77); }
+AsgOwnR asgOwnGrowR(list<AsgOwnR>* l) { for (int i = 0; i < 100; i++) { AsgOwnR e; l->add(e); } return asgOwnMk(77); }
+int asgOwnGrowW(int v) { asgOwnOldW = asgOwnW; AsgOwnW* nw = new AsgOwnW[2]; nw[0].n = 1; asgOwnW = nw; return v; }
+int* asgOwnOldData = nullptr;
+int asgOwnRegrow(AsgOwnB* b) { asgOwnOldData = b->data; int* nd = new int[2]; nd[0] = 1; b->data = nd; return 88; }
+int asgOwnLen(list<int> p) { return p.count() + 40; }
+int asgOwnReplaceHolder()
+{
+    delete asgOwnHolder;
+    asgOwnHolder = new list<AsgOwnW>();
+    AsgOwnW w; w.n = 9; asgOwnHolder->add(w);
+    return 0;
+}
+alias AsgOwnW asgOwnHeld() { return asgOwnHolder->get(0); }
+int asgOwnEat(move AsgOwnW w) { return w.n + 1; }
+
+int testAssignRightFirst()
+{
+    int passed = 0;
+    {
+        list<int> l; l.add(1); l.add(2);
+        l[0] = asgOwnGrow(&l);
+        passed += Test("right first: int element survives a grow", l[0], 77);
+        l[1] += asgOwnGrow(&l);
+        passed += Test("right first: compound element survives a grow", l[1], 79);
+        list<string> s; s.add("a".copy());
+        s[0] = asgOwnGrowS(&s);
+        passed += Test("right first: string element survives a grow", s[0], "seven");
+        list<unique<int>> u; u.add(new int(1));
+        u[0] = asgOwnGrowU(&u);
+        passed += Test("right first: unique element survives a grow", *u[0], 77);
+        asgOwnDtors = 0;
+        {
+            list<AsgOwnR> r; AsgOwnR first = asgOwnMk(1); r.add(move first);
+            r[0] = asgOwnGrowR(&r);
+            passed += Test("right first: dtor element survives a grow", r[0].v, 77);
+        }
+        passed += Test("right first: one dtor per owned value", asgOwnDtors, 2);
+    }
+    {
+        asgOwnW = new AsgOwnW[1];
+        asgOwnW[0].n = asgOwnGrowW(6);
+        passed += Test("right first: global pointer replaced by the right side", asgOwnW[0].n, 6);
+        delete asgOwnOldW;
+        asgOwnW[0].n += asgOwnGrowW(5);
+        passed += Test("right first: compound reads the new block", asgOwnW[0].n, 6);
+        delete asgOwnOldW;
+        delete asgOwnW;
+    }
+    {
+        AsgOwnB b; b.data = new int[2];
+        b.data[0] = asgOwnRegrow(&b);
+        passed += Test("right first: field pointer replaced by the right side", b.data[0], 88);
+        int* last = move b.data;
+        delete last;
+        delete asgOwnOldData;
+    }
+    {
+        list<int> a; for (int i = 0; i < 8; i++) a.add(0);
+        list<int> p; p.add(1); p.add(2);
+        a[p.count()] = asgOwnLen(p);
+        passed += Test("right first: a destination use keeps the right side from moving", a[2], 42);
+    }
+    {
+        asgOwnHolder = new list<AsgOwnW>();
+        AsgOwnW w; w.n = 4; asgOwnHolder->add(w);
+        int[4] values;
+        values[asgOwnReplaceHolder()] = asgOwnHeld().n;
+        passed += Test("right first: scalar lvalue read before the destination frees it", values[0], 4);
+        delete asgOwnHolder;
+    }
+    {
+        list<int> a; for (int i = 0; i < 8; i++) a.add(0);
+        AsgOwnW w; w.n = 5;
+        a[w.n] = asgOwnEat(w);
+        passed += Test("right side consuming a destination name keeps the old order", a[5], 6);
+    }
+    asgOwnDtors = 0;
+    {
+        list<AsgOwnR> r; AsgOwnR first = asgOwnMk(1); r.add(move first);
+        for (int i = 0; i < 2; i++)
+        {
+            AsgOwnR x = asgOwnMk(i);
+            if (i == 0) r[i] = asgOwnWrap(move x);
+        }
+        passed += Test("right first: conditional move into an element", r[0].v, 100);
+    }
+    passed += Test("right first: conditional move drop count", asgOwnDtors, 4);
+    return passed;
+}
+
+int arfCopies = 0;
+struct ArfC { string s = default; int v = 0; ArfC copy() { arfCopies++; ArfC c = default; c.s = s.copy(); c.v = v; return c; } };
+struct ArfN { int n = 0; int m = 0; };
+struct ArfBox { list<ArfC> items = default; };
+list<ArfN> arfNodes;
+void arfFill(list<ArfN>* l, int base) { for (int i = 0; i < 100; i++) { ArfN e = default; e.n = base + i; l->add(e); } }
+int arfAlloc() { arfFill(&arfNodes, 0); return 1; }
+alias ArfN arfMake(list<ArfN>* l) { arfFill(l, 10); return l.get(1); }
+int arfGrowIdx(list<string>* l) { for (int i = 0; i < 100; i++) l.add("w{i}"); return 2; }
+string arfGrowStr(list<string>* l) { for (int i = 0; i < 100; i++) l.add("q{i}"); return "new" + "v"; }
+int arfGrowOwners(list<ArfC>* l) { for (int i = 0; i < 100; i++) { ArfC e = default; e.v = i; l.add(move e); } return 1; }
+int arfOne() { return 1; }
+
+// A struct or string lvalue read by a call goes first too: its copy is taken before the destination.
+int testAssignRightFirstLvalue()
+{
+    int passed = 0;
+    ArfN seed = default;
+    seed.n = 1; arfNodes.add(seed); seed.n = 2; arfNodes.add(seed);
+    arfNodes[0] = arfNodes[arfAlloc()];
+    passed += Test("right first: element read after growth", arfNodes[0].n, 2);
+    arfNodes.clear();
+    {
+        list<string> strs = default; strs.add("aa".copy()); strs.add("bb".copy());
+        strs[0] = strs[arfGrowIdx(&strs)];
+        passed += Test("right first: string element read", strs[0] == "w0" ? 1 : 0, 1);
+        strs[0] = strs[1] = arfGrowStr(&strs);
+        passed += Test("right first: string chain", strs[0] == "newv" && strs[1] == "newv" ? 1 : 0, 1);
+    }
+    {
+        list<ArfN> nodes = default; seed.n = 1; nodes.add(seed); seed.n = 2; nodes.add(seed);
+        nodes[0] = arfMake(&nodes);
+        passed += Test("right first: alias result", nodes[0].n, 2);
+        nodes[1].n = 7;
+        nodes[0] = nodes[1] = arfMake(&nodes);
+        passed += Test("right first: alias chain", nodes[0].n * 10 + nodes[1].n, 77);
+    }
+    {
+        ArfBox box = default;
+        ArfC a = default; a.v = 1; box.items.add(move a);
+        ArfC b = default; b.v = 3; b.s = "cc".copy(); box.items.add(move b);
+        ArfBox* held = &box;
+        arfCopies = 0;
+        held->items[0] = held->items[arfGrowOwners(&held->items)];
+        passed += Test("right first: owning element of a field list", held->items[0].v, 3);
+        passed += Test("right first: one copy", arfCopies, 1);
+    }
+    return passed;
+}
+
+// FRESHELEM: a fresh value (constructor, call result, scalar-only struct) stored through an element,
+// dictionary slot, pointer or alias moves in: the old value dies once and no copy() runs.
+int feLive = 0;
+int feCopies = 0;
+struct FeCell
+{
+    int* p = nullptr;
+    FeCell(int x) { p = new int(x); feLive++; }
+    ~FeCell() { if (p != nullptr) { delete p; feLive--; } }
+    FeCell copy() { feCopies++; return FeCell(*p + 10); }
+};
+struct FeScalar
+{
+    int v = 0;
+    bool on = false;
+    FeScalar(int x) { v = x; on = true; feLive++; }
+    ~FeScalar() { if (on) { feLive--; } }
+};
+FeCell feMake(int x) { return FeCell(x); }
+
+void feListRun() { list<FeCell> l = default; l.add(FeCell(1)); l[0] = FeCell(2); }
+void feDictRun() { dictionary<int, FeCell> d = default; d[1] = FeCell(1); d[1] = FeCell(2); }
+void feDerefRun() { FeCell z = FeCell(1); FeCell* p = &z; *p = FeCell(2); }
+void feAliasRun() { list<FeCell> l = default; l.add(FeCell(1)); alias FeCell r = l[0]; r = FeCell(2); }
+void feCallRun() { list<FeCell> l = default; l.add(FeCell(1)); l[0] = feMake(2); }
+void feScalarRun() { list<FeScalar> l = default; l.add(FeScalar(1)); l[0] = FeScalar(2); }
+void feLoopRun() { list<FeCell> l = default; l.add(FeCell(1)); for (int i = 0; i < 5; i++) { l[0] = FeCell(i); } }
+void feLvalueRun() { list<FeCell> l = default; l.add(FeCell(1)); FeCell s = FeCell(3); l[0] = s; }
+
+int testFreshElemStores()
+{
+    int passed = 0;
+    feLive = 0; feCopies = 0; feListRun();
+    passed += Test("fresh list element: nothing leaked", feLive, 0);
+    passed += Test("fresh list element: no copy()", feCopies, 0);
+    feLive = 0; feCopies = 0; feDictRun();
+    passed += Test("fresh dictionary slot: nothing leaked", feLive, 0);
+    passed += Test("fresh dictionary slot: no copy()", feCopies, 0);
+    feLive = 0; feCopies = 0; feDerefRun();
+    passed += Test("fresh store through pointer: nothing leaked", feLive, 0);
+    passed += Test("fresh store through pointer: no copy()", feCopies, 0);
+    feLive = 0; feCopies = 0; feAliasRun();
+    passed += Test("fresh store through alias of element: nothing leaked", feLive, 0);
+    passed += Test("fresh store through alias of element: no copy()", feCopies, 0);
+    feLive = 0; feCopies = 0; feCallRun();
+    passed += Test("fresh call result stored in element: nothing leaked", feLive, 0);
+    passed += Test("fresh call result stored in element: no copy()", feCopies, 0);
+    feLive = 0; feCopies = 0; feScalarRun();
+    passed += Test("scalar-only struct stored in element: nothing leaked", feLive, 0);
+    feLive = 0; feCopies = 0; feLoopRun();
+    passed += Test("fresh elements stored in a loop: nothing leaked", feLive, 0);
+    passed += Test("fresh elements stored in a loop: no copy()", feCopies, 0);
+    feLive = 0; feCopies = 0; feLvalueRun();
+    passed += Test("lvalue stored in element: nothing leaked", feLive, 0);
+    passed += Test("lvalue stored in element still copies once", feCopies, 1);
+    return passed;
+}
+
+// Fresh results of INDIRECT calls (function<>, Lambda<>, interface method) and `= default` into an
+// element with copy() both move in: no copy(), no leaked original, no copy() of the null default.
+FeScalar feMakeS(int x) { return FeScalar(x); }
+interface IFeCell { FeCell mk(int x); };
+class FeCellMaker : IFeCell { FeCell mk(int x) { return FeCell(x); } };
+interface IFeScalar { FeScalar mk(int x); };
+class FeScalarMaker : IFeScalar { FeScalar mk(int x) { return FeScalar(x); } };
+
+void feFnCellRun() { list<FeCell> l = default; l.add(FeCell(1)); function<FeCell(int)> f = feMake; l[0] = f(2); }
+void feLamCellRun() { list<FeCell> l = default; l.add(FeCell(1)); Lambda<FeCell(int)> g = feMake; l[0] = g(2); }
+void feIfaceCellRun() { list<FeCell> l = default; l.add(FeCell(1)); FeCellMaker m = default; IFeCell ik = m; l[0] = ik.mk(2); }
+void feFnScalarRun() { list<FeScalar> l = default; l.add(FeScalar(1)); function<FeScalar(int)> f = feMakeS; l[0] = f(2); }
+void feLamScalarRun() { list<FeScalar> l = default; l.add(FeScalar(1)); Lambda<FeScalar(int)> g = feMakeS; l[0] = g(2); }
+void feIfaceScalarRun() { list<FeScalar> l = default; l.add(FeScalar(1)); FeScalarMaker m = default; IFeScalar ik = m; l[0] = ik.mk(2); }
+void feArrDefaultRun() { FeCell[2] a = default; a[0] = FeCell(1); a[0] = default; }
+void feListDefaultRun() { list<FeCell> l = default; l.add(FeCell(1)); l[0] = default; }
+
+int feCtors = 0;
+struct FeCtor
+{
+    int* p = nullptr;
+    FeCtor() { p = new int(1); feCtors++; feLive++; }
+    ~FeCtor() { if (p != nullptr) { delete p; feLive--; } }
+    FeCtor copy() { feCopies++; FeCtor r = default; *r.p = *p; return r; }
+};
+struct FeCtorHolder
+{
+    FeCtor f = default;
+    FeCtor[2] a = default;
+    list<FeCtor> l = default;
+    void reset() { this.f = default; }
+};
+void feCtorParamReset(FeCtorHolder* p) { p.f = default; }
+void feCtorFieldPathRun()
+{
+    FeCtorHolder h = default;
+    h.l.add(FeCtor());
+    h.reset();
+    feCtorParamReset(&h);
+    h.a[1] = default;
+    h.l[0] = default;
+}
+void feCtorDefaultRun() { FeCtor z = default; z = default; }
+
+int testFreshIndirectStores()
+{
+    int passed = 0;
+    feLive = 0; feCopies = 0; feFnCellRun();
+    passed += Test("function<> fresh result, heap struct: nothing leaked", feLive, 0);
+    passed += Test("function<> fresh result, heap struct: no copy()", feCopies, 0);
+    feLive = 0; feCopies = 0; feLamCellRun();
+    passed += Test("Lambda<> fresh result, heap struct: nothing leaked", feLive, 0);
+    passed += Test("Lambda<> fresh result, heap struct: no copy()", feCopies, 0);
+    feLive = 0; feCopies = 0; feIfaceCellRun();
+    passed += Test("interface method fresh result, heap struct: nothing leaked", feLive, 0);
+    passed += Test("interface method fresh result, heap struct: no copy()", feCopies, 0);
+    feLive = 0; feCopies = 0; feFnScalarRun();
+    passed += Test("function<> fresh result, scalar-only struct: nothing leaked", feLive, 0);
+    feLive = 0; feCopies = 0; feLamScalarRun();
+    passed += Test("Lambda<> fresh result, scalar-only struct: nothing leaked", feLive, 0);
+    feLive = 0; feCopies = 0; feIfaceScalarRun();
+    passed += Test("interface method fresh result, scalar-only struct: nothing leaked", feLive, 0);
+    feLive = 0; feCopies = 0; feArrDefaultRun();
+    passed += Test("`= default` into array element with copy(): nothing leaked", feLive, 0);
+    passed += Test("`= default` into array element with copy(): no copy()", feCopies, 0);
+    feLive = 0; feCopies = 0; feListDefaultRun();
+    passed += Test("`= default` into list element with copy(): nothing leaked", feLive, 0);
+    passed += Test("`= default` into list element with copy(): no copy()", feCopies, 0);
+    feLive = 0; feCtors = 0; feCtorDefaultRun();
+    passed += Test("`= default` runs a no-argument constructor once", feCtors, 2);
+    passed += Test("`= default` with a no-argument constructor: nothing leaked", feLive, 0);
+    feLive = 0; feCopies = 0; feCtorFieldPathRun();
+    passed += Test("`= default` through this, a pointer, a field's element: nothing leaked", feLive, 0);
+    passed += Test("`= default` through this, a pointer, a field's element: no copy()", feCopies, 0);
+    return passed;
+}
+
+// STRIDX: a string read from an array element is copied into a struct field whatever the index,
+// and a destination whose pointer escaped (`&q`) still runs the right side first for a plain argument.
+struct SxsQ { string f = default; string[4] a = default; };
+struct SxsItems { list<string> items = default; };
+int sxsT(int x) { return x; }
+int sxsGi = 1;
+string[4] sxsGa = default;
+void sxsCreate(SxsItems** q) { *q = new SxsItems(); }
+string sxsGrow(SxsItems* q) { for (int i = 0; i < 100; i++) q.items.add("x{i}"); return "nv"; }
+int testStridxStores()
+{
+    int passed = 0;
+    SxsQ o = default;
+    SxsQ* q = &o;
+    string[4] la = default;
+    o.a[1] = "ab" + "c"; sxsGa[1] = "ab" + "c"; la[1] = "ab" + "c";
+    o.f = o.a[sxsT(1)];
+    o.a[1] = "xyz";
+    passed += Test("field from element, call index: copy kept", o.f == "abc", true);
+    q.f = q.a[sxsGi];
+    passed += Test("field from element, plain index: copy kept", q.f == "xyz", true);
+    q.f = sxsGa[sxsT(1)];
+    passed += Test("field from global array, call index", q.f == "abc", true);
+    q.f = la[sxsT(1)];
+    passed += Test("field from local array, call index", q.f == "abc", true);
+    o.a[2] = o.a[sxsT(1)];
+    passed += Test("element from element, call index", o.a[2] == "xyz", true);
+    SxsItems* it = nullptr;
+    sxsCreate(&it);
+    it.items.add("ab"); it.items.add("cd");
+    it.items[0] = sxsGrow(it);
+    passed += Test("escaped pointer, plain argument: right side first", it.items[0] == "nv", true);
+    it.items[1] = sxsGrow(it);
+    passed += Test("escaped pointer, plain argument: second store", it.items[1] == "nv", true);
+    delete it;
+    string sxsTaken = move sxsGa[1];
+    passed += Test("global element moved out", sxsTaken == "abc", true);
+    return passed;
+}
+
 extern int main()
 {
     HeapAudit.enable();
@@ -2906,6 +3234,12 @@ extern int main()
     total += 20; passed += testOwnhuntRangeForAndSubscript();
     total += 11; passed += testIndexedElementOwningFieldStore();
     total += 74; passed += testGenericHolderElementDtors();
+    total += 14; passed += testAssignRightFirst();
+    total += 7; passed += testAssignRightFirstLvalue();
+
+    total += 15; passed += testFreshElemStores();
+    total += 17; passed += testFreshIndirectStores();
+    total += 8;  passed += testStridxStores();
 
     // Every ownership rule above is only meaningful if nothing leaked.
     int leaks = (int)HeapAudit.reportLeaks();

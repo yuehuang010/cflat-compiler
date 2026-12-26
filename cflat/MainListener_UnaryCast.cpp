@@ -159,20 +159,74 @@ CFlatParser::AssignmentExpressionContext* MainListener::CastCallInitializer(
         size_t calleeAt = std::string::npos;
         const std::string text = CastCallFragment(cast, &calleeAt);
         if (text.empty()) return assign;
-        auto* parse = NewCallFragment(Compiler(assign), text);
+        auto* parse = NewCallFragment(Compiler(assign), text, assign);
         parse->parenCallee = calleeAt;
         auto* call = parse->parser.assignmentExpression();
         return CallFragmentIsWhole(parse->parser) ? call : assign;
 }
 
-MainListener::CallFragmentParse* MainListener::NewCallFragment(LLVMBackend* compiler, const std::string& text)
+MainListener::CallFragmentParse* MainListener::NewCallFragment(LLVMBackend* compiler, const std::string& text,
+                                                               antlr4::tree::ParseTree* host)
 {
         auto parse = std::make_unique<CallFragmentParse>(text);
+        parse->host = host;
         parse->lexer.removeErrorListeners();
         parse->parser.removeErrorListeners();
         parse->parser.setErrorHandler(std::make_shared<CFlatErrorStrategy>(compiler->MakeDiagnosticLocalizer()));
         callFragmentParses_.push_back(std::move(parse));
         return callFragmentParses_.back().get();
+}
+
+antlr4::tree::ParseTree* MainListener::HostOfDetachedTree(antlr4::tree::ParseTree* root,
+                                                          LLVMBackend* compiler) const
+{
+        auto* start = static_cast<antlr4::ParserRuleContext*>(root)->getStart();
+        for (const auto& parse : callFragmentParses_)
+            if (start != nullptr && &parse->input == start->getInputStream()) return parse->host;
+        return compiler->interpolationHost_;
+}
+
+// The type constructed by the callee of a ConstructionCallArgument tree; null for any other primary.
+const std::string* MainListener::ConstructionCallee(CFlatParser::PrimaryExpressionContext* primary) const
+{
+        if (constructionCallees_.empty() || primary == nullptr) return nullptr;
+        const auto found = constructionCallees_.find(primary->start);
+        return found == constructionCallees_.end() ? nullptr : &found->second;
+}
+
+/*
+ * The argument `T(a, b)` for a construction whose source spells only the argument list: `k(a, b)` in
+ * a constructor initializer list. The list is re-parsed at its own line and column behind a
+ * placeholder callee, which ParsePostfixExpressionInner resolves to `typeName` without a name lookup.
+ * The tree hangs under `site`, as a written `k(T(a, b))` would. Null only for text that does not parse.
+ */
+CFlatParser::ArgumentNamedExpressionContext* MainListener::ConstructionCallArgument(
+    antlr4::ParserRuleContext* site, CFlatParser::ArgumentExpressionListContext* args,
+    const std::string& typeName)
+{
+        antlr4::CharStream* chars = site->start->getInputStream();
+        if (chars == nullptr || site->stop == nullptr || args == nullptr || args->start == nullptr) return nullptr;
+        const auto at = std::ranges::find(site->children, static_cast<antlr4::tree::ParseTree*>(args));
+        if (at == site->children.begin() || at == site->children.end()) return nullptr;
+        auto* open = TreeAs<antlr4::tree::TerminalNode>(*std::prev(at));
+        if (open == nullptr || open->getSymbol()->getStartIndex() <= site->start->getStartIndex()) return nullptr;
+        // Everything from the site to the '(' is blanked; line breaks stay.
+        std::string text = chars->getText(antlr4::misc::Interval(site->start->getStartIndex(),
+            open->getSymbol()->getStartIndex() - 1));
+        for (char& c : text)
+            if (c != '\n') c = ' ';
+        text[0] = '_';
+        text += chars->getText(antlr4::misc::Interval(open->getSymbol()->getStartIndex(),
+            site->stop->getStopIndex()));
+        auto* parse = NewCallFragment(Compiler(site), text, site);
+        parse->lexer.setLine(site->start->getLine());
+        parse->lexer.setCharPositionInLine(site->start->getCharPositionInLine());
+        auto* list = parse->parser.argumentExpressionList();
+        if (!CallFragmentIsWhole(parse->parser) || list->argumentNamedExpression().size() != 1) return nullptr;
+        NormalizeForInitTree(parse->parser, list);
+        list->parent = site;
+        constructionCallees_.emplace(list->start, typeName);
+        return list->argumentNamedExpression(0);
 }
 
 bool MainListener::TryReparseCastAsCall(CFlatParser::CastExpressionContext* ctx, bool lvalue,
@@ -181,7 +235,7 @@ bool MainListener::TryReparseCastAsCall(CFlatParser::CastExpressionContext* ctx,
         if (!CastIsCallSpelling(ctx)) return false;
         size_t calleeAt = std::string::npos;
         const std::string fragment = CastCallFragment(ctx, &calleeAt);
-        return !fragment.empty() && ReparseFragmentAsCast(Compiler(ctx), fragment, lvalue, use, out, calleeAt);
+        return !fragment.empty() && ReparseFragmentAsCast(ctx, fragment, lvalue, use, out, calleeAt);
 }
 
 // True when `name` is the callee a `(name)(args)` re-spelling blanked the parentheses around.
@@ -195,10 +249,10 @@ bool MainListener::IsParenCallFragmentCallee(const antlr4::Token* name) const
 }
 
 // Parses `fragment` as one cast-expression and emits it. A syntax error returns false and emits nothing.
-bool MainListener::ReparseFragmentAsCast(LLVMBackend* compiler, const std::string& fragment, bool lvalue,
+bool MainListener::ReparseFragmentAsCast(antlr4::ParserRuleContext* host, const std::string& fragment, bool lvalue,
                                          ResultUse use, LLVMBackend::NamedVariable& out, size_t parenCallee)
 {
-        auto* parse = NewCallFragment(compiler, fragment);
+        auto* parse = NewCallFragment(Compiler(host), fragment, host);
         parse->parenCallee = parenCallee;
         auto* call = parse->parser.castExpression();
         if (!CallFragmentIsWhole(parse->parser)) return false;
@@ -219,7 +273,7 @@ LLVMBackend::NamedVariable MainListener::ParseCastAssignmentTarget(
         fragment.append(ctx->start->getCharPositionInLine(), ' ');
         fragment += chars->getText(antlr4::misc::Interval(ctx->start->getStartIndex(),
             ctx->castExpression()->stop->getStopIndex()));
-        auto* parse = NewCallFragment(Compiler(ctx), fragment);
+        auto* parse = NewCallFragment(Compiler(ctx), fragment, ctx);
         auto* cast = parse->parser.castExpression();
         if (!CallFragmentIsWhole(parse->parser))
         {
@@ -1921,6 +1975,10 @@ MainListener::UnevaluatedOperandType MainListener::EvaluateOperandTypeOnly(
         // Null events, return-dangle checks and null-interface dispatches (whose Anchor is an
         // instruction of the region): the same rewind a scoped expect_error block uses.
         const auto pendingMark = compiler->MarkPendingAnalyses(host);
+        // The rewind drops the function's indirect move marks wholesale: keep the ones made before.
+        auto fieldMoveSites = compiler->fieldMoveSites_;
+        auto indirectNullSets = compiler->pendingIndirectNullSets_;
+        auto entrySeqs = compiler->expressionEntrySeqs_[host];
         // The destination's type describes the sizeof / typeof result, never its operand.
         DeclExpectedTypeScope noExpectedType(&declExpectedType, LLVMBackend::TypeAndValue{});
         CallArgumentSuspendScope noCallArgument(inCallArgument_, ternaryCallArgumentDepth_);
@@ -1947,7 +2005,12 @@ MainListener::UnevaluatedOperandType MainListener::EvaluateOperandTypeOnly(
                 std::erase_if(compiler->paramRetainsPastCallMemo_, [&](const auto& e) { return e.first.first == tmpFn; });
             }
             else
+            {
                 compiler->RewindPendingAnalyses(host, pendingMark);
+                compiler->fieldMoveSites_ = std::move(fieldMoveSites);
+                compiler->pendingIndirectNullSets_ = std::move(indirectNullSets);
+                compiler->expressionEntrySeqs_[host] = std::move(entrySeqs);
+            }
             if (compiler->pendingNullIfaceGlobal_.size() > nullIfaceGlobals)
                 compiler->pendingNullIfaceGlobal_.resize(nullIfaceGlobals);
             compiler->stackNamedVariable = std::move(savedScopes);
@@ -1993,6 +2056,14 @@ MainListener::UnevaluatedOperandType MainListener::EvaluateOperandTypeOnly(
                             unused.insert(alloca);
                 if (!unused.empty())
                     for (auto* alloca : entryAllocas) unused.erase(alloca);
+                // A first touch of a view field in the region cached its count slot: forget the dead one.
+                if (!unused.empty())
+                    for (auto it = compiler->arrayViewFieldLengths_.begin(); it != compiler->arrayViewFieldLengths_.end();)
+                    {
+                        auto* slot = llvm::dyn_cast_or_null<llvm::AllocaInst>(it->second.Storage);
+                        if (slot != nullptr && unused.contains(slot)) it = compiler->arrayViewFieldLengths_.erase(it);
+                        else ++it;
+                    }
                 for (auto* alloca : unused)
                 {
                     if (compiler->unwindScratchAllocas_ != nullptr)

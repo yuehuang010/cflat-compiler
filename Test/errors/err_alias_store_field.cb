@@ -162,3 +162,14 @@ extern int main()
 {
     return 0;
 }
+// A `[unique]` struct with no destructor is move-only too, also when a call in the index
+// makes the right side go first.
+[unique] struct UqTok { int fd = 0; };
+int uqOne() { return 1; }
+void uniqueAttrElement()
+{
+    list<UqTok> toks = default;
+    expect_error("'UqTok' cannot be copied") {
+        toks[0] = toks[uqOne()];
+    }
+}

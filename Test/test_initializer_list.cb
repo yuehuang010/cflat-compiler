@@ -2569,6 +2569,70 @@ int TestCtorArrayBraceReplace()
     return passed;
 }
 
+// Brace arguments into overloaded callees: the struct comes from the overloads the call can reach
+// (receiver, arity, named fields), not from every overload of the same name.
+struct BaPt { int x = 0; int y = 0; };
+struct BaQt { int x = 0; int z = 0; };
+struct BaRt { int a = 0; };
+struct BaDf { int v = 7; };
+struct BaFn { Lambda<int()> f = default; int n = 0; };
+struct BaBx { BaPt p = default; int k = 0; };
+struct BaTwo { int n = 0; void add(BaPt v) { n += 1; } void add(move BaPt v) { n += 2; } };
+struct BaAcc { int s = 0; void put(BaPt p) { s = p.y; } void put(BaQt q) { s = q.z + 100; } };
+struct BaW { int s = 0; BaW(BaPt p) { s = p.y; } BaW(BaQt q) { s = q.z + 100; } };
+int baPick(BaPt p) { return 1000 + p.y; }
+int baPick(BaQt q) { return 2000 + q.z; }
+int baPick(BaRt r, int k) { return 3000 + r.a + k; }
+int baArr(int[] a) { return a[1]; }
+int baArr(BaPt p) { return p.y; }
+
+int TestBraceArgOverloads()
+{
+    int passed = 0;
+    passed += Test("brace overload shared field picks struct", baPick({ x = 3, y = 4 }), 1004);
+    passed += Test("brace overload other struct field picks struct", baPick({ x = 3, z = 5 }), 2005);
+    passed += Test("brace overload arity picks overload", baPick({ a = 2 }, 5), 3007);
+    passed += Test("brace overload named param", baPick(p: { x = 3, y = 4 }), 1004);
+    passed += Test("brace overload struct beside array", baArr({ x = 1, y = 5 }), 5);
+    {
+        BaTwo t = default;
+        t.add({ x = 3, y = 4 });
+        passed += Test("brace overload T and move T takes move", t.n, 2);
+    }
+    {
+        list<BaPt> l = default;
+        l.add({ x = 3, y = 4 });
+        l.insert(0, { x = 5, y = 6 });
+        passed += Test("brace list add picks struct", l[1].y, 4);
+        passed += Test("brace list insert picks struct", l[0].y, 6);
+    }
+    {
+        list<BaDf> l = default;
+        l.add({});
+        passed += Test("brace list add empty defaults", l[0].v, 7);
+    }
+    {
+        list<BaFn> l = default;
+        l.add({ f = () => 5, n = 2 });
+        passed += Test("brace list add lambda field", l[0].f() * 10 + l[0].n, 52);
+    }
+    {
+        list<BaBx> l = default;
+        l.add({ p = { x = 1, y = 2 }, k = 3 });
+        passed += Test("brace list add nested brace", l[0].p.y * 10 + l[0].k, 23);
+    }
+    {
+        BaAcc a = default;
+        a.put({ x = 3, y = 4 });
+        passed += Test("brace method overload shared field", a.s, 4);
+        a.put({ x = 3, z = 5 });
+        passed += Test("brace method overload other struct", a.s, 105);
+        BaW w = BaW({ x = 3, y = 4 });
+        passed += Test("brace ctor overload picks struct", w.s, 4);
+    }
+    return passed;
+}
+
 extern int main()
 {
     int passed = 0;
@@ -3831,6 +3895,8 @@ extern int main()
     total += 35;
     passed += TestCtorArrayBraceReplace();
     total += 13;
+    passed += TestBraceArgOverloads();
+    total += 14;
     if (passed == total)
     {
         printf("ALL %d initializer-list tests passed.\n", total);

@@ -426,6 +426,42 @@ Every constructor runs the field-initialization phase first. `MyStruct()` then r
 no-argument body, while `MyStruct(args)` runs only its own body; it does not delegate to the
 user no-argument constructor. Use a direct `MyStruct()` call when that body is wanted.
 
+A constructor can initialize fields directly, with a member initializer list as in C++:
+
+```c
+struct Range
+{
+    int low = 0;
+    int high = 10;
+    int width = high - low;
+
+    Range(int a) : low(a), high(a + 5) { }
+};
+
+Range r = Range(3);   // low 3, high 8, width 5
+```
+
+A listed field is built from its arguments and its default does not run; the others run their defaults. Fields are
+initialized in declaration order, whatever the order of the list. This is also how a field of a C++ class that
+cannot be assigned gets its constructor argument. An entry with several arguments, `f(a, b)`, builds the field with
+its constructor, exactly as `f(T(a, b))` would: the arguments follow the rules of a call, and the field is constructed
+and destroyed once. A const field takes its entry too, as its one write. Not supported yet: an array field from a
+value, a union member, a named or braced argument, and calling another constructor of the same struct.
+
+```c
+struct Pair { int a = 0; int b = 0; Pair(int x, int y) { a = x; b = y; } };
+
+struct Holder
+{
+    const Pair p = default;   // a const field: the list is its one write
+    int tag = 0;
+
+    Holder(int x) : p(x, x + 1), tag(2) { }
+};
+
+Holder h = Holder(3);   // h.p.a 3, h.p.b 4, h.tag 2
+```
+
 Every struct is default-constructible from its field initializers. A declared constructor with
 arguments is an additional initializer and never removes default construction (unlike C++), so
 `T x;`, `T x = { f = 1 };` and an array `T[3] a;` compile and skip every constructor body.
@@ -621,6 +657,7 @@ Point q = {y = 5};          // x stays at its default (0)
 
 A *positional* list on a struct (`Point p = {1, 2}`) is a compile error - use named fields.
 Nested named braces work in ordinary struct declarations and initializers too: `Outer o = { inner = { x = 1 } };`.
+A brace argument to an overloaded callee takes the struct of the overloads that can take the call (arity, receiver, named fields); `f(T)` with `f(move T)` takes the `move` one. Several structs left: refused, naming them.
 
 **Fixed-size arrays `T[N]` - positional** (the size belongs to the type). Fewer elements than `N`
 leaves the trailing slots unset: scalar slots are zero-filled, struct slots are constructed like an
@@ -1034,7 +1071,7 @@ std.sort(v.begin(), v.end(), (int a, int b) => a > b);         // 3, 1
 int n = std.count_if(v.begin(), v.end(), (int a) => a > 2);    // 1
 ```
 
-**Value capture** - primitives, pointer types, and `string` are copied into the closure at lambda creation time. Writes to that captured copy persist across calls, while changes to the outer variable do not affect it and writes inside the lambda do not change the outer variable. A capturing lambda is a `Lambda<T>`:
+**Value capture** - primitives and pointer types are copied into the closure at lambda creation time. Writes to that captured copy persist across calls, while changes to the outer variable do not affect it and writes inside the lambda do not change the outer variable. A capturing lambda is a `Lambda<T>`:
 
 ```c
 int offset = 10;
@@ -1053,7 +1090,7 @@ fib(10);        // 55
 
 The local's name also hides a struct field of the same name inside the lambda. Assigning the name in the body changes it for that call only.
 
-A `Lambda<T>` declared without an initializer is null. Calling a closure that is provably null is a compile error; any other call through a null `Lambda<T>` prints `call through a null Lambda<...>` to stderr and aborts. Because closures are captured by value, capturing one that is still null is also an error when the body always calls it.
+A `Lambda<T>` declared without an initializer is null. Calling a closure that is provably null is a compile error; any other call through a null `Lambda<T>` prints `call through a null Lambda<...>` to stderr and aborts. Capturing a closure that is still null is also an error when the body always calls it.
 
 Pointer captures copy the pointer value - both the lambda and the outer code share the same pointed-to memory:
 
@@ -1080,18 +1117,53 @@ inc();
 c.value;   // 11 - outer mutation was visible inside the lambda
 ```
 
-**Lifetime constraint** - a lambda that reference-captures a local variable is *bonded* to it. The lambda cannot be returned from the function or assigned to a variable in a wider scope, because doing so would leave the lambda holding a dangling pointer to a stack variable that has gone out of scope:
+**String and closure capture** - a captured `string` or `Lambda<T>` is borrowed like a struct when the compiler can see that the closure stays in the function that creates it. Otherwise the closure gets its own `string`: moved in where the closure certainly leaves (`return`, a store into a global or through a pointer, a `move` parameter), copied in every other case.
+
+A string that the function still needs is copied, not moved: one used where the closure cannot have left yet (`if (c) { return f; } use(s);`), and one captured by a closure stored in a local struct, array or `list` of the same block that is declared before the string. Only a use that can follow a leave is an error.
+
+An expression that reads the string and may also run a closure that writes it (`s + g()`, `show(s, () => { s = ...; })`) reads a temporary copy, so the value read stays valid; the write is seen after it. Where a pointer into the string is kept (`(const char)* p = s.data();`), a closure that writes the string gets its own copy instead, so its writes do not reach the string. So does a closure that assigns to a captured `Lambda<T>`.
+
+The compiler sees that a closure stays when it is
+
+- called, or kept in a local that is only called, compared or assigned;
+- kept in a local struct, array or `list` that is declared after the string and is not itself copied, passed on or returned;
+- passed to a function or method that only calls it, in this file or in an imported `.cb` file. Every function the name can mean counts: one overload that stores its parameter, or passes it to code the compiler cannot read, means a copy. A non-generic function of the standard library counts as unreadable.
 
 ```c
-Lambda<void()> bad()
+import "list.cb";
+list<Lambda<int()>> kept = default;
+void each(int n, Lambda<void(int)> f) { for (int i = 0; i < n; i++) { f(i); } }   // only calls f
+void keep(Lambda<int()> f) { kept.add(f); }                                      // stores f
+
+string log = "";
+each(3, (int i) => { log = log + "x"; });   // stays: log is now "xxx"
+
+string name = "ab";
+keep(() => name.length());                  // may outlive name: it has its own copy
+name = "abcd";
+kept[0]();                                  // 2
+```
+
+To be independent of that rule, write the copy yourself (`string c = name.copy();` and capture `c`) for a snapshot, or put the string in a struct to share it. After a closure took a string by move, using the string is a compile error that names this copy.
+
+**Lifetime constraint** - a lambda that borrows a local variable is *bonded* to it. Where such a lambda leaves, it takes the variable with it: the value is moved into the closure, and a later use of the variable is a compile error. What the function does not own cannot be taken, so a borrowed parameter needs a written copy:
+
+```c
+Lambda<int()> counter()
 {
     Counter c;
-    Lambda<void()> inc = () => { c.value = c.value + 1; };
-    return inc;   // compile error: bonded value whose source 'c' is not a 'bond' parameter
+    return () => { c.value = c.value + 1; return c.value; };   // c moves into the closure
+}
+
+Lambda<int()> lengthOf(string s)
+{
+    // return () => { return s.length(); };   // compile error: copy it first: 'string c = s.copy();'
+    string c = s.copy();
+    return () => { return c.length(); };
 }
 ```
 
-The lambda can be freely passed to functions called within the same scope - only escape (return or wider-scope assignment) is prevented.
+A type that cannot be copied (it owns a pointer and has no `copy()`) cannot be captured by a lambda that leaves. The lambda can be freely passed to functions called within the same scope.
 
 ---
 
@@ -1684,6 +1756,12 @@ This is the same drop-old-then-store rule already shown for
 [Field ownership](#field-ownership-original-form) (`t._root = new Node();` frees the old
 node) - it applies uniformly to local reassignment, struct-field stores, and container
 element stores; there is no separate "container" or "field" special case to learn.
+
+**The right side runs first.** When it contains a call, `dest = src` (and `+=` and the rest)
+evaluates `src` completely before `dest`, the C++17 order. So `l[0] = grow(&l)` stores into the
+list as it is after `grow` returned. A C++ class object as `dest` follows the same order. So does a
+`dest` that steps a name `src` reads, or the other way round: `a[i++] = a[i]` copies `a[0]` to itself,
+and `a[i] = i++` stores 0 into `a[1]`.
 
 #### A `string` read out of a temporary
 
@@ -2939,6 +3017,8 @@ int readValue(Node* node)
     return node?.value;   // 0 if node is null
 }
 ```
+
+The result is a value, so `node?.value = 5` is an error: check the pointer first.
 
 A shared `static` member follows the same rule: `node?.count` is zero when `node` is null.
 

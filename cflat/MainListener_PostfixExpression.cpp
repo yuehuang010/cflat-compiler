@@ -626,11 +626,13 @@ static bool FindCallArgumentPath(antlr4::tree::ParseTree* node, CallArgumentPath
 }
 
 // Keep address-of call arguments registered until the callee's escape result is known.
-static bool IsCallArgumentReadPath(antlr4::tree::ParseTree* node)
+static bool IsCallArgumentReadPath(antlr4::tree::ParseTree* node,
+                                   const antlr4::tree::ParseTree* fieldArgument)
 {
     for (antlr4::tree::ParseTree* child = node, *parent = node->parent; parent != nullptr;
          child = parent, parent = parent->parent)
     {
+        if (parent == fieldArgument) return false;
         if (RuleAs<CFlatParser::ArgumentNamedExpressionContext>(parent) != nullptr)
             return true;
         if (auto* unary = RuleAs<CFlatParser::UnaryExpressionContext>(parent))
@@ -2068,7 +2070,7 @@ static bool IsSingleCall(antlr4::tree::ParseTree* node)
 
 // The destination belongs to the call-like suffix that produces the whole postfix result.
 // A direct call ends at ')'; a C++ overloaded subscript result ends at ']'.
-static const void* CxxSretPostfixResultSite(antlr4::tree::ParseTree* node)
+const void* CxxSretPostfixResultSite(antlr4::tree::ParseTree* node)
 {
     auto* top = SoleChainPostfix(node);
     if (top == nullptr || top->argumentExpressionList().size() != 1) return nullptr;
@@ -3238,7 +3240,7 @@ bool MainListener::TryReparseParenthesizedGenericCallee(CFlatParser::PostfixExpr
         fragment += calleeText;
         fragment += chars->getText(antlr4::misc::Interval(primary->stop->getStopIndex() + 1,
             ctx->stop->getStopIndex()));
-        return ReparseFragmentAsCast(compiler, fragment, lValue, use, out);
+        return ReparseFragmentAsCast(ctx, fragment, lValue, use, out);
 }
 
 LLVM_ATTRIBUTE_NOINLINE int MainListener::ResolveDefaultedCxxAliasQualifier(
@@ -3404,7 +3406,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpression(CFlatParser::Pos
                 && namedVar.TypeAndValue.Pointer ? FindPointerDifferenceSite(ctx) : PointerDifferenceSite{};
             const bool readInPlace = borrows && (pointsToScalar || addressDerefScalar)
                 && IsDerefOperandChain(ctx) && !DerefResultMayOutlive(ctx, namedVar);
-            const bool callArgumentReadPath = IsCallArgumentReadPath(ctx);
+            const bool callArgumentReadPath = IsCallArgumentReadPath(ctx, ctorFieldArgument_);
             const bool callArgument = !aliasDecl
                 && (IsDirectCallArgument(ctx) || callArgumentReadPath);
             CallArgumentPath callArgumentPath;
@@ -4207,10 +4209,20 @@ static bool MacroCallArgumentMayBeNullConstant(CFlatParser::PostfixExpressionCon
         return false;
 }
 
-// Whether an argument expression runs a call (a call, `new T(...)` or `delete`).
-static bool ArgumentExpressionContainsCall(antlr4::tree::ParseTree* node)
+// Tree walks meet every primary expression: test the first token, StringLiteral() allocates.
+static bool IsStringLiteralPrimary(CFlatParser::PrimaryExpressionContext* primary)
+{
+    if (primary->children.empty()) return false;
+    auto* first = TreeAs<antlr4::tree::TerminalNode>(primary->children.front());
+    return first != nullptr && first->getSymbol()->getType() == CFlatParser::StringLiteral;
+}
+
+// Declared in MainListener.h.
+bool ArgumentExpressionContainsCall(antlr4::tree::ParseTree* node, bool skipLambdaBodies)
 {
     if (node == nullptr) return false;
+    // A lambda literal runs nothing by itself.
+    if (skipLambdaBodies && RuleAs<CFlatParser::LambdaExpressionContext>(node) != nullptr) return false;
     if (auto* postfix = RuleAs<CFlatParser::PostfixExpressionContext>(node);
         postfix != nullptr && !postfix->argumentExpressionList().empty())
         return true;
@@ -4219,8 +4231,18 @@ static bool ArgumentExpressionContainsCall(antlr4::tree::ParseTree* node)
         return true;
     if (RuleAs<CFlatParser::DeleteExpressionContext>(node) != nullptr)
         return true;
+    // An interpolated {expr} is re-parsed from its text, so the children below do not hold its calls.
+    if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node);
+        primary != nullptr && IsStringLiteralPrimary(primary))
+    {
+        bool found = false;
+        ForEachInterpolationSegmentTree(primary, nullptr, [&](antlr4::tree::ParseTree* segment) {
+            found = found || ArgumentExpressionContainsCall(segment, skipLambdaBodies);
+        });
+        if (found) return true;
+    }
     for (auto* child : node->children)
-        if (ArgumentExpressionContainsCall(child)) return true;
+        if (ArgumentExpressionContainsCall(child, skipLambdaBodies)) return true;
     return false;
 }
 
@@ -4570,6 +4592,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
             // root function: the following call must resolve at root (skip the enclosing-namespace
             // walk). Consumed and cleared by the call dispatch so chained calls do not inherit it.
             bool globalScopeCall = false;
+            bool constructionCall = false;   // the callee is a type given by ConstructionCallArgument
             bool qualifiedCallPending = false;
             // Storage restored from a parenthesized primary must remain available to ++/--
             // while the suffix walk consumes the restored value.
@@ -4686,7 +4709,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                 if (receiver.Storage != nullptr && receiver.IsParenthesizedProducedTemp)
                 {
                     if (!compiler->IsOwnedStructTempSince(LLVMBackend::OwnedTempMark{}, receiver.Storage))
-                        compiler->RegisterOwnedStructTemp(receiver.Storage, receiver.TypeAndValue.TypeName);
+                        compiler->RegisterOwnedArgumentTemp(receiver.Storage, receiver.TypeAndValue.TypeName, receiver.Primary);
                 }
                 else if (receiver.Storage == nullptr && receiver.Primary != nullptr)
                 {
@@ -4699,7 +4722,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                     }
                     receiver.Storage = slot;
                     if (!compiler->IsOwnedTempValue(receiver))
-                        compiler->RegisterOwnedStructTemp(slot, receiver.TypeAndValue.TypeName);
+                        compiler->RegisterOwnedArgumentTemp(slot, receiver.TypeAndValue.TypeName, receiver.Primary);
                 }
             };
 
@@ -5009,7 +5032,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         {
                             if (addressOfOperandDepth_ == 0 || InAliasDeclaration(ctx)
                                 || InPostfixSubscriptIndex(ctx) || IsDerefOperandChain(ctx)
-                                || IsCallArgumentReadPath(ctx))
+                                || IsCallArgumentReadPath(ctx, ctorFieldArgument_))
                                 compiler->RegisterOwnedStructTemp(temp, recvType);
                             arrowOwnedTemps_.push_back({ temp, ctx });
                             tempRootedChain = true;   // the pointee dies with the temp
@@ -5028,7 +5051,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         const LLVMBackend::OwnedTempMark allTemps{};
                         if ((addressOfOperandDepth_ == 0 || InAliasDeclaration(ctx)
                                 || InPostfixSubscriptIndex(ctx) || IsDerefOperandChain(ctx)
-                                || IsCallArgumentReadPath(ctx))
+                                || IsCallArgumentReadPath(ctx, ctorFieldArgument_))
                             && !compiler->IsOwnedStructTempSince(allTemps, thisNV.Storage))
                         {
                             // `(c ? mk() : mk())->v()`: each arm registered its own temp; the joined
@@ -7423,6 +7446,17 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                     case CFlatParser::RulePrimaryExpression:
                     {
                         auto prevPrimary = RuleAs<CFlatParser::PrimaryExpressionContext>(parseTree);
+                        if (const std::string* constructed = ConstructionCallee(prevPrimary))
+                        {
+                            // A resolved type, rooted: no member, local or namespace of that name is looked up.
+                            primaryIdentifier = *constructed;
+                            globalScopeCall = true;
+                            constructionCall = true;
+                            namedVar.Reset();
+                            structVar.Reset();
+                            interfaceVar.Reset();
+                            break;
+                        }
                         std::optional<CallArgumentScope> receiverTernaryScope;
                         if (childLimit > 1
                             && (PostfixTokenIs(ctx->children[1], CFlatParser::Dot)
@@ -9166,6 +9200,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 ComposeMovableTempField(ctx, namedVar, namedVar, arrTy, rvalue);
                             namedVar.Storage = elemPtr;
                             namedVar.BaseType = arrTy->getElementType();
+                            namedVar.IsFixedArrayElementRead = !namedVar.TypeAndValue.IsArrayView;
                             // A pointer element's own volatile is the array mask's bit 0: move it to the top level.
                             if (!llvm::isa<llvm::ArrayType>(arrTy->getElementType()))
                             {
@@ -9857,7 +9892,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             }
                         }
                         // Create Function Call
-                        std::string functionName = primaryIdentifier;
+                        // A construction's type may be named like a builtin: it gets its name after those checks.
+                        std::string functionName = constructionCall ? std::string("<construction>")
+                                                                    : primaryIdentifier;
                         // Parenthesized `(*namedFunction)` keeps the resolved function value, while
                         // primaryIdentifier still contains source punctuation that is not a symbol.
                         if (namedVar.TypeAndValue.TypeName.empty()
@@ -13428,10 +13465,18 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             "call through function pointer '{}': parameter {} {}.",
                                             SpellFunctionSymbol(*Compiler(ctx), functionName), i, why));
                                 }
+                                if (auto* bindings = Compiler(ctx)->argumentBindings_)
+                                    for (size_t i = 0; i < pcount && i < argNVContexts.size(); i++)
+                                    {
+                                        const auto& param = funcPtrTV.Rare.get().FuncPtrParams[i];
+                                        bindings->Note(argNVContexts[i], argNVs[i].Storage,
+                                            param.IsMove || param.IsOwningSink || param.IsConsumeInferredSink);
+                                    }
                                 for (size_t i = 0; i < pcount; i++)
                                 {
                                     if (funcPtrTV.Rare.get().FuncPtrParams[i].IsMove && argNVs[i].IsBonded)
-                                        Compiler(ctx)->LogError("cannot pass bonded value to 'move' parameter of function pointer - bonded values cannot be transferred out of their source's scope");
+                                        Compiler(ctx)->LogError("cannot pass bonded value to 'move' parameter of function pointer - bonded values cannot be transferred out of their source's scope"
+                                            + Compiler(ctx)->BondedCopyHint(argNVs[i].RareFields.get().BondedSources));
                                 }
                                 // [PFX-5a] INTERFACE-typed function-pointer parameter: box a concrete
                                 // class/struct argument into a fat pointer (and upcast an already-boxed
@@ -14259,6 +14304,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
 
                                     argVar.CastOccurrenceId = thisCastOcc;
                                     Compiler(ctx)->EndCastOccurrence(savedCastOcc);
+                                    // The order probe identifies each argument by its expression.
+                                    if (Compiler(ctx)->argumentBindings_ != nullptr)
+                                        argVar.SourceExpressionContext = namedArgument->assignmentExpression();
                                     extraArgs.emplace_back(argVar);
                                 }
                             }
@@ -14547,6 +14595,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         receiver.TypeAndValue.TypeName, primaryIdentifier))
                                     structVar = receiver;
                             }
+                            if (constructionCall) functionName = primaryIdentifier;
                             std::vector<LLVMBackend::NamedVariable> arguments;
                             std::vector<std::pair<llvm::Value*, std::string>> retainedBraceArgumentUnwinds;
                             auto releaseBraceArgumentUnwinds = [&]() {
@@ -14939,8 +14988,16 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         // C++ brace arguments are resolved by the generated wrapper; keep them out of
                                         // CFlat's field-initializer resolver, whose record-overload scan can be ambiguous.
                                         if (funcSym != nullptr && !funcSym->IsCxx)
+                                        {
+                                            BraceArgShape shape;
+                                            shape.scope = funcSym->IsMethod ? BraceArgShape::Scope::Member
+                                                : BraceArgShape::Scope::FreeFunction;
+                                            shape.receiverType = callReceiverType;
+                                            shape.arity = paramOffset + namedArgCtx.size();
+                                            shape.braceList = namedArgument->initializerList();
                                             structType = ResolveInitializerArgType(
-                                                ctx, functionName, effectiveIdx, namedParam);
+                                                ctx, functionName, effectiveIdx, namedParam, shape);
+                                        }
                                         const bool foreignCxxRecord = !structType.empty()
                                             && Compiler(ctx)->IsCxxRecord(structType);
                                         if (!structType.empty() && !foreignCxxRecord)
@@ -15570,6 +15627,18 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         else if (const auto* enc = Compiler(ctx)->GetEncodedClosureType(paramTv.TypeName))
                                         {
                                             lambdaExpectedType = *enc;
+                                            // The signature drops the parameter's `move`; a literal (an rvalue)
+                                            // picks the `move` overload of a `T` / `move T` pair.
+                                            const size_t slot = (size_t)declaredIdx[argIdx];
+                                            const bool takesMove = paramTv.IsMove || (funcSymFamily != nullptr
+                                                && std::ranges::any_of(*funcSymFamily, [&](const auto& other) {
+                                                    return other.Parameters.size() == funcSym->Parameters.size()
+                                                        && other.Parameters[slot].IsMove
+                                                        && other.Parameters[slot].TypeName == paramTv.TypeName
+                                                        && other.Parameters.front().TypeName
+                                                            == funcSym->Parameters.front().TypeName;
+                                                }));
+                                            if (takesMove) encodedMoveArgument_ = namedArgument;
                                         }
                                         // A C++ std::function<R(A)> parameter (by value or by
                                         // reference) supplies the same signature to a lambda.
@@ -21151,7 +21220,7 @@ void ForEachInterpolationSegmentTree(CFlatParser::PrimaryExpressionContext* prim
                                      const LLVMBackend* compiler,
                                      const std::function<void(antlr4::tree::ParseTree*)>& visit)
 {
-    if (primary == nullptr) return;
+    if (primary == nullptr || !IsStringLiteralPrimary(primary)) return;
     for (auto* literal : primary->StringLiteral())
     {
         const std::string rawText = literal->getText();
@@ -21169,6 +21238,13 @@ void ForEachInterpolationSegmentTree(CFlatParser::PrimaryExpressionContext* prim
     }
 }
 
+// Is the node part of an interpolated segment, parsed on its own, rather than of the file's tree?
+static bool IsDetachedTree(antlr4::tree::ParseTree* node)
+{
+    while (node->parent != nullptr) node = node->parent;
+    return RuleAs<CFlatParser::CompilationUnitContext>(node) == nullptr;
+}
+
 llvm::Value* MainListener::ParseFormatString(CFlatParser::PrimaryExpressionContext* ctx, const std::string& rawText) {
         return ParseFormatString(ctx, std::vector<std::string>{ rawText });
     }
@@ -21177,7 +21253,10 @@ llvm::Value* MainListener::ParseFormatString(CFlatParser::PrimaryExpressionConte
                                               const std::vector<std::string>& rawTexts) {
         auto* compiler = Compiler(ctx);
         compiler->EnsureStrConcatRegistered();
-        llvm::SaveAndRestore<antlr4::tree::ParseTree*> segmentHostScope(compiler->interpolationHost_, ctx);
+        // A string inside a segment belongs to the outermost string, the one with a place in the file.
+        const bool nested = compiler->interpolationHost_ != nullptr && IsDetachedTree(ctx);
+        llvm::SaveAndRestore<antlr4::tree::ParseTree*> segmentHostScope(compiler->interpolationHost_,
+            nested ? compiler->interpolationHost_ : ctx);
 
         // Collect segment data: each entry is {i8* ptr, i32 len} stored in alloca arrays
         struct Segment { llvm::Value* ptr; llvm::Value* len; };
@@ -21585,6 +21664,22 @@ static bool IsDirectLambdaValuePath(antlr4::tree::ParseTree* lambda,
     return node == value;
 }
 
+// The literal that is the whole value (parentheses aside), or null.
+CFlatParser::LambdaExpressionContext* DirectLambdaLiteral(antlr4::tree::ParseTree* value)
+{
+    for (auto* node = value; node != nullptr; )
+    {
+        if (auto* lambda = RuleAs<CFlatParser::LambdaExpressionContext>(node)) return lambda;
+        if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node);
+            primary != nullptr && primary->expression() != nullptr
+            && primary->NameOf() == nullptr && primary->TypeOf() == nullptr)
+            node = primary->expression();
+        else
+            node = node->children.size() == 1 ? node->children.front() : nullptr;
+    }
+    return nullptr;
+}
+
 static CFlatParser::InitDeclaratorContext* LambdaLocalInitializer(
     CFlatParser::LambdaExpressionContext* lambda)
 {
@@ -21609,18 +21704,108 @@ static bool ContainsArrowToken(antlr4::tree::ParseTree* tree)
 static bool IsBorrowedParameterCapture(LLVMBackend* compiler, const std::string& name)
 {
     const auto outer = compiler->GetScopedLocalOrArgument(name);
+    // A 'move string' parameter owns its buffer without carrying an owning flag.
     return compiler->IsFunctionParameterStorage(outer.Storage)
-        && !outer.IsOwning && !outer.IsOwningStruct;
+        && !outer.IsOwning && !outer.IsOwningStruct
+        && !(outer.TypeAndValue.IsMove && outer.TypeAndValue.TypeName == "string");
 }
 
-// A literal inside another lambda or a loop never moves its captures: the capture may belong to
-// the enclosing frame, or be moved again on the next iteration. Master's refusal applies there.
-static bool LambdaLiteralInNestedOrLoop(CFlatParser::LambdaExpressionContext* lambda)
+// A literal inside another lambda never moves: the capture may belong to the enclosing frame.
+static bool LambdaLiteralInNestedLambda(CFlatParser::LambdaExpressionContext* lambda)
 {
     for (auto* node = lambda->parent; node != nullptr; node = node->parent)
-        if (RuleAs<CFlatParser::LambdaExpressionContext>(node) != nullptr
-            || RuleAs<CFlatParser::IterationStatementContext>(node) != nullptr)
+        if (RuleAs<CFlatParser::LambdaExpressionContext>(node) != nullptr)
             return true;
+    return false;
+}
+
+static CFlatParser::IterationStatementContext* LambdaLiteralLoop(CFlatParser::LambdaExpressionContext* lambda)
+{
+    for (auto* node = lambda->parent; node != nullptr; node = node->parent)
+        if (auto* loop = RuleAs<CFlatParser::IterationStatementContext>(node))
+            return loop;
+    return nullptr;
+}
+
+// Is `name` a by-value local declared after every source, so that it dies before all of them?
+static bool DiesBeforeSources(LLVMBackend* compiler, const std::string& name,
+        const std::vector<std::string>& sources)
+{
+    const auto* holder = compiler->FindScopedLocalOrArgumentNV(name);
+    if (holder == nullptr || holder->TypeAndValue.Pointer
+        || compiler->IsFunctionParameterStorage(holder->Storage))
+        return false;
+    const size_t holderDepth = compiler->FindVariableScopeDepth(name);
+    return std::ranges::all_of(sources, [&](const std::string& source) {
+        const auto* sourceNV = compiler->FindScopedLocalOrArgumentNV(source);
+        const size_t sourceDepth = compiler->FindVariableScopeDepth(source);
+        return sourceNV != nullptr && (holderDepth > sourceDepth
+            || (holderDepth == sourceDepth && holder->DeclSequence > sourceNV->DeclSequence));
+    });
+}
+
+// Storage of this frame: an alloca, or the caller's result slot a returned local is built in.
+static bool IsFrameStorage(const llvm::Value* storage)
+{
+    const auto* argument = llvm::dyn_cast_or_null<llvm::Argument>(storage);
+    return llvm::isa_and_nonnull<llvm::AllocaInst>(storage)
+        || (argument != nullptr && argument->hasStructRetAttr());
+}
+
+// Is `name` a by-value local or parameter that ends no later than the block of `source`?
+static bool DiesWithSource(LLVMBackend* compiler, const std::string& name, const std::string& source)
+{
+    const auto* holder = compiler->FindScopedLocalOrArgumentNV(name);
+    if (holder == nullptr || holder->TypeAndValue.Pointer || holder->TypeAndValue.IsAlias || holder->IsAliasBorrow
+        || holder->IsStaticLocal || !IsFrameStorage(holder->Storage))
+        return false;
+    const size_t depth = compiler->FindVariableScopeDepth(source);
+    return depth != SIZE_MAX && compiler->FindVariableScopeDepth(name) >= depth;
+}
+
+// Could the call holding this literal argument keep a borrow legally? Only in an argument or receiver
+// local declared after every source; with none, a by-reference closure into a `move` parameter is refused.
+static bool CallMayKeepInLaterLocal(CFlatParser::LambdaExpressionContext* lambda,
+        LLVMBackend* compiler, const std::vector<std::string>& sources)
+{
+    antlr4::tree::ParseTree* call = lambda->parent;
+    while (call != nullptr && RuleAs<CFlatParser::ArgumentNamedExpressionContext>(call) == nullptr)
+        call = call->parent;
+    while (call != nullptr && RuleAs<CFlatParser::PostfixExpressionContext>(call) == nullptr)
+        call = call->parent;
+    if (call == nullptr) return true;
+    std::vector<antlr4::tree::ParseTree*> pending{ call };
+    while (!pending.empty())
+    {
+        auto* node = pending.back();
+        pending.pop_back();
+        if (RuleAs<CFlatParser::LambdaExpressionContext>(node) != nullptr) continue;
+        if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node);
+            primary != nullptr && primary->genericIdentifier() != nullptr)
+        {
+            const std::string name = primary->genericIdentifier()->Identifier()->getText();
+            // A call on a source itself would store the closure inside what it takes.
+            if (std::ranges::find(sources, name) != sources.end()
+                || DiesBeforeSources(compiler, name, sources))
+                return true;
+        }
+        pending.insert(pending.end(), node->children.begin(), node->children.end());
+    }
+    return false;
+}
+
+// Is the literal a call argument or a brace initializer element, not a named closure of its own?
+static bool MayBeKeptElsewhere(CFlatParser::LambdaExpressionContext* lambda)
+{
+    for (auto* node = lambda->parent; node != nullptr; node = node->parent)
+    {
+        if (RuleAs<CFlatParser::ArgumentNamedExpressionContext>(node) != nullptr
+            || RuleAs<CFlatParser::FieldInitContext>(node) != nullptr)
+            return true;
+        if (RuleAs<CFlatParser::StatementContext>(node) != nullptr
+            || RuleAs<CFlatParser::LambdaBodyContext>(node) != nullptr)
+            break;
+    }
     return false;
 }
 
@@ -21856,6 +22041,1346 @@ std::string MainListener::LambdaSelfName(CFlatParser::LambdaExpressionContext* l
     return {};
 }
 
+// LAMMOVE4: does a closure stay in the frame that creates it? Only then may it borrow a string or a
+// closure: codegen cannot see every keeper (a callee, a list, a copy), so anything unproven copies.
+struct MainListener::ClosureStayScan
+{
+    using NameUses = ClosureNameUses;
+    using FunctionUses = ClosureFunctionUses;
+    enum class Argument { Unknown, OnlyCalled, HeldByReceiver };
+
+    LLVMBackend* compiler;
+    CFlatParser::LambdaExpressionContext* lambda;
+    std::map<const antlr4::tree::ParseTree*, FunctionUses>& uses; // facts of the tree
+    // Both belong to one query: a name or parameter met again adds nothing, as one "no" ends the query.
+    std::set<std::pair<const antlr4::tree::ParseTree*, size_t>> visitingParams;
+    std::set<const antlr4::tree::ParseTree*> visitingNames;
+    std::vector<std::string> holders; // locals that hold the closure: they must die before its sources
+
+    static bool IsParenthesized(antlr4::tree::ParseTree* parent, antlr4::tree::ParseTree* child)
+    {
+        auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(parent);
+        return primary != nullptr && primary->expression() == child
+            && primary->NameOf() == nullptr && primary->TypeOf() == nullptr;
+    }
+
+    // The outermost node that is still this same value.
+    static antlr4::tree::ParseTree* ValueNode(antlr4::tree::ParseTree* node)
+    {
+        while (auto* parent = node->parent)
+        {
+            if (RuleAs<CFlatParser::ArgumentNamedExpressionContext>(parent) != nullptr
+                || RuleAs<CFlatParser::InitializerContext>(parent) != nullptr
+                || RuleAs<CFlatParser::FieldInitContext>(parent) != nullptr)
+                break;
+            if (parent->children.size() != 1 && !IsParenthesized(parent, node)) break;
+            node = parent;
+        }
+        return node;
+    }
+
+    static antlr4::tree::ParseTree* Frame(antlr4::tree::ParseTree* node)
+    {
+        for (auto* parent = node->parent; parent != nullptr; parent = parent->parent)
+            if (RuleAs<CFlatParser::LambdaExpressionContext>(parent) != nullptr
+                || RuleAs<CFlatParser::FunctionDefinitionContext>(parent) != nullptr)
+                return parent;
+        return nullptr;
+    }
+
+    // The function definition around every lambda `node` sits in.
+    static CFlatParser::FunctionDefinitionContext* EnclosingFunction(antlr4::tree::ParseTree* node)
+    {
+        for (; node != nullptr; node = node->parent)
+            if (auto* function = RuleAs<CFlatParser::FunctionDefinitionContext>(node)) return function;
+        return nullptr;
+    }
+
+    static std::string PrimaryName(antlr4::tree::ParseTree* node)
+    {
+        auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node);
+        if (primary == nullptr || primary->DoubleColon() != nullptr || primary->genericIdentifier() == nullptr
+            || primary->genericIdentifier()->genericTypeParameters() != nullptr)
+            return {};
+        return primary->genericIdentifier()->Identifier()->getText();
+    }
+
+    static std::string DeclaratorName(CFlatParser::DeclaratorContext* declarator)
+    {
+        return declarator != nullptr && declarator->directDeclarator() != nullptr
+            ? getDirectDeclName(declarator->directDeclarator()) : std::string();
+    }
+
+    static bool IsToken(antlr4::tree::ParseTree* node, size_t type)
+    {
+        auto* terminal = TreeAs<antlr4::tree::TerminalNode>(node);
+        return terminal != nullptr && terminal->getSymbol()->getType() == type;
+    }
+
+    static bool IsCalled(antlr4::tree::ParseTree* reference)
+    {
+        auto* postfix = RuleAs<CFlatParser::PostfixExpressionContext>(reference->parent);
+        return postfix != nullptr && postfix->children.size() > 1
+            && IsToken(postfix->children[1], CFlatParser::LeftParen);
+    }
+
+    static size_t Position(antlr4::tree::ParseTree* node)
+    {
+        return static_cast<antlr4::ParserRuleContext*>(node)->getStart()->getTokenIndex();
+    }
+
+    static bool Within(antlr4::tree::ParseTree* scope, size_t position)
+    {
+        auto* rule = static_cast<antlr4::ParserRuleContext*>(scope);
+        return rule->getStop() != nullptr && position >= rule->getStart()->getTokenIndex()
+            && position <= rule->getStop()->getTokenIndex();
+    }
+
+    // `interpolated`: the string whose segment `node` is, null outside of one.
+    void Collect(antlr4::tree::ParseTree* node, FunctionUses& found, antlr4::tree::ParseTree* interpolated)
+    {
+        if (auto* terminal = TreeAs<antlr4::tree::TerminalNode>(node))
+        {
+            // `v.add(f)` can parse as a declaration: a token no reference accounts for is an unseen use.
+            if (terminal->getSymbol()->getType() == CFlatParser::Identifier)
+            {
+                auto& name = found[terminal->getText()];
+                if (interpolated == nullptr) name.tokens.push_back(terminal->getSymbol()->getTokenIndex());
+                else name.interpolations.push_back(Position(interpolated));
+            }
+            return;
+        }
+        auto* rule = static_cast<antlr4::RuleContext*>(node);
+        switch (rule->getRuleIndex())
+        {
+        case CFlatParser::RuleMemberNameToken:
+            return;
+        case CFlatParser::RulePrimaryExpression:
+            if (const std::string name = PrimaryName(node); !name.empty())
+            {
+                auto& used = found[name];
+                if (interpolated == nullptr) used.references.push_back(node);
+                else
+                {
+                    used.interpolated.push_back({ Position(interpolated), Frame(interpolated),
+                        IsCalled(node) && InnermostLambda(node) == nullptr });
+                    if (auto* literal = InnermostLambda(node); literal != nullptr && MayWrite(node, found))
+                        used.hiddenWriters.push_back(Position(interpolated));
+                    else if (literal = InnermostLambda(interpolated); literal != nullptr && MayWrite(node, found))
+                        used.hiddenWriters.push_back(Position(literal));
+                }
+            }
+            ForEachInterpolationSegmentTree(static_cast<CFlatParser::PrimaryExpressionContext*>(rule), compiler,
+                [&](antlr4::tree::ParseTree* segment) {
+                    Collect(segment, found, interpolated == nullptr ? node : interpolated); });
+            break;
+        case CFlatParser::RuleInitDeclarator:
+            found[DeclaratorName(static_cast<CFlatParser::InitDeclaratorContext*>(rule)->declarator())]
+                .declarations.push_back(node);
+            break;
+        case CFlatParser::RuleParameterDeclaration:
+            found[DeclaratorName(static_cast<CFlatParser::ParameterDeclarationContext*>(rule)->declarator())]
+                .declarations.push_back(node);
+            break;
+        case CFlatParser::RuleLambdaParam:
+            if (auto* name = static_cast<CFlatParser::LambdaParamContext*>(rule)->Identifier())
+                found[name->getText()].declarations.push_back(node);
+            break;
+        default:
+            break;
+        }
+        for (auto* child : node->children) Collect(child, found, interpolated);
+    }
+
+    NameUses& UsesOf(antlr4::ParserRuleContext* function, const std::string& name)
+    {
+        auto [entry, added] = uses.try_emplace(function);
+        if (added)
+            // The function's own name and return type are no uses inside it.
+            for (auto* child : function->children)
+                if (RuleAs<CFlatParser::DeclarationSpecifiersContext>(child) == nullptr
+                    && RuleAs<CFlatParser::DirectDeclaratorContext>(child) == nullptr)
+                    Collect(child, entry->second, nullptr);
+        return entry->second[name];
+    }
+
+    static antlr4::tree::ParseTree* InnermostLambda(antlr4::tree::ParseTree* node)
+    {
+        while (node != nullptr && RuleAs<CFlatParser::LambdaExpressionContext>(node) == nullptr) node = node->parent;
+        return node;
+    }
+
+    // The function, constructor or destructor around `node`; at file scope the outermost lambda, or null.
+    static antlr4::ParserRuleContext* EnclosingBody(antlr4::tree::ParseTree* node)
+    {
+        antlr4::tree::ParseTree* found = nullptr;
+        for (; node != nullptr; node = node->parent)
+            if (RuleAs<CFlatParser::FunctionDefinitionContext>(node) != nullptr
+                || RuleAs<CFlatParser::DestructorDefinitionContext>(node) != nullptr)
+                return static_cast<antlr4::ParserRuleContext*>(node);
+            else if (RuleAs<CFlatParser::LambdaExpressionContext>(node) != nullptr)
+                found = node;
+        return static_cast<antlr4::ParserRuleContext*>(found);
+    }
+
+    enum class Use { Read, Argument, Written };
+
+    // What the expression around `reference` does with the string or closure it names.
+    Use UseOf(antlr4::tree::ParseTree* reference) const
+    {
+        antlr4::tree::ParseTree* node = reference;
+        for (auto* parent = node->parent; parent != nullptr; node = parent, parent = parent->parent)
+        {
+            if (auto* postfix = RuleAs<CFlatParser::PostfixExpressionContext>(parent);
+                postfix != nullptr && postfix->children.size() > 1)
+            {
+                auto& parts = postfix->children;
+                if (IsToken(parts.back(), CFlatParser::PlusPlus) || IsToken(parts.back(), CFlatParser::MinusMinus))
+                    return Use::Written;
+                if (IsToken(parts[1], CFlatParser::LeftParen)) return Use::Read;
+                if (parts.size() > 3 && IsToken(parts[3], CFlatParser::LeftParen))
+                    return MethodWrites(parts[2]->getText()) ? Use::Written : Use::Read;
+                if (IsToken(parts[2], CFlatParser::Tilde)) return Use::Written;
+                continue;
+            }
+            if (auto* assignment = RuleAs<CFlatParser::AssignmentExpressionContext>(parent);
+                assignment != nullptr && assignment->assignmentOperator() != nullptr)
+                return node == assignment->unaryExpression() ? Use::Written : Use::Read;
+            if (auto* unary = RuleAs<CFlatParser::UnaryExpressionContext>(parent);
+                unary != nullptr && unary->unaryOperator() != nullptr)
+                return unary->unaryOperator()->And() != nullptr ? Use::Written : Use::Read;
+            if (RuleAs<CFlatParser::MoveExpressionContext>(parent) != nullptr) return Use::Written;
+            // `(callee)(s)` parses as a cast: whether it is a call is not known here.
+            if (RuleAs<CFlatParser::CastExpressionContext>(parent) != nullptr && parent->children.size() > 1)
+                return Use::Argument;
+            if (RuleAs<CFlatParser::ArgumentNamedExpressionContext>(parent) != nullptr) return Use::Argument;
+            if (RuleAs<CFlatParser::StatementContext>(parent) != nullptr
+                || RuleAs<CFlatParser::LambdaExpressionContext>(parent) != nullptr
+                || RuleAs<CFlatParser::InitializerContext>(parent) != nullptr)
+                return Use::Read;
+        }
+        return Use::Read;
+    }
+
+    static bool IsStringOrClosure(const LLVMBackend::TypeAndValue& type)
+    {
+        return type.TypeName == "string" || type.TypeName == "__closure_fat_ptr";
+    }
+
+    // Does a method called `method` take a string or closure receiver by pointer? Unknown ones do.
+    bool MethodWrites(const std::string& method) const
+    {
+        bool byValue = false;
+        if (const auto symbols = compiler->functionTable.find(method); symbols != compiler->functionTable.end())
+            for (const auto& symbol : symbols->second)
+            {
+                if (symbol.Parameters.empty() || !IsStringOrClosure(symbol.Parameters[0])) continue;
+                if (symbol.Parameters[0].Pointer) return true;
+                byValue = true;
+            }
+        return !byValue;
+    }
+
+    static bool ContainsMoveToken(antlr4::tree::ParseTree* node)
+    {
+        return node != nullptr && (IsToken(node, CFlatParser::Move)
+            || std::ranges::any_of(node->children, ContainsMoveToken));
+    }
+
+    // The names a call at `parts[open]` (its parenthesis) can look its callee up by; empty when it has none.
+    std::vector<std::string> CalleeNames(const std::vector<antlr4::tree::ParseTree*>& parts, size_t open) const
+    {
+        if (open == 0) return {};
+        auto* callee = parts[open - 1];
+        if (RuleAs<CFlatParser::GenericTypeParametersContext>(callee) != nullptr && open > 1) callee = parts[open - 2];
+        if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(callee))
+            return primary->genericIdentifier() == nullptr ? std::vector<std::string>()
+                : compiler->ScopedNameCandidatesIn(compiler->GetCurrentNamespace(),
+                    primary->genericIdentifier()->Identifier()->getText());
+        if (RuleAs<CFlatParser::MemberNameTokenContext>(callee) != nullptr) return { callee->getText() };
+        return {};
+    }
+
+    // May the callee take the argument away? Only a callee found by name with no `move` in its way does not.
+    bool ArgumentMayMove(antlr4::tree::ParseTree* reference, const FunctionUses& body) const
+    {
+        auto* node = reference;
+        while (node != nullptr && RuleAs<CFlatParser::ArgumentExpressionListContext>(node) == nullptr)
+            node = node->parent;
+        if (node == nullptr || node->parent == nullptr) return true;
+        if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node->parent))
+            return primary->String() == nullptr;
+        auto* postfix = RuleAs<CFlatParser::PostfixExpressionContext>(node->parent);
+        if (postfix == nullptr) return true;
+        const auto& parts = postfix->children;
+        const size_t open = std::ranges::find(parts, node) - parts.begin() - 1;
+        bool found = false;
+        for (const auto& name : CalleeNames(parts, open))
+        {
+            if (const auto symbols = compiler->functionTable.find(name); symbols != compiler->functionTable.end())
+                for (const auto& symbol : symbols->second)
+                {
+                    if (std::ranges::any_of(symbol.Parameters, [](const auto& parameter) { return parameter.IsMove; }))
+                        return true;
+                    found = true;
+                }
+            if (const auto templates = compiler->gts.genericFunctionTemplates.find(name);
+                templates != compiler->gts.genericFunctionTemplates.end())
+                for (auto* definition : templates->second)
+                {
+                    if (definition == nullptr || ContainsMoveToken(definition->parameterTypeList())) return true;
+                    found = true;
+                }
+            if (open != 1) continue;
+            if (const auto local = body.find(name); local != body.end())
+                for (auto* declaration : local->second.declarations)
+                {
+                    auto* rule = declaration->parent;
+                    if (ContainsMoveToken(rule != nullptr && rule->parent != nullptr ? rule->parent : declaration))
+                        return true;
+                    found = true;
+                }
+        }
+        return !found;
+    }
+
+    // What outlives the full expression that reads the variable: nothing, a string or closure (which adopts a
+    // temporary it views), or something that points into the value for as long as it likes.
+    enum class Kept { Nothing, Value, Pointer };
+
+    Kept ResultShows(const LLVMBackend::TypeAndValue& type, std::set<std::string>& seen) const
+    {
+        if (type.Pointer || type.IsArrayView) return Kept::Pointer;
+        if (type.TypeName == "string" || IsClosureType(type)) return Kept::Value;
+        const std::string name = compiler->ResolveTypeAlias(type.TypeName);
+        if (type.IsPrimitive() || LLVMBackend::TypeAndValue{ .TypeName = name }.IsPrimitive()
+            || compiler->enumBackingTypes.contains(name) || !seen.insert(name).second)
+            return Kept::Nothing;
+        const auto points = [&](const LLVMBackend::TypeAndValue& part) {
+            return ResultShows(part, seen) == Kept::Pointer; };
+        if (IsCoreContainer(name))
+        {
+            const auto* element = ElementOf(name);
+            return element == nullptr || points(*element) ? Kept::Pointer : Kept::Nothing;
+        }
+        const auto data = compiler->dataStructures.find(name);
+        return data == compiler->dataStructures.end() || compiler->interfaceTable.contains(name)
+            || compiler->IsCxxRecord(name) || std::ranges::any_of(data->second.StructFields, points)
+            ? Kept::Pointer : Kept::Nothing;
+    }
+
+    // What the result of the call at `parts[open]` may show. `ofVariable`: a method of the variable itself.
+    Kept CallShows(const std::vector<antlr4::tree::ParseTree*>& parts, size_t open, bool ofVariable) const
+    {
+        bool found = false;
+        Kept shown = Kept::Nothing;
+        std::set<std::string> seen;
+        for (const auto& name : CalleeNames(parts, open))
+        {
+            if (const auto symbols = compiler->functionTable.find(name); symbols != compiler->functionTable.end())
+                for (const auto& symbol : symbols->second)
+                {
+                    if (ofVariable && (symbol.Parameters.empty() || !IsStringOrClosure(symbol.Parameters[0]))) continue;
+                    found = true;
+                    seen.clear();
+                    shown = std::max(shown, ResultShows(symbol.ReturnType, seen));
+                }
+            seen.clear();
+            if (compiler->dataStructures.contains(name))
+            {
+                found = true;
+                shown = std::max(shown, ResultShows({ .TypeName = name }, seen));
+            }
+        }
+        return found ? shown : Kept::Pointer;
+    }
+
+    // What may outlive the expression that reads the variable at `reference`? A plain copy of it owns itself.
+    Kept KeptBy(antlr4::tree::ParseTree* reference) const
+    {
+        Kept shown = Kept::Nothing;
+        antlr4::tree::ParseTree* node = reference;
+        for (auto* parent = node->parent; parent != nullptr; node = parent, parent = parent->parent)
+        {
+            if (RuleAs<CFlatParser::PostfixExpressionContext>(parent) != nullptr)
+            {
+                const auto& parts = parent->children;
+                size_t next = 1;
+                bool variable = node == reference;
+                if (RuleAs<CFlatParser::ArgumentExpressionListContext>(node) != nullptr)
+                {
+                    const size_t open = std::ranges::find(parts, node) - parts.begin() - 1;
+                    // A method may store the pointer in its receiver.
+                    if (shown == Kept::Pointer && open > 1) return shown;
+                    shown = CallShows(parts, open, false);
+                    if (shown == Kept::Nothing) return shown;
+                    next = open + 3;
+                    variable = false;
+                }
+                else if (node != parts[0]) return Kept::Nothing;
+                while (next < parts.size())
+                {
+                    if (IsToken(parts[next], CFlatParser::LeftParen))
+                    {
+                        // A closure called: its result may show what it captured.
+                        const auto* closure = variable
+                            ? compiler->FindScopedLocalOrArgumentNV(PrimaryName(reference)) : nullptr;
+                        LLVMBackend::TypeAndValue result;
+                        if (closure != nullptr && closure->TypeAndValue.Rare.engaged())
+                            result.TypeName = closure->TypeAndValue.Rare.get().FuncPtrReturnTypeName;
+                        std::set<std::string> seen;
+                        shown = result.TypeName.empty() || closure->TypeAndValue.FuncPtrReturnPointer
+                            || ResultShows(result, seen) != Kept::Nothing ? Kept::Pointer : Kept::Nothing;
+                        if (shown == Kept::Nothing) return shown;
+                        next += 3;
+                    }
+                    else if (IsToken(parts[next], CFlatParser::LeftBracket) || next + 1 >= parts.size()) return Kept::Nothing;
+                    else
+                    {
+                        size_t open = next + 2;
+                        if (open < parts.size() && RuleAs<CFlatParser::GenericTypeParametersContext>(parts[open]) != nullptr)
+                            ++open;
+                        const bool called = open < parts.size() && IsToken(parts[open], CFlatParser::LeftParen);
+                        if (called) shown = CallShows(parts, open, variable);
+                        else if (variable) shown = Kept::Pointer;
+                        if (shown == Kept::Nothing) return shown;
+                        next = called ? open + 3 : open;
+                    }
+                    variable = false;
+                }
+                continue;
+            }
+            if (parent->children.size() == 1 && RuleAs<CFlatParser::InitializerContext>(parent) == nullptr
+                && RuleAs<CFlatParser::FieldInitContext>(parent) == nullptr
+                && RuleAs<CFlatParser::LambdaBodyContext>(parent) == nullptr)
+                continue;
+            switch (static_cast<antlr4::RuleContext*>(parent)->getRuleIndex())
+            {
+            case CFlatParser::RuleInitializer: case CFlatParser::RuleFieldInit: case CFlatParser::RuleLambdaBody:
+            case CFlatParser::RuleTupleExpression: case CFlatParser::RuleElementAttribute:
+            case CFlatParser::RuleJumpStatement: case CFlatParser::RuleDestructuringDeclaration:
+                return shown;
+            case CFlatParser::RuleAssignmentExpression:
+                return static_cast<CFlatParser::AssignmentExpressionContext*>(parent)->unaryExpression() == node
+                    ? Kept::Nothing : shown;
+            case CFlatParser::RuleNewExpression:
+                return shown == Kept::Pointer ? shown : Kept::Nothing;
+            case CFlatParser::RulePrimaryExpression:
+            {
+                auto* primary = static_cast<CFlatParser::PrimaryExpressionContext*>(parent);
+                if (primary->NameOf() != nullptr || primary->TypeOf() != nullptr) return Kept::Nothing;
+                if (primary->String() != nullptr) shown = Kept::Pointer;
+                break;
+            }
+            case CFlatParser::RuleConditionalExpression:
+                if (static_cast<CFlatParser::ConditionalExpressionContext*>(parent)->Question() != nullptr
+                    && parent->children.front() == node)
+                    return Kept::Nothing;
+                break;
+            case CFlatParser::RuleAdditiveExpression:
+                if (shown != Kept::Pointer) return Kept::Nothing;
+                break;
+            case CFlatParser::RuleCastExpression: case CFlatParser::RuleMoveExpression:
+            case CFlatParser::RuleArgumentNamedExpression: case CFlatParser::RuleArgumentExpressionList:
+                break;
+            default:
+                return Kept::Nothing;
+            }
+        }
+        return Kept::Nothing;
+    }
+
+    // Does this literal, writing `name`, cut off something that points into it? A closure may be running.
+    bool CutsOffKeptPointer(const std::string& name, bool closure)
+    {
+        // The rest of the function is not seen from a literal inside an interpolated string.
+        if (IsDetachedTree(lambda)) return true;
+        auto* body = EnclosingBody(lambda);
+        return std::ranges::any_of(WritersOf(body, name), [&](size_t writer) { return Within(lambda, writer); })
+            && (closure || std::ranges::any_of(UsesOf(body, name).references, [&](auto* reference) {
+                return !Within(lambda, Position(reference)) && KeptBy(reference) == Kept::Pointer
+                    && !NamesAnother(reference, name, UsesOf(body, name)); }));
+    }
+
+    // Is `reference` proven to mean a variable of a block the lambda is not in?
+    bool NamesAnother(antlr4::tree::ParseTree* reference, const std::string& name, const NameUses& used) const
+    {
+        auto* block = DeclaringBlock(reference, name);
+        if (block == nullptr || Within(block, Position(lambda))) return false;
+        auto* declaration = SoleDeclaration(used, block);
+        return declaration != nullptr && Position(declaration) < Position(reference);
+    }
+
+    bool MayWrite(antlr4::tree::ParseTree* reference, const FunctionUses& body) const
+    {
+        const Use use = UseOf(reference);
+        return use == Use::Written || (use == Use::Argument && ArgumentMayMove(reference, body));
+    }
+
+    // Where the literals of `body` that may write `name` start.
+    const std::vector<size_t>& WritersOf(antlr4::ParserRuleContext* body, const std::string& name)
+    {
+        NameUses& used = UsesOf(body, name);
+        if (used.writers) return *used.writers;
+        auto& writers = used.writers.emplace(used.hiddenWriters);
+        for (auto* reference : used.references)
+            if (auto* literal = InnermostLambda(reference); literal != nullptr && MayWrite(reference, uses[body]))
+                writers.push_back(Position(literal));
+        // A token no reference accounts for (see Collect) is a use nobody looked at.
+        for (const size_t token : used.tokens)
+        {
+            const auto spells = [&](auto* node) { return Position(node) == token; };
+            const auto declares = [&](auto* node) { return Within(node, token); };
+            if (std::ranges::any_of(used.references, spells) || std::ranges::any_of(used.declarations, declares))
+                continue;
+            for (const auto& [_, other] : uses[body])
+                for (auto* reference : other.references)
+                    if (auto* literal = InnermostLambda(reference); literal != nullptr && Within(literal, token))
+                        writers.push_back(Position(literal));
+        }
+        return writers;
+    }
+
+    // The full expression `read` belongs to. The range of a `for (.. in ..)` lives as long as the loop.
+    static antlr4::tree::ParseTree* FullExpression(antlr4::tree::ParseTree* read)
+    {
+        for (auto* node = read;; node = node->parent)
+        {
+            auto* parent = node->parent;
+            if (parent == nullptr) return nullptr;
+            if (auto* loop = RuleAs<CFlatParser::IterationStatementContext>(parent))
+                return loop->In() != nullptr ? parent : node;
+            switch (static_cast<antlr4::RuleContext*>(parent)->getRuleIndex())
+            {
+            case CFlatParser::RuleStatement: case CFlatParser::RuleExpressionStatement:
+            case CFlatParser::RuleSelectionStatement: case CFlatParser::RuleJumpStatement:
+            case CFlatParser::RuleForCondition: case CFlatParser::RuleBlockItem:
+            case CFlatParser::RuleCompoundStatement: case CFlatParser::RuleLambdaBody:
+            case CFlatParser::RuleLockClause: case CFlatParser::RuleFunctionDefinition:
+                return node;
+            default:
+                break;
+            }
+        }
+    }
+
+    // Could a value of this type run a closure of this frame? An unknown type could.
+    bool MayHoldClosure(const LLVMBackend::TypeAndValue& type, std::set<std::string>& seen) const
+    {
+        if (type.TypeName == "__closure_fat_ptr" || type.IsFunctionPointer) return true;
+        if (type.IsPrimitive() || type.TypeName == "string" || type.TypeName == "void") return false;
+        const std::string name = compiler->ResolveTypeAlias(type.TypeName);
+        if (compiler->GetEncodedClosureType(name) != nullptr || compiler->interfaceTable.contains(name)) return true;
+        if (!seen.insert(name).second) return false;
+        const auto data = compiler->dataStructures.find(name);
+        if (data == compiler->dataStructures.end())
+            return !LLVMBackend::TypeAndValue{ .TypeName = name }.IsPrimitive() && !compiler->enumBackingTypes.contains(name);
+        return compiler->IsCxxRecord(name) || std::ranges::any_of(data->second.StructFields,
+            [&](const auto& field) { return MayHoldClosure(field, seen); });
+    }
+
+    // Does `node` name a local that may hold a closure?
+    bool NamesClosureHolder(antlr4::tree::ParseTree* node) const
+    {
+        if (auto* terminal = TreeAs<antlr4::tree::TerminalNode>(node))
+        {
+            if (terminal->getSymbol()->getType() != CFlatParser::Identifier) return false;
+            const auto* local = compiler->FindScopedLocalOrArgumentNV(terminal->getText());
+            std::set<std::string> seen;
+            return local != nullptr && MayHoldClosure(local->TypeAndValue, seen);
+        }
+        bool found = std::ranges::any_of(node->children, [&](auto* child) { return NamesClosureHolder(child); });
+        if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node); primary != nullptr && !found)
+            ForEachInterpolationSegmentTree(primary, compiler,
+                [&](antlr4::tree::ParseTree* segment) { found = found || NamesClosureHolder(segment); });
+        return found;
+    }
+
+    // Does every path through `node` end there? `leftSwitch`: some end at a `break` of the switch around it.
+    static bool EndsPath(antlr4::tree::ParseTree* node, bool& leftSwitch)
+    {
+        if (auto* jump = RuleAs<CFlatParser::JumpStatementContext>(node))
+        {
+            if (jump->Break() != nullptr) leftSwitch = true;
+            return true;
+        }
+        if (auto* selection = RuleAs<CFlatParser::SelectionStatementContext>(node))
+        {
+            // A `break` in one arm still leaves the switch, so both are looked at.
+            const auto arms = selection->statement();
+            if (selection->Switch() != nullptr || arms.size() != 2) return false;
+            const bool first = EndsPath(arms[0], leftSwitch), second = EndsPath(arms[1], leftSwitch);
+            return first && second;
+        }
+        if (auto* compound = RuleAs<CFlatParser::CompoundStatementContext>(node))
+            return compound->blockItemList() != nullptr
+                && std::ranges::any_of(compound->blockItemList()->blockItem(),
+                    [&](auto* item) { return EndsPath(item, leftSwitch); });
+        if (auto* labeled = RuleAs<CFlatParser::LabeledStatementContext>(node))
+            return labeled->statement() != nullptr && EndsPath(labeled->statement(), leftSwitch);
+        if (RuleAs<CFlatParser::BlockItemContext>(node) != nullptr
+            || RuleAs<CFlatParser::StatementContext>(node) != nullptr)
+            return node->children.size() == 1 && EndsPath(node->children.front(), leftSwitch);
+        return false;
+    }
+
+    // Can control go from `leave` (never in a loop) to the later token `use`? In doubt no: that copies.
+    static bool Reaches(antlr4::tree::ParseTree* leave, size_t use)
+    {
+        bool ended = false, leftSwitch = false;
+        for (auto* node = leave; node->parent != nullptr; node = node->parent)
+        {
+            auto* parent = node->parent;
+            if (RuleAs<CFlatParser::JumpStatementContext>(parent) != nullptr) return false;
+            const bool common = Within(parent, use);
+            if (RuleAs<CFlatParser::BlockItemListContext>(parent) != nullptr && !ended)
+            {
+                auto item = std::ranges::find(parent->children, node);
+                for (++item; item != parent->children.end() && !Within(*item, use) && !ended; ++item)
+                    ended = EndsPath(*item, leftSwitch);
+            }
+            auto* selection = RuleAs<CFlatParser::SelectionStatementContext>(parent);
+            if (common)
+            {
+                if (ended) return false;
+                if (selection != nullptr) return selection->expression() == node;
+                auto* conditional = RuleAs<CFlatParser::ConditionalExpressionContext>(parent);
+                return conditional == nullptr || conditional->Question() == nullptr
+                    || conditional->logicalOrExpression() == node;
+            }
+            if (selection != nullptr && selection->Switch() != nullptr && leftSwitch) ended = leftSwitch = false;
+        }
+        return false;
+    }
+
+    // Is `name` used after this literal where no leave in `leaves` can have come first? It needs its value then.
+    bool UsedOffLeaves(const std::string& name, const std::vector<ClosureLeave>& leaves)
+    {
+        auto* function = EnclosingFunction(lambda);
+        if (function == nullptr) return true;
+        const NameUses& used = UsesOf(function, name);
+        auto* declaration = VisibleDeclaration(used);
+        auto* scope = declaration == nullptr ? nullptr : BlockOf(declaration);
+        const auto isLeave = [&](const ClosureLeave& leave) {
+            // A holder that dies with the source is no leave.
+            return leave.holder == nullptr || scope == nullptr || !Within(scope, Position(leave.holder)); };
+        const auto offLeaves = [&](size_t use) {
+            return use > Position(lambda) && !Within(lambda, use) && (scope == nullptr || Within(scope, use))
+                && std::ranges::none_of(leaves, [&](const auto& leave) {
+                    return isLeave(leave) && Before(leave.node, use) && Reaches(leave.node, use); }); };
+        return std::ranges::any_of(used.tokens, offLeaves) || std::ranges::any_of(used.interpolations, offLeaves);
+    }
+
+    static bool Before(antlr4::tree::ParseTree* node, size_t token)
+    {
+        while (TreeAs<antlr4::tree::TerminalNode>(node) != nullptr) node = node->parent;
+        return Position(node) < token;
+    }
+
+    // The block (or whole function, for a parameter) a declaration is visible in.
+    static antlr4::tree::ParseTree* BlockOf(antlr4::tree::ParseTree* declaration)
+    {
+        for (auto* node = declaration->parent; node != nullptr; node = node->parent)
+            if (RuleAs<CFlatParser::CompoundStatementContext>(node) != nullptr
+                || RuleAs<CFlatParser::IterationStatementContext>(node) != nullptr
+                || RuleAs<CFlatParser::FunctionDefinitionContext>(node) != nullptr)
+                return node;
+        return nullptr;
+    }
+
+    // The declaration the literal sees: the last one before it whose block holds it.
+    antlr4::tree::ParseTree* VisibleDeclaration(const NameUses& used) const
+    {
+        antlr4::tree::ParseTree* found = nullptr;
+        for (auto* declaration : used.declarations)
+            if (auto* block = BlockOf(declaration); block != nullptr && Position(declaration) < Position(lambda)
+                && Within(block, Position(lambda))
+                && (found == nullptr || Position(found) < Position(declaration)))
+                found = declaration;
+        return found;
+    }
+
+    // The variable whose method the literal is an argument of (`l.add(..)`), if no pointer is followed.
+    std::string ReceiverName() const
+    {
+        for (auto* node = lambda->parent; node != nullptr; node = node->parent)
+        {
+            auto* list = RuleAs<CFlatParser::ArgumentExpressionListContext>(node);
+            if (list == nullptr) continue;
+            auto* call = list->parent;
+            if (IsToken(call->children[1], CFlatParser::LeftParen)) return {};
+            for (auto* part : call->children)
+            {
+                if (part == list) break;
+                if (ContainsArrowToken(part)) return {};
+            }
+            return PrimaryName(call->children.front());
+        }
+        return {};
+    }
+
+    // Does an interpolated string of `scope` outside `frame` itself name it, or one that does more than call it?
+    static bool HiddenFrom(const NameUses& used, antlr4::tree::ParseTree* scope, const antlr4::tree::ParseTree* frame)
+    {
+        return std::ranges::any_of(used.interpolated, [&](const auto& use) {
+            return Within(scope, use.at) && (!use.onlyCalled || use.frame != frame); });
+    }
+
+    // The declaration `name` has inside `scope` when it has exactly one there and every use was seen.
+    static antlr4::tree::ParseTree* SoleDeclaration(const NameUses& used, antlr4::tree::ParseTree* scope)
+    {
+        const auto inside = [&](auto* node) { return Within(scope, Position(node)); };
+        const auto declared = std::ranges::count_if(used.declarations, inside);
+        const auto spelled = std::ranges::count_if(used.tokens, [&](size_t token) { return Within(scope, token); });
+        if (declared != 1 || spelled != std::ranges::count_if(used.references, inside) + 1) return nullptr;
+        return *std::ranges::find_if(used.declarations, inside);
+    }
+
+    static bool IsAssignmentTarget(antlr4::tree::ParseTree* node)
+    {
+        auto* value = ValueNode(node);
+        auto* assignment = value->parent == nullptr
+            ? nullptr : RuleAs<CFlatParser::AssignmentExpressionContext>(value->parent);
+        return assignment != nullptr && assignment->assignmentOperator() != nullptr
+            && assignment->unaryExpression() == value;
+    }
+
+    static bool ContainsStaticToken(antlr4::tree::ParseTree* node)
+    {
+        return node != nullptr && (IsToken(node, CFlatParser::Static)
+            || std::ranges::any_of(node->children, ContainsStaticToken));
+    }
+
+    // The innermost block around `use`, within its frame, that declares `name`.
+    static antlr4::tree::ParseTree* DeclaringBlock(antlr4::tree::ParseTree* use, const std::string& name)
+    {
+        for (auto* node = use; node != nullptr; node = node->parent)
+        {
+            if (RuleAs<CFlatParser::LambdaExpressionContext>(node) != nullptr && node != use)
+                return nullptr;
+            auto* items = RuleAs<CFlatParser::BlockItemListContext>(node);
+            if (items == nullptr) continue;
+            for (auto* item : items->blockItem())
+                if (auto* declaration = item->declaration();
+                    declaration != nullptr && declaration->initDeclaratorList() != nullptr)
+                    for (auto* init : declaration->initDeclaratorList()->initDeclarator())
+                        if (DeclaratorName(init->declarator()) == name)
+                            return items;
+        }
+        return nullptr;
+    }
+
+    // The variable `name` means at `use`, when it is the one codegen sees under that name right now, at
+    // the literal: a later or an inner declaration would answer with another variable's type.
+    const LLVMBackend::NamedVariable* VisibleNow(antlr4::tree::ParseTree* use, const std::string& name)
+    {
+        auto* function = EnclosingFunction(use);
+        if (name.empty() || function != EnclosingFunction(lambda)) return nullptr;
+        auto* block = DeclaringBlock(use, name);
+        antlr4::tree::ParseTree* scope = block != nullptr ? block : function;
+        auto* declaration = SoleDeclaration(UsesOf(function, name), scope);
+        if (declaration == nullptr || !Within(scope, Position(lambda)) || Position(declaration) > Position(lambda))
+            return nullptr;
+        return compiler->FindScopedLocalOrArgumentNV(name);
+    }
+
+    bool IsClosureType(const LLVMBackend::TypeAndValue& type) const
+    {
+        return !type.Pointer && (type.TypeName == "__closure_fat_ptr" || type.IsFunctionPointer
+            || compiler->GetEncodedClosureType(type.TypeName) != nullptr);
+    }
+
+    static bool IsPlainValue(const LLVMBackend::TypeAndValue& type)
+    {
+        return !type.Pointer && (type.IsPrimitive() || type.TypeName == "string");
+    }
+
+    bool IsCoreContainer(const std::string& type) const
+    {
+        const std::string base(MangledBase(type));
+        return (base == "list" || base == "dictionary") && compiler->gts.coreGenericTemplates.count(base) != 0;
+    }
+
+    // The methods named `method` of `type`; empty when another kind of function could be meant.
+    std::vector<const LLVMBackend::FunctionSymbol*> MethodsOf(const std::string& type, const std::string& method) const
+    {
+        std::vector<const LLVMBackend::FunctionSymbol*> found;
+        const auto symbols = compiler->functionTable.find(method);
+        if (symbols == compiler->functionTable.end() || compiler->gts.genericFunctionTemplates.contains(method)
+            || compiler->gts.genericFunctionTemplates.contains(type + "." + method)
+            || compiler->gts.genericFunctionTemplates.contains(std::string(MangledBase(type)) + "." + method))
+            return {};
+        for (const auto& symbol : symbols->second)
+        {
+            if (symbol.Parameters.empty() || symbol.Parameters[0].TypeName != type) continue;
+            if (!symbol.IsMethod) return {};
+            found.push_back(&symbol);
+        }
+        return found;
+    }
+
+    // What `container[i]` names; null when the container's type does not say.
+    const LLVMBackend::TypeAndValue* ElementOf(const std::string& container) const
+    {
+        const auto symbols = compiler->functionTable.find("operator[]");
+        if (symbols != compiler->functionTable.end())
+            for (const auto& symbol : symbols->second)
+                if (symbol.IsMethod && !symbol.Parameters.empty() && symbol.Parameters[0].TypeName == container)
+                    return &symbol.ReturnType;
+        return nullptr;
+    }
+
+    // A destructor written by the user may hand a held closure to anybody.
+    bool DestroysWithUserCode(const std::string& spelled, std::set<std::string>& seen) const
+    {
+        const std::string type = compiler->ResolveTypeAlias(spelled);
+        if (!seen.insert(type).second) return false;
+        if (compiler->gts.userDestructorTypes.contains(type)) return true;
+        const auto part = [&](const LLVMBackend::TypeAndValue& value) {
+            return !value.Pointer && !IsPlainValue(value) && !IsClosureType(value)
+                && DestroysWithUserCode(value.TypeName, seen); };
+        if (IsCoreContainer(type))
+        {
+            const auto* element = ElementOf(type);
+            return element == nullptr || part(*element);
+        }
+        const auto data = compiler->dataStructures.find(type);
+        return data != compiler->dataStructures.end() && std::ranges::any_of(data->second.StructFields, part);
+    }
+
+    // `name` is a local seen from `use` whose every use keeps the closure in the frame. It is the closure
+    // itself, or by value a holder of it (a struct, a container, an array).
+    bool NameStays(antlr4::tree::ParseTree* use, const std::string& name, bool holder)
+    {
+        auto* block = name.empty() ? nullptr : DeclaringBlock(use, name);
+        auto* function = EnclosingFunction(use);
+        if (block == nullptr || function == nullptr) return false;
+        auto* frame = Frame(block);
+        const NameUses& used = UsesOf(function, name);
+        auto* init = RuleAs<CFlatParser::InitDeclaratorContext>(SoleDeclaration(used, block));
+        if (init == nullptr || HiddenFrom(used, block, frame) || Frame(init) != frame) return false;
+        for (auto* node = init->parent; node != nullptr && node != frame; node = node->parent)
+            if (auto* declaration = RuleAs<CFlatParser::DeclarationContext>(node);
+                declaration != nullptr && ContainsStaticToken(declaration->declarationSpecifiers()))
+                return false;
+        const LLVMBackend::NamedVariable* local = VisibleNow(use, name);
+        if (local != nullptr && (local->TypeAndValue.Pointer || local->TypeAndValue.IsAlias || local->IsAliasBorrow
+                || local->IsStaticLocal || compiler->IsCxxRecord(local->TypeAndValue.TypeName)))
+            return false;
+        if (holder)
+        {
+            std::set<std::string> seen;
+            if (local == nullptr || (!IsClosureType(local->TypeAndValue)
+                    && DestroysWithUserCode(local->TypeAndValue.TypeName, seen)))
+                return false;
+            holders.push_back(name);
+        }
+        if (!visitingNames.insert(init).second) return true;
+        return std::ranges::all_of(used.references, [&](auto* reference) {
+            return !Within(block, Position(reference)) || ReferenceStays(frame, reference, init, holder ? local : nullptr);
+        });
+    }
+
+    // `holder`: the variable that holds the closure, null when `reference` names the closure itself.
+    bool ReferenceStays(antlr4::tree::ParseTree* frame, antlr4::tree::ParseTree* reference,
+        CFlatParser::InitDeclaratorContext* declaration, const LLVMBackend::NamedVariable* holder)
+    {
+        if (Frame(reference) != frame)
+        {
+            // Only the closure's own recursive call: another lambda would hold what `name` holds.
+            auto* self = holder != nullptr || declaration->initializer() == nullptr
+                ? nullptr : DirectLambdaLiteral(declaration->initializer());
+            return self != nullptr && Frame(reference) == self && IsCalled(reference);
+        }
+        auto* postfix = RuleAs<CFlatParser::PostfixExpressionContext>(reference->parent);
+        if (holder != nullptr)
+            return postfix != nullptr && postfix->children.size() > 1
+                && ChainStays(postfix, holder->TypeAndValue);
+        if (postfix != nullptr && postfix->children.size() > 1) return IsCalled(reference);
+        if (IsAssignmentTarget(reference)) return true;
+        auto* value = ValueNode(reference);
+        if (auto* argument = RuleAs<CFlatParser::ArgumentNamedExpressionContext>(value->parent))
+            return ArgumentStays(argument);
+        return RuleAs<CFlatParser::EqualityExpressionContext>(value->parent) != nullptr;
+    }
+
+    // A use of a holder that hands out nothing: `x[i](..)`, `x.field(..)`, a store into x, a plain field,
+    // a container method that returns a plain value and shows its elements to nobody.
+    bool ChainStays(CFlatParser::PostfixExpressionContext* postfix, const LLVMBackend::TypeAndValue& holder)
+    {
+        auto& parts = postfix->children;
+        const bool container = holder.ConstArraySize == 0 && IsCoreContainer(holder.TypeName);
+        if (IsToken(parts[1], CFlatParser::LeftBracket))
+        {
+            const auto* element = container ? ElementOf(holder.TypeName) : &holder;
+            if (element == nullptr || (!container && holder.ConstArraySize == 0)) return false;
+            return IsAssignmentTarget(postfix) || (parts.size() > 4
+                && IsToken(parts[4], CFlatParser::LeftParen) && IsClosureType(*element));
+        }
+        if (!IsToken(parts[1], CFlatParser::Dot) || parts.size() < 3 || holder.ConstArraySize != 0) return false;
+        const std::string member = parts[2]->getText();
+        const bool called = parts.size() > 3 && IsToken(parts[3], CFlatParser::LeftParen);
+        if (!container)
+        {
+            const auto data = compiler->dataStructures.find(holder.TypeName);
+            if (data == compiler->dataStructures.end()) return false;
+            const auto field = std::ranges::find(data->second.StructFields, member,
+                [](const auto& candidate) { return std::string(candidate.VariableName); });
+            return field != data->second.StructFields.end()
+                && (called ? IsClosureType(*field) : IsAssignmentTarget(postfix) || IsPlainValue(*field));
+        }
+        const auto methods = MethodsOf(holder.TypeName, member);
+        return called && !methods.empty() && std::ranges::all_of(methods, [&](const auto* method) {
+            const auto shown = [&](const auto& parameter) {
+                // `sort(compare)` passes the elements on; an out parameter could take one.
+                return (parameter.Pointer && !IsPlainValue(parameter)) || (IsClosureType(parameter)
+                    && parameter.Rare.engaged() && !parameter.Rare.get().FuncPtrParams.empty()); };
+            const auto& result = method->ReturnType;
+            return (result.TypeName == "void" || IsPlainValue(result)) && !result.Pointer
+                && std::none_of(method->Parameters.begin() + 1, method->Parameters.end(), shown);
+        });
+    }
+
+    bool ArgumentStays(CFlatParser::ArgumentNamedExpressionContext* argument)
+    {
+        switch (ArgumentUse(argument))
+        {
+        case Argument::OnlyCalled: return true;
+        case Argument::HeldByReceiver:
+        {
+            auto* postfix = static_cast<CFlatParser::PostfixExpressionContext*>(argument->parent->parent);
+            return NameStays(argument, PrimaryName(postfix->children[0]), true);
+        }
+        default: return false;
+        }
+    }
+
+    // The one answer to "what does the callee do with the closure it is given here?".
+    Argument ArgumentUse(CFlatParser::ArgumentNamedExpressionContext* argument)
+    {
+        auto* list = RuleAs<CFlatParser::ArgumentExpressionListContext>(argument->parent);
+        auto* postfix = list == nullptr ? nullptr : RuleAs<CFlatParser::PostfixExpressionContext>(list->parent);
+        if (postfix == nullptr) return Argument::Unknown;
+        const auto arguments = list->argumentNamedExpression();
+        if (std::ranges::any_of(arguments, [](auto* other) { return other->Identifier() != nullptr; }))
+            return Argument::Unknown;
+        const size_t position = std::ranges::find(arguments, argument) - arguments.begin();
+        auto& parts = postfix->children;
+        const std::string name = PrimaryName(parts[0]);
+        if (name.empty()) return Argument::Unknown;
+        if (parts.size() > 2 && parts[2] == list)
+            return FunctionOnlyCalls(postfix, name, position) ? Argument::OnlyCalled : Argument::Unknown;
+        if (parts.size() < 5 || parts[4] != list || !IsToken(parts[1], CFlatParser::Dot)) return Argument::Unknown;
+        const auto* receiver = VisibleNow(argument, name);
+        if (receiver == nullptr || receiver->TypeAndValue.ConstArraySize != 0) return Argument::Unknown;
+        const std::string type = receiver->TypeAndValue.TypeName;
+        const std::string member = parts[2]->getText();
+        const auto methods = MethodsOf(type, member);
+        const auto takesClosure = [&](const auto* method) {
+            return position + 1 < method->Parameters.size() && IsClosureType(method->Parameters[position + 1]); };
+        if (methods.empty() || !std::ranges::all_of(methods, takesClosure)) return Argument::Unknown;
+        if (IsCoreContainer(type))
+        {
+            // A container keeps nothing but its elements; a dictionary refuses a borrowing closure.
+            const auto* element = ElementOf(type);
+            if (element == nullptr || MangledBase(type) != "list") return Argument::Unknown;
+            if (IsPlainValue(*element)) return Argument::OnlyCalled;
+            return receiver->TypeAndValue.Pointer ? Argument::Unknown : Argument::HeldByReceiver;
+        }
+        const auto data = compiler->dataStructures.find(type);
+        if (data == compiler->dataStructures.end() || std::ranges::any_of(data->second.StructFields,
+                [&](const auto& field) { return field.VariableName == member; }))
+            return Argument::Unknown;
+        return std::ranges::all_of(methods, [&](const auto* method) { return SymbolOnlyCalls(*method, position); })
+            ? Argument::OnlyCalled : Argument::Unknown;
+    }
+
+    static bool SpellsName(antlr4::tree::ParseTree* node, const std::string& name)
+    {
+        if (auto* terminal = TreeAs<antlr4::tree::TerminalNode>(node))
+            return terminal->getSymbol()->getType() == CFlatParser::Identifier && terminal->getText() == name;
+        return RuleAs<CFlatParser::CompoundStatementContext>(node) == nullptr
+            && std::ranges::any_of(node->children, [&](auto* child) { return SpellsName(child, name); });
+    }
+
+    // Every function a bare call of `name` can mean has its body at hand and only calls that argument.
+    bool FunctionOnlyCalls(antlr4::tree::ParseTree* call, const std::string& name, size_t position)
+    {
+        auto* function = EnclosingFunction(call);
+        if (function == nullptr) return false;
+        // A local, a parameter or a loop variable of that name may be a closure variable.
+        const NameUses& used = UsesOf(function, name);
+        if (!used.declarations.empty() || used.tokens.size() != used.references.size()) return false;
+        std::string scope;
+        for (auto* node = function->parent; node != nullptr; node = node->parent)
+        {
+            auto* rule = static_cast<antlr4::ParserRuleContext*>(node);
+            switch (rule->getRuleIndex())
+            {
+            case CFlatParser::RuleStructDefinition: case CFlatParser::RuleClassDefinition:
+                // A member of that name wins; a base (an interface, a C++ class) may bring one.
+                if (SpellsName(rule, name) || std::ranges::any_of(rule->children, [](auto* child) {
+                        return RuleAs<CFlatParser::BaseSpecifierContext>(child) != nullptr; }))
+                    return false;
+                break;
+            case CFlatParser::RuleNamespaceDefinition:
+            {
+                std::string path;
+                for (auto* part : static_cast<CFlatParser::NamespaceDefinitionContext*>(rule)->Identifier())
+                    path += (path.empty() ? "" : ".") + part->getText();
+                scope = scope.empty() ? path : path + "." + scope;
+                break;
+            }
+            case CFlatParser::RuleProgramDefinition: case CFlatParser::RuleInterfaceDefinition:
+                return false;
+            default:
+                break;
+            }
+        }
+        // A template read again on its own has lost its namespace.
+        if (function == EnclosingFunction(lambda) && !compiler->GetCurrentNamespace().empty())
+            scope = compiler->GetCurrentNamespace();
+        else if (function->genericTypeParameters() != nullptr && scope.empty())
+            if (const std::string own = getFunctionName(function); std::ranges::any_of(
+                    compiler->gts.genericTemplateNamespace, [&](const auto& entry) {
+                        return entry.first == entry.second + "." + own; }))
+                return false;
+        // Binds a C++ function of that name now, as the call would.
+        (void)compiler->GetFunction(name);
+        bool found = false;
+        for (const auto& key : compiler->ScopedNameCandidatesIn(scope, name))
+        {
+            if (compiler->globalNamedVariable.contains(key)) return false;
+            if (const auto symbols = compiler->functionTable.find(key); symbols != compiler->functionTable.end())
+                for (const auto& symbol : symbols->second)
+                {
+                    if (symbol.IsMethod) continue;
+                    if (!SymbolOnlyCalls(symbol, position)) return false;
+                    found = true;
+                }
+            const auto templates = compiler->gts.genericFunctionTemplates.find(key);
+            if (templates == compiler->gts.genericFunctionTemplates.end()) continue;
+            for (auto* definition : templates->second)
+                if (definition == nullptr || !TakesClosure(definition, position) || !ParamOnlyCalled(definition, position))
+                    return false;
+            found = found || !templates->second.empty();
+        }
+        return found;
+    }
+
+    bool SymbolOnlyCalls(const LLVMBackend::FunctionSymbol& symbol, size_t position)
+    {
+        const size_t index = position + (symbol.IsMethod ? 1 : 0);
+        if (index >= symbol.Parameters.size() || !IsClosureType(symbol.Parameters[index])) return false;
+        const auto body = compiler->closureTakingBodies.find(symbol.Function);
+        return body != compiler->closureTakingBodies.end() && ParamOnlyCalled(body->second, position);
+    }
+
+    // Does a template declare the parameter as a closure, or as a bare type parameter?
+    static bool TakesClosure(CFlatParser::FunctionDefinitionContext* definition, size_t position)
+    {
+        auto* types = definition->parameterTypeList();
+        if (types == nullptr || types->parameterList() == nullptr || definition->genericTypeParameters() == nullptr)
+            return false;
+        auto params = types->parameterList()->parameterDeclaration();
+        if (position >= params.size() || params[position]->declarationSpecifiers() == nullptr) return false;
+        for (auto* specifier : params[position]->declarationSpecifiers()->declarationSpecifier())
+        {
+            auto* type = specifier->typeSpecifier();
+            if (type == nullptr || type->Move() != nullptr) continue;
+            if (specifier->children.size() != 1) return false;
+            if (type->functionPointerSpecifier() != nullptr) return true;
+            auto* generic = type->genericIdentifier();
+            return generic != nullptr && generic->genericTypeParameters() == nullptr
+                && SpellsName(definition->genericTypeParameters(), generic->Identifier()->getText());
+        }
+        return false;
+    }
+
+    bool ParamOnlyCalled(CFlatParser::FunctionDefinitionContext* definition, size_t position)
+    {
+        auto* types = definition->parameterTypeList();
+        // A released body has no children: nothing is known about it.
+        if (types == nullptr || types->parameterList() == nullptr || definition->compoundStatement() == nullptr
+            || definition->compoundStatement()->children.empty())
+            return false;
+        auto params = types->parameterList()->parameterDeclaration();
+        if (position >= params.size()) return false;
+        const std::string name = DeclaratorName(params[position]->declarator());
+        if (name.empty()) return false;
+        if (!visitingParams.insert({ definition, position }).second) return true;
+        const NameUses& used = UsesOf(definition, name);
+        if (HiddenFrom(used, definition, definition) || used.declarations.size() != 1
+            || used.tokens.size() != used.references.size() + 1)
+            return false;
+        return std::ranges::all_of(used.references, [&](auto* reference) {
+            if (Frame(reference) != definition) return false;
+            auto* postfix = RuleAs<CFlatParser::PostfixExpressionContext>(reference->parent);
+            if (postfix != nullptr && postfix->children.size() > 1) return IsCalled(reference);
+            auto* value = ValueNode(reference);
+            if (auto* argument = RuleAs<CFlatParser::ArgumentNamedExpressionContext>(value->parent))
+                return ArgumentUse(argument) == Argument::OnlyCalled;
+            return RuleAs<CFlatParser::EqualityExpressionContext>(value->parent) != nullptr;
+        });
+    }
+
+    void StartQuery()
+    {
+        visitingParams.clear();
+        visitingNames.clear();
+        holders.clear();
+    }
+
+    // `byValueStore`: codegen reached the store's destination from a local without following a pointer.
+    bool LiteralStays(const LLVMBackend::TypeAndValue& expected, bool byValueStore)
+    {
+        StartQuery();
+        // Not a closure slot: a class built from the literal, which may do anything with it.
+        if (!expected.TypeName.empty() && !IsClosureType(expected)) return false;
+        auto* frame = Frame(lambda);
+        auto* value = ValueNode(lambda);
+        auto* parent = value->parent;
+        if (frame == nullptr || parent == nullptr) return false;
+        if (auto* argument = RuleAs<CFlatParser::ArgumentNamedExpressionContext>(parent))
+            return ArgumentStays(argument);
+        if (auto* postfix = RuleAs<CFlatParser::PostfixExpressionContext>(parent))
+            return postfix->children.size() > 1 && postfix->children[0] == value
+                && IsToken(postfix->children[1], CFlatParser::LeftParen);
+        if (RuleAs<CFlatParser::InitializerContext>(parent) != nullptr)
+        {
+            auto* init = RuleAs<CFlatParser::InitDeclaratorContext>(parent->parent);
+            if (init != nullptr) return NameStays(init, DeclaratorName(init->declarator()), false);
+        }
+        if (auto* assignment = RuleAs<CFlatParser::AssignmentExpressionContext>(parent))
+        {
+            if (assignment->assignmentExpression() != value
+                || assignment->assignmentOperator()->getStart()->getType() != CFlatParser::Assign)
+                return false;
+            if (auto* target = SoleIdentifierOf(assignment->unaryExpression()))
+                return NameStays(assignment, target->getText(), false);
+            auto* postfix = SolePostfixExpressionShape(assignment->unaryExpression());
+            return postfix != nullptr && byValueStore
+                && NameStays(assignment, PrimaryName(postfix->children[0]), true);
+        }
+        // A brace initializer: the holder is the declaration it initializes.
+        for (auto* node = parent; node != nullptr && node != frame; node = node->parent)
+        {
+            if (auto* init = RuleAs<CFlatParser::InitDeclaratorContext>(node))
+                return NameStays(init, DeclaratorName(init->declarator()), true);
+            if (RuleAs<CFlatParser::FieldInitContext>(node) == nullptr
+                && RuleAs<CFlatParser::InitializerListContext>(node) == nullptr
+                && RuleAs<CFlatParser::InitializerContext>(node) == nullptr)
+                return false;
+        }
+        return false;
+    }
+
+    // Is this literal a direct argument of a callee that can only call it?
+    bool OnlyCalledArgument()
+    {
+        StartQuery();
+        auto* value = ValueNode(lambda);
+        auto* argument = value->parent == nullptr
+            ? nullptr : RuleAs<CFlatParser::ArgumentNamedExpressionContext>(value->parent);
+        return Frame(lambda) != nullptr && argument != nullptr && ArgumentUse(argument) == Argument::OnlyCalled;
+    }
+
+    // Does the rest of the full expression around the literal read `name`? Moving it away under
+    // `reg.on(s, () => s.length())` would take what the other operand still needs.
+    bool NamedBeside(const std::string& name) const
+    {
+        antlr4::tree::ParseTree* expression = lambda;
+        for (auto* parent = expression->parent; parent != nullptr; parent = parent->parent)
+        {
+            if (RuleAs<CFlatParser::BlockItemContext>(parent) || RuleAs<CFlatParser::StatementContext>(parent)
+                || RuleAs<CFlatParser::InitDeclaratorContext>(parent) || RuleAs<CFlatParser::LambdaBodyContext>(parent)
+                || RuleAs<CFlatParser::SelectionStatementContext>(parent)
+                || RuleAs<CFlatParser::IterationStatementContext>(parent)
+                || RuleAs<CFlatParser::JumpStatementContext>(parent)
+                || RuleAs<CFlatParser::ForConditionContext>(parent) || RuleAs<CFlatParser::ForExpressionContext>(parent))
+                break;
+            expression = parent;
+        }
+        const auto reads = [&](auto&& self, antlr4::tree::ParseTree* node) -> bool {
+            if (node == lambda) return false;
+            if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node))
+            {
+                bool found = PrimaryName(node) == name;
+                ForEachInterpolationSegmentTree(primary, compiler,
+                    [&](antlr4::tree::ParseTree* segment) { found = found || self(self, segment); });
+                if (found) return true;
+            }
+            return std::ranges::any_of(node->children, [&](auto* child) { return self(self, child); }); };
+        return reads(reads, expression);
+    }
+};
+
+static bool HoldsLambda(antlr4::tree::ParseTree* node)
+{
+    if (auto* terminal = TreeAs<antlr4::tree::TerminalNode>(node))
+        return terminal->getSymbol()->getType() == CFlatParser::StringLiteral
+            && terminal->getText().find("=>") != std::string::npos;
+    return RuleAs<CFlatParser::LambdaExpressionContext>(node) != nullptr
+        || std::ranges::any_of(node->children, HoldsLambda);
+}
+
+bool MainListener::ReadBesideClosureWrite(antlr4::tree::TerminalNode* node, LLVMBackend* compiler,
+                                          const LLVMBackend::NamedVariable& variable)
+{
+    const auto& type = variable.TypeAndValue;
+    // Not a closure: its state would stay in the copy. A closure that writes one has its own (CutsOffKeptPointer).
+    if (type.Pointer || type.ConstArraySize != 0 || type.IsArrayView || type.TypeName != "string"
+        || variable.Storage == nullptr || node->parent == nullptr)
+        return false;
+    auto* reference = RuleAs<CFlatParser::PrimaryExpressionContext>(node->parent->parent);
+    if (reference == nullptr) return false;
+    ClosureStayScan scan{ compiler, nullptr, closureUses_ };
+    // An interpolated segment or a re-spelled call is a tree of its own: what it stands for is looked at.
+    antlr4::tree::ParseTree* place = reference;
+    bool segment = false;
+    auto* body = ClosureStayScan::EnclosingBody(place);
+    while (body == nullptr || RuleAs<CFlatParser::LambdaExpressionContext>(body) != nullptr)
+    {
+        if (!IsDetachedTree(place)) break;
+        auto* root = place;
+        while (root->parent != nullptr) root = root->parent;
+        auto* host = HostOfDetachedTree(root, compiler);
+        if (host == nullptr || host == place) return scan.UseOf(reference) != ClosureStayScan::Use::Written;
+        segment = true;
+        place = host;
+        body = ClosureStayScan::EnclosingBody(place);
+    }
+    if (body == nullptr) return false;
+    const auto [holds, added] = bodyHoldsLambda_.try_emplace(body, false);
+    if (added) holds->second = HoldsLambda(body);
+    if (!holds->second) return false;
+    if (scan.UseOf(reference) == ClosureStayScan::Use::Written) return false;
+    const auto& writers = scan.WritersOf(body, node->getText());
+    if (writers.empty()) return false;
+    // A kept pointer needs the variable's own value, which no closure replaces then (CutsOffKeptPointer).
+    const auto kept = scan.KeptBy(reference);
+    if (kept != ClosureStayScan::Kept::Nothing) return kept == ClosureStayScan::Kept::Value;
+    // A statement inside a segment (a lambda of its own) has no place among the writers.
+    if (segment && ClosureStayScan::FullExpression(reference) != nullptr) return true;
+    auto* expression = ClosureStayScan::FullExpression(place);
+    return expression == nullptr
+        || std::ranges::any_of(writers, [&](size_t writer) { return ClosureStayScan::Within(expression, writer); })
+        || scan.NamesClosureHolder(expression);
+}
+
+LLVMBackend::NamedVariable MainListener::OperandCopy(LLVMBackend* compiler,
+                                                    const LLVMBackend::NamedVariable& variable)
+{
+    LLVMBackend::NamedVariable result;
+    result.Primary = compiler->EmitOwnedStringDeepCopy(compiler->CreateLoad(variable.BaseType, variable.Storage));
+    result.BaseType = variable.BaseType;
+    result.TypeAndValue.TypeName = "string";
+    result.IsRvalue = true;
+    compiler->RegisterOwnedStringTemp(result.Primary);
+    return result;
+}
+
+// A captured string or closure: the kinds that may still be copied, as before LAMMOVE4.
+static bool IsCopyableCapture(const std::string& type)
+{
+    return type == "string" || type == "__closure_fat_ptr";
+}
+
+// May this captured variable be moved out of the frame, given what else may still see it?
+bool MainListener::CaptureSourceMovable(LLVMBackend* compiler, const std::string& name,
+        const CFlatParser::IterationStatementContext* loop) {
+        const auto* source = compiler->FindScopedLocalOrArgumentNV(name);
+        if (source == nullptr) return false;
+        if (source->IsAliasBorrow || source->IsBorrowed || source->IsRangeForBorrow || source->TypeAndValue.IsAlias
+            || source->IsStaticLocal || source->IsBonded || source->ContainsBondedClosure || source->HasKeptClosureBorrow
+            || source->AddressEscaped
+            || !compiler->FindActiveBondBorrower(name).empty())
+            return false;
+        // A parameter is invisible to the closure scan: any live closure borrowing it keeps it.
+        if (compiler->IsFunctionParameterStorage(source->Storage))
+            for (const auto& frame : compiler->stackNamedVariable)
+                for (const auto& [_, holder] : frame.namedVariable)
+                    if (holder.IsBonded && std::ranges::find(holder.RareFields.get().BondedSources, name)
+                            != holder.RareFields.get().BondedSources.end())
+                        return false;
+        // In a loop only a local of this loop body: an outer one would be read moved next time round.
+        return loop == nullptr || (!loopBodyDeclFloors_.empty() && loopBodyDeclFloors_.back().first == loop
+            && source->DeclSequence >= loopBodyDeclFloors_.back().second);
+    }
+
+bool MainListener::ClosureStoreWouldRefuse(LLVMBackend* compiler, LLVMBackend::NamedVariable& destination,
+        llvm::Value* storage, const std::vector<std::string>& sources) {
+        if (storage == nullptr) return false;
+        // A slot inside one of the sources cannot take that source: the closure would own its holder.
+        llvm::Value* holder = storage;
+        bool pointerElement = false;
+        for (;;)
+        {
+            if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(holder))
+                holder = gep->getPointerOperand();
+            else if (auto* receiver = compiler->CoreSubscriptReceiver(holder, true, &pointerElement))
+                holder = receiver;
+            else
+                break;
+        }
+        closureStoreByValue_ = IsFrameStorage(holder) && !pointerElement;
+        if (closureStoreByValue_) closureStoreHolder_ = compiler->FindVariableNameByStorage(holder);
+        // Not only allocas: a returned local may live in the caller's slot.
+        if (const std::string name = compiler->FindVariableNameByStorage(holder);
+            !name.empty() && std::ranges::find(sources, name) != sources.end())
+            return false;
+        if (IsProgramLifetimeStorage(destination)) return true;
+        if (llvm::isa<llvm::GlobalVariable>(storage) && destination.CallerName.empty()) return true;
+        if (llvm::isa<llvm::AllocaInst>(storage) || llvm::isa<llvm::GlobalVariable>(storage))
+        {
+            if (destination.CallerName.empty()) return false;
+            const size_t holderDepth = compiler->FindVariableScopeDepth(destination.CallerName);
+            return std::ranges::any_of(sources, [&](const std::string& source) {
+                const size_t sourceDepth = compiler->FindVariableScopeDepth(source);
+                return sourceDepth != SIZE_MAX && holderDepth < sourceDepth;
+            });
+        }
+        if (AllowBondedClosureFieldStore(compiler, destination, storage, sources, nullptr, false)) return false;
+        closureStoreUnproven_ = true;
+        // A local holder the check cannot prove (an array element) still dies first: the closure stays.
+        llvm::Value* base = storage;
+        while (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(base))
+            base = gep->getPointerOperand();
+        if (!llvm::isa<llvm::AllocaInst>(base)) return true;
+        const std::string root = compiler->FindVariableNameByStorage(base);
+        return root.empty() || !DiesBeforeSources(compiler, root, sources);
+    }
+
+bool MainListener::LeavingCapturesMovable(const std::vector<CaptureInfo>& captures,
+        const CFlatParser::IterationStatementContext* loop, antlr4::ParserRuleContext* ctx,
+        const std::string& location) {
+        auto* compiler = Compiler(ctx);
+        for (const auto& cap : captures)
+        {
+            if (!cap.ByReference) continue;
+            const auto* source = compiler->FindScopedLocalOrArgumentNV(cap.Name);
+            if (source == nullptr) return false;
+            // A second parse of this literal: its own move is not a use.
+            if (lambdaCaptureStorageByLocation_[location].contains(source->Storage)) continue;
+            if (source->IsMoved || source->ExplicitlyMovedNull)
+                LogMovedUse(ctx, cap.Name);
+            const std::string& type = cap.TV.TypeName;
+            // A string or closure that cannot be taken is copied instead; a borrowed string parameter is not.
+            if (IsCopyableCapture(type) && cap.TV.ConstArraySize == 0
+                && !(type == "string" && IsBorrowedParameterCapture(compiler, cap.Name)))
+                continue;
+            if (cap.IsThis || cap.OuterBorrow || cap.OuterSelf || cap.SourceIsStaticLocal
+                || cap.TV.ConstArraySize != 0
+                || IsBorrowedParameterCapture(compiler, cap.Name) || compiler->ClosureCaptureHasNoCopy(type)
+                || compiler->IsImmovableType(type)
+                // Moving copies the bytes: not a C++ class with its own move.
+                || compiler->IsForeignNontrivialCxxClass(type) || compiler->HasForeignNontrivialCxxField(type)
+                || !CaptureSourceMovable(compiler, cap.Name, loop))
+                return false;
+        }
+        return true;
+    }
+
 std::vector<MainListener::CaptureInfo> MainListener::CollectLambdaCaptures(
         antlr4::ParserRuleContext* bodyCtx,
         const std::set<std::string>& lambdaParamNames,
@@ -21978,18 +23503,17 @@ std::vector<MainListener::CaptureInfo> MainListener::CollectLambdaCaptures(
                                 // Every non-pointer struct value captures BY REFERENCE, as
                                 // doc/LANGUAGE.md "Reference capture" documents - a container
                                 // (list/dictionary) is a struct like any other, and value-capturing
-                                // it silently discarded the body's mutations. Two exceptions stay by
-                                // value: 'string' is a {i8*,i32} value whose methods take it by value,
-                                // and '__closure_fat_ptr' (a captured lambda) is env-cloned so a
-                                // returned outer closure keeps its inner closure alive.
+                                // it silently discarded the body's mutations. 'string' and a captured
+                                // lambda follow the same rule (LAMMOVE4): borrowed while the closure stays.
                                 ci.OuterSelf = binding.IsSelfClosure && binding.IsAliasBorrow;
                                 // A bonded running closure cannot be copied into another env: lend its slot.
                                 ci.ByReference = (ci.OuterSelf && binding.IsBonded)
                                     || (!ci.TV.Pointer
-                                        && !ci.TV.IsFunctionPointer
+                                        // A thin function<> is a plain value; a Lambda<> is not.
+                                        && (!ci.TV.IsFunctionPointer || ci.TV.TypeName == "__closure_fat_ptr")
                                         && !ci.TV.IsPrimitive()
-                                        && ci.TV.TypeName != "string"
-                                        && ci.TV.TypeName != "__closure_fat_ptr"
+                                        // A fixed array of strings or closures is still copied.
+                                        && !(IsCopyableCapture(ci.TV.TypeName) && ci.TV.ConstArraySize != 0)
                                         && compiler->dataStructures.count(ci.TV.TypeName));
                                 captures.push_back(ci);
                             }
@@ -22599,11 +24123,129 @@ LLVMBackend::NamedVariable MainListener::ParseLambdaExpression(CFlatParser::Lamb
             lambdaSource == nullptr ? "" : lambdaSource->getSourceName(),
             ctx->getStart()->getLine(), ctx->getStart()->getCharPositionInLine());
         const bool hasNamedClosureDecision = namedLambdaLeaves_.contains(lambdaLocation);
-        const bool moveCaptures = compiler->GetFunction("__closure_env_new") != nullptr
-            && !LambdaLiteralInNestedOrLoop(ctx)
-            && !namedLambdaMoveBlocked_.contains(lambdaLocation)
+        const bool mayMoveCaptures = compiler->GetFunction("__closure_env_new") != nullptr
+            && !LambdaLiteralInNestedLambda(ctx)
+            && !namedLambdaMoveBlocked_.contains(lambdaLocation);
+        auto* literalLoop = LambdaLiteralLoop(ctx);
+        const bool moveCaptures = mayMoveCaptures && literalLoop == nullptr
             && (hasNamedClosureDecision || LambdaLiteralIsLeaving(ctx, compiler, lambdaExpectedType, boundAsCallArgument));
-        if (moveCaptures)
+        // A leave the syntax test above does not take (pointer or wider-scope store, a loop-local in a
+        // loop): move only where the store or call would otherwise be refused.
+        bool leavesAtRefusal = false;
+        bool refused = false;
+        bool unproven = false;
+        if (!moveCaptures)
+        {
+            std::vector<std::string> borrowed;
+            for (const auto& cap : captures)
+                if (cap.ByReference)
+                    borrowed.push_back(cap.Name);
+            if (!borrowed.empty())
+            {
+                closureStoreUnproven_ = false;
+                closureStoreByValue_ = false;
+                closureStoreHolder_.clear();
+                refused = closureStoreLambda_ == ctx && closureStoreRefused_
+                    && closureStoreRefused_(borrowed);
+                unproven = closureStoreLambda_ == ctx && closureStoreRefused_ && closureStoreUnproven_;
+                if (!refused && literalLoop != nullptr)
+                {
+                    for (auto* node = ctx->parent; node != nullptr && !refused; node = node->parent)
+                        if (auto* jump = RuleAs<CFlatParser::JumpStatementContext>(node))
+                            refused = jump->Return() != nullptr && jump->expression() != nullptr
+                                && IsDirectLambdaValuePath(ctx, jump->expression());
+                }
+                // A `move` parameter refuses the borrow unless a later local of the call may hold it.
+                if (!refused && boundAsCallArgument)
+                {
+                    for (auto* node = ctx->parent; node != nullptr; node = node->parent)
+                        if (auto* argument = RuleAs<CFlatParser::ArgumentNamedExpressionContext>(node))
+                        {
+                            const bool moveParameter = argument == encodedMoveArgument_
+                                || (literalLoop != nullptr && lambdaExpectedType.IsMove);
+                            refused = moveParameter && IsDirectLambdaValuePath(ctx, argument->assignmentExpression())
+                                && !CallMayKeepInLaterLocal(ctx, compiler, borrowed);
+                            break;
+                        }
+                }
+                leavesAtRefusal = refused && mayMoveCaptures
+                    && !namedLambdaCandidateBlocked_.contains(lambdaLocation)
+                    && LeavingCapturesMovable(captures, literalLoop, ctx, lambdaLocation);
+            }
+        }
+        // A string or closure is moved into a leaving closure, borrowed by one that provably stays, and
+        // copied otherwise. A borrowed string parameter stays a borrow where it leaves, to be refused.
+        ClosureStayScan stayScan{ compiler, ctx, closureUses_ };
+        const auto leaveSites = namedLambdaLeaves_.find(lambdaLocation);
+        const std::string valueHolder = leavesAtRefusal && closureStoreLambda_ == ctx && !closureStoreHolder_.empty()
+            ? closureStoreHolder_ : boundAsCallArgument ? stayScan.ReceiverName() : std::string();
+        // Its owner still needs the value: a use no leave comes before, or a holder that dies with it.
+        const auto staysUsable = [&](const std::string& name) {
+            if (leaveSites != namedLambdaLeaves_.end()) return stayScan.UsedOffLeaves(name, leaveSites->second);
+            return !valueHolder.empty() && DiesWithSource(compiler, valueHolder, name);
+        };
+        std::set<std::string> copied;
+        const bool leaves = moveCaptures || refused || hasNamedClosureDecision;
+        std::optional<bool> stays;
+        for (auto& cap : captures)
+        {
+            if (!cap.ByReference || !IsCopyableCapture(cap.TV.TypeName) || cap.IsThis || cap.OuterSelf)
+                continue;
+            const bool borrowedParam = IsBorrowedParameterCapture(compiler, cap.Name);
+            const bool stringParam = borrowedParam && cap.TV.TypeName == "string";
+            const auto* source = compiler->FindScopedLocalOrArgumentNV(cap.Name);
+            const bool seen = source != nullptr
+                && lambdaCaptureStorageByLocation_[lambdaLocation].contains(source->Storage);
+            if ((moveCaptures || leavesAtRefusal) && !borrowedParam && !cap.OuterBorrow
+                && !stayScan.NamedBeside(cap.Name) && !staysUsable(cap.Name)
+                && (seen || CaptureSourceMovable(compiler, cap.Name, literalLoop)))
+                continue;
+            // A body write through a borrowed parameter slot would free the caller's buffer.
+            const bool writesParam = borrowedParam && LambdaBodyAssignsName(ctx, ctx->lambdaBody(), cap.Name);
+            if (!writesParam && !moveCaptures)
+                // A C++ callable copies what it is given and may outlive the frame.
+                if (!stays) stays = !compiler->IsCxxRecord(lambdaExpectedType.TypeName)
+                    && stayScan.LiteralStays(lambdaExpectedType, closureStoreLambda_ == ctx && closureStoreByValue_);
+            // A holder declared before the captured variable outlives it.
+            const bool borrows = stays.value_or(false) && std::ranges::all_of(stayScan.holders,
+                [&](const std::string& holder) { return DiesBeforeSources(compiler, holder, { cap.Name }); });
+            // The value a kept pointer looks into must not be replaced by a closure: that one writes its own copy.
+            const bool cutsOff = borrows && stayScan.CutsOffKeptPointer(cap.Name,
+                cap.TV.TypeName == "__closure_fat_ptr");
+            // A closure given no value yet is copied, so calling it stays "captured before assigned".
+            const auto* slot = source == nullptr || cap.TV.TypeName != "__closure_fat_ptr" ? nullptr
+                : llvm::dyn_cast_or_null<llvm::AllocaInst>(source->Storage);
+            const bool unassigned = slot != nullptr && std::ranges::all_of(slot->users(), [](const llvm::User* user) {
+                if (llvm::isa<llvm::LoadInst>(user)) return true;
+                const auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
+                const auto* value = store == nullptr ? nullptr
+                    : llvm::dyn_cast<llvm::Constant>(store->getValueOperand());
+                return value != nullptr && value->isNullValue(); });
+            // A borrowed closure whose result may view something would fail the return dangle walk.
+            const std::string result = cap.TV.TypeName != "__closure_fat_ptr" || !cap.TV.Rare.engaged()
+                ? std::string() : cap.TV.Rare.get().FuncPtrReturnTypeName;
+            const bool viewingResult = cap.TV.TypeName == "__closure_fat_ptr"
+                && (cap.TV.FuncPtrReturnPointer || (result != "void" && result != "string"
+                    && !LLVMBackend::TypeAndValue{ .TypeName = result }.IsPrimitive()));
+            // An unproven holder (a local dictionary) refuses a borrow even where the closure stays.
+            if (!leaves && !unproven && !unassigned && !viewingResult
+                && borrows && !cutsOff && !writesParam) continue;
+            // A `bond` parameter passes the return refusal, so its closure takes a copy.
+            const bool bondParam = source != nullptr && source->TypeAndValue.IsBond;
+            if (stringParam && !bondParam && leaves && !borrows && !writesParam) continue;
+            cap.ByReference = false;
+            copied.insert(cap.Name);
+        }
+        if (!moveCaptures && !leavesAtRefusal && MayBeKeptElsewhere(ctx) && !stayScan.OnlyCalledArgument())
+        {
+            // A callee or an array may keep this borrowing closure out of sight: no later move.
+            std::vector<std::string> borrowed;
+            for (const auto& cap : captures)
+                if (cap.ByReference)
+                    borrowed.push_back(cap.Name);
+            if (!borrowed.empty()) compiler->MarkKeptClosureBorrow(borrowed);
+        }
+        if (moveCaptures || leavesAtRefusal)
             for (auto& cap : captures)
             {
                 // A borrowed by-value parameter (its caller owns it) stays refused, as on master. Only a
@@ -22616,12 +24258,37 @@ LLVMBackend::NamedVariable MainListener::ParseLambdaExpression(CFlatParser::Lamb
                 if (!cap.IsThis && !sameLiteralAlreadySeen && !cap.OuterBorrow
                     && !IsBorrowedParameterCapture(compiler, cap.Name)
                     && cap.TV.ConstArraySize == 0
-                    && cap.TV.TypeName != "string" && cap.TV.TypeName != "__closure_fat_ptr"
                     && cap.ByReference && !compiler->ClosureCaptureHasNoCopy(cap.TV.TypeName))
                 {
                     cap.ByReference = false;
                     cap.MoveIntoEnv = true;
+                    // A string or closure was copied before: a later capture must not read it moved.
+                    if ((leavesAtRefusal || IsCopyableCapture(cap.TV.TypeName)) && outerCapture != nullptr)
+                        const_cast<LLVMBackend::NamedVariable*>(outerCapture)->MovedByLeavingClosure = true;
                 }
+            }
+        // What was copied stays with its owner: drop the later uses the pre-scan refused for it.
+        if (const auto uses = namedLambdaCandidateUses_.find(lambdaLocation); uses != namedLambdaCandidateUses_.end())
+            for (const auto& [location, source] : uses->second)
+                if (copied.contains(source))
+                    if (const auto invalid = namedLambdaInvalidUses_.find(location);
+                        invalid != namedLambdaInvalidUses_.end() && invalid->second == source)
+                        namedLambdaInvalidUses_.erase(invalid);
+        if (leavesAtRefusal)
+        {
+            if (const auto uses = namedLambdaCandidateUses_.find(lambdaLocation); uses != namedLambdaCandidateUses_.end())
+                for (const auto& [location, source] : uses->second)
+                    if (!copied.contains(source))
+                        namedLambdaInvalidUses_.try_emplace(location, source);
+        }
+        else
+            // A capture is a use: a source an earlier such leave took is gone.
+            for (const auto& cap : captures)
+            {
+                auto* outerCapture = compiler->FindScopedLocalOrArgumentNV(cap.Name);
+                if (outerCapture != nullptr && outerCapture->MovedByLeavingClosure && outerCapture->IsMoved
+                    && !lambdaCaptureStorageByLocation_[lambdaLocation].contains(outerCapture->Storage))
+                    LogMovedUse(ctx, cap.Name);
             }
         for (const auto& cap : captures)
         {
@@ -23361,9 +25028,9 @@ LLVMBackend::NamedVariable MainListener::ParseLambdaExpression(CFlatParser::Lamb
             // holder's captured frame and cannot be carried into another lambda.
             for (const auto& frame : std::ranges::reverse_view(compiler->stackNamedVariable))
             {
-                auto it = frame.namedVariable.find(cap.Name);
-                if (it == frame.namedVariable.end()) continue;
-                if ((it->second.ContainsBondedClosure || it->second.IsBonded)
+                const auto* found = frame.FindVisibleLocal(cap.Name);
+                if (found == nullptr) continue;
+                if ((found->ContainsBondedClosure || found->IsBonded)
                     && !(cap.OuterSelf && cap.ByReference))
                     LogErrorContext(ctx, std::format(
                         "cannot capture '{}' in a lambda - it holds a bonded closure that would outlive its captured local",
@@ -23418,7 +25085,8 @@ static TupleLiteralTargetUse ClassifyTupleLiteralTargetUse(
         {
             auto* parent = node->parent;
             if (node == containerElement
-                || RuleAs<CFlatParser::ArgumentNamedExpressionContext>(parent) != nullptr)
+                || (parent != MainListener::ctorFieldArgument_
+                    && RuleAs<CFlatParser::ArgumentNamedExpressionContext>(parent) != nullptr))
                 return TupleLiteralTargetUse::CallArgument;
             if (RuleAs<CFlatParser::InitializerContext>(parent) != nullptr)
                 return TupleLiteralTargetUse::Declaration;
@@ -24709,7 +26377,8 @@ static bool BraceValueIsWholeInitializer(CFlatParser::BraceConstructionContext* 
         node = parent;
     }
     auto* top = RuleAs<CFlatParser::AssignmentExpressionContext>(node);
-    return top != nullptr && RuleAs<CFlatParser::ArgumentNamedExpressionContext>(top->parent) == nullptr;
+    return top != nullptr && (top->parent == MainListener::ctorFieldArgument_
+        || RuleAs<CFlatParser::ArgumentNamedExpressionContext>(top->parent) == nullptr);
 }
 
 /*
@@ -25185,7 +26854,7 @@ LLVMBackend::NamedVariable MainListener::ParseStringFunctionalConstruction(
 
             const std::string argumentText = sourceText(args[0]->assignmentExpression());
             if (argumentText.empty()) return reportBadArguments();
-            auto* parse = NewCallFragment(compiler, "(string)(" + argumentText + ")");
+            auto* parse = NewCallFragment(compiler, "(string)(" + argumentText + ")", ctx);
             auto* cast = parse->parser.castExpression();
             if (!fragmentIsWhole(parse->parser)) return reportBadArguments();
             const auto savedParenType = lastParenExprType;
@@ -25256,7 +26925,7 @@ LLVMBackend::NamedVariable MainListener::ParseStringFunctionalConstruction(
         // The string representation reserves the top length bit for ownership. The internal
         // conversion to `int` is explicit so i64 arguments are accepted without call narrowing.
         auto* parse = NewCallFragment(compiler, "string_view(" + pointerText
-            + ", (int)(" + lengthText + "))");
+            + ", (int)(" + lengthText + "))", ctx);
         auto* expression = parse->parser.assignmentExpression();
         if (!fragmentIsWhole(parse->parser))
         {
@@ -26270,6 +27939,9 @@ LLVMBackend::NamedVariable MainListener::ParseIdentifier(antlr4::tree::TerminalN
             if (namedVar.IsSelfClosure && namedVar.IsAliasBorrow && !IsPostfixReceiver(node)
                 && !IsAssignmentTarget(node) && !IsDiscardedRead(node))
                 return CopyOfSelfClosure(compiler, namedVar);
+            // LAMMOVE4: a closure sharing the string may replace its value before the read is used.
+            if (!IsDiscardedRead(node) && ReadBesideClosureWrite(node, compiler, namedVar))
+                return OperandCopy(compiler, namedVar);
             return namedVar;
         }
 

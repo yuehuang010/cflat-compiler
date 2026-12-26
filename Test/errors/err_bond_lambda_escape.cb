@@ -244,32 +244,38 @@ void t529R3RejectEarlierSameScopeDestination() {
 }
 
 // Same for a dictionary, and through an ASSIGNMENT to a wider scope rather than a return.
-void escapeDictToWiderScope() {
-    expect_error("'sink' is in a wider scope than its bond source 'd'");
-    Lambda<void()> sink = default;
-    {
-        dictionary<string, int> d = default;
-        sink = () => { d.set("a", 1); };
+expect_error("use of moved variable 'd'") {
+    void escapeDictToWiderScope() {
+        Lambda<void()> sink = default;
+        {
+            dictionary<string, int> d = default;
+            sink = () => { d.set("a", 1); };
+            d.set("b", 2);
+        }
+        sink();
     }
-    sink();
 }
 
 // A struct field is safe only when its holder dies no later than the source.
 struct ListHolder { Lambda<void()> f = default; };
-void escapeListIntoField() {
-    expect_error("bonded value cannot be stored in a struct field or through a pointer");
-    ListHolder h = default;
-    {
-        list<int> xs = default;
-        h.f = () => { xs.add(1); };
+expect_error("use of moved variable 'xs'") {
+    void escapeListIntoField() {
+        ListHolder h = default;
+        {
+            list<int> xs = default;
+            h.f = () => { xs.add(1); };
+            xs.add(2);
+        }
     }
 }
 
-void rejectSameScopeHolderBeforeSource() {
-    expect_error("bonded value cannot be stored in a struct field or through a pointer");
-    ListHolder h = default;
-    list<int> xs = default;
-    h.f = () => { xs.add(1); };
+expect_error("use of moved variable 'xs'") {
+    void rejectSameScopeHolderBeforeSource() {
+        ListHolder h = default;
+        list<int> xs = default;
+        h.f = () => { xs.add(1); };
+        xs.add(2);
+    }
 }
 
 struct HolderOuter { ListHolder p = default; };
@@ -445,12 +451,14 @@ Lambda<void()> returnTernaryExtractedBondedField(bool chooseFirst) {
 }
 
 // A holder in an outer scope outlives a bonded source in an inner scope.
-void escapeOuterHolder() {
-    expect_error("bonded value cannot be stored in a struct field or through a pointer");
-    ListHolder h = default;
-    {
-        list<int> xs = default;
-        h.f = () => { xs.add(1); };
+expect_error("use of moved variable 'xs'") {
+    void escapeOuterHolder() {
+        ListHolder h = default;
+        {
+            list<int> xs = default;
+            h.f = () => { xs.add(1); };
+            xs.add(2);
+        }
     }
 }
 
@@ -742,5 +750,206 @@ expect_error("use of moved variable 's'") {
             default: break;
         }
         k();
+    }
+}
+
+// LAMLEAVE: a leave that moves takes the source; what cannot be taken stays refused.
+struct LamleaveBox { Lambda<int()> fn = default; void take(move Lambda<int()> f) { fn = move f; } void keep(Lambda<int()> f) { fn = move f; } };
+
+expect_error("use of moved variable 's'") {
+    int lamleaveUseAfterPointerStore(LamleaveBox* h)
+    {
+        Counter s = default;
+        h.fn = () => { return s.value; };
+        return s.value;
+    }
+}
+
+expect_error("use of moved variable 's'") {
+    void lamleaveTwoLeavingStores(LamleaveBox* a, LamleaveBox* b)
+    {
+        Counter s = default;
+        a.fn = () => { return s.value; };
+        b.fn = () => { return s.value; };
+    }
+}
+
+expect_error("use of moved variable 's'") {
+    void lamleaveLoopTwoLeaving()
+    {
+        LamleaveBox h = default;
+        for (int i = 0; i < 2; i++)
+        {
+            Counter s = default;
+            h.take(() => { return s.value; });
+            h.take(() => { return s.value; });
+        }
+    }
+}
+
+expect_error("use of moved variable 's' through another closure") {
+    void lamleaveStayingClosureUsedAfter(LamleaveBox* h)
+    {
+        Counter s = default;
+        Lambda<int()> k = () => { return s.value; };
+        h.fn = () => { return s.value; };
+        k();
+    }
+}
+
+expect_error("bonded value cannot be stored in a struct field or through a pointer") {
+    int lamleaveFieldHolderKeepsSource(LamleaveBox* h)
+    {
+        Counter s = default;
+        LamleaveBox near = default;
+        near.fn = () => { return s.value; };
+        h.fn = () => { return s.value; };
+        return near.fn();
+    }
+}
+
+expect_error("use of moved variable 's'") {
+    int lamleaveCalleeTakesSource(LamleaveBox* h)
+    {
+        Counter s = default;
+        LamleaveBox near = default;
+        near.keep(() => { return s.value; });
+        h.fn = () => { return s.value; };
+        return near.fn();
+    }
+}
+
+expect_error("bonded value cannot be assigned to 'k'") {
+    void lamleaveOuterSourceInLoop()
+    {
+        Lambda<int()> k = default;
+        {
+            Counter s = default;
+            for (int i = 0; i < 3; i++) { Lambda<int()> inner = default; { Counter t = default; inner = () => { return t.value; }; } }
+            for (int i = 0; i < 3; i++) { k = () => { return s.value; }; }
+        }
+    }
+}
+
+expect_error("cannot pass bonded value to 'move' parameter") {
+    void lamleaveOuterSourceIntoMoveParam()
+    {
+        LamleaveBox h = default;
+        Counter s = default;
+        for (int i = 0; i < 3; i++) { h.take(() => { return s.value; }); }
+    }
+}
+
+expect_error("bonded value cannot be stored in a struct field or through a pointer") {
+    void lamleaveBorrowedParameter(LamleaveBox* h, Counter s) { h.fn = () => { return s.value; }; }
+}
+
+expect_error("bonded value cannot be stored in a struct field or through a pointer") {
+    void lamleaveAliasSource(LamleaveBox* h)
+    {
+        Counter s = default;
+        alias Counter t = s;
+        h.fn = () => { return t.value; };
+    }
+}
+
+expect_error("bonded value cannot be stored in a struct field or through a pointer") {
+    void lamleaveForeachElement(LamleaveBox* h, list<Counter>* all)
+    {
+        for (Counter s in *all) { h.fn = () => { return s.value; }; }
+    }
+}
+
+struct LamleaveView { Counter* at = nullptr; };
+LamleaveView lamleaveViewOf(bond Counter* c) { LamleaveView v = default; v.at = c; return v; }
+expect_error("bonded value cannot be stored in a struct field or through a pointer") {
+    void lamleaveBondSource(LamleaveBox* h)
+    {
+        Counter s = default;
+        LamleaveView view = lamleaveViewOf(&s);
+        h.fn = () => { return s.value; };
+    }
+}
+
+expect_error("bonded value cannot be stored in a struct field or through a pointer") {
+    void lamleaveStaticLocal(LamleaveBox* h)
+    {
+        static Counter s = default;
+        h.fn = () => { return s.value; };
+    }
+}
+
+struct LamleaveMoveOnly { unique int* p = nullptr; };
+expect_error("bonded value cannot be stored in a struct field or through a pointer") {
+    void lamleaveMoveOnlyCapture(LamleaveBox* h)
+    {
+        LamleaveMoveOnly s = default;
+        h.fn = () => { return *s.p; };
+    }
+}
+
+expect_error("use of moved variable 's'") {
+    int lamleaveUseAfterListAdd(list<Lambda<int()>>* v)
+    {
+        Counter s = default;
+        v.add(() => { return s.value; });
+        return s.value;
+    }
+}
+
+expect_error("bonded value cannot be stored in a struct field or through a pointer") {
+    void lamleaveLaterArrayHolderStays()
+    {
+        Counter s = default;
+        LamleaveBox[2] boxes = default;
+        boxes[1].fn = () => { return s.value; };
+    }
+}
+
+[immovable]
+struct LamleavePinned { int value = 0; };
+expect_error("bonded value cannot be stored in a struct field or through a pointer") {
+    void lamleaveImmovableSource(LamleaveBox* h)
+    {
+        LamleavePinned s = default;
+        h.fn = () => { return s.value; };
+    }
+}
+
+// A slot inside a captured local cannot take that local: the closure would own its own holder.
+expect_error("bonded value cannot be stored in a struct field or through a pointer") {
+    void lamleaveSelfDictionary()
+    {
+        dictionary<string, Lambda<int()>> d = default;
+        d["a"] = () => { return d.count(); };
+    }
+}
+
+expect_error("bonded value cannot be stored in a struct field or through a pointer") {
+    void lamleaveSelfList()
+    {
+        list<Lambda<int()>> l = default;
+        l.add(() => { return 1; });
+        l[0] = () => { return l.count(); };
+    }
+}
+
+expect_error("use of moved variable 's'") {
+    Counter lamleaveReturnMoved(LamleaveBox* h)
+    {
+        Counter s = default;
+        h.fn = () => { return s.value; };
+        return s;
+    }
+}
+
+// An array initializer keeps the borrow, so the later closure may not move the source.
+expect_error("bonded value cannot be stored in a struct field or through a pointer") {
+    void lamleaveArrayHoldsBorrow(LamleaveBox* h)
+    {
+        Counter s = default;
+        Lambda<int()>[2] k = { () => { return s.value; }, () => { return 1; } };
+        h.fn = () => { return s.value; };
+        k[0]();
     }
 }

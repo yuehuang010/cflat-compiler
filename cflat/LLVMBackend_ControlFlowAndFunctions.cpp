@@ -1413,7 +1413,8 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
                             MarkNativeCtorResultPassedInPlace(ctorLoad);
                         if (OwningSinkConsumesConcrete(pTV) && IsOwningValueType(pTV.TypeName))
                             ReleaseOwnedStructTempInPlace(sourceSlot);
-                        else if (!alreadyTracked) RegisterOwnedStructTemp(sourceSlot, pTV.TypeName);
+                        else if (!alreadyTracked)
+                            RegisterOwnedArgumentTemp(sourceSlot, pTV.TypeName, (*argNVs)[i].Primary);
                         args[i] = sourceSlot;
                     }
                     else
@@ -1687,7 +1688,7 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
                     if (OwningSinkConsumesConcrete(pTV) && IsOwningValueType(pTV.TypeName))
                         ReleaseOwnedStructTempInPlace(sourceSlot);
                     else if (!alreadyTracked)
-                        RegisterOwnedStructTemp(sourceSlot, pTV.TypeName);
+                        RegisterOwnedArgumentTemp(sourceSlot, pTV.TypeName, (*argNVs)[i].Primary);
                     args[i] = sourceSlot;
                 }
                 else
@@ -2186,7 +2187,7 @@ void LLVMBackend::CollectScalarFields(llvm::Type* ty, uint64_t base, const llvm:
         if (auto* st = llvm::dyn_cast<llvm::StructType>(ty))
         {
             // An imported class laid out as opaque storage: clang's own leaves.
-            if (auto known = cxxFpRecordLeaves_.find(st); known != cxxFpRecordLeaves_.end())
+            if (auto known = fpRecordLeaves_.find(st); known != fpRecordLeaves_.end())
             {
                 for (const auto& [offset, type] : known->second) out.push_back({ base + offset, type });
                 return;
@@ -2208,10 +2209,15 @@ void LLVMBackend::CollectScalarFields(llvm::Type* ty, uint64_t base, const llvm:
         }
     }
 
-void LLVMBackend::RecordCxxFpRecordLeaves(const std::string& typeName, const std::string& leaves)
+void LLVMBackend::RecordFpRecordLeaves(const std::string& typeName, const std::string& leaves)
 {
         auto it = dataStructures.find(typeName);
         if (leaves.empty() || it == dataStructures.end() || it->second.StructType == nullptr) return;
+        if (leaves == "n")
+        {
+            fpRecordNotPassed_.insert(it->second.StructType);
+            return;
+        }
         std::vector<std::pair<uint64_t, llvm::Type*>> parsed;
         for (llvm::StringRef leaf : llvm::split(leaves, ','))
         {
@@ -2221,7 +2227,7 @@ void LLVMBackend::RecordCxxFpRecordLeaves(const std::string& typeName, const std
                                      : leaf.front() == 'd' ? llvm::Type::getDoubleTy(*context)
                                                            : llvm::Type::getInt8Ty(*context) });
         }
-        cxxFpRecordLeaves_[it->second.StructType] = std::move(parsed);
+        fpRecordLeaves_[it->second.StructType] = std::move(parsed);
 }
 
 std::vector<llvm::Type*> LLVMBackend::ClassifySysVStruct(llvm::StructType* st) const
@@ -2306,6 +2312,9 @@ LLVMBackend::AbiSlot LLVMBackend::ClassifySysVReturn(llvm::StructType* st, uint6
 
 bool LLVMBackend::IsAArch64HFA(llvm::StructType* st, llvm::Type*& base, unsigned& count) const
 {
+        // clang's verdict is authoritative: a record it does not pass in FP registers is no HFA,
+        // whatever its members' float leaves add up to (a zero-length array, padding).
+        if (fpRecordNotPassed_.count(st) != 0) return false;
         const llvm::DataLayout& dl = module->getDataLayout();
         std::vector<std::pair<uint64_t, llvm::Type*>> fields;
         CollectScalarFields(st, 0, dl, fields);
@@ -4199,6 +4208,19 @@ std::string LLVMBackend::ComputeMangledName(const std::string& functionName, con
 {
         std::string uniqueName = MangleFunctionSymbol(*this, functionName, returnType,
                                                       arguments, varargs);
+        // `get() const` and `get()` spell the same symbol: take the $const name only when the
+        // non-const twin is already declared, so every other method symbol stays unchanged.
+        if (!arguments.empty() && arguments.front().Pointer && (arguments.front().ConstMask & 1u) != 0
+            && arguments.front().VariableName == arguments.front().TypeName + "__")
+        {
+            auto twins = functionTable.find(functionName);
+            const bool nonConstTwin = twins != functionTable.end() && std::any_of(twins->second.begin(),
+                twins->second.end(), [&](const FunctionSymbol& sym) {
+                    return sym.UniqueName == uniqueName && !sym.IsCxx && !sym.IsExplicitConstMethod(); });
+            if (nonConstTwin)
+                uniqueName = MangleFunctionSymbol(*this, functionName + std::string(ConstTwinSymbolSuffix),
+                                                  returnType, arguments, varargs);
+        }
 #ifndef NDEBUG
         FunctionSymbolSpelling spelling;
         assert(DemangleFunctionSymbol(*this, uniqueName, spelling));

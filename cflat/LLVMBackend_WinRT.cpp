@@ -4600,6 +4600,11 @@ void LLVMBackend::ApplyMoveParamTransfer(const std::string& functionName,
         // A moved field or element also marks its root variable below: keep only the exact place.
         llvm::SaveAndRestore<std::vector<std::string>> fieldRoots(consumedFieldRoots_, {});
         if (!beforeCall) NoteCallArgumentConsumes(params, args);
+        if (beforeCall && argumentBindings_ != nullptr)
+            for (size_t i = 0; i < args.size(); ++i)   // past params: variadic, borrowed
+                argumentBindings_->Note(args[i].SourceExpressionContext, args[i].Storage, i < params.size()
+                    && (params[i].IsMove || params[i].IsOwningSink || params[i].IsUnique
+                        || params[i].IsInterfaceSink || params[i].IsConsumeInferredSink));
         if (beforeCall)
         {
             CheckDuplicateMoveParamSources(params, args);
@@ -5142,17 +5147,9 @@ void LLVMBackend::ApplyMoveParamTransfer(const std::string& functionName,
                         else if (params[i].TypeName == "string" && args[i].IsOwningString)
                         {
                             auto* strTy = llvm::StructType::getTypeByName(*context, "string");
+                            // The length goes too: a borrowing closure or a pointer still reads this slot.
                             if (strTy)
-                            {
-                                if (llvm::isa<llvm::GlobalVariable>(srcStorage))
-                                    builder->CreateStore(llvm::ConstantAggregateZero::get(strTy), srcStorage);
-                                else
-                                {
-                                    auto* ptrField = builder->CreateStructGEP(strTy, srcStorage, 0);
-                                    auto* i8ptrTy = cflat_llvm::PointerTo(builder->getInt8Ty());
-                                    builder->CreateStore(llvm::ConstantPointerNull::get(i8ptrTy), ptrField);
-                                }
-                            }
+                                builder->CreateStore(llvm::ConstantAggregateZero::get(strTy), srcStorage);
                         }
                         else if (auto* stTy = llvm::dyn_cast_or_null<llvm::StructType>(srcBaseTy))
                         {
@@ -7423,7 +7420,7 @@ llvm::Value* LLVMBackend::CallInterfaceMethod(llvm::Value* ifacePtr, const std::
                         MarkNativeCtorResultPassedInPlace(ctorLoad);
                     // An interface sink: the implementation destroys the slot, so the caller must not.
                     if (transferParams[i].IsInterfaceSink) ReleaseOwnedStructTempInPlace(sourceSlot);
-                    else if (!alreadyTracked) RegisterOwnedStructTemp(sourceSlot, param.TypeName);
+                    else if (!alreadyTracked) RegisterOwnedArgumentTemp(sourceSlot, param.TypeName, nv.Primary);
                     callArgs.push_back(sourceSlot);
                 }
                 else

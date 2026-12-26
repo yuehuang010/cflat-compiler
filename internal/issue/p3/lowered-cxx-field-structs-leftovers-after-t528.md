@@ -4,7 +4,14 @@ T528 fixed array element state after explicit move (R3: `_ = move arr[i]` leaves
 
 ## Member-initializer spelling gap
 
-`A() : arr() {}` on a plain CFlat struct is refused with "a base initializer is only valid in a [cpp] struct"; clang accepts this spelling. This is a syntax gap, not a crash.
+Step 1 LANDED (CTORINIT, 70aa66d09): `: field(value)` / `field()` on every plain struct and class constructor, generic ones and C++
+class fields included. Step 2 LANDED (CTORIN2, 4e053130a): several arguments `k(a, 2)`, evaluated as the call `K(a, 2)`, and const
+fields (a `const char*` field counts as one). Still refused, each with its own text (steps 3-5): an array from a value, union and
+anonymous members, delegating `: P(a)`, a plain field of a `[cpp]` struct.
+
+`new K(a, b)` does not go through the call path (tried in CTORIN2 r2: +58% compile instructions on 2000 `new`, and the name lookup
+found a method named like the type). So `new K(mk(1), 2)` leaks the string temporary, a string literal can pick the pointer overload,
+and an interpolated string or an int for a u32 finds no overload, while `K(..)` and a list entry are right.
 
 RULED 2026-12-24 (Fable, delegated by the maintainer; PARENT MEANING C++ + SPIKE; veto open): ADD the C++ member initializer list on every struct and
 class constructor: `P(int a) : x(a), y(a + 1) { }`. Each name is a field (any struct) or a base (`[cpp]` struct only, as today); a

@@ -560,6 +560,7 @@ void LLVMBackend::RegisterFunctionArgument(const std::string& name, NamedVariabl
         namedVar.DeclSequence = namedVar.BindOrder = nextDeclSequence++;
         namedVar.DeclarationScopeDepth = stackNamedVariable.size();
         namedVar.DeclarationBlock = builder != nullptr ? builder->GetInsertBlock() : nullptr;
+        if (namedVar.Storage != nullptr) RecordLocalScopeDepth(namedVar.Storage);
         stackNamedVariable.back().functionArgument[name] = std::move(namedVar);
 }
 
@@ -684,6 +685,7 @@ llvm::Value* LLVMBackend::CreateLocalVariable(const TypeAndValue& typeValue, llv
         namedVariable.TypeAndValue = typeValue;
         namedVariable.BaseType = type;
         namedVariable.DeclarationScopeDepth = stackNamedVariable.size();
+        localScopeDepth_[alloc] = namedVariable.DeclarationScopeDepth;
         namedVariable.DeclarationBlock = builder->GetInsertBlock();
         if (typeValue.Pointer && typeValue.ConstArraySize == 0
             && !typeValue.IsFunctionPointer && !typeValue.IsInterface
@@ -1950,6 +1952,10 @@ std::vector<LLVMBackend::DeclTypeAndValue> LLVMBackend::PackBitfields(
                     info.Annotations = field.Annotations;
                     outBitfields.push_back(std::move(info));
                 }
+                if (field.Initializer != nullptr && !field.VariableName.empty())
+                    out[index].BitfieldDefaults.push_back(BitfieldDefault{ field.VariableName,
+                        field.TypeName, 0, field.BitWidth,
+                        field.IsUnsignedInteger() != -1 || field.TypeName == "bool", field.Initializer });
             }
             return out;
         }
@@ -2097,6 +2103,10 @@ std::vector<LLVMBackend::DeclTypeAndValue> LLVMBackend::PackBitfields(
                     info.Annotations = bf.Annotations;
                     outBitfields.push_back(info);
                 }
+                if (bf.Initializer != nullptr && !bf.VariableName.empty())
+                    out[storageIdx].BitfieldDefaults.push_back(BitfieldDefault{ bf.VariableName,
+                        bf.TypeName, bitOffset, bf.BitWidth,
+                        bf.IsUnsignedInteger() != -1 || bf.TypeName == "bool", bf.Initializer });
                 // Anonymous (no name) bitfield reserves bits but is unreachable.
                 bitOffset += bf.BitWidth;
                 i++;

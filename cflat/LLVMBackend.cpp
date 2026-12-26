@@ -3757,6 +3757,7 @@ bool LLVMBackend::Compile(const ArgParser& args, const std::string& inputOverrid
         ResolveDeferredMoveIfaceDisarms();
     }
 
+    DropSharedHolderReleases();
     InsertClosureNullChecks();
 
     // Clang's own initializers are in llvm.global_ctors only after the link above, so the
@@ -6115,7 +6116,9 @@ void ClearScannerSizeofFolds();
 
 void LLVMBackend::ResetForReanalysis()
 {
+    holderSlotReleases_.clear();
     ClearScannerSizeofFolds();
+    localScopeDepth_.clear();
     coalesceDiagnosticNames_.clear();
     coreCheckPath_.clear();
     coreCheckRuntimeDir_.clear();
@@ -6130,6 +6133,7 @@ void LLVMBackend::ResetForReanalysis()
     nativeConvertingCtorArgs_ = false;
     implicitUniqueReset = false;   // a throw inside the implicit reset must not leak the window
     cflatDefaultArgumentContexts.clear();
+    closureTakingBodies.clear();
     activeCFlatDefaultArgumentEvaluations.clear();
     scanTimeGlobalVariableTypes_.clear();
     scanTimeVariableTypeScopes_.clear();
@@ -6168,6 +6172,8 @@ void LLVMBackend::ResetForReanalysis()
     walkedStructDefinitions_.clear();
     userNoArgCtorTypes_.clear();
     userCtorTypes_.clear();
+    bodyCtorTypes_.clear();
+    listNoArgCtorTypes_.clear();
     loopIterationAssigned_.clear();
     ownFlagLoopReownSnapshots_.clear();
     pendingProvenBorrowSinks_.clear();
@@ -6471,6 +6477,10 @@ void LLVMBackend::ResetForReanalysis()
 
     functionSymbolPlacesBuilt_ = false;
     functionTable.clear();
+    userOperatorNames_.clear();
+    userOperatorTakesByValue_ = false;
+    genericOperatorTemplates_ = {};
+    argumentBindings_ = nullptr;
     viewFieldMoveCallees_.clear();
     annotationRegistry.clear();
     synthesizedReflectFunctions.clear();
@@ -6524,7 +6534,8 @@ void LLVMBackend::ResetForReanalysis()
     registeringCxxProjection_ = false;
     registeringCxxProjectionMembers_ = true;
     cxxOpaqueFieldOwners_.clear();
-    cxxFpRecordLeaves_.clear();
+    fpRecordLeaves_.clear();
+    fpRecordNotPassed_.clear();
     tooDeepOpaqueFields_.clear();
     cxxRecordSpellingIndex_.clear();
     cxxRecordSpellingIndexDirty_ = true;
@@ -9346,6 +9357,7 @@ bool LLVMBackend::CompileCoreOnly(const std::string& platform)
         ResolveDeferredReturnKeepGates();
         ResolveDeferredMoveIfaceDisarms();
     }
+    DropSharedHolderReleases();
     InferCoreNoUnwind();
     return true;
 }

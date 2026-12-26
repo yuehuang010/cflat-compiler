@@ -43,8 +43,11 @@ Remaining:
   `300` is refused.
 - Literal typing (DEFERRED 2026-10-13): `{f(u8), f(float)}` with `(1.0)` -> f(float) (clang ambiguous); single `f(float)`
   takes `(1.0)` (as clang) but refuses `double v = 1.0; f(v)` (clang accepts: narrowing at a call is refused natively).
-- (measured again 2026-12-24, master 8e7180b33: 1 1, wanted 1 2) Pre-existing: const twins `get()` / `get() const` on a native struct emit one body - const is not in the mangling
-  (Test/errors/err_duplicate_function_same_line.cb T431ConstPair).
+- Const twins `get()` / `get() const` on a native struct: fixed by CONSTTWIN 447689304 (box 23); the receiver's written name decides.
+  Left: twins that are generic methods or members of a `[cpp]` struct are still refused, and beside a const alias two
+  spellings of the mutable object still take the const twin (prints `100 100`, wanted `1 1`):
+  `namespace ns { struct S { int n = 0; int bump() { n++; return n; } int bump() const { return 100; } }; S g = default; }`
+  `ns.S m = default; alias const ns.S rc = m; alias const ns.S gc = ns.g; printf("%d %d\n", ns.g.bump(), (&m).bump());`
 
 BY DESIGN (main session, 2026-11-19; not open): native `const NH* hp; hp->p->v = 5` is refused ("reached through a pointer
 to const") while clang accepts. That is the transitive-const design (internal/plan/cflat-const.md: "`const S s` with a

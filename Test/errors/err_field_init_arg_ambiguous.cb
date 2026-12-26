@@ -1,5 +1,5 @@
 struct Point { int x = 0; int y = 0; };
-struct Size  { int w = 0; int h = 0; };
+struct Size  { int x = 0; int w = 0; int h = 0; };
 
 void draw(Point p) { }
 void draw(Size s)  { }

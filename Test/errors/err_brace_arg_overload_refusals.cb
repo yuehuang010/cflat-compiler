@@ -1,0 +1,37 @@
+// A brace argument over overloads of different structs: the named fields narrow the set; more than
+// one left, or none with every field, is refused and the text names what the call could take.
+struct BrP1 { int x = 0; int y = 0; };
+struct BrP2 { int x = 0; int z = 0; };
+
+void brTake(BrP1 p) { }
+void brTake(BrP2 q) { }
+
+struct BrBox<T> { T x = default; };
+void brGen(BrBox<int> b) { }
+void brGen(BrP1 p) { }
+
+void brArr(int[] a) { }
+void brArr(BrP1 p) { }
+
+extern int main()
+{
+    expect_error("positional initializers are not supported for struct type 'BrP1'") {
+        brArr({ 1, 2 });
+    }
+    expect_error("field initializer: ambiguous struct type at argument position 0") {
+        brTake({ x = 1 });
+    }
+    expect_error("field initializer: ambiguous struct type at argument position 0") {
+        brTake({});
+    }
+    expect_error("ambiguous struct type at argument position 0: 'BrBox<int>'") {
+        brGen({ x = 1 });
+    }
+    expect_error("field initializer: no candidate struct has field 'q'") {
+        brTake({ q = 1 });
+    }
+    expect_error("field initializer: no candidate struct has all of the fields") {
+        brTake({ y = 1, z = 2 });
+    }
+    return 0;
+}

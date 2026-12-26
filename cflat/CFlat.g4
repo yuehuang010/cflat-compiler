@@ -940,7 +940,17 @@ namespaceDefinition
     ;
 
 functionDefinition
-    : declarationSpecifiers? (directDeclarator | operatorFunctionId) genericTypeParameters? '(' parameterTypeList? ')' trailingConst? (':' baseSpecifier '(' argumentExpressionList? ')')? whereClause? lockClause? (compoundStatement | '=' Default ';')
+    : declarationSpecifiers? (directDeclarator | operatorFunctionId) genericTypeParameters? '(' parameterTypeList? ')' trailingConst? constructorInitializerList? whereClause? lockClause? (compoundStatement | '=' Default ';')
+    ;
+
+// A C++ member initializer list; the listener refuses it anywhere but on a constructor body.
+constructorInitializerList
+    : ':' constructorInitializer (',' constructorInitializer)*
+    ;
+
+// A field or (in a [cpp] struct) a base. `argumentExpressionList` itself matches `()`.
+constructorInitializer
+    : baseSpecifier '(' argumentExpressionList ')'
     ;
 
 structDefinition
@@ -1127,7 +1137,7 @@ memberNameToken
     ;
 
 destructorDefinition
-    : Tilde Identifier '(' ')' compoundStatement
+    : Tilde Identifier '(' ')' (compoundStatement | '=' Default ';')
     ;
 
 newExpression

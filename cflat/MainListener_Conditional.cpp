@@ -785,7 +785,7 @@ bool MainListener::IsTernaryArmOfCallArgument(antlr4::ParserRuleContext* ctx)
         child = node;
         for (auto* up = node->parent; up != nullptr; child = up, up = up->parent)
         {
-            if (RuleAs<CFlatParser::ArgumentNamedExpressionContext>(up) != nullptr) return true;
+            if (IsCallArgumentNode(up)) return true;
             // A cast rule without a typeName is a plain pass-through, like any single-child rule.
             if (auto* cast = RuleAs<CFlatParser::CastExpressionContext>(up);
                 cast != nullptr && cast->castTypeName() != nullptr)
@@ -4394,13 +4394,15 @@ static bool IsPlainAssignmentSource(antlr4::tree::ParseTree* node)
 // Where an owned-join source lands: 0 = not one; 1 = plain `=` to a whole variable;
 // 2 = plain `=` to a member/element; 3 = a named brace field (`{ f = join }`).
 static int OwnedJoinSourceKind(antlr4::tree::ParseTree* node,
-        const std::function<bool(CFlatParser::CastExpressionContext*)>& isSameTypeCast)
+        const std::function<bool(CFlatParser::CastExpressionContext*)>& isSameTypeCast,
+        const antlr4::tree::ParseTree* fieldArgument)
 {
     auto* cur = node;
     while (cur != nullptr && cur->parent != nullptr)
     {
         auto* parent = TreeAs<antlr4::ParserRuleContext>(cur->parent);
         if (parent == nullptr) return 0;
+        if (parent == fieldArgument) return 3;
         if (auto* field = RuleAs<CFlatParser::FieldInitContext>(parent); field != nullptr)
             return field->Identifier() != nullptr && field->Colon() == nullptr
                 && field->assignmentExpression().size() == 1 && field->assignmentExpression(0) == cur
@@ -9198,7 +9200,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             bool ownsLocalMemberOrBrace = false;
             for (auto* parent = cast->parent; parent != nullptr; parent = parent->parent)
             {
-                if (RuleAs<CFlatParser::FieldInitContext>(parent) != nullptr)
+                if (parent == ctorFieldArgument_ || RuleAs<CFlatParser::FieldInitContext>(parent) != nullptr)
                 {
                     ownsLocalMemberOrBrace = true;
                     break;
@@ -9229,7 +9231,8 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                 && compiler->ResolveTypeAlias(castType.TypeName)
                     == compiler->ResolveTypeAlias(armType.TypeName);
         };
-        const auto ownedSourceKind = OwnedJoinSourceKind(OutermostArmJoin(ctx), isSameTypeJoinCast);
+        const auto ownedSourceKind = OwnedJoinSourceKind(OutermostArmJoin(ctx), isSameTypeJoinCast,
+            ctorFieldArgument_);
         const bool trueOwnedNested = decidedPerLeaf(expressionTrueCtx);
         const bool falseOwnedNested = decidedPerLeaf(expressionFalseCtx);
         // A re-walked nested join records itself afresh below; the outermost ends the nest.
@@ -10721,10 +10724,10 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
                 for (auto frame = compiler->stackNamedVariable.rbegin();
                      frame != compiler->stackNamedVariable.rend(); ++frame)
                 {
-                    if (auto it = frame->namedVariable.find(name); it != frame->namedVariable.end())
-                        return typeInfo(it->second.TypeAndValue, it->second.BaseType);
-                    if (auto it = frame->functionArgument.find(name); it != frame->functionArgument.end())
-                        return typeInfo(it->second.TypeAndValue, it->second.BaseType);
+                    if (auto* found = frame->FindVisibleLocal(name))
+                        return typeInfo(found->TypeAndValue, found->BaseType);
+                    if (auto* found = frame->FindVisibleArgument(name))
+                        return typeInfo(found->TypeAndValue, found->BaseType);
                 }
             if (auto it = compiler->globalVariableTypes.find(name);
                 it != compiler->globalVariableTypes.end())
@@ -11363,7 +11366,7 @@ bool MainListener::IsCoalesceValueConsumed(antlr4::ParserRuleContext* ctx) {
         {
             auto* parent = TreeAs<antlr4::ParserRuleContext>(node->parent);
             if (parent == nullptr) return false;
-            if (RuleAs<CFlatParser::ArgumentNamedExpressionContext>(parent)
+            if (IsCallArgumentNode(parent)
                 || RuleAs<CFlatParser::LambdaBodyContext>(parent))
                 return true;
             if (RuleAs<CFlatParser::JumpStatementContext>(parent))
@@ -11916,9 +11919,11 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
         bool crossedCallArgument = false;
         for (auto* parent = ctx->parent; parent != nullptr; parent = parent->parent)
         {
-            if (RuleAs<CFlatParser::ArgumentNamedExpressionContext>(parent) != nullptr
-                || RuleAs<CFlatParser::ArgumentExpressionListContext>(parent) != nullptr)
+            if (parent != ctorFieldArgument_
+                && (RuleAs<CFlatParser::ArgumentNamedExpressionContext>(parent) != nullptr
+                    || RuleAs<CFlatParser::ArgumentExpressionListContext>(parent) != nullptr))
             {
+                if (ctorFieldArgument_ != nullptr && parent == ctorFieldArgument_->parent) continue;
                 crossedCallArgument = true;
             }
             if (RuleAs<CFlatParser::InitializerContext>(parent) != nullptr)

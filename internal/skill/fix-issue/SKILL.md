@@ -1,12 +1,19 @@
 ---
 name: fix-issue
-description: Fix a known issue (or a BATCH of small unrelated ones) in an isolated git worktree with a delegated agent - a semantic issue is a pointer to a problem area, so the agent enumerates coverage axes and builds a pre-fix behaviour matrix before fixing; a batch of one-site fixes skips the matrix and ships in one round - then review with a code-review agent that may apply small fixes itself, loop until clean, and merge back to master as a single-parent commit. Use when the user says "fix issue X", "fix batch qNN", names a file in internal/issue/, or asks to work an issue end-to-end in a worktree.
+description: How ONE known issue (or a BATCH of small unrelated ones) is fixed and reviewed - a semantic issue is a pointer to a problem area, so the implementer enumerates coverage axes and builds a pre-fix behaviour matrix before fixing; a batch of one-site fixes skips the matrix and ships in one round; the reviewer audits the matrix and classifies its findings. Use when the user says "fix issue X", "fix batch qNN", names a file in internal/issue/, or asks to work an issue end-to-end in a worktree. The main session reads internal/skill/fix-orchestrator/SKILL.md as well: dispatch, main check, landing, cleanup and the heartbeat live there.
 ---
 
 # Fix Issue
 
-End-to-end workflow: worktree -> fix agent (explore, then fix) -> review loop ->
-linear merge back to master.
+The work on one issue: explore, then fix (Step 2), then review (Step 3).
+
+| You are | Read |
+|---------|------|
+| the implementer | this file: Two modes, Step 2 |
+| the reviewer | this file: Two modes, Step 3 |
+| the main session | `internal/skill/fix-orchestrator/SKILL.md` (Steps 0, 1, 4, 5, the review loop, the heartbeat), then this file for what a brief must demand |
+
+An agent never needs the fix-orchestrator skill and never spawns agents.
 
 **The issue file is a POINTER to a problem area, not the boundary of the work.**
 The recurring failure of past rounds was incomplete coverage found only in
@@ -24,7 +31,7 @@ already holistic and review verifies rather than discovers.
 
 ## Two modes - pick before Step 0
 
-The full procedure below (coverage matrix, accept-set, up to 3 alternating review rounds)
+The full procedure below (coverage matrix, accept-set, review rounds until clean)
 exists because ownership, name-resolution and guard changes have shipped regressions without
 it. It costs 30-60 minutes of wall clock per issue regardless of the diff's size. Applied to a
 one-site fix it is pure overhead, and on 2026-09-03 it produced a day where 14 issues landed
@@ -72,42 +79,9 @@ when it needs a ruling, needs its own accept-set, or has a different root cause 
 one site. When filing, put the qualifying bucket in the file's first line so the queue absorbs
 it without re-triage.
 
-Args: `<issue>` (a path under `internal/issue/`, an issue slug, or a free-text
-description) and optionally a tier `sonnet` | `opus` for the fix agent.
-Default tier is `sonnet`.
-
-## Step 0 - Resolve the issue and tier
-
-- If the arg names or matches a file in `internal/issue/`, read it. That file's
-  summary / repro / root cause / fix direction is the spec. Note whether the file
-  is tracked (`git ls-files`): a tracked file's deletion belongs in the fix
-  commit; an untracked one cannot be (the worktree will not even contain it) -
-  just `rm` it from the main checkout at cleanup instead.
-- If it is free text with no matching issue file, use the text as the spec and
-  note that no issue file exists (one may need to be written or deleted later).
-- Parse a trailing `sonnet` / `opus` token as the tier. Otherwise `sonnet`.
-  Independent of the token, default to `opus` when the area is one where
-  enumeration itself is the hard part - name resolution, generics
-  instantiation/key space, ownership/lifetime, overload resolution - since a
-  shallow Phase A there just moves the coverage gap into review.
-- Confirm the working tree is clean (`git status --porcelain`). If it is not,
-  stop and tell the user - do not stash their work without asking.
-
-## Step 1 - Create the worktree
-
-Branch name: `fix/<issue-slug>`. Worktree path: sibling of the repo.
-
-```bash
-git worktree add ../cflat-fix-<slug> -b fix/<slug>
-```
-
-`vcpkg_installed` lives outside the source tree, so the worktree builds with no
-extra setup (see CLAUDE.md "Git worktrees").
-
 ## Step 2 - Fix agent
 
-Spawn ONE agent at the resolved tier with a self-contained prompt. The prompt
-must structure the work as two phases and require both in the report.
+Work in two phases and report both.
 
 **Phase A - Explore the area and build the coverage matrix (before touching the
 compiler):**
@@ -202,7 +176,7 @@ compiler):**
   red; it reads as coverage and is worse than no leg. Any leg that would still
   pass with the fix reverted is in the same category - check by reverting.
 
-The prompt must also contain:
+### Rules for the implementer (a brief may add to them)
 
 - **Claims discipline.** Every "pre-existing" / "unchanged" / "not a regression"
   / "identical on both binaries" claim must ship with a MEASURED pre/post pair,
@@ -219,11 +193,9 @@ The prompt must also contain:
   the identical hole: every check the agent could run said the two now matched,
   and they did, including in the hole. Agreement with a broken reference is
   invisible to a strategy built on agreement.
-- The absolute worktree path, and an instruction to do ALL work there.
-- The full issue text (summary, repro, root cause, fix direction) pasted inline.
-- The relevant sections of `internal/fix-issue-lessons.md` (at minimum "On
-  tests", "On guard polarity", and any section matching the issue's area), or
-  an instruction to read that file from the worktree before starting.
+- Do ALL work in the worktree your brief names, by absolute path.
+- Read `internal/fix-issue-lessons.md` before starting: at minimum "On tests", "On guard polarity",
+  and any section matching the issue's area.
 - Repo constraints from CLAUDE.md: both copies of `ParseDeclarationSpecifiers`
   must be updated together; `LogError` / `LogErrorContext` only (no `LogWarning`,
   no `std::cout`); ASCII-only text; inline comments <= 2 lines; do not create new
@@ -237,91 +209,35 @@ The prompt must also contain:
   examples exercise core libraries (GUI, shell) that `test.sh` never compiles, and
   a diagnostics change can break them while the test suite stays green. Report the
   actual PASS/FAIL counts for both.
-- Instruction to land the regression legs by extending an existing related
-  `Test/*.cb` file (no new test files), then delete the `scratch/` probe corpus
-  - a tracked corpus outside every test glob is run by nothing and rots.
-- Instruction to COMMIT the fix on the branch as **exactly one commit** - fix,
-  regression test, and issue-file deletion all in it. If the agent makes
-  intermediate commits while working, it must squash them down to one before
+- Land the regression legs by extending an existing related
+  `Test/*.cb` file (no new test files). Leave the probe corpus in `scratch/` for the reviewer,
+  never tracked: a corpus outside every test glob is run by nothing and rots.
+- COMMIT the fix on the branch as **exactly one commit** - fix,
+  regression test, and issue-file deletion (unless the brief says the main session
+  edits issue files) all in it. Squash intermediate commits down to one before
   reporting (`python3 internal/skill/fix-issue/branch.py squash . -F <msgfile>` - it rebases, refuses
   if master is not an ancestor, and checks the message's issue paths are in git). This is the one place
   committing is expected and the user has authorized it by invoking this skill.
   Still never commit to `master` directly.
-- Instruction to report: the coverage matrix with pre/post behaviour per cell,
+- Report: the coverage matrix with pre/post behaviour per cell,
   files changed, root cause confirmed vs. issue file (with what the repro
   actually showed), test results, out-of-scope cells with reasons, and anything
-  it could not resolve.
+  you could not resolve. A report with no coverage matrix, or a matrix whose cells were never
+  run pre-fix, is sent back before review.
 
-Before accepting the report, verify it against reality yourself
-(`python3 internal/skill/fix-issue/branch.py status <worktree>`: commits ahead, porcelain, diff stat,
-live processes in the worktree - then read the diff) -
-agents have reported work that did not exist. A report with no coverage matrix,
-or a matrix whose cells were never run pre-fix, is incomplete: send it back
-before review, not into review.
+## Step 3 - Review
 
-**Do that verification as ONE pass, and send ONE message.** Read the whole diff,
-every new or changed issue file and test comment, and run your probe matrix -
-then write a single consolidated message. Do NOT stream findings as you notice
-them. Streaming has cost issues several extra agent invocations each, and the
-late ones are typically a comment naming a case the code never reaches or a
-false measurement in an issue file - prose defects that still force a full
-invocation plus a mandatory bar re-run, and that were all discoverable in one
-reading.
+Batch mode: one round, scoped as described under "Two modes". The main session runs the loop
+(who reviews, how many rounds, what goes back): `internal/skill/fix-orchestrator/SKILL.md` "Step 3 loop".
 
-**Skip the full bar for provably doc-only amendments.** Confirm with
-`git diff --stat` that no `.h`/`.cpp`/`.cb` file is touched, and say in the
-message that the bar is being skipped for that reason. A rebuild plus
-`test.sh` plus the example gate is several minutes; spending it to re-prove that
-a markdown edit did not change the compiler is pure overhead. Anything touching
-compiler sources or `Test/` still runs the full bar, always.
-
-If the agent fails or flails at `sonnet`, escalate ONCE to `opus` with the failure
-context appended - do not retry the same tier verbatim, and do not absorb the work
-into the main session.
-
-## Step 3 - Review loop (escalate on recurrence, alternating reviewer)
-
-After the fix agent reports success, review the diff until no blocking finding remains (batch mode: one
-round, scoped as described under "Two modes").
-
-**Scope the reviewer to the change's blast radius.** The neighbour-axis probe matrix is the
+**Scope the review to the change's blast radius.** The neighbour-axis probe matrix is the
 right tool for a rule change and the wrong tool for a lowering or text fix: on a small fix it
 spends the round finding pre-existing siblings that then get filed, and the tracker grows
-while the fix waits. Tell the reviewer what kind of change it is reviewing and, for a small one,
-that findings outside the changed rule are to be fixed in place if one-site or reported in one
-line, not probed further (reported, not filed - see "No new issue file" below).
-**The reviewer is always the other model family from the implementer** (maintainer,
-2026-10-01): a Codex implementer gets the opus agent for every round, an opus implementer
-gets the codex CLI. When an escalation changes the implementer, the reviewer flips with it.
+while the fix waits. The brief says what kind of change it is; for a small one, findings outside the
+changed rule are fixed in place if one-site or reported in one line, not probed further.
 
-**Availability fallback.** Before round 1, check `codex --version` (or
-`which codex`). If codex is not on PATH or the check fails, use the opus agent
-for every round instead - do not block the workflow on codex, do not retry the
-check mid-loop, and say in the final report that the fallback was used.
-
-**Continuity differs by reviewer kind.** The opus agent is spawned once and
-every later opus round continues it via SendMessage so it keeps context -
-never spawn a second or parallel opus reviewer for the same issue. `codex exec`
-has no such continuity: each invocation is a fresh process. So every codex
-round's prompt must carry what SendMessage would otherwise carry - point it at
-the fix agent's `scratch/<prefix>/matrix.md` for the coverage matrix, and paste
-a short summary of prior rounds' findings and what changed in response - so it
-is not re-discovering ground a prior round already covered. Do NOT paste the
-diff or the matrix inline: codex runs inside the worktree and reads
-`git diff master...HEAD` and the matrix file more reliably than a
-multi-hundred-line shell argument carries them - just name the command and the
-path.
-
-For an opus round: spawn (round 1 under fallback, or round 2) or continue via
-SendMessage (any later opus round) a code-review agent at **opus** in the
-worktree. Reviewer pairing (maintainer, 2026-10-05, token cost): Luna implements -> opus reviews;
-opus implements (escalation) -> a fresh opus reviews. No Sol reviews unless the maintainer asks for
-one on a specific item; then run `codex exec -m gpt-6.1-sol -c model_reasoning_effort="medium"
-"<prompt>"` in the worktree. Luna never reviews.
-Either way, the reviewer for that round reviews `git diff master...HEAD` in
-that worktree for correctness bugs, and for the CLAUDE.md constraints listed
-above. Give it the fix agent's coverage matrix and ask it to audit the matrix,
-not re-derive it:
+Review `git diff master...HEAD` in the worktree for correctness bugs, and for the CLAUDE.md
+constraints listed above. Audit the implementer's coverage matrix, do not re-derive it:
 
 - Is any axis missing a cell - a spelling, collision twin, neighbouring
   construct kind, or sub-case that reaches the same code path but was never
@@ -341,9 +257,8 @@ not re-derive it:
   finding by default - the fix agent silencing a test its change broke. The
   only exception is a behaviour change the issue file's ruling explicitly
   ratifies, and then the report must name the ruling next to each such hunk.
-- **Hand the fix agent's probe corpus to the reviewer; do NOT have it rebuild
-  one.** The fix agent leaves its corpus in `scratch/` (it is gitignored, so tell
-  it not to delete it until the merge). The reviewer's job on that corpus is to
+- **Use the fix agent's probe corpus; do NOT rebuild one.** It is in the worktree's
+  `scratch/`. The reviewer's job on that corpus is to
   SPOT-CHECK it - re-measure a sample, and confirm the pre/post pairs say what
   the report claims - and then spend its budget on the axes the corpus does NOT
   cover. Both parties independently building a full probe corpus is the largest
@@ -356,18 +271,16 @@ not re-derive it:
   probes then broke. Targeted crossings are the strong half. A clean sweep is
   necessary, never sufficient.
 
-Tell it to work only in its own `scratch/<prefix>/` directory (e.g. `scratch/rev/`) so it cannot
-collide with the fix agent's files, to report findings as a ranked list with
-file:line, and to state plainly if the diff is clean - "safe with listed fixes"
+Work only in your own `scratch/<prefix>/` directory (e.g. `scratch/rev/`) so you cannot
+collide with the fix agent's files, report findings as a ranked list with
+file:line, and state plainly if the diff is clean - "safe with listed fixes"
 is not clean.
 
-**The reviewer MAY apply fixes directly, whichever kind is active this round.**
+**The reviewer MAY apply fixes directly, when its brief grants that** (box briefs usually do not:
+"you do NOT fix code").
 It is in the worktree and already holds the context; bouncing a one-line
 correction back to the fix agent costs a full invocation plus a bar re-run for
-nothing. A codex round applies fixes the same way in its own invocation (it
-has write access to the worktree via `codex exec`'s workspace-write sandbox);
-tell it in the prompt to amend the commit and re-run the bar itself, same as
-the opus agent would. Grant it that authority in its prompt, with these rules:
+nothing. The rules:
 
 - It applies the fix, folds it into the single commit with `git commit --amend`
   (never a follow-up commit), re-runs the full verification bar
@@ -387,148 +300,16 @@ the opus agent would. Grant it that authority in its prompt, with these rules:
   arm it reaches. Everything else - any `.h`/`.cpp` logic edit, any new or
   changed assertion, anything touching a guard predicate or a diagnostic's
   firing condition - is non-trivial, however small the diff.
-
-Then, depending on what happened:
-
-- **Reviewer applied only trivial fixes and found nothing else**: the round is
-  clean. No extra round. Verify the amend yourself
-  (`git rev-list --count master..HEAD` is still 1, and read the amended diff).
-- **Reviewer applied a non-trivial fix**: one more round is REQUIRED - nobody
-  has reviewed that code. Run it as an independent check, not a self-review:
-  send the reviewer's applied diff to the fix agent (SendMessage, same worktree,
-  existing context) and ask it to verify that diff specifically - does it hold
-  under the coverage matrix, does every leg still fail pre-fix for its stated
-  reason, did the bar actually run green. If the fix agent disputes it, the
-  reviewer and fix agent are both wrong until one of them measures; make them
-  measure rather than arbitrating yourself.
-- **Findings the reviewer did not apply**: send them back to the fix agent (same
-  worktree; continue the existing agent via SendMessage so it keeps its context)
-  and ask for fixes plus a re-run of the full verification bar. Fixes must be
-  folded into the single commit with `git commit --amend`, never stacked as
-  follow-up commits. Then re-review with the NEXT round's reviewer per the
-  alternation (opus continued via SendMessage if it is an opus round; a fresh
-  `codex exec` invocation, primed with the prior-round summary, if it is a
-  codex round), scoping the next round to what the last round CHANGED and
-  saying what not to re-verify - narrowly-scoped rounds found the worst
-  defects. Note in the final report whether the alternate reviewer caught
-  anything the other kind missed.
-
-Reviewer-applied fixes and their verification rounds count against the same
-3-round budget below.
 - **Cosmetic findings are the reviewer's to fix, not a punch-list.** A comment
   with a wrong example, an over-long comment, a message that mis-describes a
   declaration - the reviewer amends these itself and reports them. Do not spend
   a round-trip on any of them. If such a fix is provably doc-only
   (`git diff --stat` shows no `.h`/`.cpp`/`.cb` touched), the bar re-run is
-  skipped, same as in Step 2 - say so in the report. Correctness findings and
+  skipped - say so in the report. Correctness findings and
   false claims in a tracked record follow the non-trivial path above.
 - **Classify every finding** (ruling 2026-10-05): REGRESSION (master right, branch wrong),
   INCOMPLETE (the change's own claimed shape still wrong), or PRE-EXISTING (master equally
   wrong, adjacent shape). Only the first two go back to the branch. PRE-EXISTING does not block
   landing, unless it is a one-site twin of the fix.
-- **No new issue file from a p3/p4 landing** (maintainer ruling 2026-10-25, restated 2026-11-03),
-  whatever the finding's class. INCOMPLETE goes back to the implementer (escalation ladder). A
-  PRE-EXISTING finding in the fix's area joins the next round's scope; an unrelated one is noted in
-  one line in the box resume log, never filed. New files are allowed only for (a) a design/ruling
-  blocker, or (b) the residue of a p2 landing split out as a p3. Box 10 broke this (26 filed vs 23
-  closed) by filing every PRE-EXISTING review finding.
-- Repeat until the review has no blocking finding. No fixed round cap: escalate on RECURRENCE,
-  not round count. A finding that survives one fix round -> the main session adds a fix sketch
-  (sites, direction) to the next brief, same implementer; or escalates to opus if the root
-  cause is unclear. A finding that survives two fix rounds -> STOP: park it (issue file
-  status) or escalate; do not dispatch the same implementer again on it.
-
-## Step 4 - Merge back to master (single parent)
-
-Only after a clean review and a green full verification bar (`./test.sh Release`
-plus the example gate). Keep history linear - rebase, never merge-commit.
-
-First assert the branch is exactly one commit ahead of master; if it is not,
-squash before going further:
-
-```bash
-git -C ../cflat-fix-<slug> rev-list --count master..HEAD   # must print 1
-```
-
-```bash
-# rebase + ancestor check + single-commit squash; exits 1 on a conflict or a bad message
-git -C ../cflat-fix-<slug> log -1 --format=%B > scratch/<slug>.msg   # keep the branch's message
-python3 internal/skill/fix-issue/branch.py squash ../cflat-fix-<slug> -F scratch/<slug>.msg
-# re-verify after rebase (skippable ONLY if the rebase was a no-op - "up to date" -
-# and the full bar already ran green on this exact commit)
-cd ../cflat-fix-<slug> && ./cmake_build.sh release && ./test.sh Release && bash test_example.sh Release
-# fast-forward master in the main checkout
-git -C <repo> merge --ff-only fix/<slug>
-```
-
-`--ff-only` is load-bearing: it fails loudly rather than creating a merge commit.
-If the rebase conflicts or the post-rebase suite fails, stop and report - do not
-force anything.
-
-### Bulk landing (maintainer ruling 2026-12-23)
-
-One full bar may gate SEVERAL finished branches. Default whenever two or more are ready; a lone
-ready branch lands by itself as above - never hold a finished fix to wait for company. Branches
-that become ready while a gate runs go into the next one.
-
-Each member, before it may join:
-- its own review is CLEAN and its own gates were green on its branch (the bulk bar replaces the
-  per-branch landing bar, never the review or the implementer's gates);
-- exactly one commit, with its own message. Members stay SEPARATE commits on master (no squash
-  across members), so one can be reverted alone.
-
-At most 6 members. Put the likeliest to conflict or fail last.
-
-```bash
-S=internal/skill/fix-issue/bulk_land.sh           # run from the main checkout
-bash $S prepare <name> fix/<a> fix/<b> ...        # ../cflat-fix-bulk-<name>: master + one commit per member
-# full bar ONCE in ../cflat-fix-bulk-<name>, output to a log; torch / LSP sweep if ANY member needs it
-#   the log starts with "HEAD <sha of the stack>" and ends with "BAR DONE"
-bash $S land <name> <bar-log>                     # checks the log, ff-only merge, removes member worktrees
-```
-
-- Conflict in `prepare`: resolve it in the bulk worktree only if it is mechanical (both sides added
-  tests); else drop that member to the next gate. A resolution that touches compiler sources needs
-  that member's reviewer again.
-- Red bar: nothing lands. Find the member (failing test on its own branch, then on the stack minus
-  that member), send it back, `prepare` again without it and run the FULL bar again - the tested
-  tree must be the landed tree. Two members that fail only together: the later one goes back.
-- `land` refuses if the stack changed after the bar started or if master gained anything outside
-  `internal/` since `prepare`.
-- Afterwards: ONE main rebuild + quick check (the bar already ran on that exact tree) and ONE Queue
-  commit naming every member with its own hash.
-
-## Step 5 - Clean up
-
-- Delete the `internal/issue/<slug>.md` file if the issue is now fixed (the repo
-  convention is that fixed issues are removed, not marked done). If it was
-  tracked, include the deletion in the merge - if the fix agent did not delete
-  it, do it before the fast-forward. If it was untracked, just `rm` it from the
-  main checkout now.
-- Remove the worktree and branch - MANDATORY, in the same turn as the ff-merge and the Queue
-  bookkeeping commit, before dispatching the next run (2026-10-06: 33 merged worktrees had piled
-  up and filled the disk). First copy anything worth keeping (reviewer probes cited by an issue
-  file) to `scratch/repro_keep/<prefix>/` in the main checkout. A dropped batch member's or a
-  parked run's worktree stays until the item lands or is abandoned; note it in the resume file.
-
-```bash
-git worktree remove ../cflat-fix-<slug>
-git branch -d fix/<slug>
-```
-
-  Stale check at every box start/resume: `git worktree list`; a `cflat-fix-*` tree whose
-  branch is not In flight or parked in Queue.md is removed (verify it landed by grepping the
-  tests its tip commit added on master - after a squash its commits are not ancestors).
-
-- After a bulk landing: rebuild only, see Bulk landing. Otherwise:
-- **Rebuild the main checkout at the merged HEAD and re-run the full bar there**
-  (`./cmake_build.sh release && ./test.sh Release && bash test_example.sh Release`).
-  This is not redundant: the worktree verified the commit, but the main checkout's
-  binary is still pre-merge, and a stale binary silently passes checks against the
-  OLD compiler - any later "quick check" against it gives false confidence.
-
-## Report
-
-Tell the user: root cause, files changed, review rounds needed, test results
-(actual counts), and the resulting `master` HEAD. Verify linearity with
-`git log --oneline --graph -5` and confirm no merge commit was created.
+- A PRE-EXISTING finding is reported in one line, never filed by the reviewer (the filing rule is in
+  the fix-orchestrator skill).

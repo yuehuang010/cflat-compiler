@@ -1,4 +1,5 @@
 import cpp "cpp_interop_assign.h";
+import cpp "cpp_anonunion.hpp";
 import "list.cb";
 
 // CPPOPEQ: a same-class assignment of a C++ class is refused exactly where clang refuses it,
@@ -352,6 +353,26 @@ extern int main()
         list<Cppcopy2PrivHost> hosts = default;
         Cppcopy2PrivHost source = default;
         hosts.add(move source);
+    }
+    // ANONUNION: an unnamed member's type has no name to ask clang with, its verdict is the same.
+    expect_error("cannot assign 'AuNoAssign__anon0': C++ deletes its assignment") {
+        AuNoAssign a = auMakeNoAssign(1);
+        AuNoAssign b = auMakeNoAssign(2);
+        a.q = b.q;
+    }
+    expect_error("cannot assign 'AuNoAssign__anon0': C++ deletes its assignment") {
+        AuNoAssign a = auMakeNoAssign(1);
+        AuNoAssign b = auMakeNoAssign(2);
+        a.q = move b.q;
+    }
+    expect_error("cannot assign 'AuNoAssign__anon0': C++ deletes its assignment") {
+        AuNoAssign b = auMakeNoAssign(2);
+        auMakeNoAssign(1).q = b.q;
+    }
+    expect_error("its copy assignment is deleted because member 'r' is a reference") {
+        AuRefMember a = auMakeRefMember(1);
+        AuRefMember b = auMakeRefMember(2);
+        a.q = b.q;
     }
     return 0;
 }

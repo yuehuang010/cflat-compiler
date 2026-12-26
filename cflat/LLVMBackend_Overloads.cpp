@@ -10713,6 +10713,22 @@ llvm::Value* LLVMBackend::CreateOverloadedConversionOperatorCall(
         return CreateOverloadedFunctionCall(candidateSetName, arguments, true, operatorName);
 }
 
+// A constructor call of a CFlat struct whose C++ member has no default constructor cflat can call.
+void LLVMBackend::RefuseUnavailableNestedCxxDefault(const std::string& typeName, bool hasArguments)
+{
+    std::string unavailableType;
+    if ((hasArguments && AllUserCtorsHaveInitializerList(typeName))
+        || !HasUnavailableNestedCxxDefault(typeName, &unavailableType)) return;
+    std::string bindError;
+    TryBindCxxImplicitDefaultCtor(unavailableType, bindError);
+    if (!bindError.empty()) LogErrorMessage("{}", { bindError });
+    const auto* info = GetCxxClassInfo(unavailableType);
+    LogErrorMessage(
+        "C++ class '{}' has no default constructor cflat can call{}",
+        { DisplayCxxClassName(unavailableType),
+          info != nullptr && info->hasDeletedDefaultCtor ? " (it is deleted)" : "" });
+}
+
 llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functionNameIn, const std::vector<LLVMBackend::NamedVariable>& inputArguments, bool forceRoot,
         const std::string& displayName, const std::string& cxxMemberReceiver,
         bool postfixMemberCall, const std::string& enclosingFunctionName,
@@ -10802,19 +10818,7 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                                      spelled));
                 return nullptr;
             }
-            std::string unavailableType;
-            if (HasUnavailableNestedCxxDefault(functionName, &unavailableType))
-            {
-                std::string bindError;
-                TryBindCxxImplicitDefaultCtor(unavailableType, bindError);
-                if (!bindError.empty()) LogErrorMessage("{}", { bindError });
-                const auto* info = GetCxxClassInfo(unavailableType);
-                LogErrorMessage(
-                    "C++ class '{}' has no default constructor cflat can call{}",
-                    { DisplayCxxClassName(unavailableType),
-                      info != nullptr && info->hasDeletedDefaultCtor
-                          ? " (it is deleted)" : "" });
-            }
+            RefuseUnavailableNestedCxxDefault(functionName, !arguments.empty());
         }
         // Set only when THIS call attempted an implicit-conversion wrapper that was refused.
         std::string implicitConversionRefusal;
@@ -11313,6 +11317,15 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                 && ResolveTypeAlias(candidate.Parameters.front().TypeName)
                     == ResolveTypeAlias(receiverType);
         };
+        // Twins share every parameter after the receiver (the return type may differ).
+        auto sameAfterReceiver = [&](const FunctionSymbol& left, const FunctionSymbol& right) {
+            if (left.Parameters.size() != right.Parameters.size()) return false;
+            for (size_t i = 1; i < left.Parameters.size(); ++i)
+                if (left.Parameters[i].ConstMask != right.Parameters[i].ConstMask
+                    || MangleType(*this, left.Parameters[i]) != MangleType(*this, right.Parameters[i]))
+                    return false;
+            return true;
+        };
         const bool constNativeReceiver = nativeReceiverConstSource != nullptr
             && (nativeReceiverConstSource->TypeAndValue.ConstMask & 1u) != 0;
         const bool hasConstNativeOverload = constNativeReceiver
@@ -11334,6 +11347,35 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                     constReceiverCandidates.push_back(candidate);
             }
             candidateSet = &constReceiverCandidates;
+        }
+        // A `get()` / `get() const` pair: a const receiver takes the const twin, any other the non-const one.
+        // Operator calls pass the receiver as the first argument. Flags first: the usual set has no twin.
+        std::vector<FunctionSymbol> twinReceiverCandidates;
+        std::vector<char> constTwinRole;   // per candidate: 1 = const half of a pair, 2 = non-const half
+        for (size_t i = 0; i < candidateSet->size(); ++i)
+        {
+            const FunctionSymbol& candidate = (*candidateSet)[i];
+            if (!candidate.IsMethod || !candidate.IsExplicitConstMethod() || !isReceiverNativeMethod(candidate))
+                continue;
+            for (size_t j = 0; j < candidateSet->size(); ++j)
+            {
+                const FunctionSymbol& other = (*candidateSet)[j];
+                if (!isReceiverNativeMethod(other) || other.IsExplicitConstMethod()
+                    || !sameAfterReceiver(candidate, other)) continue;
+                constTwinRole.resize(candidateSet->size());
+                constTwinRole[i] = 1;
+                constTwinRole[j] = 2;
+            }
+        }
+        const NamedVariable* twinReceiver = nativeReceiverConstSource != nullptr
+            ? nativeReceiverConstSource : (arguments.empty() ? nullptr : &arguments.front());
+        if (!constTwinRole.empty() && twinReceiver != nullptr)
+        {
+            const char dropped = NamesConstObject(*twinReceiver) ? 2 : 1;
+            for (size_t i = 0; i < candidateSet->size(); ++i)
+                if (constTwinRole[i] != dropped)
+                    twinReceiverCandidates.push_back((*candidateSet)[i]);
+            candidateSet = &twinReceiverCandidates;
         }
         std::vector<FunctionSymbol> cxxOperatorCandidates;
         // Free C++ operators dropped because a const receiver cannot bind their non-const `T&`
@@ -11983,7 +12025,7 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
         }
         auto& [matched, candidate] = selection;
         if (deferredReceiver.Slot != nullptr && candidate.Function != nullptr && !isDeferredConsumer(candidate))
-            OwnOperatorReceiverTemp(deferredReceiver.Slot, deferredReceiver.TypeName);
+            OwnOperatorReceiverTemp(deferredReceiver.Slot, deferredReceiver.TypeName, deferredReceiver.Made);
         // A ranked winner's identical member/free twin is a real operator tie.
         if (detectNativeMemberFreeOperatorTie && !nativeOperatorForDiagnostic.empty()
             && candidate.Function != nullptr && !candidate.IsCxx
@@ -12778,6 +12820,10 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                                        DisplayCxxClassName(cxxMemberReceiver), member.bindRefusal);
             return text;
         };
+        // A non-core operator overload runs user code: an assignment whose right side uses one is a call.
+        if (const size_t at = functionNameIn.rfind("operator"); candidate.Function != nullptr
+            && !candidate.IsCoreLibraryFunction && at != std::string::npos && (at == 0 || functionNameIn[at - 1] == '.'))
+            ++userOperatorCallCount_;
         if (candidate.Function == nullptr)
         {
             std::optional<std::pair<std::string, std::string>> deferredRvalueRef;
@@ -13516,7 +13562,11 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
             {
                 for (const auto& rejected : constReceiverNonConstCandidates)
                 {
-                    if (MatchFunction(arguments, rejected.Parameters).size() != arguments.size())
+                    // A signature that has a const overload was not refused for constness.
+                    if (MatchFunction(arguments, rejected.Parameters).size() != arguments.size()
+                        || std::any_of(constReceiverCandidates.begin(), constReceiverCandidates.end(),
+                            [&](const FunctionSymbol& twin) {
+                                return isReceiverNativeMethod(twin) && sameAfterReceiver(twin, rejected); }))
                         continue;
                     std::string object, reason;
                     if (!ConstReceiverReason(*nativeReceiverConstSource, object, reason)) continue;
@@ -14884,6 +14934,7 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
             bool Temp;
             std::vector<llvm::Value*> AncestorSlots;
             std::vector<std::pair<llvm::Value*, llvm::Value*>> AncestorOwners; // see AliasReturnTempSlot
+            const llvm::Value* Made = nullptr;
         };
         std::vector<AliasSlotArg> aliasSlots;
         std::vector<llvm::Value*> aliasOriginRoots; // named storage the alias-slot arguments share
@@ -16192,7 +16243,7 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                                 && IsOwningValueType(candParamItr->TypeName);
                             if (calleeOwns) ReleaseOwnedStructTempInPlace(sourceSlot);
                             else if (!alreadyTracked)
-                                RegisterOwnedStructTemp(sourceSlot, candParamItr->TypeName);
+                                RegisterOwnedArgumentTemp(sourceSlot, candParamItr->TypeName, arg.Primary);
                             value = sourceSlot;
                         }
                         else
@@ -16276,7 +16327,8 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                         auto* slot = AllocaAtEntry(value->getType(), nullptr, "aliasslot");
                         builder->CreateStore(value, slot);
                         aliasSlots.push_back({ slot, candParamItr->TypeName, temp,
-                                               std::move(aliasAncestors), std::move(aliasAncestorOwners) });
+                                               std::move(aliasAncestors), std::move(aliasAncestorOwners),
+                                               arg.Primary });
                         value = slot;
                     }
                     else if (!paramTakesOwnership && !inPlaceParam)
@@ -16402,20 +16454,20 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                     return false;
                 const NamedVariable* destinationLocal = nullptr;
                 for (const auto& frame : std::ranges::reverse_view(stackNamedVariable))
-                    if (auto it = frame.namedVariable.find(destination->CallerName);
-                        it != frame.namedVariable.end())
+                    if (auto* it = frame.FindVisibleLocal(destination->CallerName);
+                        it != nullptr)
                     {
-                        destinationLocal = &it->second;
+                        destinationLocal = &(*it);
                         break;
                     }
                 if (destinationLocal == nullptr || destinationLocal->TypeAndValue.Pointer
                     || destinationLocal->TypeAndValue.ElemPointer
                     || IsFunctionParameter(destination->CallerName)) return false;
-                const size_t destinationDepth = FindVariableScopeDepth(destination->CallerName);
+                const size_t destinationDepth = FindVariableFrameDepth(destination->CallerName);
                 if (destinationDepth == SIZE_MAX) return false;
                 for (const auto& source : matched[sourceIndex].RareFields.get().BondedSources)
                 {
-                    const size_t sourceDepth = FindVariableScopeDepth(source);
+                    const size_t sourceDepth = FindVariableFrameDepth(source);
                     if (sourceDepth == SIZE_MAX || destinationDepth < sourceDepth)
                         return false;
                     // Same scope: locals die in reverse declaration order, so the destination
@@ -16430,6 +16482,8 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                 }
                 foundSink = true;
             }
+            // Accepted: the callee keeps the borrow, so a later leaving closure may not move a source.
+            if (foundSink) MarkKeptClosureBorrow(matched[sourceIndex].RareFields.get().BondedSources);
             return foundSink;
         };
 
@@ -16600,7 +16654,8 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                 if (matched[i].TypeAndValue.TypeName == "__closure_fat_ptr"
                     || GetEncodedClosureType(matched[i].TypeAndValue.TypeName) != nullptr)
                     LogErrorMessage("parameter '{}': cannot pass bonded value to '{}' parameter - write 'move {}' to move the closure out of its source's scope",
-                        { candidate.Parameters[i].VariableName, "move", matched[i].CallerName });
+                        { candidate.Parameters[i].VariableName, "move", matched[i].CallerName },
+                        BondedCopyHint(matched[i].RareFields.get().BondedSources));
                 else
                     LogErrorMessage("parameter '{}': cannot pass bonded value to '{}' parameter - bonded values cannot be transferred out of their source's scope",
                         { candidate.Parameters[i].VariableName, "move" });
@@ -16631,7 +16686,7 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                     && !bondedDestinationWithinSources(i))
                     LogErrorMessage(
                         "bonded value cannot be stored in a struct field or through a pointer - bond lifetime would be untrackable",
-                        {});
+                        {}, BondedCopyHint(matched[i].RareFields.get().BondedSources));
             }
             if ((OwningSinkConsumesConcrete(candidate.Parameters[i])
                     || (candidate.Parameters[i].IsConsumeInferredSink
@@ -16642,7 +16697,8 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                 if (matched[i].TypeAndValue.TypeName == "__closure_fat_ptr"
                     || GetEncodedClosureType(matched[i].TypeAndValue.TypeName) != nullptr)
                     LogErrorMessage("parameter '{}': cannot pass bonded value to '{}' parameter - write 'move {}' to move the closure out of its source's scope",
-                        { candidate.Parameters[i].VariableName, "consuming", matched[i].CallerName });
+                        { candidate.Parameters[i].VariableName, "consuming", matched[i].CallerName },
+                        BondedCopyHint(matched[i].RareFields.get().BondedSources));
                 else
                     LogErrorMessage("parameter '{}': cannot pass bonded value to '{}' parameter - bonded values cannot be transferred out of their source's scope",
                         { candidate.Parameters[i].VariableName, "consuming" });
@@ -17793,7 +17849,7 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                 // ledger, so branch and loop paths destroy only slots created by that call.
                 for (const auto& s : aliasSlots)
                 {
-                    if (s.Temp) RegisterOwnedStructTemp(s.Slot, s.TypeName);
+                    if (s.Temp) RegisterOwnedArgumentTemp(s.Slot, s.TypeName, s.Made);
                     RegisterAliasReturnTempSlot(result, s.Slot, s.AncestorSlots, shownFunctionName,
                                                 s.AncestorOwners);
                 }
@@ -17801,7 +17857,7 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
             }
             else
                 for (const auto& s : aliasSlots)
-                    if (s.Temp) RegisterOwnedStructTemp(s.Slot, s.TypeName);
+                    if (s.Temp) RegisterOwnedArgumentTemp(s.Slot, s.TypeName, s.Made);
         }
         if (cxxRetTemp != nullptr)
         {
@@ -18153,7 +18209,7 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                 if (!bondedDestinationWithinSources(i))
                     LogErrorMessage(
                         "bonded value cannot be stored in a struct field or through a pointer - bond lifetime would be untrackable",
-                        {});
+                        {}, BondedCopyHint(matched[i].RareFields.get().BondedSources));
             }
         }
 
@@ -18592,12 +18648,9 @@ LLVMBackend::NamedVariable LLVMBackend::GetLocalVariable(const std::string& name
 {
         for (const auto& stackFrame : std::ranges::reverse_view(stackNamedVariable))
         {
-            auto& nameVal = stackFrame.namedVariable;
-            auto result = nameVal.find(name);
-
-            if (result != nameVal.end())
+            if (const auto* found = stackFrame.FindVisibleLocal(name))
             {
-                auto nv = result->second;
+                auto nv = *found;
                 nv.CallerName = name;
                 return nv;
             }
@@ -18609,8 +18662,8 @@ LLVMBackend::NamedVariable LLVMBackend::GetLocalVariable(const std::string& name
 llvm::Value* LLVMBackend::LocalVariableStorage(const std::string& name) const
 {
         for (const auto& stackFrame : std::ranges::reverse_view(stackNamedVariable))
-            if (auto it = stackFrame.namedVariable.find(name); it != stackFrame.namedVariable.end())
-                return it->second.Storage;
+            if (auto* it = stackFrame.FindVisibleLocal(name))
+                return (*it).Storage;
         return nullptr;
     }
 
@@ -18618,10 +18671,10 @@ const LLVMBackend::NamedVariable* LLVMBackend::FindScopedLocalOrArgumentNV(const
 {
         for (const auto& stackFrame : std::ranges::reverse_view(stackNamedVariable))
         {
-            if (auto it = stackFrame.namedVariable.find(name); it != stackFrame.namedVariable.end())
-                return &it->second;
-            if (auto it = stackFrame.functionArgument.find(name); it != stackFrame.functionArgument.end())
-                return &it->second;
+            if (auto* it = stackFrame.FindVisibleLocal(name))
+                return &(*it);
+            if (auto* it = stackFrame.FindVisibleArgument(name))
+                return &(*it);
         }
         return nullptr;
     }
@@ -18629,8 +18682,8 @@ const LLVMBackend::NamedVariable* LLVMBackend::FindScopedLocalOrArgumentNV(const
 const LLVMBackend::NamedVariable* LLVMBackend::FindFunctionArgumentNV(const std::string& name) const
 {
         for (const auto& stackFrame : std::ranges::reverse_view(stackNamedVariable))
-            if (auto it = stackFrame.functionArgument.find(name); it != stackFrame.functionArgument.end())
-                return &it->second;
+            if (auto* it = stackFrame.FindVisibleArgument(name))
+                return &(*it);
         return nullptr;
     }
 
@@ -18638,15 +18691,15 @@ LLVMBackend::NamedVariable LLVMBackend::GetScopedLocalOrArgument(const std::stri
 {
         for (const auto& stackFrame : std::ranges::reverse_view(stackNamedVariable))
         {
-            if (auto it = stackFrame.namedVariable.find(name); it != stackFrame.namedVariable.end())
+            if (auto* it = stackFrame.FindVisibleLocal(name))
             {
-                auto nv = it->second;
+                auto nv = (*it);
                 nv.CallerName = name;
                 return nv;
             }
-            if (auto it = stackFrame.functionArgument.find(name); it != stackFrame.functionArgument.end())
+            if (auto* it = stackFrame.FindVisibleArgument(name))
             {
-                auto nv = it->second;
+                auto nv = (*it);
                 nv.CallerName = name;
                 return nv;
             }
@@ -18659,7 +18712,7 @@ bool LLVMBackend::IsFunctionParameter(const std::string& name) const
 {
         if (name.empty()) return false;
         for (const auto& frame : stackNamedVariable)
-            if (frame.functionArgument.find(name) != frame.functionArgument.end())
+            if (frame.FindVisibleArgument(name) != nullptr)
                 return true;
         return false;
     }
@@ -19266,12 +19319,9 @@ LLVMBackend::NamedVariable LLVMBackend::GetFunctionArgument(const std::string& n
 {
         for (const auto& stackFrame : std::ranges::reverse_view(stackNamedVariable))
         {
-            const auto& nameVal = stackFrame.functionArgument;
-            auto result = nameVal.find(name);
-
-            if (result != nameVal.end())
+            if (const auto* found = stackFrame.FindVisibleArgument(name))
             {
-                auto nv = result->second;
+                auto nv = *found;
                 nv.CallerName = name;
                 return nv;
             }
@@ -19281,6 +19331,18 @@ LLVMBackend::NamedVariable LLVMBackend::GetFunctionArgument(const std::string& n
     }
 
 size_t LLVMBackend::FindVariableScopeDepth(const std::string& name) const
+{
+        size_t depth = stackNamedVariable.size();
+        for (const auto& frame : std::ranges::reverse_view(stackNamedVariable))
+        {
+            --depth;
+            if (frame.FindVisibleArgument(name) != nullptr || frame.FindVisibleLocal(name) != nullptr)
+                return depth;
+        }
+        return SIZE_MAX;
+    }
+
+size_t LLVMBackend::FindVariableFrameDepth(const std::string& name) const
 {
         size_t depth = stackNamedVariable.size();
         for (const auto& frame : std::ranges::reverse_view(stackNamedVariable))
@@ -19311,24 +19373,269 @@ std::string LLVMBackend::FindActiveBondBorrower(const std::string& sourceName) c
         return {};
     }
 
+bool LLVMBackend::IsCoreContainerMethod(const FunctionSymbol& symbol) const
+{
+    if (symbol.Parameters.empty()) return false;
+    const std::string base(MangledBase(symbol.Parameters[0].TypeName));
+    return (base == "list" || base == "dictionary") && gts.coreGenericTemplates.count(base) != 0;
+}
+
+std::string LLVMBackend::BondedCopyHint(const std::vector<std::string>& sources)
+{
+    for (const auto& source : sources)
+    {
+        const auto* nv = FindScopedLocalOrArgumentNV(source);
+        if (nv == nullptr || nv->TypeAndValue.Pointer) continue;
+        const std::string& type = nv->TypeAndValue.TypeName;
+        if (!IsDataStructure(type)) continue;
+        if (ClosureCaptureHasNoCopy(type))
+            return LocalizeMessage("; '{}' has no copy() and cannot be captured by a closure that leaves",
+                                   { type });
+        const bool borrowedParameter = IsFunctionParameterStorage(nv->Storage)
+            && !nv->IsOwning && !nv->IsOwningStruct && !(nv->TypeAndValue.IsMove && type == "string");
+        if (borrowedParameter || nv->IsAliasBorrow || nv->TypeAndValue.IsAlias)
+            return LocalizeMessage("; copy it first: '{} c = {}.copy();'", { type, source });
+    }
+    return {};
+}
+
+llvm::Value* LLVMBackend::CoreSubscriptReceiver(llvm::Value* reference, bool namedAccessors,
+        bool* pointerElement)
+{
+    auto* call = llvm::dyn_cast<llvm::CallBase>(reference);
+    if (call == nullptr || call->arg_size() == 0) return nullptr;
+    for (const char* name : { "operator[]", "get", "valueAt" })
+    {
+        if (const auto accessors = functionTable.find(name); accessors != functionTable.end())
+            for (const auto& symbol : accessors->second)
+                if (symbol.Function == call->getCalledFunction() && IsCoreContainerMethod(symbol))
+                {
+                    if (pointerElement != nullptr && symbol.ReturnType.Pointer) *pointerElement = true;
+                    return call->getArgOperand(0);
+                }
+        if (!namedAccessors) break;
+    }
+    return nullptr;
+}
+
+void LLVMBackend::DeferHolderSlotRelease(llvm::CallInst* release, llvm::Value* slot)
+{
+    holderSlotReleases_.emplace_back(release, slot);
+}
+
+// Whether a value read out of a holder is kept somewhere that would share its closure environments.
+static bool HeldValueIsKept(llvm::Value* read, const llvm::SmallPtrSetImpl<llvm::Function*>& helpers,
+    const llvm::SmallPtrSetImpl<llvm::Value*>& releaseScratch)
+{
+    llvm::SmallVector<llvm::Value*, 8> pending{ read };
+    llvm::SmallPtrSet<llvm::Value*, 16> seen;
+    while (!pending.empty())
+    {
+        llvm::Value* value = pending.pop_back_val();
+        if (!seen.insert(value).second) continue;
+        for (llvm::Use& use : value->uses())
+        {
+            llvm::User* user = use.getUser();
+            if (llvm::isa<llvm::ExtractValueInst, llvm::InsertValueInst, llvm::PHINode, llvm::SelectInst>(user))
+                pending.push_back(user);
+            else if (llvm::isa<llvm::ICmpInst, llvm::PtrToIntInst, llvm::ReturnInst>(user))
+                continue;
+            else if (auto* call = llvm::dyn_cast<llvm::CallBase>(user))
+            {
+                llvm::Function* callee = call->getCalledFunction();
+                if (call->isCallee(&use) || (callee != nullptr && helpers.contains(callee))) continue;
+                // A closure call takes its own env; any other call may keep or hand back the value.
+                if (callee == nullptr && value->getType()->isPointerTy()) continue;
+                return true;
+            }
+            else if (auto* store = llvm::dyn_cast<llvm::StoreInst>(user))
+            {
+                llvm::Value* target = store->getPointerOperand();
+                if (releaseScratch.contains(target)) continue;
+                // A temporary that is only stored and re-read carries the value on.
+                auto* temporary = llvm::dyn_cast<llvm::AllocaInst>(target);
+                if (temporary == nullptr) return true;
+                for (llvm::User* access : temporary->users())
+                    if (auto* reread = llvm::dyn_cast<llvm::LoadInst>(access))
+                        pending.push_back(reread);
+                    else if (auto* write = llvm::dyn_cast<llvm::StoreInst>(access);
+                             write == nullptr || write->getPointerOperand() != temporary)
+                        return true;
+            }
+            else
+                return true;
+        }
+    }
+    return false;
+}
+
+void LLVMBackend::DropSharedHolderReleases()
+{
+    if (holderSlotReleases_.empty()) return;
+    llvm::SmallPtrSet<llvm::Function*, 32> helpers, containerMethods;
+    llvm::SmallPtrSet<llvm::Type*, 16> unionStored;
+    llvm::SmallVector<llvm::Type*, 16> unionMembers;
+    for (const auto& [name, data] : dataStructures)
+    {
+        if (data.Destructor != nullptr) helpers.insert(data.Destructor);
+        if (data.IsUnion)
+            for (const auto& field : data.StructFields)
+                if (const auto member = dataStructures.find(field.TypeName);
+                    !field.Pointer && member != dataStructures.end() && member->second.StructType)
+                    unionMembers.push_back(member->second.StructType);
+    }
+    while (!unionMembers.empty())
+    {
+        llvm::Type* type = unionMembers.pop_back_val();
+        if (!unionStored.insert(type).second) continue;
+        for (llvm::Type* element : type->subtypes())
+            if (element->isStructTy() || element->isArrayTy())
+                unionMembers.push_back(element);
+    }
+    for (const auto& [name, destructor] : fullDestructorCache_)
+        if (destructor != nullptr) helpers.insert(destructor);
+    for (llvm::Function& function : *module)
+        if (IsClosureHelperName(function.getName(), "__closure_fat_ptr.dtor")
+            || IsClosureHelperName(function.getName(), "__closure_fat_ptr.copy"))
+            helpers.insert(&function);
+    for (const auto& [name, symbols] : functionTable)
+        for (const auto& symbol : symbols)
+            if (symbol.Function != nullptr && IsCoreContainerMethod(symbol))
+                containerMethods.insert(symbol.Function);
+
+    llvm::Type* stringType = llvm::StructType::getTypeByName(*context, "string");
+    // The temporaries the releases themselves destroy the old value through.
+    llvm::SmallPtrSet<llvm::Value*, 16> releaseScratch;
+    for (const auto& [releaseHandle, slotHandle] : holderSlotReleases_)
+    {
+        llvm::Value* releaseValue = releaseHandle;
+        if (auto* release = llvm::dyn_cast_or_null<llvm::CallInst>(releaseValue))
+            if (llvm::isa<llvm::AllocaInst>(release->getArgOperand(0)))
+                releaseScratch.insert(release->getArgOperand(0));
+    }
+    // Any use that lets another name reach the holder's slots, or a copy of what they hold.
+    auto mayBeShared = [&](llvm::AllocaInst* holder) {
+        llvm::SmallVector<llvm::Value*, 16> pending{ holder };
+        llvm::SmallPtrSet<llvm::Value*, 32> seen;
+        while (!pending.empty())
+        {
+            llvm::Value* pointer = pending.pop_back_val();
+            if (!seen.insert(pointer).second) continue;
+            for (llvm::Use& use : pointer->uses())
+            {
+                llvm::User* user = use.getUser();
+                if (llvm::isa<llvm::GetElementPtrInst, llvm::PHINode, llvm::SelectInst>(user))
+                    pending.push_back(user);
+                else if (llvm::isa<llvm::ICmpInst>(user))
+                    continue;
+                else if (auto* load = llvm::dyn_cast<llvm::LoadInst>(user))
+                {
+                    llvm::Type* read = load->getType();
+                    if (read->isAggregateType() && read != stringType && HeldValueIsKept(load, helpers, releaseScratch))
+                        return true;
+                }
+                else if (llvm::isa<llvm::StoreInst>(user))
+                {
+                    if (use.getOperandNo() != llvm::StoreInst::getPointerOperandIndex()) return true;
+                }
+                else if (auto* call = llvm::dyn_cast<llvm::CallBase>(user))
+                {
+                    if (call->isDebugOrPseudoInst() || call->isLifetimeStartOrEnd()
+                        || llvm::isa<llvm::MemSetInst>(call))
+                        continue;
+                    if (auto* transfer = llvm::dyn_cast<llvm::MemTransferInst>(call))
+                    {
+                        if (transfer->getRawSource() == pointer) return true;
+                        continue;
+                    }
+                    llvm::Function* callee = call->getCalledFunction();
+                    if (callee == nullptr || !call->isArgOperand(&use)) return true;
+                    const unsigned argument = call->getArgOperandNo(&use);
+                    if (helpers.contains(callee) || call->paramHasAttr(argument, llvm::Attribute::StructRet))
+                        continue;
+                    const unsigned receiver = call->paramHasAttr(0, llvm::Attribute::StructRet) ? 1 : 0;
+                    if (argument != receiver || !containerMethods.contains(callee)) return true;
+                    if (call->getType()->isPointerTy())
+                        pending.push_back(call);
+                    else if (call->getType()->isAggregateType() && HeldValueIsKept(call, helpers, releaseScratch))
+                        return true;
+                }
+                else
+                    return true;
+            }
+        }
+        return false;
+    };
+
+    llvm::SmallDenseMap<llvm::AllocaInst*, bool, 8> shared;
+    for (const auto& [releaseHandle, slotHandle] : holderSlotReleases_)
+    {
+        llvm::Value* releaseValue = releaseHandle;
+        auto* release = llvm::dyn_cast_or_null<llvm::CallInst>(releaseValue);
+        if (release == nullptr || release->getParent() == nullptr) continue;
+        llvm::Value* base = slotHandle;
+        bool inUnion = false;
+        while (base != nullptr)
+        {
+            if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(base))
+            {
+                inUnion = inUnion || unionStored.contains(gep->getSourceElementType());
+                base = gep->getPointerOperand();
+            }
+            else if (auto* receiver = CoreSubscriptReceiver(base))
+                base = receiver;
+            else
+                break;
+        }
+        auto* holder = llvm::dyn_cast_or_null<llvm::AllocaInst>(base);
+        bool keep = holder != nullptr && !inUnion;
+        if (keep)
+        {
+            const auto [known, added] = shared.try_emplace(holder, false);
+            if (added) known->second = mayBeShared(holder);
+            keep = !known->second;
+        }
+        if (!keep) release->eraseFromParent();
+    }
+    holderSlotReleases_.clear();
+}
+
+void LLVMBackend::MarkKeptClosureBorrow(const std::vector<std::string>& sources)
+{
+        for (const auto& source : sources)
+            for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
+            {
+                if (auto it = frame.namedVariable.find(source); it != frame.namedVariable.end())
+                {
+                    it->second.HasKeptClosureBorrow = true;
+                    break;
+                }
+                if (auto it = frame.functionArgument.find(source); it != frame.functionArgument.end())
+                {
+                    it->second.HasKeptClosureBorrow = true;
+                    break;
+                }
+            }
+}
+
 void LLVMBackend::ClearVariableBond(const std::string& name)
 {
         auto* here = builder != nullptr ? builder->GetInsertBlock() : nullptr;
         auto* function = here != nullptr ? here->getParent() : nullptr;
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
-            if (auto it = frame.namedVariable.find(name); it != frame.namedVariable.end())
+            if (auto* it = frame.FindVisibleLocal(name))
             {
                 // A rebind in a nested control-flow block is not known to run before every later
                 // use of the bonded value. Retire only a same-block store.
-                if (it->second.RarePtrs.get().BondDeclBlock == nullptr
-                    || it->second.RarePtrs.get().BondDeclBlock != here
-                    || it->second.RarePtrs.get().BondDeclFunction != function)
+                if ((*it).RarePtrs.get().BondDeclBlock == nullptr
+                    || (*it).RarePtrs.get().BondDeclBlock != here
+                    || (*it).RarePtrs.get().BondDeclFunction != function)
                     return;
-                it->second.IsBonded = false;
-                if (it->second.RareFields.engaged()) it->second.RareFields.mut().BondedSources.clear();
-                if (it->second.RarePtrs.engaged()) it->second.RarePtrs.mut().BondDeclBlock = nullptr;
-                if (it->second.RarePtrs.engaged()) it->second.RarePtrs.mut().BondDeclFunction = nullptr;
+                (*it).IsBonded = false;
+                if ((*it).RareFields.engaged()) (*it).RareFields.mut().BondedSources.clear();
+                if ((*it).RarePtrs.engaged()) (*it).RarePtrs.mut().BondDeclBlock = nullptr;
+                if ((*it).RarePtrs.engaged()) (*it).RarePtrs.mut().BondDeclFunction = nullptr;
                 return;
             }
         }
@@ -19526,55 +19833,57 @@ void LLVMBackend::MarkVariableMoved(const std::string& name, bool pointeeMove)
         NoteConsume(name, {});
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
-            if (auto it = frame.namedVariable.find(name); it != frame.namedVariable.end())
+            if (auto* it = frame.FindVisibleLocal(name))
             {
-                if (StdFunctionClosureSignature(it->second.TypeAndValue.TypeName) != nullptr)
+                if (StdFunctionClosureSignature((*it).TypeAndValue.TypeName) != nullptr)
                 {
-                    if (!it->second.ExplicitlyMovedNull)
-                        ResetMovedStdFunctionSource(it->second.TypeAndValue.TypeName,
-                                                    it->second.Storage, name);
+                    if (!(*it).ExplicitlyMovedNull)
+                        ResetMovedStdFunctionSource((*it).TypeAndValue.TypeName,
+                                                    (*it).Storage, name);
                     return;
                 }
+                if (joinArmStore_) return;
                 RecordMoveKill(name);
-                it->second.IsMoved = true;
-                it->second.PointeeMove = pointeeMove;
-                it->second.RarePtrs.mut().PointeeMoveBlock = pointeeMove && builder
+                (*it).IsMoved = true;
+                (*it).PointeeMove = pointeeMove;
+                (*it).RarePtrs.mut().PointeeMoveBlock = pointeeMove && builder
                     ? builder->GetInsertBlock() : nullptr;
                 if (pointeeMove) RecordNullSet(name, true);
                 return;
             }
-            if (auto it = frame.functionArgument.find(name); it != frame.functionArgument.end())
+            if (auto* it = frame.FindVisibleArgument(name))
             {
-                if (StdFunctionClosureSignature(it->second.TypeAndValue.TypeName) != nullptr)
+                if (StdFunctionClosureSignature((*it).TypeAndValue.TypeName) != nullptr)
                 {
-                    if (!it->second.ExplicitlyMovedNull)
-                        ResetMovedStdFunctionSource(it->second.TypeAndValue.TypeName,
-                                                    it->second.Storage, name);
+                    if (!(*it).ExplicitlyMovedNull)
+                        ResetMovedStdFunctionSource((*it).TypeAndValue.TypeName,
+                                                    (*it).Storage, name);
                     return;
                 }
+                if (joinArmStore_) return;
                 RecordMoveKill(name);
-                it->second.IsMoved = true;
-                it->second.PointeeMove = pointeeMove;
-                it->second.RarePtrs.mut().PointeeMoveBlock = pointeeMove && builder
+                (*it).IsMoved = true;
+                (*it).PointeeMove = pointeeMove;
+                (*it).RarePtrs.mut().PointeeMoveBlock = pointeeMove && builder
                     ? builder->GetInsertBlock() : nullptr;
                 if (pointeeMove) RecordNullSet(name, true);
                 return;
             }
         }
-        RecordMoveKill(name);
+        if (!joinArmStore_) RecordMoveKill(name);
     }
 
 void LLVMBackend::MarkVariableMovedIntoInterface(const std::string& name)
 {
-        if (name.empty()) return;
+        if (name.empty() || joinArmStore_) return;
         NoteConsume(name, {});
         RecordMoveKill(name);
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
-            if (auto it = frame.namedVariable.find(name); it != frame.namedVariable.end())
-                { it->second.MovedIntoInterface = true; return; }
-            if (auto it = frame.functionArgument.find(name); it != frame.functionArgument.end())
-                { it->second.MovedIntoInterface = true; return; }
+            if (auto* it = frame.FindVisibleLocal(name))
+                { (*it).MovedIntoInterface = true; return; }
+            if (auto* it = frame.FindVisibleArgument(name))
+                { (*it).MovedIntoInterface = true; return; }
         }
     }
 
@@ -19583,22 +19892,22 @@ void LLVMBackend::SetViewOfFixedArrayStorage(const std::string& name, bool value
         if (name.empty()) return;
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
-            if (auto it = frame.namedVariable.find(name); it != frame.namedVariable.end())
+            if (auto* it = frame.FindVisibleLocal(name))
             {
-                it->second.ViewOfFixedArrayStorage = value;
+                (*it).ViewOfFixedArrayStorage = value;
                 if (value && !sourceName.empty())
-                    it->second.RareFields.mut().ViewOfFixedArraySourceName = sourceName;
-                else if (it->second.RareFields.engaged())
-                    it->second.RareFields.mut().ViewOfFixedArraySourceName.clear();
+                    (*it).RareFields.mut().ViewOfFixedArraySourceName = sourceName;
+                else if ((*it).RareFields.engaged())
+                    (*it).RareFields.mut().ViewOfFixedArraySourceName.clear();
                 return;
             }
-            if (auto it = frame.functionArgument.find(name); it != frame.functionArgument.end())
+            if (auto* it = frame.FindVisibleArgument(name))
             {
-                it->second.ViewOfFixedArrayStorage = value;
+                (*it).ViewOfFixedArrayStorage = value;
                 if (value && !sourceName.empty())
-                    it->second.RareFields.mut().ViewOfFixedArraySourceName = sourceName;
-                else if (it->second.RareFields.engaged())
-                    it->second.RareFields.mut().ViewOfFixedArraySourceName.clear();
+                    (*it).RareFields.mut().ViewOfFixedArraySourceName = sourceName;
+                else if ((*it).RareFields.engaged())
+                    (*it).RareFields.mut().ViewOfFixedArraySourceName.clear();
                 return;
             }
         }
@@ -19665,10 +19974,10 @@ LLVMBackend::NamedVariable* LLVMBackend::FindStackBindingByName(const std::strin
 {
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
-            if (auto it = frame.namedVariable.find(name); it != frame.namedVariable.end())
-                return &it->second;
-            if (auto it = frame.functionArgument.find(name); it != frame.functionArgument.end())
-                return &it->second;
+            if (auto* it = frame.FindVisibleLocal(name))
+                return &(*it);
+            if (auto* it = frame.FindVisibleArgument(name))
+                return &(*it);
         }
         return nullptr;
     }
@@ -20175,10 +20484,10 @@ void LLVMBackend::SetInterfaceBoxIsBorrowed(const std::string& name, bool borrow
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
             NamedVariable* nv = nullptr;
-            if (auto it = frame.namedVariable.find(name); it != frame.namedVariable.end())
-                nv = &it->second;
-            else if (auto it2 = frame.functionArgument.find(name); it2 != frame.functionArgument.end())
-                nv = &it2->second;
+            if (auto* it = frame.FindVisibleLocal(name))
+                nv = &(*it);
+            else if (auto* it2 = frame.FindVisibleArgument(name))
+                nv = &(*it2);
             if (nv == nullptr) continue;
             if (!borrowed)
             {
@@ -20203,10 +20512,10 @@ void LLVMBackend::SetInterfaceBoxBorrowSlots(const std::string& name,
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
             NamedVariable* nv = nullptr;
-            if (auto it = frame.namedVariable.find(name); it != frame.namedVariable.end())
-                nv = &it->second;
-            else if (auto it2 = frame.functionArgument.find(name); it2 != frame.functionArgument.end())
-                nv = &it2->second;
+            if (auto* it = frame.FindVisibleLocal(name))
+                nv = &(*it);
+            else if (auto* it2 = frame.FindVisibleArgument(name))
+                nv = &(*it2);
             if (nv == nullptr) continue;
             if (!slots.empty()) nv->RareFields.mut().BorrowedInterfaceBoxSlots = slots;
             else if (nv->RareFields.engaged()) nv->RareFields.mut().BorrowedInterfaceBoxSlots.clear();
@@ -20221,10 +20530,10 @@ void LLVMBackend::MarkPointerRebound(const std::string& name, const std::string&
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
             NamedVariable* nv = nullptr;
-            if (auto it = frame.namedVariable.find(name); it != frame.namedVariable.end())
-                nv = &it->second;
-            else if (auto it2 = frame.functionArgument.find(name); it2 != frame.functionArgument.end())
-                nv = &it2->second;
+            if (auto* it = frame.FindVisibleLocal(name))
+                nv = &(*it);
+            else if (auto* it2 = frame.FindVisibleArgument(name))
+                nv = &(*it2);
             if (nv == nullptr) continue;
             nv->PointerRebound = true;
             if (!ownFlagLoopReownSnapshots_.empty() && nv->Storage != nullptr
@@ -20257,10 +20566,10 @@ void LLVMBackend::SetJoinKeepsOwner(const std::string& name, const std::string& 
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
             NamedVariable* nv = nullptr;
-            if (auto it = frame.namedVariable.find(name); it != frame.namedVariable.end())
-                nv = &it->second;
-            else if (auto it2 = frame.functionArgument.find(name); it2 != frame.functionArgument.end())
-                nv = &it2->second;
+            if (auto* it = frame.FindVisibleLocal(name))
+                nv = &(*it);
+            else if (auto* it2 = frame.FindVisibleArgument(name))
+                nv = &(*it2);
             if (nv == nullptr) continue;
             nv->JoinKeepsOwner = true;
             nv->RareFields.mut().JoinKeepsOwnerSource = owner;
@@ -20278,10 +20587,10 @@ void LLVMBackend::RecordAssignBorrow(const std::string& name, const std::string&
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
             NamedVariable* nv = nullptr;
-            if (auto it = frame.namedVariable.find(name); it != frame.namedVariable.end())
-                nv = &it->second;
-            else if (auto it2 = frame.functionArgument.find(name); it2 != frame.functionArgument.end())
-                nv = &it2->second;
+            if (auto* it = frame.FindVisibleLocal(name))
+                nv = &(*it);
+            else if (auto* it2 = frame.FindVisibleArgument(name))
+                nv = &(*it2);
             if (nv == nullptr) continue;
             // A '??=' keeps the OLD referent when its arm is not taken, so an owner it may not
             // overwrite stays an owner, and so does the origin an existing borrow names.
@@ -20326,10 +20635,10 @@ void LLVMBackend::RecordAssignOwningLocalBorrow(const std::string& name,
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
             NamedVariable* nv = nullptr;
-            if (auto it = frame.namedVariable.find(name); it != frame.namedVariable.end())
-                nv = &it->second;
-            else if (auto it2 = frame.functionArgument.find(name); it2 != frame.functionArgument.end())
-                nv = &it2->second;
+            if (auto* it = frame.FindVisibleLocal(name))
+                nv = &(*it);
+            else if (auto* it2 = frame.FindVisibleArgument(name))
+                nv = &(*it2);
             if (nv == nullptr) continue;
             if (nv->IsOwning || nv->IsNewAllocated) return;
             nv->IsBorrowed = false;
@@ -20353,10 +20662,10 @@ void LLVMBackend::SetPointsToBorrowedByValueParam(const std::string& name, bool 
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
             NamedVariable* nv = nullptr;
-            if (auto it = frame.namedVariable.find(name); it != frame.namedVariable.end())
-                nv = &it->second;
-            else if (auto it2 = frame.functionArgument.find(name); it2 != frame.functionArgument.end())
-                nv = &it2->second;
+            if (auto* it = frame.FindVisibleLocal(name))
+                nv = &(*it);
+            else if (auto* it2 = frame.FindVisibleArgument(name))
+                nv = &(*it2);
             if (nv == nullptr) continue;
             nv->PointsToBorrowedByValueParam = value;
             return;
@@ -20368,10 +20677,10 @@ LLVMBackend::NamedVariable* LLVMBackend::FindInnermostNamedVariable(const std::s
         if (name.empty()) return nullptr;
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
-            if (auto it = frame.namedVariable.find(name); it != frame.namedVariable.end())
-                return &it->second;
-            if (auto it2 = frame.functionArgument.find(name); it2 != frame.functionArgument.end())
-                return &it2->second;
+            if (auto* it = frame.FindVisibleLocal(name))
+                return &(*it);
+            if (auto* it2 = frame.FindVisibleArgument(name))
+                return &(*it2);
         }
         return nullptr;
     }
@@ -20621,10 +20930,10 @@ void LLVMBackend::SetStackCharBufferBorrow(const std::string& name, bool value,
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
             NamedVariable* nv = nullptr;
-            if (auto it = frame.namedVariable.find(name); it != frame.namedVariable.end())
-                nv = &it->second;
-            else if (auto it2 = frame.functionArgument.find(name); it2 != frame.functionArgument.end())
-                nv = &it2->second;
+            if (auto* it = frame.FindVisibleLocal(name))
+                nv = &(*it);
+            else if (auto* it2 = frame.FindVisibleArgument(name))
+                nv = &(*it2);
             if (nv == nullptr) continue;
             nv->StackCharBufferBorrow = value;
             if (value && !source.empty())
@@ -20646,10 +20955,10 @@ bool LLVMBackend::RetireAssignBorrow(const std::string& name, llvm::BasicBlock* 
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
             NamedVariable* nv = nullptr;
-            if (auto it = frame.namedVariable.find(name); it != frame.namedVariable.end())
-                nv = &it->second;
-            else if (auto it2 = frame.functionArgument.find(name); it2 != frame.functionArgument.end())
-                nv = &it2->second;
+            if (auto* it = frame.FindVisibleLocal(name))
+                nv = &(*it);
+            else if (auto* it2 = frame.FindVisibleArgument(name))
+                nv = &(*it2);
             if (nv == nullptr) continue;
             auto borrowLoopDepth = assignBorrowLoopDepth_.find(nv->Storage);
             const bool nonMoveUniqueSink = std::ranges::any_of(
@@ -20702,18 +21011,20 @@ void LLVMBackend::MarkVariableUnmoved(const std::string& name)
         RecordMoveGenRevive(name);
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
-            if (auto it = frame.namedVariable.find(name); it != frame.namedVariable.end())
+            if (auto* it = frame.FindVisibleLocal(name))
                 {
-                    it->second.IsMoved = false;
-                    it->second.PointeeMove = false;
-                    if (it->second.RarePtrs.engaged()) it->second.RarePtrs.mut().PointeeMoveBlock = nullptr;
+                    (*it).IsMoved = false;
+                    (*it).MovedByLeavingClosure = false;
+                    (*it).PointeeMove = false;
+                    if ((*it).RarePtrs.engaged()) (*it).RarePtrs.mut().PointeeMoveBlock = nullptr;
                     return;
                 }
-            if (auto it = frame.functionArgument.find(name); it != frame.functionArgument.end())
+            if (auto* it = frame.FindVisibleArgument(name))
                 {
-                    it->second.IsMoved = false;
-                    it->second.PointeeMove = false;
-                    if (it->second.RarePtrs.engaged()) it->second.RarePtrs.mut().PointeeMoveBlock = nullptr;
+                    (*it).IsMoved = false;
+                    (*it).MovedByLeavingClosure = false;
+                    (*it).PointeeMove = false;
+                    if ((*it).RarePtrs.engaged()) (*it).RarePtrs.mut().PointeeMoveBlock = nullptr;
                     return;
                 }
         }
@@ -20727,31 +21038,31 @@ void LLVMBackend::MarkVariableExplicitlyMovedNull(const std::string& name, bool 
         NoteConsume(name, {});
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
-            if (auto it = frame.namedVariable.find(name); it != frame.namedVariable.end())
+            if (auto* it = frame.FindVisibleLocal(name))
             {
-                if (it->second.AddressEscaped) return;
-                it->second.ExplicitlyMovedNull = true;
-                it->second.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::ExplicitNullBlock, bb);
-                it->second.ExplicitNullFromPointee = pointeeMove;
-                it->second.PointeeMove = pointeeMove;
-                it->second.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::PointeeMoveBlock, pointeeMove ? bb : nullptr);
-                EnsureConditionalDropFlag(it->second);
-                if (it->second.RarePtrs.get().ConditionalDropFlag != nullptr)
-                    builder->CreateStore(builder->getInt1(false), it->second.RarePtrs.get().ConditionalDropFlag);
+                if ((*it).AddressEscaped) return;
+                (*it).ExplicitlyMovedNull = true;
+                (*it).RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::ExplicitNullBlock, bb);
+                (*it).ExplicitNullFromPointee = pointeeMove;
+                (*it).PointeeMove = pointeeMove;
+                (*it).RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::PointeeMoveBlock, pointeeMove ? bb : nullptr);
+                EnsureConditionalDropFlag((*it));
+                if ((*it).RarePtrs.get().ConditionalDropFlag != nullptr)
+                    builder->CreateStore(builder->getInt1(false), (*it).RarePtrs.get().ConditionalDropFlag);
                 RecordNullSet(name, pointeeMove);
                 return;
             }
-            if (auto it = frame.functionArgument.find(name); it != frame.functionArgument.end())
+            if (auto* it = frame.FindVisibleArgument(name))
             {
-                if (it->second.AddressEscaped) return;
-                it->second.ExplicitlyMovedNull = true;
-                it->second.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::ExplicitNullBlock, bb);
-                it->second.ExplicitNullFromPointee = pointeeMove;
-                it->second.PointeeMove = pointeeMove;
-                it->second.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::PointeeMoveBlock, pointeeMove ? bb : nullptr);
-                EnsureConditionalDropFlag(it->second);
-                if (it->second.RarePtrs.get().ConditionalDropFlag != nullptr)
-                    builder->CreateStore(builder->getInt1(false), it->second.RarePtrs.get().ConditionalDropFlag);
+                if ((*it).AddressEscaped) return;
+                (*it).ExplicitlyMovedNull = true;
+                (*it).RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::ExplicitNullBlock, bb);
+                (*it).ExplicitNullFromPointee = pointeeMove;
+                (*it).PointeeMove = pointeeMove;
+                (*it).RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::PointeeMoveBlock, pointeeMove ? bb : nullptr);
+                EnsureConditionalDropFlag((*it));
+                if ((*it).RarePtrs.get().ConditionalDropFlag != nullptr)
+                    builder->CreateStore(builder->getInt1(false), (*it).RarePtrs.get().ConditionalDropFlag);
                 RecordNullSet(name, pointeeMove);
                 return;
             }
@@ -20764,24 +21075,24 @@ void LLVMBackend::MarkVariableNotExplicitlyMovedNull(const std::string& name)
         RecordNullClear(name);
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
-            if (auto it = frame.namedVariable.find(name); it != frame.namedVariable.end())
+            if (auto* it = frame.FindVisibleLocal(name))
                 {
-                    it->second.ExplicitlyMovedNull = false;
-                    if (it->second.RarePtrs.engaged()) it->second.RarePtrs.mut().ExplicitNullBlock = nullptr;
-                    it->second.ExplicitNullFromPointee = false;
-                    it->second.PointeeMove = false;
-                    if (it->second.RarePtrs.engaged()) it->second.RarePtrs.mut().PointeeMoveBlock = nullptr;
-                    RearmConditionalDropFlag(it->second);
+                    (*it).ExplicitlyMovedNull = false;
+                    if ((*it).RarePtrs.engaged()) (*it).RarePtrs.mut().ExplicitNullBlock = nullptr;
+                    (*it).ExplicitNullFromPointee = false;
+                    (*it).PointeeMove = false;
+                    if ((*it).RarePtrs.engaged()) (*it).RarePtrs.mut().PointeeMoveBlock = nullptr;
+                    RearmConditionalDropFlag((*it));
                     return;
                 }
-            if (auto it = frame.functionArgument.find(name); it != frame.functionArgument.end())
+            if (auto* it = frame.FindVisibleArgument(name))
                 {
-                    it->second.ExplicitlyMovedNull = false;
-                    if (it->second.RarePtrs.engaged()) it->second.RarePtrs.mut().ExplicitNullBlock = nullptr;
-                    it->second.ExplicitNullFromPointee = false;
-                    it->second.PointeeMove = false;
-                    if (it->second.RarePtrs.engaged()) it->second.RarePtrs.mut().PointeeMoveBlock = nullptr;
-                    RearmConditionalDropFlag(it->second);
+                    (*it).ExplicitlyMovedNull = false;
+                    if ((*it).RarePtrs.engaged()) (*it).RarePtrs.mut().ExplicitNullBlock = nullptr;
+                    (*it).ExplicitNullFromPointee = false;
+                    (*it).PointeeMove = false;
+                    if ((*it).RarePtrs.engaged()) (*it).RarePtrs.mut().PointeeMoveBlock = nullptr;
+                    RearmConditionalDropFlag((*it));
                     return;
                 }
         }
@@ -20814,24 +21125,24 @@ void LLVMBackend::MarkVariableAddressEscaped(const std::string& name)
         RecordNullEscape(name);
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
-            if (auto it = frame.namedVariable.find(name); it != frame.namedVariable.end())
+            if (auto* it = frame.FindVisibleLocal(name))
             {
-                it->second.AddressEscaped = true;
-                it->second.ExplicitlyMovedNull = false;
-                if (it->second.RarePtrs.engaged()) it->second.RarePtrs.mut().ExplicitNullBlock = nullptr;
-                it->second.ExplicitNullFromPointee = false;
-                it->second.PointeeMove = false;
-                if (it->second.RarePtrs.engaged()) it->second.RarePtrs.mut().PointeeMoveBlock = nullptr;
+                (*it).AddressEscaped = true;
+                (*it).ExplicitlyMovedNull = false;
+                if ((*it).RarePtrs.engaged()) (*it).RarePtrs.mut().ExplicitNullBlock = nullptr;
+                (*it).ExplicitNullFromPointee = false;
+                (*it).PointeeMove = false;
+                if ((*it).RarePtrs.engaged()) (*it).RarePtrs.mut().PointeeMoveBlock = nullptr;
                 return;
             }
-            if (auto it = frame.functionArgument.find(name); it != frame.functionArgument.end())
+            if (auto* it = frame.FindVisibleArgument(name))
             {
-                it->second.AddressEscaped = true;
-                it->second.ExplicitlyMovedNull = false;
-                if (it->second.RarePtrs.engaged()) it->second.RarePtrs.mut().ExplicitNullBlock = nullptr;
-                it->second.ExplicitNullFromPointee = false;
-                it->second.PointeeMove = false;
-                if (it->second.RarePtrs.engaged()) it->second.RarePtrs.mut().PointeeMoveBlock = nullptr;
+                (*it).AddressEscaped = true;
+                (*it).ExplicitlyMovedNull = false;
+                if ((*it).RarePtrs.engaged()) (*it).RarePtrs.mut().ExplicitNullBlock = nullptr;
+                (*it).ExplicitNullFromPointee = false;
+                (*it).PointeeMove = false;
+                if ((*it).RarePtrs.engaged()) (*it).RarePtrs.mut().PointeeMoveBlock = nullptr;
                 return;
             }
         }
@@ -20892,6 +21203,7 @@ void LLVMBackend::RevivePointeeAfterStore(const std::string& name)
         RecordMoveGenRevive(name);
         RecordNullClear(name);
         nv->IsMoved = false;
+        nv->MovedByLeavingClosure = false;
         if (nv->RarePtrs.engaged()) nv->RarePtrs.mut().PointeeMoveBlock = nullptr;
         if (nv->RarePtrs.engaged()) nv->RarePtrs.mut().ExplicitNullBlock = nullptr;
         RearmConditionalDropFlag(*nv);
@@ -20914,9 +21226,9 @@ std::string LLVMBackend::UniqueFieldNullKey(const NamedVariable& nv) const
         {
             const NamedVariable* receiver = nullptr;
             for (const auto& frame : std::ranges::reverse_view(stackNamedVariable))
-                if (auto it = frame.functionArgument.find("this"); it != frame.functionArgument.end())
+                if (auto* it = frame.FindVisibleArgument("this"))
                 {
-                    receiver = &it->second;
+                    receiver = &(*it);
                     break;
                 }
             if (receiver == nullptr) return "";
@@ -20931,12 +21243,12 @@ std::string LLVMBackend::UniqueFieldNullKey(const NamedVariable& nv) const
         auto findRoot = [&](const std::string& name) {
             for (const auto& frame : std::ranges::reverse_view(stackNamedVariable))
             {
-                auto it = frame.namedVariable.find(name);
-                auto arg = frame.functionArgument.find(name);
-                if (it == frame.namedVariable.end() && arg == frame.functionArgument.end()) continue;
+                auto* it = frame.FindVisibleLocal(name);
+                auto* arg = frame.FindVisibleArgument(name);
+                if (it == nullptr && arg == nullptr) continue;
                 if (root != nullptr) return false;
-                rootIsParameter = it == frame.namedVariable.end();
-                root = rootIsParameter ? &arg->second : &it->second;
+                rootIsParameter = it == nullptr;
+                root = rootIsParameter ? &(*arg) : &(*it);
             }
             return true;
         };
@@ -21051,18 +21363,18 @@ void LLVMBackend::MarkVariableFieldMoved(const std::string& name, const std::str
         };
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
-            if (auto it = frame.namedVariable.find(name); it != frame.namedVariable.end())
+            if (auto* it = frame.FindVisibleLocal(name))
             {
-                movedf::MarkFieldPathMoved(it->second.MovedFields.mut(), field);
-                MarkNonLocalViewFieldMoved(it->second.Storage, field);
-                track(it->second, false);
+                movedf::MarkFieldPathMoved((*it).MovedFields.mut(), field);
+                MarkNonLocalViewFieldMoved((*it).Storage, field);
+                track((*it), false);
                 return;
             }
-            if (auto it = frame.functionArgument.find(name); it != frame.functionArgument.end())
+            if (auto* it = frame.FindVisibleArgument(name))
             {
-                movedf::MarkFieldPathMoved(it->second.MovedFields.mut(), field);
-                MarkNonLocalViewFieldMoved(it->second.Storage, field);
-                track(it->second, true);
+                movedf::MarkFieldPathMoved((*it).MovedFields.mut(), field);
+                MarkNonLocalViewFieldMoved((*it).Storage, field);
+                track((*it), true);
                 return;
             }
         }
@@ -21074,14 +21386,14 @@ void LLVMBackend::MarkVariableFieldUnmoved(const std::string& name, const std::s
         RecordMoveGenReviveField(name, field);
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
-            if (auto it = frame.namedVariable.find(name); it != frame.namedVariable.end())
+            if (auto* it = frame.FindVisibleLocal(name))
                 {
-                    movedf::ReviveFieldPath(it->second.MovedFields.mut(), field);
+                    movedf::ReviveFieldPath((*it).MovedFields.mut(), field);
                     return;
                 }
-            if (auto it = frame.functionArgument.find(name); it != frame.functionArgument.end())
+            if (auto* it = frame.FindVisibleArgument(name))
                 {
-                    movedf::ReviveFieldPath(it->second.MovedFields.mut(), field);
+                    movedf::ReviveFieldPath((*it).MovedFields.mut(), field);
                     return;
                 }
         }
@@ -21127,11 +21439,11 @@ std::string LLVMBackend::MovedUseSubject(const NamedVariable& nv) const
             for (const auto& frame : std::ranges::reverse_view(stackNamedVariable))
             {
                 const NamedVariable* binding = nullptr;
-                if (auto it = frame.namedVariable.find(nv.CallerName); it != frame.namedVariable.end())
-                    binding = &it->second;
-                else if (auto it = frame.functionArgument.find(nv.CallerName);
-                         it != frame.functionArgument.end())
-                    binding = &it->second;
+                if (auto* it = frame.FindVisibleLocal(nv.CallerName))
+                    binding = &(*it);
+                else if (auto* it = frame.FindVisibleArgument(nv.CallerName);
+                         it != nullptr)
+                    binding = &(*it);
                 if (binding == nullptr) continue;
                 if (binding->IsMoved) return nv.CallerName;
                 if (!movePath.empty() && movedf::IsFieldPathMoved(binding->MovedFields, movePath)

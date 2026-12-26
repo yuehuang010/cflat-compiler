@@ -21981,10 +21981,459 @@ int testReinitptPointeeStore()
     return passed;
 }
 
+// TEMPORDER: CFlat temporaries of one full expression die in reverse construction order, as
+// imported C++ class temporaries do (DTORORD). Only the order changes; the counts are unchanged.
+int tordOrder = 0;
+int tordCount = 0;
+struct TordK
+{
+    int v = 0;
+    ~TordK() { tordOrder = tordOrder * 10 + v; tordCount = tordCount + 1; }
+    int get() { return v; }
+    int addv(int o) { return v + o; }
+    bool operator<(TordK o) { return v < o.v; }
+    int operator[](TordK o) { return v * 10 + o.v; }
+};
+TordK tordMk(int n) { TordK k = {v = n}; return k; }
+unique TordK* tordMkp(int n) { unique TordK* p = new TordK(); p->v = n; return p; }
+int tordAlias(alias TordK a, alias TordK b) { return a.get() * 10 + b.get(); }
+int tordVal3(TordK a, int b, int c) { return a.v * 100 + b * 10 + c; }
+int tordMid(TordK a, int k, TordK b) { return a.v + k + b.v; }
+int tordVal(TordK a, TordK b) { return a.v * 10 + b.v; }
+TordK tordJoin(TordK a, TordK b) { TordK k = {v = a.v + b.v}; return k; }
+int tordTwo(int a, int b) { return a * 10 + b; }
+int tordThree(int a, int b, int c) { return a * 100 + b * 10 + c; }
+
+int testTemporderCfl()
+{
+    int passed = 0;
+    tordOrder = 0; tordCount = 0;
+    tordMk(1).get() + tordMk(2).get();
+    passed += Test("tord_expr_stmt_order", tordOrder, 21);
+    passed += Test("tord_expr_stmt_count", tordCount, 2);
+    tordOrder = 0; tordCount = 0;
+    int d = tordMk(1).get() * 100 + tordMk(2).get() * 10 + tordMk(3).get();
+    passed += Test("tord_decl_three_order", tordOrder, 321);
+    passed += Test("tord_decl_three_value", d, 123);
+    tordOrder = 0; tordCount = 0;
+    int c = 1;
+    int r = 0;
+    if (c && tordMk(1).get() + tordMk(2).get() == 3) r = 1;
+    passed += Test("tord_and_right_order", tordOrder, 21);
+    c = 0;
+    tordOrder = 0; tordCount = 0;
+    if (c && tordMk(1).get() + tordMk(2).get() == 3) r = 2;
+    passed += Test("tord_and_skipped_count", tordCount, 0);
+    tordOrder = 0; tordCount = 0;
+    int t = (c ? tordMk(1).get() : tordMk(2).get()) + tordMk(3).get();
+    passed += Test("tord_ternary_join_order", tordOrder, 32);
+    tordOrder = 0; tordCount = 0;
+    int loops = 0;
+    for (int i = 0; i < 3; i++) { loops = tordMk(1).get() + tordMk(2).get(); if (i == 1) break; }
+    passed += Test("tord_loop_break_order", tordOrder, 2121);
+    tordOrder = 0; tordCount = 0;
+    int nested = tordThree(tordMk(1).get(), tordMk(2).get(), tordMk(3).get());
+    passed += Test("tord_nested_args_order", tordOrder, 321);
+    tordOrder = 0; tordCount = 0;
+    int chain = tordMk(1).addv(tordMk(2).get()) + tordMk(3).addv(tordMk(4).get());
+    passed += Test("tord_method_chain_order", tordOrder, 4321);
+    tordOrder = 0; tordCount = 0;
+    int alias = tordAlias(tordMk(1), tordMk(2));
+    passed += Test("tord_alias_args_order", tordOrder, 21);
+    tordOrder = 0; tordCount = 0;
+    int mixed = tordMk(1).get() + tordMkp(2).v;
+    passed += Test("tord_unique_mixed_order", tordOrder, 21);
+    passed += Test("tord_unique_mixed_count", tordCount, 2);
+    tordOrder = 0; tordCount = 0;
+    Lambda<int(int)> lam = (int k) => { return tordMk(k).get() + tordMk(k + 1).get(); };
+    int lamValue = lam(1);
+    passed += Test("tord_lambda_body_order", tordOrder, 21);
+    tordOrder = 0; tordCount = 0;
+    int byValue = tordVal(tordMk(1), tordMk(2));
+    passed += Test("tord_byvalue_args_order", tordOrder, 21);
+    passed += Test("tord_byvalue_args_value", byValue * 10 + tordCount, 122);
+    tordOrder = 0; tordCount = 0;
+    int joined = tordJoin(tordMk(1), tordMk(2)).get() + tordVal(tordMk(4), tordMk(5));
+    passed += Test("tord_byvalue_result_order", tordOrder, 54321);
+    tordOrder = 0; tordCount = 0;
+    int first = tordVal3(tordMk(7), tordMk(1).get(), tordMk(2).get());
+    passed += Test("tord_byvalue_first_then_others", tordOrder, 217);
+    tordOrder = 0; tordCount = 0;
+    int inner = tordVal(tordMk(1), tordMk(tordVal(tordMk(2), tordMk(3)) - 20));
+    passed += Test("tord_byvalue_nested_order", tordOrder, 3321);
+    tordOrder = 0; tordCount = 0;
+    bool less = tordMk(1) < tordMk(2);
+    passed += Test("tord_operator_order", tordOrder, 21);
+    tordOrder = 0; tordCount = 0;
+    int indexed = tordMk(1)[tordMk(tordMk(2).get() + 3)];
+    passed += Test("tord_index_receiver_order", tordOrder, 521);
+    tordOrder = 0; tordCount = 0;
+    int mid = tordMid(tordMk(1), tordAlias(tordMk(2), tordMk(3)), tordMk(4));
+    passed += Test("tord_alias_between_byvalue_order", tordOrder, 4321);
+    return passed;
+}
+
+// CTORINIT: ownership through a constructor initializer list.
+int ciLive = 0;
+struct CiT { int v = 0; CiT() { ciLive++; } CiT(int x) { v = x; ciLive++; } ~CiT() { ciLive--; } };
+string ciText(int n) { return "value-long-enough-for-the-heap-" + n.toString(); }
+struct CiUnique { unique<CiT> p; CiUnique(move unique<CiT> x) : p(move x) { } };
+struct CiSink { unique<CiT> p; CiSink(unique<CiT> x) : p(x) { } };
+struct CiPointer { unique CiT* p; CiPointer(unique CiT* x) : p(x) { } };
+struct CiParen { unique CiT* p; CiParen(unique CiT* x) : p((x)) { } };
+struct CiStrings { string b; string a; CiStrings(string s) : b(s), a(s) { } };
+struct CiMoveString { string s; int n = 0; CiMoveString(move string x) : s(move x), n((int)s.length()) { } };
+struct CiTemps { string s; int n = 0; CiTemps(string x) : s(ciText(1) + x), n((int)ciText(2).length()) { } };
+struct CiList { list<int> v; CiList(move list<int> x) : v(move x) { } };
+
+int testCtorInitOwnership()
+{
+    int passed = 0;
+    HeapAudit.enable();
+    i64 baseline = (i64)HeapAudit.reportLeaks();
+    {
+        unique<CiT> a = unique<CiT>(new CiT(1));
+        CiUnique moved = CiUnique(move a);
+        passed += Test("ctorinit_unique_move", moved.p.get().v, 1);
+        unique<CiT> b = unique<CiT>(new CiT(2));
+        CiSink sunk = CiSink(b);
+        passed += Test("ctorinit_unique_bare_parameter", sunk.p.get().v, 2);
+        CiPointer pointer = CiPointer(new CiT(3));
+        passed += Test("ctorinit_unique_pointer_bare_parameter", pointer.p.v, 3);
+        CiParen paren = CiParen(new CiT(4));
+        passed += Test("ctorinit_unique_pointer_paren_parameter", paren.p.v, 4);
+        CiStrings strings = CiStrings(ciText(3));
+        passed += Test("ctorinit_string_twice", strings.a == strings.b ? 1 : 0, 1);
+        string text = ciText(4);
+        CiMoveString movedText = CiMoveString(move text);
+        passed += Test("ctorinit_string_move", movedText.s == ciText(4) ? movedText.n : 0, (int)ciText(4).length());
+        CiTemps temps = CiTemps(ciText(5));
+        passed += Test("ctorinit_string_temporaries", temps.n, (int)ciText(2).length());
+        list<int> numbers = default;
+        numbers.add(9);
+        CiList taken = CiList(move numbers);
+        passed += Test("ctorinit_list_move", taken.v[0], 9);
+    }
+    passed += Test("ctorinit_values_destroyed", ciLive <= 0 ? 1 : 0, 1);
+    passed += Test("ctorinit_no_leaks", (i64)HeapAudit.reportLeaks() - baseline, (i64)0);
+    return passed;
+}
+
+// BRACUNIQ: a brace field takes a `unique T*` source's move as `h.f = q` does; `= default` ctor/dtor.
+int bcLive = 0;
+struct BcT { int v = 0; BcT(int x) { v = x; bcLive++; } ~BcT() { bcLive--; } };
+struct BcH { unique BcT* f = nullptr; };
+struct BcDef { int x = 3; BcDef() = default; ~BcDef() = default; };
+BcH bcMake(unique BcT* q) { BcH h = { f = q }; return h; }
+// `?:` / `??` sources: a brace field and a ctor list entry store as `h.f = <source>` does.
+interface BcShape { int v(); };
+class BcG : BcShape { int k = 0; BcG(int x) { k = x; bcLive++; } ~BcG() { bcLive--; } int v() { return k; } };
+class BcG2 : BcShape { int k = 0; BcG2(int x) { k = x; bcLive++; } ~BcG2() { bcLive--; } int v() { return k + 100; } };
+struct BcPlain { BcShape a = default; };
+struct BcOwn { unique BcShape a = default; };
+struct BcNest { BcH h = default; BcOwn o = default; };
+struct BcList
+{
+    unique BcT* f = nullptr;
+    unique BcShape a = default;
+    BcList(bool c, unique BcT* q, unique BcT* r) : f(c ? q : r), a(c ? new BcG(1) : new BcG2(2)) { }
+};
+BcOwn bcShape(bool c) { return { a = c ? new BcG(6) : new BcG(7) }; }
+move BcG* bcNewShape(int x) { return new BcG(x); }
+int bcPointerJoins(bool c)
+{
+    int ok = 0;
+    bcLive = 0;
+    {
+        unique BcT* q = new BcT(1);
+        unique BcT* r = new BcT(2);
+        BcH h = { f = c ? move q : r };
+        ok += (h.f.v == (c ? 1 : 2) && bcLive == 2) ? 1 : 0;
+    }
+    {
+        unique BcT* q = new BcT(3);
+        unique BcT* r = new BcT(4);
+        BcNest n = { h = { f = c ? move q : move r } };
+        ok += (n.h.f.v == (c ? 3 : 4) && bcLive == 2) ? 1 : 0;
+    }
+    {
+        unique BcT* q = new BcT(5);
+        unique BcT* r = new BcT(6);
+        BcList l = BcList(c, move q, move r);
+        ok += (l.f.v == (c ? 5 : 6) && l.a.v() == (c ? 1 : 102) && bcLive == 2) ? 1 : 0;
+    }
+    {
+        BcT* raw = new BcT(7);
+        unique BcT* q = new BcT(8);
+        BcH h = { f = c ? raw : q };
+        ok += (h.f.v == (c ? 7 : 8) && (raw == nullptr) == c) ? 1 : 0;
+        delete raw;
+    }
+    ok += bcLive == 0 ? 1 : 0;
+    return ok;
+}
+int bcInterfaceJoins(bool c)
+{
+    int ok = 0;
+    bcLive = 0;
+    {
+        BcPlain h = { a = c ? new BcG(1) : new BcG2(2) };
+        ok += h.a.v() == (c ? 1 : 102) ? 1 : 0;
+        BcShape t1 = move h.a;
+        delete t1;
+        BcPlain n = { a = c ? new BcG(3) : nullptr };
+        ok += (n.a != nullptr) == c ? 1 : 0;
+        BcShape t2 = move n.a;
+        delete t2;
+        BcG* g1 = new BcG(4);
+        BcG* g2 = new BcG(5);
+        BcPlain b = { a = c ? g1 : g2 };
+        ok += b.a.v() == (c ? 4 : 5) ? 1 : 0;
+        BcPlain q = { a = g1 ?? g2 };
+        ok += q.a.v() == 4 ? 1 : 0;
+        delete g1;
+        delete g2;
+    }
+    ok += bcLive == 0 ? 1 : 0;
+    {
+        BcOwn h = bcShape(c);
+        ok += (h.a.v() == (c ? 6 : 7) && bcLive == 1) ? 1 : 0;
+    }
+    {
+        unique BcG* q = new BcG(8);
+        unique BcG* r = new BcG(9);
+        BcOwn h = { a = c ? move q : move r };
+        ok += (h.a.v() == (c ? 8 : 9) && bcLive == 2) ? 1 : 0;
+    }
+    {
+        BcOwn* hp = new BcOwn{ a = c ? new BcG(10) : nullptr };
+        ok += bcLive == (c ? 1 : 0) ? 1 : 0;
+        delete hp;
+    }
+    {
+        BcOwn[2] arr = { { a = c ? bcNewShape(11) : bcNewShape(12) }, default };
+        ok += (arr[0].a.v() == (c ? 11 : 12) && bcLive == 1) ? 1 : 0;
+    }
+    ok += bcLive == 0 ? 1 : 0;
+    return ok;
+}
+struct BcMember { unique BcShape u = default; int go(bool c) { BcOwn h = { a = c ? move u : nullptr }; return h.a != nullptr ? h.a.v() : -1; } };
+move BcShape bcMakeShape(int x) { return new BcG(x); }
+struct BcStale { BcShape a = nullptr; unique BcShape u = nullptr; };
+// A moved arm beside nullptr hands over; a plain interface field borrows through unique<IFace>.
+int bcReviewJoins(bool c)
+{
+    int ok = 0;
+    bcLive = 0;
+    {
+        unique BcShape q = new BcG(1);
+        BcOwn h = { a = c ? move q : nullptr };
+        ok += (h.a != nullptr) == c ? 1 : 0;
+        unique BcG* r = new BcG(2);
+        BcOwn k = { a = c ? nullptr : move r };
+        ok += (k.a != nullptr) != c ? 1 : 0;
+        BcOwn x = { a = new BcG(3) };
+        BcOwn m = { a = c ? move x.a : nullptr };
+        ok += (m.a != nullptr) == c ? 1 : 0;
+        unique BcShape t = new BcG(4);
+        BcOwn s = default;
+        s.a = c ? move t : nullptr;
+        ok += (s.a != nullptr) == c ? 1 : 0;
+        BcShape o = new BcG(5);
+        BcOwn n = { a = c ? o : nullptr };
+        ok += (n.a != nullptr) == c ? 1 : 0;
+        if (!c) delete o;
+        BcMember mm = { u = new BcG(6) };
+        ok += mm.go(c) == (c ? 6 : -1) ? 1 : 0;
+    }
+    ok += bcLive == 0 ? 1 : 0;
+    {
+        BcOwn x = { a = new BcG(1) };
+        BcOwn y = { a = new BcG(2) };
+        BcPlain h = { a = c ? x.a : y.a };
+        ok += h.a.v() == (c ? 1 : 2) ? 1 : 0;
+        BcPlain k = { a = x.a ?? y.a };
+        ok += k.a.v() == 1 ? 1 : 0;
+        BcOwn[2] arr = { { a = new BcG(3) }, { a = new BcG(4) } };
+        BcPlain e = { a = c ? arr[0].a : arr[1].a };
+        ok += e.a.v() == (c ? 3 : 4) ? 1 : 0;
+    }
+    ok += bcLive == 0 ? 1 : 0;
+    {
+        BcOwn h = { a = bcNewShape(7) ?? new BcG(8) };
+        ok += (h.a.v() == 7 && bcLive == 1) ? 1 : 0;
+        BcStale s = { a = bcMakeShape(9), u = c ? new BcG(10) : nullptr };
+        BcShape t = move s.a;
+        ok += t.v() == 9 ? 1 : 0;
+        delete t;
+    }
+    ok += bcLive == 0 ? 1 : 0;
+    return ok;
+}
+unique BcShape bcUniqueShape(int x) { return new BcG(x); }
+interface BcWide : BcShape { int w(); };
+class BcG3 : BcWide { int k = 0; BcG3(int x) { k = x; bcLive++; } ~BcG3() { bcLive--; } int v() { return k; } int w() { return k + 200; } };
+struct BcOwnWide { unique BcWide a = default; };
+struct BcOwnPair { unique BcShape a = default; unique BcShape b = default; BcOwnPair(bool c, unique BcG* q) : a(c ? q : nullptr), b(c ? nullptr : new BcG(30)) { } };
+// Each arm of a `?:` / `??` stores as it would alone; the arm not taken keeps its source.
+int bcArmJoins(bool c)
+{
+    int ok = 0;
+    bcLive = 0;
+    {
+        BcShape i = new BcG(1);
+        BcShape j = bcMakeShape(2);
+        BcOwn h = { a = c ? move i : j };
+        ok += h.a.v() == (c ? 1 : 2) ? 1 : 0;
+        if (!c) delete i;
+        BcShape k = bcMakeShape(3);
+        BcShape l = bcMakeShape(4);
+        BcOwn m = { a = c ? k : l };
+        ok += m.a.v() == (c ? 3 : 4) ? 1 : 0;
+        if (!c) ok += k.v() == 3 ? 1 : 0;
+        else ok += l.v() == 4 ? 1 : 0;
+    }
+    ok += bcLive == 0 ? 1 : 0;
+    {
+        unique BcG* q = new BcG(5);
+        BcOwn h = { a = c ? bcUniqueShape(6) : move q };
+        ok += h.a.v() == (c ? 6 : 5) ? 1 : 0;
+        BcG* g = new BcG(7);
+        BcShape i = g;
+        BcOwn m = { a = c ? i : nullptr };
+        ok += (m.a != nullptr) == c ? 1 : 0;
+        BcG* g2 = new BcG(8);
+        BcShape i2 = g2;
+        BcOwn n = { a = c ? move i2 : nullptr };
+        ok += (n.a != nullptr) == c ? 1 : 0;
+        if (!c) { delete i; delete i2; }
+    }
+    ok += bcLive == 0 ? 1 : 0;
+    {
+        unique BcG* q = new BcG(9);
+        BcG* g = new BcG(10);
+        BcPlain p = { a = c ? q : g };
+        ok += (p.a.v() == (c ? 9 : 10) && q.v() == 9) ? 1 : 0;
+        if (!c) { BcShape t = move p.a; delete t; }
+        else delete g;
+    }
+    ok += bcLive == 0 ? 1 : 0;
+    {
+        BcOwnWide x = { a = new BcG3(11) };
+        BcOwnWide y = { a = new BcG3(12) };
+        BcPlain p = { a = c ? x.a : y.a };
+        ok += (p.a.v() == (c ? 11 : 12) && x.a.w() == 211 && y.a.w() == 212) ? 1 : 0;
+        BcPlain u = { a = c ? bcUniqueShape(13) : bcUniqueShape(14) };
+        ok += u.a.v() == (c ? 13 : 14) ? 1 : 0;
+        BcShape t = move u.a;
+        delete t;
+    }
+    ok += bcLive == 0 ? 1 : 0;
+    {
+        unique BcT* q = new BcT(15);
+        BcH h = { f = c ? q : new BcT(16) };
+        ok += h.f.v == (c ? 15 : 16) ? 1 : 0;
+        if (!c) ok += q.v == 15 ? 1 : 0;
+        else ok += q == nullptr ? 1 : 0;
+        BcOwnPair two = BcOwnPair(c, new BcG(17));
+        ok += ((two.a != nullptr) == c && (two.b != nullptr) != c) ? 1 : 0;
+        BcOwn nest = { a = c ? (q == nullptr ? new BcG(18) : nullptr) : (nullptr ?? bcNewShape(19)) };
+        ok += nest.a.v() == (c ? 18 : 19) ? 1 : 0;
+    }
+    ok += bcLive == 0 ? 1 : 0;
+    return ok;
+}
+BcOwn bcWrapParam(unique BcG* q) { return { a = q }; }
+BcOwn bcWrapParamJoin(bool c, unique BcG* q) { return { a = c ? q : bcMakeShape(8) }; }
+BcOwn bcWrapParamOr(unique BcG* q) { return { a = q ?? bcNewShape(9) }; }
+int bcLendParam(unique BcShape u) { BcTwo t = { p = u }; return t.p.v(); }
+struct BcTwo { unique BcShape a = nullptr; BcShape p = nullptr; };
+// A source outside a loop, a parameter source, and a source read again after the brace.
+int bcFlowJoins(bool c)
+{
+    int ok = 0;
+    bcLive = 0;
+    {
+        unique BcT* q = new BcT(1);
+        unique BcT* r = new BcT(2);
+        BcShape i = bcMakeShape(3);
+        for (int k = 0; k < 2; k++)
+        {
+            BcH h = { f = (k == 0) == c ? q : new BcT(4) };
+            ok += h.f.v == ((k == 0) == c ? 1 : 4) ? 1 : 0;
+            BcH o = { f = r ?? new BcT(5) };
+            ok += o.f.v == (k == 0 ? 2 : 5) ? 1 : 0;
+            BcOwn* p = new BcOwn{ a = (k == 0) == c ? i : bcMakeShape(6) };
+            ok += p.a.v() == ((k == 0) == c ? 3 : 6) ? 1 : 0;
+            delete p;
+        }
+    }
+    ok += bcLive == 0 ? 1 : 0;
+    {
+        BcOwn h = bcWrapParam(new BcG(7));
+        BcOwn j = bcWrapParamJoin(c, new BcG(10));
+        BcOwn o = bcWrapParamOr(new BcG(11));
+        ok += (h.a.v() == 7 && j.a.v() == (c ? 10 : 8) && o.a.v() == 11 && bcLive == 3) ? 1 : 0;
+    }
+    ok += bcLive == 0 ? 1 : 0;
+    {
+        BcShape i = new BcG(12);
+        BcOwn h = { a = c ? i : nullptr };
+        ok += (i.v() == 12 && (h.a != nullptr) == c) ? 1 : 0;
+        BcShape j = new BcG(13);
+        BcTwo t = { a = c ? j : nullptr, p = j };
+        ok += (t.p.v() == 13 && (t.a != nullptr) == c) ? 1 : 0;
+        BcG* g = new BcG(14);
+        BcShape k = g;
+        BcOwn w = { a = c ? k : nullptr };
+        ok += (k.v() == 14 && bcLendParam(new BcG(15)) == 15) ? 1 : 0;
+        if (!c) { delete i; delete j; delete k; }
+    }
+    ok += bcLive == 0 ? 1 : 0;
+    return ok;
+}
+int testBracuniqBraceMoves()
+{
+    int ok = 0;
+    bcLive = 0;
+    {
+        unique BcT* q = new BcT(5);
+        BcH h = { f = move q };
+        ok += (h.f.v == 5 && bcLive == 1) ? 1 : 0;
+    }
+    ok += bcLive == 0 ? 1 : 0;
+    {
+        BcH h = bcMake(new BcT(4));
+        ok += (h.f.v == 4 && bcLive == 1) ? 1 : 0;
+    }
+    ok += bcLive == 0 ? 1 : 0;
+    {
+        unique BcT* q = new BcT(6);
+        BcH* hp = new BcH{ f = q };
+        ok += (hp->f.v == 6 && bcLive == 1) ? 1 : 0;
+        delete hp;
+    }
+    ok += bcLive == 0 ? 1 : 0;
+    BcDef d;
+    ok += d.x == 3 ? 1 : 0;
+    ok += bcPointerJoins(true) + bcPointerJoins(false);
+    ok += bcInterfaceJoins(true) + bcInterfaceJoins(false);
+    ok += bcReviewJoins(true) + bcReviewJoins(false);
+    ok += bcArmJoins(true) + bcArmJoins(false);
+    ok += bcFlowJoins(true) + bcFlowJoins(false);
+    return ok;
+}
+
 extern int main()
 {
     int passed = 0;
     int total  = 0;
+    total += 127;
+    passed += testBracuniqBraceMoves();
+    total += 22;
+    passed += testTemporderCfl();
+    total += 11;
+    passed += testCtorWritesByValueParam();
     total += 14;
     passed += testStrarmBracePointerReads();
     total += 1;
@@ -23465,6 +23914,10 @@ extern int main()
     passed += testMvoAcceptedForms();
     total += 14;
     passed += testMvoUnborrowedForms();
+    total += 10;
+    passed += testCtorInitOwnership();
+    total += 2;
+    passed += testStringFieldAssignCopies();
     printf("\n%d / %d tests passed.\n", passed, total);
     return passed == total ? 0 : 1;
 }
@@ -26792,6 +27245,137 @@ alias T t216LambdaOnlyWrite<T>(T s)
     Lambda<int()> g = () => { s = s + "z"; return s.length(); };
     int k = g();
     return s;
+}
+
+// CTORPARAM: a constructor that writes its by-value parameter writes a copy, as a function does.
+int cpLive = 0;
+struct CpOwner
+{
+    int* p = nullptr;
+    CpOwner(int x) { p = new int(x); cpLive++; }
+    ~CpOwner() { if (p != nullptr) { delete p; cpLive--; } }
+    CpOwner copy() { return CpOwner(*p); }
+};
+struct CpText { string a = default; CpText(string x) { x = "changed" + "!"; a = x; } };
+struct CpTail { string a = default; CpTail(string x) : a(x) { x += "tail"; a = x; } };
+struct CpEarly { int n = 0; CpEarly(string x, bool stop) { x = "ab" + "c"; if (stop) { return; } n = x.length(); } };
+struct CpInList { string a = default; string b = default; CpInList(string x) : a(x = "in " + "list"), b(x) { } };
+struct CpHeld { int n = 0; CpHeld(CpOwner x) { x = CpOwner(9); n = *x.p; } };
+struct CpList { int n = 0; CpList(list<int> x) { list<int> y = { 1, 2, 3 }; x = y; n = x.count(); } };
+struct CpCall { int n = 0; CpCall(Lambda<int()> f, Lambda<int()> g) { f = g; n = f(); } };
+class CpBox<T> { T a = default; CpBox(T x, T y) { x = y; a = x; } };
+
+int testCtorWritesByValueParam()
+{
+    int passed = 0;
+    string text = "callers " + "text";
+    {
+        CpText s = CpText(text);
+        CpText t = CpText("a temp " + "text");
+        CpTail u = CpTail(text);
+        passed += Test("ctor rebinds string param", s.a + t.a, "changed!changed!");
+        passed += Test("ctor appends to string param", u.a, "callers texttail");
+        CpEarly e = CpEarly(text, true);
+        CpEarly f = CpEarly(text, false);
+        passed += Test("ctor rebinds string param, early return", e.n * 10 + f.n, 3);
+        string other = "other " + "text";
+        CpBox<string>* b = new CpBox<string>(text, other);
+        passed += Test("generic class ctor rebinds string param", b.a, "other text");
+        delete b;
+        passed += Test("ctor string param: second argument intact", other, "other text");
+    }
+    {
+        CpInList v = CpInList(text);
+        passed += Test("ctor list rebinds string param", v.a + v.b, "in listin list");
+    }
+    passed += Test("ctor string param: caller intact", text, "callers text");
+    {
+        CpOwner o = CpOwner(1);
+        CpHeld h = CpHeld(o);
+        passed += Test("ctor rebinds owner param", h.n * 10 + *o.p, 91);
+        list<int> l = { 7 };
+        CpList c = CpList(l);
+        passed += Test("ctor rebinds list param", c.n * 10 + l.count(), 31);
+        string s1 = "a" + "b";
+        string s2 = "a" + "bcd";
+        Lambda<int()> f = () => s1.length();
+        Lambda<int()> g = () => s2.length();
+        CpCall k = CpCall(f, g);
+        passed += Test("ctor rebinds closure param", k.n * 100 + f() * 10 + g(), 424);
+    }
+    passed += Test("ctor owner param: nothing leaked", cpLive, 0);
+    return passed;
+}
+
+// STRFLD: `x = d.n` copies the field into a string local or global, as `string x = d.n` does.
+struct SfText { string n = default; string m = default; };
+struct SfHolder
+{
+    string a = default;
+    void fallback(string x, SfText* d) { if (x.length() == 0) { x = d.n; } a = x; }
+    void own() { string x = "a" + "b"; x = a; a = "other " + "text"; a = x; }
+    // Whether the local owns its text is known at run time only: the field takes its own copy.
+    void loop(int n) { string x = ""; for (int i = 0; i < n; i++) { x += "w"; } a = x; a = x; }
+    void branch(SfText* d, bool c) { string x = ""; if (c) { x = d.n; } a = x; x += "!"; }
+};
+string sfGlobal = default;
+struct SfStatic { static string v = default; };
+// A global that owns its text is copied from too: it may be assigned while the local still reads it.
+string sfFromGlobal(SfText* d) { string r = ""; sfGlobal = d.n; r = sfGlobal; sfGlobal = d.m; SfStatic.v = r; r = SfStatic.v; SfStatic.v = ""; return r; }
+string sfCaptured() { string x = "cap " + "tured"; Lambda<string()> f = () => { string y = ""; y = x; return y.copy(); }; f(); return f(); }
+void sfFieldToField(SfText* o, SfText* d) { o.n = d.n; o.n = d.n; }
+string sfFromStatic(SfText* d) { static string c = default; c = d.n; string x = ""; x = c; c = ""; return x; }
+struct SfLists { list<int> k = default; list<int> v = default; void give(SfLists* o) { o.v = k; } };
+string sfAfterChange(SfText* d) { string x = "a" + "b"; x = d.n; d.n = "zz" + "y"; return x + "/" + d.n; }
+string sfConditional(SfText* d, bool c) { string x = "a" + "b"; if (c) { x = d.m; } return x; }
+string sfLoop(SfText* d) { string x = ""; for (int i = 0; i < 3; i++) { x = d.n; x = d.m; } return x; }
+bool sfAllForms()
+{
+    SfText d = default;
+    d.n = "field " + "text";
+    d.m = "mm" + "m";
+    if (sfConditional(&d, true) != "mmm" || sfConditional(&d, false) != "ab" || sfLoop(&d) != "mmm") return false;
+    SfHolder h = default;
+    string empty = "";
+    h.fallback(empty, &d);
+    h.own();
+    if (h.a != "field text") return false;
+    h.fallback("given " + "text", &d);
+    if (h.a != "given text") return false;
+    h.loop(3);
+    if (h.a != "www") return false;
+    h.loop(0);
+    if (h.a != "") return false;
+    h.branch(&d, true);
+    if (h.a != "field text") return false;
+    h.branch(&d, false);
+    if (h.a != "") return false;
+    sfGlobal = d.n;
+    if (sfAfterChange(&d) != "field text/zzy" || sfGlobal != "field text") return false;
+    d.n = "field " + "text";
+    if (sfFromGlobal(&d) != "field text" || sfGlobal != "mmm" || sfCaptured() != "cap tured") return false;
+    SfText other = default;
+    sfFieldToField(&other, &d);
+    if (other.n != "field text" || sfFromStatic(&d) != "field text") return false;
+    SfLists from = default;
+    SfLists to = default;
+    from.k.add(7);
+    from.give(&to);
+    if (to.v.count() != 1 || from.k[0] != 7) return false;
+    sfGlobal = "";
+    return true;
+}
+
+int testStringFieldAssignCopies()
+{
+    int passed = 0;
+    HeapAudit.enable();
+    i64 before = (i64)HeapAudit.reportLeaks();
+    bool right = sfAllForms();
+    i64 after = (i64)HeapAudit.reportLeaks();
+    passed += Test("string field assigned to a local copies", right ? 1 : 0, 1);
+    passed += Test("string field assigned to a local: no leak", after - before, (i64)0);
+    return passed;
 }
 
 int testT216LambdaOnlyWrite()

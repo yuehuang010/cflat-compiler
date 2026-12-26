@@ -5289,10 +5289,10 @@ void LLVMBackend::RegisterCRecords(std::vector<CRecordEntry>& records, const std
             {
                 cRecords_.insert(r.name);
             }
+            RecordFpRecordLeaves(r.name, r.fpLeaves);
             if (r.isCxx)
             {
                 cxxRecords_.insert(r.name);
-                RecordCxxFpRecordLeaves(r.name, r.fpLeaves);
                 if (r.isTriviallyRelocatable) cxxTriviallyRelocatableRecords_.insert(r.name);
                 const bool stdValueRecord = r.name.starts_with("std.pair$")
                                           || r.name.starts_with("std.optional$")

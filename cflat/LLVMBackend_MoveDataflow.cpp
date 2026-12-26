@@ -276,10 +276,10 @@ void LLVMBackend::NoteIndirectConsumeDestination(const NamedVariable& dest)
         if (!dest.IsElementAccess && !dest.FieldPathThroughPointer && !dest.FieldPathRoot.empty())
             for (const auto& frame : std::ranges::reverse_view(stackNamedVariable))
             {
-                if (frame.functionArgument.count(dest.FieldPathRoot)) break;
-                if (auto it = frame.namedVariable.find(dest.FieldPathRoot); it != frame.namedVariable.end())
+                if (frame.FindVisibleArgument(dest.FieldPathRoot) != nullptr) break;
+                if (auto* it = frame.FindVisibleLocal(dest.FieldPathRoot))
                 {
-                    root = &it->second;
+                    root = &(*it);
                     break;
                 }
             }
@@ -325,11 +325,11 @@ void LLVMBackend::DropIndirectNullSetsBefore(uint64_t seq,
             kill.kind = movedf::EventKind::GenReviveField;
             for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
             {
-                auto it = frame.namedVariable.find(kill.name);
-                NamedVariable* binding = it != frame.namedVariable.end() ? &it->second : nullptr;
+                auto* it = frame.FindVisibleLocal(kill.name);
+                NamedVariable* binding = it != nullptr ? &(*it) : nullptr;
                 if (binding == nullptr)
-                    if (auto arg = frame.functionArgument.find(kill.name); arg != frame.functionArgument.end())
-                        binding = &arg->second;
+                    if (auto* arg = frame.FindVisibleArgument(kill.name))
+                        binding = &(*arg);
                 if (binding == nullptr) continue;
                 binding->MovedFields.erase(kill.field);
                 break;
@@ -2318,10 +2318,10 @@ void LLVMBackend::MarkVariableOwningString(const std::string& name)
         if (name.empty()) return;
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
-            if (auto it = frame.namedVariable.find(name); it != frame.namedVariable.end())
-                { it->second.IsOwningString = true; return; }
-            if (auto it = frame.functionArgument.find(name); it != frame.functionArgument.end())
-                { it->second.IsOwningString = true; return; }
+            if (auto* it = frame.FindVisibleLocal(name))
+                { (*it).IsOwningString = true; return; }
+            if (auto* it = frame.FindVisibleArgument(name))
+                { (*it).IsOwningString = true; return; }
         }
     }
 
@@ -5395,6 +5395,56 @@ void LLVMBackend::ResolveConstMethodStates()
                 sym.ConstMethodState = IsReadOnlyMethod(sym) ? 1 : 2;
 }
 
+// Const as the receiver is written: an explicit cast decides whatever the pointer was read from
+// (`((S*)p)->bump()`), and a path spelled from `m` stays mutable beside `alias const S rc = m;`,
+// which shares its storage. nullopt: the storage decides.
+std::optional<bool> LLVMBackend::ReceiverConstAsSpelled(const NamedVariable& self, const llvm::Value* address) const
+{
+    using Kind = ConstWriteCause::CauseKind;
+    for (const llvm::Value* step = address; step != nullptr;)
+    {
+        if (auto* inst = llvm::dyn_cast<llvm::Instruction>(step);
+            inst != nullptr && inst->getMetadata("cflat.const.cast") != nullptr)
+        {
+            std::string name;
+            return (ValueConstLevels(inst, name) & 1u) != 0;
+        }
+        auto* gep = llvm::dyn_cast<llvm::GEPOperator>(step);
+        if (gep == nullptr) break;
+        // A const field between the receiver and the cast keeps the receiver const.
+        if (FindConstWriteCause(step).Kind == Kind::Field
+            && FindConstWriteCause(gep->getPointerOperand()).Kind != Kind::Field)
+            return std::nullopt;
+        step = gep->getPointerOperand();
+    }
+    const ConstWriteCause cause = FindConstWriteCause(address);
+    if (cause.Kind != Kind::Object) return std::nullopt;
+    std::string_view spelled;
+    for (const std::string* name : { &self.FieldPathText.get(), &self.CallerName.get(), &self.TypeAndValue.VariableName,
+                                     &self.ConstReceiverText.get() })
+        if (!name->empty()) { spelled = *name; break; }
+    spelled = spelled.substr(0, spelled.find_first_of(".[?-"));
+    if (spelled.empty()) return std::nullopt;
+    const auto mutableOwner = [&](const NamedVariable& nv) {
+        // A mutable alias counts too: one to a const object is refused at its declaration.
+        return nv.Storage == cause.Root.Storage && !nv.TypeAndValue.IsConstObject();
+    };
+    const std::string root(spelled);
+    for (auto frame = stackNamedVariable.rbegin(); frame != stackNamedVariable.rend(); ++frame)
+    {
+        if (auto* it = frame->FindVisibleLocal(root))
+            return mutableOwner((*it)) ? std::optional<bool>(false) : std::nullopt;
+        if (auto* it = frame->FindVisibleArgument(root))
+            return mutableOwner((*it)) ? std::optional<bool>(false) : std::nullopt;
+    }
+    if (auto it = globalNamedVariable.find(root);
+        it != globalNamedVariable.end() && it->second == cause.Root.Storage)
+        if (auto type = globalVariableTypes.find(root);
+            type != globalVariableTypes.end() && !type->second.IsConstObject())
+            return false;
+    return std::nullopt;
+}
+
 bool LLVMBackend::ConstReceiverReason(const NamedVariable& self, std::string& object,
                                       std::string& reason) const
 {
@@ -5418,6 +5468,9 @@ bool LLVMBackend::ConstReceiverReason(const NamedVariable& self, std::string& ob
         address = self.TypeAndValue.Pointer || self.Storage == nullptr ? self.Primary : self.Storage;
     if (address != nullptr) cause = FindConstWriteCause(address);
     if (cause.Kind == Kind::None) return false;
+    // A receiver that is itself a const alias carries the bit in its own type.
+    if ((self.TypeAndValue.ConstMask & 1u) == 0 && ReceiverConstAsSpelled(self, address) == std::optional<bool>(false))
+        return false;
     // The implicit `this` of a const member function: its slot is named `S__`.
     if (cause.Kind == Kind::ThroughPointer && cause.Name.ends_with("__")) cause.Name = "this";
     // First spelled name; the implicit `this` slot (`S__`) names nothing the user wrote.
@@ -5436,11 +5489,45 @@ bool LLVMBackend::ConstReceiverReason(const NamedVariable& self, std::string& ob
     return true;
 }
 
+// C++ const of the object `self` names: a const object, a subobject of one, or `*p` of a
+// `const T*` (a const method's `this`). A pointer read out of const storage does not add const.
+bool LLVMBackend::NamesConstObject(const NamedVariable& self) const
+{
+    if ((self.TypeAndValue.ConstMask & 1u) != 0) return true;
+    const llvm::Value* address = self.RarePtrs.get().ConstReceiverStorage;
+    if (address == nullptr)
+        address = self.TypeAndValue.Pointer ? self.Primary : self.Storage;
+    if (address == nullptr && !self.TypeAndValue.Pointer)
+        if (auto* load = llvm::dyn_cast_or_null<llvm::LoadInst>(self.Primary))
+            address = load->getPointerOperand();
+    if (address == nullptr || !address->getType()->isPointerTy()) return false;
+    if (auto spelled = ReceiverConstAsSpelled(self, address)) return *spelled;
+    const llvm::Value* base = address;
+    while (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(base))
+        base = gep->getPointerOperand();
+    // A pointer held in const storage: only its declared pointee decides (`S* p` stays mutable).
+    if (auto* load = llvm::dyn_cast<llvm::LoadInst>(base))
+        if (FindConstWriteCause(load->getPointerOperand()).Kind != ConstWriteCause::CauseKind::None)
+        {
+            std::string name;
+            if (const auto* declared = DeclaredConstSlot(load->getPointerOperand(), name))
+                return ConstSlotPointeeIsConst(*declared);
+        }
+    return FindConstWriteCause(address).Kind != ConstWriteCause::CauseKind::None;
+}
+
 void LLVMBackend::RefuseConstReceiverMethodCall(const FunctionSymbol& method, const NamedVariable& self,
                                                 const std::string& functionName, const std::string& receiverText)
 {
     std::string object, reason;
     if (!ConstReceiverReason(self, object, reason)) return;
+    if (!receiverText.empty() && self.FieldPathText.empty() && self.CallerName.empty()
+        && self.TypeAndValue.VariableName.empty() && (self.TypeAndValue.ConstMask & 1u) == 0)
+    {
+        NamedVariable spelled = self;
+        spelled.CallerName = receiverText;
+        if (!ConstReceiverReason(spelled, object, reason)) return;
+    }
     // The spelled receiver names an implicit-this field ('w') that the value itself cannot.
     if (!receiverText.empty()) object = receiverText;
     const std::string member = method.SourceName.empty() ? functionName : method.SourceName;

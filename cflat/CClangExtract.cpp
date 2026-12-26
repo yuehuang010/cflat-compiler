@@ -5609,6 +5609,57 @@ namespace cflat_cinterop
                 return true;
             }
 
+            // Which same-class assignments clang refuses (a const, reference or move-only member).
+            void SetAssignmentRefusals(const CXXRecordDecl* cxx, RawRecord& rec)
+            {
+                if (st.ci != nullptr && st.ci->hasSema())
+                {
+                    Sema& sema = st.ci->getSema();
+                    const auto rvalue = ResolveSameClassAssignment(sema, cxx, false, false);
+                    const auto constRvalue = ResolveSameClassAssignment(sema, cxx, true, false);
+                    const auto lvalue = ResolveSameClassAssignment(sema, cxx, false, true);
+                    const auto constLvalue = ResolveSameClassAssignment(sema, cxx, true, true);
+                    rec.moveAssignBindsConstRef = rvalue.selectsConstRef;
+                    rec.moveAssignConstSourceBindsConstRef = constRvalue.selectsConstRef;
+                    const bool referenceDeleted = lvalue.referenceDeleted || constLvalue.referenceDeleted
+                        || rvalue.referenceDeleted || constRvalue.referenceDeleted;
+                    rec.assignRefusedMask = static_cast<uint8_t>(
+                        (lvalue.refused ? cflat_cinterop::CxxAssignRefusedLvalue : 0)
+                        | (constLvalue.refused ? cflat_cinterop::CxxAssignRefusedConstLvalue : 0)
+                        | (rvalue.refused ? cflat_cinterop::CxxAssignRefusedRvalue : 0)
+                        | (constRvalue.refused ? cflat_cinterop::CxxAssignRefusedConstRvalue : 0)
+                        | (referenceDeleted ? cflat_cinterop::CxxAssignRefusedReferenceMember : 0));
+                }
+            }
+
+            // Clang's triviality and special-member facts of a synthetic nested record (a member of
+            // unnamed struct/union type). Without them a trivially copyable member reads as nontrivial
+            // with no copy constructor. No register-class verdict: the outer record's decides.
+            void SetNestedRecordFacts(const RecordDecl* nrd, RawRecord& nested)
+            {
+                if (const auto* anonCxx = llvm::dyn_cast<CXXRecordDecl>(nrd); anonCxx != nullptr && st.req.cxxMode)
+                {
+                    nested.isTrivial = anonCxx->isTrivial();
+                    nested.isTriviallyCopyable = anonCxx->isTriviallyCopyable()
+                        && !anonCxx->hasNonTrivialDestructor()
+                        && !anonCxx->isPolymorphic();
+                    nested.isTriviallyRelocatable = st.ci != nullptr
+                        && st.ci->hasSema()
+                        && st.ci->getSema().IsCXXTriviallyRelocatableType(*anonCxx);
+                    nested.hasTrivialDefaultCtor = anonCxx->hasTrivialDefaultConstructor();
+                    nested.hasTrivialCopyCtor = anonCxx->hasTrivialCopyConstructor();
+                    nested.hasTrivialCopyAssign = HasTrivialUsableCopyAssignment(anonCxx);
+                    nested.hasTrivialConstCopyAssign = HasTrivialConstCopyAssignment(anonCxx);
+                    nested.hasTrivialNonConstCopyAssign = HasTrivialNonConstCopyAssignment(anonCxx);
+                    nested.hasNonConstCopyAssign = HasNonConstCopyAssignment(anonCxx);
+                    nested.hasTrivialMoveAssign = anonCxx->hasSimpleMoveAssignment()
+                        && anonCxx->hasTrivialMoveAssignment();
+                    nested.hasTrivialDtor = !anonCxx->hasNonTrivialDestructor();
+                    nested.copyCtorRefusedMask = ResolveSameClassCopyCtorMask(anonCxx);
+                    SetAssignmentRefusals(anonCxx, nested);
+                }
+            }
+
             // Fill rec.fields from a record. C11 transparent anonymous members (unnamed fields
             // whose type is an anonymous struct/union) get a synthetic `<tag>__anon<N>` record
             // plus a synthetic `__anon<N>` field marked as transparent in the record metadata.
@@ -5648,28 +5699,7 @@ namespace cflat_cinterop
                             // Inside a C++ class it is C++ too: an unmappable member (libc++'s
                             // compressed-pair padding) still embeds as opaque bytes.
                             nested.isCxx = st.req.cxxMode;
-                            // A C++ record also carries clang's triviality verdict, or a trivially
-                            // copyable member reads as nontrivial with no copy constructor.
-                            if (const auto* anonCxx = llvm::dyn_cast<CXXRecordDecl>(anon);
-                                anonCxx != nullptr && st.req.cxxMode)
-                            {
-                                nested.isTrivial = anonCxx->isTrivial();
-                                nested.isTriviallyCopyable = anonCxx->isTriviallyCopyable()
-                                    && !anonCxx->hasNonTrivialDestructor()
-                                    && !anonCxx->isPolymorphic();
-                                nested.isTriviallyRelocatable = st.ci != nullptr
-                                    && st.ci->hasSema()
-                                    && st.ci->getSema().IsCXXTriviallyRelocatableType(*anonCxx);
-                                nested.hasTrivialDefaultCtor = anonCxx->hasTrivialDefaultConstructor();
-                                nested.hasTrivialCopyCtor = anonCxx->hasTrivialCopyConstructor();
-                                nested.hasTrivialCopyAssign = HasTrivialUsableCopyAssignment(anonCxx);
-                                nested.hasTrivialConstCopyAssign = HasTrivialConstCopyAssignment(anonCxx);
-                                nested.hasTrivialNonConstCopyAssign = HasTrivialNonConstCopyAssignment(anonCxx);
-                                nested.hasNonConstCopyAssign = HasNonConstCopyAssignment(anonCxx);
-                                nested.hasTrivialMoveAssign = anonCxx->hasSimpleMoveAssignment()
-                                    && anonCxx->hasTrivialMoveAssignment();
-                                nested.hasTrivialDtor = !anonCxx->hasNonTrivialDestructor();
-                            }
+                            SetNestedRecordFacts(anon, nested);
                             if (const auto* cxx = llvm::dyn_cast<CXXRecordDecl>(anon))
                                 nested.isSyntheticAggregate = st.req.cxxMode && cxx->isAggregate();
                             // A synthetic anonymous member is never independently in-scope; it is
@@ -5769,6 +5799,7 @@ namespace cflat_cinterop
                         nested.isUnion = isUnion;
                         nested.isCxx = st.req.cxxMode;
                         nested.inScope = false;
+                        SetNestedRecordFacts(nrd, nested);
                         if (const auto* cxx = llvm::dyn_cast<CXXRecordDecl>(nrd))
                             nested.isSyntheticAggregate = st.req.cxxMode && cxx->isAggregate();
                         std::string nf; int nl = 1, nc = 0;
@@ -5844,20 +5875,23 @@ namespace cflat_cinterop
                                      offset + ctx.getTypeSize(complex->getElementType()), out);
                     return;
                 }
-                const CXXRecordDecl* rd = t->getAsCXXRecordDecl();
+                const RecordDecl* rd = t->getAs<RecordType>() != nullptr
+                    ? t->getAs<RecordType>()->getDecl()->getDefinition() : nullptr;
                 if (rd == nullptr) { out.emplace_back(t, offset); return; }
-                CollectRecordLeaves(ctx, rd->getDefinition(), offset, out);
+                CollectRecordLeaves(ctx, rd, offset, out);
             }
 
-            static void CollectRecordLeaves(const ASTContext& ctx, const CXXRecordDecl* rd, uint64_t offset,
+            // A C struct or union is a RecordDecl too: its leaves are the same walk without bases.
+            static void CollectRecordLeaves(const ASTContext& ctx, const RecordDecl* rd, uint64_t offset,
                                             AbiLeaves& out)
             {
                 if (rd == nullptr || rd->isInvalidDecl() || rd->isDependentContext()) return;
                 const ASTRecordLayout& layout = ctx.getASTRecordLayout(rd);
-                for (const CXXBaseSpecifier& base : rd->bases())
-                    if (const CXXRecordDecl* bd = base.getType()->getAsCXXRecordDecl(); bd != nullptr && !base.isVirtual())
-                        CollectRecordLeaves(ctx, bd->getDefinition(),
-                                            offset + ctx.toBits(layout.getBaseClassOffset(bd)), out);
+                if (const auto* cxx = llvm::dyn_cast<CXXRecordDecl>(rd))
+                    for (const CXXBaseSpecifier& base : cxx->bases())
+                        if (const CXXRecordDecl* bd = base.getType()->getAsCXXRecordDecl(); bd != nullptr && !base.isVirtual())
+                            CollectRecordLeaves(ctx, bd->getDefinition(),
+                                                offset + ctx.toBits(layout.getBaseClassOffset(bd)), out);
                 // An unnamed bit-field is padding: clang's classifiers skip it.
                 for (const FieldDecl* field : rd->fields())
                     if (!field->isUnnamedBitField())
@@ -5878,22 +5912,24 @@ namespace cflat_cinterop
                         return false;
                     members *= count;
                 }
-                else if (const CXXRecordDecl* rd = type->getAsCXXRecordDecl())
+                else if (const RecordType* recordType = type->getAs<RecordType>())   // C struct/union or C++ class
                 {
-                    rd = rd->getDefinition();
+                    const RecordDecl* rd = recordType->getDecl()->getDefinition();
                     if (rd == nullptr || rd->isInvalidDecl() || rd->hasFlexibleArrayMember()) return false;
+                    const auto* cxx = llvm::dyn_cast<CXXRecordDecl>(rd);
                     auto emptyClass = [&](QualType t) {
                         const CXXRecordDecl* record = ctx.getBaseElementType(t)->getAsCXXRecordDecl();
                         return record != nullptr && record->getDefinition() != nullptr && record->isEmpty();
                     };
                     members = 0;
                     uint64_t count = 0;
-                    for (const CXXBaseSpecifier& b : rd->bases())
-                    {
-                        if (emptyClass(b.getType())) continue;
-                        if (!IsHomogeneousFpAggregate(ctx, b.getType(), base, count)) return false;
-                        members += count;
-                    }
+                    if (cxx != nullptr)
+                        for (const CXXBaseSpecifier& b : cxx->bases())
+                        {
+                            if (emptyClass(b.getType())) continue;
+                            if (!IsHomogeneousFpAggregate(ctx, b.getType(), base, count)) return false;
+                            members += count;
+                        }
                     for (const FieldDecl* field : rd->fields())
                     {
                         for (const auto* a = ctx.getAsConstantArrayType(field->getType()); a != nullptr;
@@ -5923,12 +5959,12 @@ namespace cflat_cinterop
 
             // True when clang passes this class by value in floating-point registers: an arm64 HFA, or a
             // SysV eightbyte holding only floating members. Integer storage cannot reproduce that.
-            static bool PassedInFpRegisters(const CXXRecordDecl* cxx)
+            static bool PassedInFpRegisters(const RecordDecl* record)
             {
-                const ASTContext& ctx = cxx->getASTContext();
+                const ASTContext& ctx = record->getASTContext();
                 const llvm::Triple& triple = ctx.getTargetInfo().getTriple();
                 if (triple.isOSWindows() && !triple.isAArch64()) return false;
-                const CXXRecordDecl* rd = cxx->getDefinition();
+                const RecordDecl* rd = record->getDefinition();
                 if (rd == nullptr || rd->isInvalidDecl() || rd->isDependentContext()) return false;
                 if (triple.isAArch64())
                 {
@@ -5955,11 +5991,11 @@ namespace cflat_cinterop
             // The scalar leaves of a PassedInFpRegisters class as "f0,f4,i8" (f/d/i + byte offset), so the
             // backend's C rules can read its register class through opaque storage. "" when a leaf has no
             // such spelling (a vector, a 16-bit or extended float, a misaligned one).
-            static std::string FpRecordLeaves(const CXXRecordDecl* cxx)
+            static std::string FpRecordLeaves(const RecordDecl* record)
             {
-                const ASTContext& ctx = cxx->getASTContext();
+                const ASTContext& ctx = record->getASTContext();
                 AbiLeaves leaves;
-                CollectRecordLeaves(ctx, cxx->getDefinition(), 0, leaves);
+                CollectRecordLeaves(ctx, record->getDefinition(), 0, leaves);
                 std::string text;
                 std::unordered_set<std::string> seen;   // union members can share a leaf
                 for (const auto& [type, offset] : leaves)
@@ -5982,6 +6018,16 @@ namespace cflat_cinterop
                             text += (text.empty() ? "" : ",") + leaf;
                 }
                 return text;
+            }
+
+            // clang's register-class verdict for any record: a C struct or union whose IR storage is
+            // integer bytes gets the same leaves a C++ class does (the backend reads them, see RawRecord).
+            // "n" = clang computed the verdict and the record is not passed in FP registers: an
+            // outer record is never an HFA just because its members' float leaves add up.
+            static void SetRecordFpClass(const RecordDecl* rd, RawRecord& rec)
+            {
+                rec.passedInFpRegisters = PassedInFpRegisters(rd);
+                rec.fpLeaves = rec.passedInFpRegisters ? FpRecordLeaves(rd) : std::string("n");
             }
 
             void CollectCxxMembers(const CXXRecordDecl* cxx, RawRecord& rec,
@@ -6018,29 +6064,11 @@ namespace cflat_cinterop
                 rec.hasTrivialMoveAssign = cxx->hasSimpleMoveAssignment()
                                         && cxx->hasTrivialMoveAssignment();
                 rec.hasTrivialDtor = !cxx->hasNonTrivialDestructor();
-                if (st.ci != nullptr && st.ci->hasSema())
-                {
-                    Sema& sema = st.ci->getSema();
-                    const auto rvalue = ResolveSameClassAssignment(sema, cxx, false, false);
-                    const auto constRvalue = ResolveSameClassAssignment(sema, cxx, true, false);
-                    const auto lvalue = ResolveSameClassAssignment(sema, cxx, false, true);
-                    const auto constLvalue = ResolveSameClassAssignment(sema, cxx, true, true);
-                    rec.moveAssignBindsConstRef = rvalue.selectsConstRef;
-                    rec.moveAssignConstSourceBindsConstRef = constRvalue.selectsConstRef;
-                    const bool referenceDeleted = lvalue.referenceDeleted || constLvalue.referenceDeleted
-                        || rvalue.referenceDeleted || constRvalue.referenceDeleted;
-                    rec.assignRefusedMask = static_cast<uint8_t>(
-                        (lvalue.refused ? cflat_cinterop::CxxAssignRefusedLvalue : 0)
-                        | (constLvalue.refused ? cflat_cinterop::CxxAssignRefusedConstLvalue : 0)
-                        | (rvalue.refused ? cflat_cinterop::CxxAssignRefusedRvalue : 0)
-                        | (constRvalue.refused ? cflat_cinterop::CxxAssignRefusedConstRvalue : 0)
-                        | (referenceDeleted ? cflat_cinterop::CxxAssignRefusedReferenceMember : 0));
-                }
+                SetAssignmentRefusals(cxx, rec);
                 rec.paramDestroyedInCallee = cxx->isParamDestroyedInCallee();
                 rec.canPassInRegisters = cxx->canPassInRegisters();
                 rec.isEmptyRecord = cxx->isEmpty();
-                rec.passedInFpRegisters = PassedInFpRegisters(cxx);
-                if (rec.passedInFpRegisters) rec.fpLeaves = FpRecordLeaves(cxx);
+                SetRecordFpClass(cxx, rec);
                 rec.copyCtorRefusedMask = ResolveSameClassCopyCtorMask(cxx);
                 rec.hasDefaultCtor = cxx->hasDefaultConstructor();
                 rec.hasCopyCtor = cxx->hasCopyConstructorWithConstParam()
@@ -7427,6 +7455,8 @@ namespace cflat_cinterop
                 rec.alignBytes = layout.getAlignment().getQuantity();
                 // #pragma pack(N) yields MaxFieldAlignmentAttr, not PackedAttr.
                 rec.isPacked = rd->hasAttr<PackedAttr>() || rd->hasAttr<MaxFieldAlignmentAttr>();
+                // A C++ class gets this from CollectCxxMembers; a C struct or union only here.
+                if (!llvm::isa<CXXRecordDecl>(rd)) SetRecordFpClass(rd, rec);
                 std::vector<const CXXMethodDecl*> memberDecls;
                 bool flattened = false;
                 if (const auto* cxx = llvm::dyn_cast<CXXRecordDecl>(rd))

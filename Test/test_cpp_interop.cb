@@ -2214,6 +2214,32 @@ int CppDtorOrderCases()
     return 0;
 }
 
+// TEMPORDER: a CFlat struct temporary and an imported C++ class temporary of one statement die in one
+// reverse construction order. The CFlat dtor calls the same cppdtorord.mark as the C++ class.
+struct TordMixK
+{
+    int v = 0;
+    ~TordMixK() { cppdtorord.mark(v); }
+    int get() { return v; }
+};
+TordMixK tordMixMk(int n) { TordMixK k = {v = n}; return k; }
+int CFlatMixTempOrderCases()
+{
+    cppdtorord.reset();
+    int mixDecl = tordMixMk(1).get() + cppdtorord.C(5).v;
+    if (mixDecl != 6 || cppdtorord.order() != 51) return 3901;
+    cppdtorord.reset();
+    int mixCall = cppdtorord.pick(cppdtorord.C(5), cppdtorord.C(6)) + tordMixMk(1).get();
+    if (mixCall != 57 || cppdtorord.order() != 165) return 3902;
+    cppdtorord.reset();
+    int mixMethod = cppdtorord.C(5).member(cppdtorord.C(6)) + tordMixMk(1).get();
+    if (mixMethod != 57 || cppdtorord.order() != 165) return 3903;
+    cppdtorord.reset();
+    int mixArm = 1 ? tordMixMk(1).get() + cppdtorord.C(5).v : 0;
+    if (mixArm != 6 || cppdtorord.order() != 51) return 3904;
+    return 0;
+}
+
 cpppoly.Right* DaReturnRight(int k, cpppoly.Both* b, cpppoly.Right* r)
 {
     return k > 0 ? b : r;
@@ -29023,7 +29049,8 @@ extern int main()
             Lambda<int(int)> capR = (int x) => { return capN + x; };
             if (cppi.reuse_moved(move capR) != 126) return 3248;
             string capRs = "abcdefghijklmnopqrstuvwxyz0123456789";
-            Lambda<int(int)> capRS = (int x) => { return capRs.length() + x; };
+            string capRsTaken = capRs.copy();
+            Lambda<int(int)> capRS = (int x) => { return capRsTaken.length() + x; };
             if (cppi.reuse_moved(move capRS) != 78) return 3249;
             // Per-field move: a captured closure keeps its code and moves its own env (nested
             // int 126, nested string 78); mixed int + string keeps n, empties s (198).
@@ -30461,6 +30488,8 @@ extern int main()
     if (refResult != 0) return refResult;
     int dtorOrderResult = CppDtorOrderCases();
     if (dtorOrderResult != 0) return dtorOrderResult;
+    int cflatMixOrderResult = CFlatMixTempOrderCases();
+    if (cflatMixOrderResult != 0) return cflatMixOrderResult;
 
     // Character literal identity crosses each C++ overload boundary as char.
     std.string literalBase = std.string("hi");

@@ -4391,7 +4391,7 @@ void MainListener::PreDeclareInstantiationMembers(
                 });
         // Half the members are declared: an instance a signature names is only laid out.
         llvm::SaveAndRestore resolving(signaturesOnly_, true);
-        for (auto func : functionList)
+        for (auto func : NonConstMembersFirst(functionList))
         {
             if (func->genericTypeParameters() != nullptr) continue;
             if (IsReturnBlockFunction(func))

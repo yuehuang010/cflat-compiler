@@ -378,6 +378,7 @@ struct GenericTemplateState
         std::vector<CFlatParser::FunctionDefinitionContext*>>>                  structMethodBodies;
     // Non-generic struct types with a user-written no-arg constructor: a global default fold never runs it.
     std::unordered_set<std::string>                                             userDefaultCtorTypes;
+    std::unordered_set<std::string>                                             userDestructorTypes;
     std::unordered_map<std::string, CFlatParser::ClassDefinitionContext*>       genericClassTemplates;
     std::unordered_map<std::string, std::vector<std::string>>                   genericStructTypeParams;
     // Parallel to the type-parameter vectors: empty means a TYPE parameter; otherwise this is
@@ -2325,10 +2326,23 @@ public:
         }
     };
 
+    // A declared default of a bitfield packed into a storage slot (`int f : 3 = 1;`).
+    struct BitfieldDefault
+    {
+        std::string Name;
+        std::string TypeName;
+        unsigned BitOffset = 0;
+        unsigned BitWidth = 0;
+        bool IsUnsigned = false;
+        CFlatParser::InitializerContext* Initializer = nullptr;
+    };
+
     struct DeclTypeAndValue : public TypeAndValue
     {
         // Used for delayed Initialization
         CFlatParser::InitializerContext* Initializer = nullptr;
+        // Storage slot only: the declared defaults of the bitfields packed into it, in bit order.
+        std::vector<BitfieldDefault> BitfieldDefaults;
 
         // The BARE brace spelling of a field default (`Inner i { x = 1 };`, no '='), which the
         // grammar hangs on initDeclarator itself so `Initializer` is null for it.
@@ -2685,6 +2699,9 @@ public:
         ColdField<std::string> OwningStructName;    // when this NamedVariable is a struct-field access, the field's owning struct
         ColdField<std::string> FieldName;           // when this NamedVariable is a struct-field access, the field name
         ColdField<std::string> FieldPathText;       // source spelling of a field path, e.g. "w.inner.b"
+        // An operator receiver's written name, read only by ReceiverConstAsSpelled (CallerName would
+        // also feed move tracking). Not cached.
+        ColdField<std::string> ConstReceiverText;
         // A receiver passed as a copy (a native member operator's left operand): the caller's
         // own object, which decides whether the call is on a const receiver. Not cached.
         // Canonical move path below CallerName, with compile-time array indices only.
@@ -2926,6 +2943,8 @@ public:
         bool IsBonded : 1 = false;           // compile-time: true when this variable holds a bonded (borrowed) return value
         bool BondByAddress : 1 = false;      // bond originates from a by-address lambda capture; reassigning the source is safe
         bool ContainsBondedClosure : 1 = false; // a field stores a closure borrowing the holder's frame
+        bool HasKeptClosureBorrow : 1 = false;  // source side: a field or callee holds a closure borrowing this
+        bool MovedByLeavingClosure : 1 = false; // moved into a closure at a leave only the store predicate sees
         bool FieldPathThroughPointer : 1 = false; // a field path crossed a pointer or heap object
         bool FieldPathHasPointerDereference : 1 = false;
         bool FieldPathPointerFrameLocal : 1 = false; // positive proof that the crossed pointer targets this frame
@@ -2942,6 +2961,8 @@ public:
         // Range-for variables borrow the current collection element. The slot is rebound for each
         // iteration, so it must never be treated as an owning value or a movable whole-local.
         bool IsRangeForBorrow : 1 = false;
+        // An element read of an owned (non-view) fixed array: its string owner is the array, whatever the base.
+        bool IsFixedArrayElementRead : 1 = false;
         // Set alongside IsBorrowed when the borrow was read out of a FIELD of the origin rather
         // than being the origin itself, so no diagnostic prescribes `move <origin>` (another object).
         bool BorrowedThroughField : 1 = false;
@@ -3357,6 +3378,37 @@ public:
         llvm::BasicBlock* elseBlock = nullptr; // short-circuit condition.
         bool isFunction = false;
         std::string functionName;
+        // Set while a field default is evaluated: named locals and arguments of this frame are
+        // invisible to name lookup (`this` stays). Cleanup and ownership scans ignore it.
+        bool fieldDefaultHidden = false;
+        // Every name lookup in a frame goes through these two, so no site checks one half and
+        // misses the other. A hidden frame shows no local and no argument except `this`.
+        NamedVariable* FindVisibleLocal(const std::string& name)
+        {
+            if (fieldDefaultHidden) return nullptr;
+            auto it = namedVariable.find(name);
+            return it == namedVariable.end() ? nullptr : &it->second;
+        }
+        const NamedVariable* FindVisibleLocal(const std::string& name) const
+        {
+            if (fieldDefaultHidden) return nullptr;
+            auto it = namedVariable.find(name);
+            return it == namedVariable.end() ? nullptr : &it->second;
+        }
+        NamedVariable* FindVisibleArgument(const std::string& name)
+        {
+            auto it = functionArgument.find(name);
+            if (it == functionArgument.end()) return nullptr;
+            if (fieldDefaultHidden && !name.ends_with("__") && name != "this") return nullptr;
+            return &it->second;
+        }
+        const NamedVariable* FindVisibleArgument(const std::string& name) const
+        {
+            auto it = functionArgument.find(name);
+            if (it == functionArgument.end()) return nullptr;
+            if (fieldDefaultHidden && !name.ends_with("__") && name != "this") return nullptr;
+            return &it->second;
+        }
 
         // Set when this scope was entered via a `lock` statement. unlock() is called
         // on scope exit (return, or normal block close). A multi-lock `lock(a, b)`
@@ -3567,6 +3619,8 @@ public:
         size_t column = 0;
     };
     FragmentDiagnosticAnchor fragmentDiagnosticAnchor_;
+    // Added to the headline of a diagnostic raised while `field(a, b)` of a constructor list is built.
+    std::string constructedFieldNote_;
     TypeAndValue lastCallReturnType;       // set by CreateOverloadedFunctionCall for post-call TypeAndValue queries
     struct DeferredCxxBraceCall
     {
@@ -4730,6 +4784,8 @@ private:
         llvm::BasicBlock* Block;
         llvm::Value* LiveFlag = nullptr;
         uint64_t ArrayCount = 0;
+        bool FilledAtCall = false; // copied into its slot after `Made`, the instruction that produced it
+        const llvm::Value* Made = nullptr;
     };
     std::vector<PendingOwnedStructTemp> pendingOwnedStructTemps;
     // Loaded struct operand -> the expression result it came from (NoteOperandSource).
@@ -5137,8 +5193,9 @@ private:
     void EmitError(std::string message, const std::string& sourceMessage = {},
                    bool positioned = true) const;
     mutable size_t emitErrorCount_ = 0;  // every EmitError; a memoized cleanup region must add none
+    // `hint`: an already localized continuation ("; ...") of the message.
     void LogErrorMessage(const std::string& englishTemplate,
-                         const std::vector<std::string>& arguments = {}) const;
+                         const std::vector<std::string>& arguments = {}, const std::string& hint = {}) const;
     // The one refusal for a generic that comes back to itself past its limit (types and functions).
     // Returns false after reporting; true while the chain is within every limit.
     bool CheckGenericNestingLimit(const GenericTemplateState::Chain& chain, size_t maxGrown) const;
@@ -5343,9 +5400,31 @@ private:
     EmptyFastSet<std::string> companionFunctionNames_;
 
     std::vector<StackState> stackNamedVariable;
+    // Scope depth each named local's storage was declared at; outlives tests in the ownership walks, which run
+    // after the scopes are popped.
+    std::unordered_map<const llvm::Value*, size_t> localScopeDepth_;
+public:
+    // A local that adopts another storage (a call's result temp) is declared at this depth.
+    void RecordLocalScopeDepth(const llvm::Value* storage) { localScopeDepth_[storage] = stackNamedVariable.size(); }
+private:
     std::unordered_map<const antlr4::ParserRuleContext*, std::unordered_set<std::string>>
         lexicalAggregateMemberNameCache_;
     uint64_t nextDeclSequence = 1;
+public:
+    uint64_t PeekDeclSequence() const { return nextDeclSequence; }
+    void MarkKeptClosureBorrow(const std::vector<std::string>& sources);
+    // The receiver of a core list/dictionary subscript call that produced `reference`, else null.
+    // `pointerElement` is set when the element is itself a pointer: `reference` is then its value.
+    llvm::Value* CoreSubscriptReceiver(llvm::Value* reference, bool namedAccessors = false,
+        bool* pointerElement = nullptr);
+    // Releases of a slot inside a local holder, kept only if the holder is never shared.
+    void DeferHolderSlotRelease(llvm::CallInst* release, llvm::Value* slot);
+    void DropSharedHolderReleases();
+    bool IsCoreContainerMethod(const FunctionSymbol& symbol) const;
+    // The way out named by a refused leaving closure: empty when no source calls for one.
+    std::string BondedCopyHint(const std::vector<std::string>& sources);
+    std::vector<std::pair<llvm::WeakTrackingVH, llvm::WeakTrackingVH>> holderSlotReleases_;
+private:
     // Per-llvm::Function move-event log (move-dataflow). Appended in emission
     // order; consumed and cleared by RunMoveDataflow. Cleared by ResetForReanalysis.
     EmptyFastMap<llvm::Function*, std::vector<movedf::Event>> moveEventLog_;
@@ -5696,6 +5775,8 @@ private:
     // Free functions whose whole body is `return <param>;` (ForwardRefScanner, from the parse tree),
     // keyed by the declared callee: an alias-origin read may run before that callee's body exists.
     EmptyFastMap<const llvm::Function*, int> aliasIdentityParams;
+    // Body of every CFlat function that takes a closure (ForwardRefScanner), imported files included.
+    EmptyFastMap<const llvm::Function*, CFlatParser::FunctionDefinitionContext*> closureTakingBodies;
     std::function<NamedVariable(const std::string&, size_t, const TypeAndValue&,
                                 std::vector<NamedVariable>&)>
         cflatDefaultArgumentEvaluator;
@@ -7625,6 +7706,22 @@ private:
     };
     std::vector<ChainKeptRelease> chainKeptReleases_;
     void ResolveChainKeptReleases();
+    // A value through which the block a chain stored into a holder can still be reached.
+    struct HolderRef
+    {
+        const llvm::Value* Value;
+        unsigned Level;     // loads left to the block; 0: the block, or an aggregate holding it
+        int64_t At;         // byte offset of the block in that object or aggregate; -1 = not known
+        unsigned Locals;    // bit i: the pointer after i loads addresses a local's own storage
+    };
+    struct HolderCalleeVerdict { bool Escapes = true; std::vector<HolderRef> HandedBack; };
+    std::map<std::tuple<const llvm::Function*, unsigned, unsigned, int64_t, unsigned>, HolderCalleeVerdict>
+        holderCalleeVerdicts_;
+    std::map<std::tuple<const llvm::AllocaInst*, unsigned, int64_t, int64_t>, bool> holderVerdicts_;
+    bool SettledHolderEscapes(const llvm::AllocaInst* holder, unsigned level, int64_t at, int64_t elementAt);
+    bool HolderRefEscapes(const HolderRef& root, const llvm::AllocaInst* holder, std::vector<HolderRef>* handedBack,
+                          int64_t elementAt, bool judgeCalls, int depth);
+    bool DestructorKeepsField(const llvm::Value* destination);
     void EmitWithheldRelease(llvm::IRBuilderBase& at, llvm::Value* ownFlag, llvm::Value* slot,
                              llvm::Type* slotType, llvm::Value* joined);
     // The named local's slot a chain middle (`x = <value>`) stored `value` into, or null.
@@ -7818,13 +7915,14 @@ private:
     // The operator lowering already owns this `?:` operand's temporary.
     void NoteOperandTempRegistered(llvm::Value* value, const std::string& typeName);
     llvm::Value* OperatorReceiverTempSlot(const NamedVariable& arg);
-    void OwnOperatorReceiverTemp(llvm::Value* slot, const std::string& typeName);
+    void OwnOperatorReceiverTemp(llvm::Value* slot, const std::string& typeName, const llvm::Value* made);
     // A temporary left operand beside a consuming free overload: owned only if a borrower is chosen.
     struct PendingOperatorReceiver
     {
         llvm::Value* Slot = nullptr;
         std::string TypeName;
         std::vector<std::string> Consumers;    // UniqueNames of the overloads that take ownership
+        const llvm::Value* Made = nullptr;     // the value copied into Slot
     };
     PendingOperatorReceiver pendingOperatorReceiver_;
     static void CopyArgumentOwnershipFacts(NamedVariable& argument, const NamedVariable& source);
@@ -8672,6 +8770,8 @@ private:
     void RegisterOwnedStructTemp(llvm::Value* alloca, const std::string& typeName);
     // Same, destroyed only when the i1 at `liveFlag` is set (a conditionally constructed temp).
     void RegisterOwnedStructTemp(llvm::Value* alloca, const std::string& typeName, llvm::Value* liveFlag);
+    // A by-value argument `made` earlier in the statement: listed before the temps created after it.
+    void RegisterOwnedArgumentTemp(llvm::Value* alloca, const std::string& typeName, const llvm::Value* made);
     // `?.` result slot -> the i1 its null path clears. A `?:` adopting the slot takes the flag over.
     std::unordered_map<const llvm::Value*, llvm::AllocaInst*> nullConditionalBuiltFlags_;
     // (destination, flag) of each adopted slot: only a `?:` result takes a flag, not one of its fields.
@@ -8870,6 +8970,7 @@ private:
         size_t Structs  = 0;
         size_t Ptrs     = 0;
         size_t NewPtrs  = 0;
+        bool operator==(const OwnedTempMark&) const = default;
     };
 
     // Drop the ledger entries added since index `from`, preserving only the entry for `keep`.
@@ -9565,7 +9666,7 @@ private:
     struct UnwindPartialEntry
     {
         // StaticFlag: a static local's run-once flag (V), cleared so the next entry re-runs its initializer.
-        enum class Kind { Value, Slot, Members, CxxHeap, CxxHeapArray, CflatHeap, UserNewHeap, ArrayPrefix, StaticFlag } K;
+        enum class Kind { Value, Slot, Members, CxxHeap, CxxHeapArray, CflatHeap, UserNewHeap, ArrayPrefix, StaticFlag, OwnedPtr } K;
         llvm::Value* V;
         std::string TypeName;
         llvm::Function* Fn;
@@ -9590,6 +9691,8 @@ private:
     void NoteUnwindPartial(UnwindPartialEntry::Kind kind, llvm::Value* v, const std::string& typeName,
                            uint64_t allocAlign = 0, llvm::Value* count = nullptr);
     void EmitUnwindPartialRelease(const UnwindPartialEntry& e);
+    // A fresh owned pointer / `move` interface no statement-temp ledger holds yet.
+    void NoteUnwindOwnedPointer(llvm::Value* v, const std::string& typeName, uint64_t allocAlign, bool owned);
     void NoteUnwindArrayPrefix(llvm::Value* base, llvm::Type* elemTy, llvm::Value* count,
                                const std::string& elemTypeName);
     // Construct `n` contiguous elements at `base` with `emitElem`; an unwind out of element i
@@ -11066,6 +11169,31 @@ public:
     bool IsCFlatVariableBinding(const std::string& name);
     // Overload candidates CFlat holds under this (resolved) name, or null when there are none.
     const std::vector<FunctionSymbol>* FindCFlatCallCandidates(const std::string& name) const;
+    // Non-core operator overloads that CreateOverloadedFunctionCall selected; read as a before/after delta.
+    int userOperatorCallCount_ = 0;
+    // "operator+" etc. of every non-core operator overload registered; a stale entry only costs a probe.
+    std::unordered_set<std::string> userOperatorNames_;
+    // A non-core CFlat operator takes a struct operand by value: it may consume the operand.
+    bool userOperatorTakesByValue_ = false;
+    void NoteUserOperator(const std::string& name, const FunctionSymbol& symbol);
+    // Whether the operator token may resolve to a user overload (C++ class operators bind lazily).
+    bool MayBeUserOperatorToken(const std::string& token) const;
+    bool HasUserOperators() const
+    { return !userOperatorNames_.empty() || !cxxRecordEntries_.empty() || HasGenericOperatorTemplates(); }
+    bool HasGenericOperatorTemplates() const;
+    mutable std::pair<size_t, bool> genericOperatorTemplates_{ 0, false };   // {map size, answer}
+    // Set during the assignment order probe: which call arguments bound to a parameter that may take them.
+    struct ArgumentBindings
+    {
+        std::unordered_set<const antlr4::tree::ParseTree*> Borrowed, Taken;
+        std::unordered_set<const llvm::Value*> TakenStorage, BorrowedStorage;
+        void Note(const antlr4::tree::ParseTree* argument, const llvm::Value* storage, bool takes)
+        {
+            (takes ? Taken : Borrowed).insert(argument);
+            if (storage != nullptr) (takes ? TakenStorage : BorrowedStorage).insert(storage);
+        }
+    };
+    ArgumentBindings* argumentBindings_ = nullptr;
     // TERNELIDE: targetType's one one-argument (non-copy/move) constructor is non-explicit and takes
     // resultType by value or `&&`: a call returning resultType builds that parameter in place.
     bool CxxBraceCallResultConverts(const std::string& resultType, const std::string& targetType) const;
@@ -14072,12 +14200,22 @@ public:
             && userNoArgCtorTypes_.count(typeName) == 0;
     }
     // Written constructors, noted with the layout and shared by every file of the compile.
-    void NoteUserConstructor(const std::string& typeName, bool noArg)
+    // `noArg`: the type has a no-argument constructor; `listNoArg`: this one is it, with a list.
+    void NoteUserConstructor(const std::string& typeName, bool noArg, bool hasInitializerList, bool listNoArg)
     {
+        if (!hasInitializerList) bodyCtorTypes_.insert(typeName);
         userCtorTypes_.insert(typeName);
         if (noArg) userNoArgCtorTypes_.insert(typeName);
+        if (listNoArg) listNoArgCtorTypes_.insert(typeName);
     }
     bool HasUserConstructor(const std::string& typeName) const { return userCtorTypes_.count(typeName) != 0; }
+    // Every written constructor has a `: field(e)` list, so each is checked for omitted members.
+    bool AllUserCtorsHaveInitializerList(const std::string& typeName) const
+    {
+        return userCtorTypes_.count(typeName) != 0 && bodyCtorTypes_.count(typeName) == 0;
+    }
+    // Its no-argument constructor has a list, and was checked for the members the list omits.
+    bool HasNoArgListConstructor(const std::string& typeName) const { return listNoArgCtorTypes_.count(typeName) != 0; }
     bool HasUserNoArgConstructor(const std::string& typeName) const { return userNoArgCtorTypes_.count(typeName) != 0; }
     // Built-in structs whose fields carry no initializers (the compiler declares them, nothing to
     // walk). Kept across ResetForReanalysis, unlike the walk facts above.
@@ -14085,6 +14223,8 @@ public:
     EmptyFastSet<std::string> walkedStructDefinitions_;
     EmptyFastSet<std::string> userNoArgCtorTypes_;
     EmptyFastSet<std::string> userCtorTypes_;
+    EmptyFastSet<std::string> bodyCtorTypes_;
+    EmptyFastSet<std::string> listNoArgCtorTypes_;
 
     // T272: true when a CFlat struct declares no constructor that takes parameters (only the
     // synthesized no-arg one, or none): a constructor call with arguments can never bind to it.
@@ -14998,6 +15138,7 @@ public:
         // not - clang refuses default construction from outside the class.
         return HasNonPublicCxxDefaultCtor(typeName);
     }
+    void RefuseUnavailableNestedCxxDefault(const std::string& typeName, bool hasArguments);
     bool HasUnavailableNestedCxxDefault(const std::string& typeName,
                                         std::string* unavailableType = nullptr,
                                         bool checkCxxType = false);
@@ -15466,10 +15607,12 @@ public:
     void RegisterPendingSyntheticCRecord(const std::string& ctype);
     // C++ records laid out with an opaque-bytes field, keyed by LLVM type (BindLazyCxxStdField).
     EmptyFastMap<llvm::StructType*, std::string> cxxOpaqueFieldOwners_;
-    // Imported classes clang passes in FP registers: byte offset and type of every scalar leaf, so the
-    // C rules classify them right whatever storage CFlat gives them.
-    EmptyFastMap<llvm::StructType*, std::vector<std::pair<uint64_t, llvm::Type*>>> cxxFpRecordLeaves_;
-    void RecordCxxFpRecordLeaves(const std::string& typeName, const std::string& leaves);
+    // Records (C or C++) clang passes in FP registers: byte offset and type of every scalar leaf, so
+    // the C rules classify them right whatever integer storage CFlat gives them.
+    EmptyFastMap<llvm::StructType*, std::vector<std::pair<uint64_t, llvm::Type*>>> fpRecordLeaves_;
+    // Records whose clang verdict is "not passed in FP registers" (RawRecord::fpLeaves == "n").
+    std::set<llvm::StructType*> fpRecordNotPassed_;
+    void RecordFpRecordLeaves(const std::string& typeName, const std::string& leaves);
     // Fields of imported records too deep to carry (opaque bytes): a read is refused, layout stays.
     EmptyFastMap<llvm::StructType*, std::set<std::string>> tooDeepOpaqueFields_;
     bool IsTooDeepOpaqueField(llvm::StructType* owner, const std::string& field) const
@@ -16591,6 +16734,8 @@ public:
     // Returns the 0-based stack depth where name is declared, SIZE_MAX if not found.
     // Searches both functionArgument and namedVariable in each frame (innermost first).
     size_t FindVariableScopeDepth(const std::string& name) const;
+    // Same, over every frame: for lifetime questions, where a field default hides nothing.
+    size_t FindVariableFrameDepth(const std::string& name) const;
 
     // Returns the name of a live bonded local that currently borrows from sourceName, or "" if none.
     std::string FindActiveBondBorrower(const std::string& sourceName) const;
@@ -16598,6 +16743,9 @@ public:
     // Clears the bond on a local variable (called when the bonded variable is reassigned).
     void ClearVariableBond(const std::string& name);
 
+    // Set while a join arm (`{ f = c ? q : r }`) stores: taking `q` nulls its slot at run time only, as
+    // `h.f = c ? q : r` does, so no compile-time move is recorded for the variable.
+    bool joinArmStore_ = false;
     void MarkVariableMoved(const std::string& name, bool pointeeMove = false);
 
     // Mark a local whose ownership was boxed into an interface ('IFace x = ptr'). Distinct from
@@ -17670,6 +17818,8 @@ public:
                                        const std::string& functionName, const std::string& receiverText = {});
     // Why `self` is a const receiver (#8 object and reason); false when it is not one.
     bool ConstReceiverReason(const NamedVariable& self, std::string& object, std::string& reason) const;
+    bool NamesConstObject(const NamedVariable& self) const;
+    std::optional<bool> ReceiverConstAsSpelled(const NamedVariable& self, const llvm::Value* address) const;
     // #10: `impl` implements const interface method `ifaceName.member`; judged at module end.
     void RecordConstInterfaceImplementer(const FunctionSymbol& impl, const std::string& structName,
                                          const std::string& ifaceName, const std::string& member);
@@ -18920,7 +19070,8 @@ public:
     // 445: request markers are named "<owner hash>-<disk key>.rq" so a prune opens only its owner's files.
     // 446: in-scope header paths resolve SDK symlinks before comparing Clang source locations.
     // 449: header harvest keys name the macOS sysroot; entries parsed under another SDK missed.
-    static constexpr int kCHeaderCacheVersion = 449;
+    // 450: C records store FP-register leaves or "n", unnamed member types their special-member facts.
+    static constexpr int kCHeaderCacheVersion = 450;
     static std::string CompilerBuildStamp();
     static std::string EffectiveBuildStamp();
     // THE switch for "the compiler build is part of cache entry validity": header/request

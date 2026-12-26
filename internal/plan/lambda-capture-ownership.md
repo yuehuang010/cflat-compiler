@@ -1,6 +1,6 @@
 # Lambda captures: borrow while it stays, move when it leaves (design, 2026-12-16)
 
-Status: PHASES 0-3 LANDED (box 22 LAMSELF, LAMMOVE, LAMMOVE3; phase 3 by assumption), 4-5 RULED 2026-12-24 (holds lifted, see "Rulings 2026-12-24" at the end). Fable design 2026-12-16, main-session reviewed. The section 7 questions were put to the
+Status: PHASES 0-3 LANDED (box 22 LAMSELF, LAMMOVE, LAMMOVE3; phase 3 by assumption), PHASE 4 LANDED b3a0be17f (box 23 LAMMOVE4), 5 RULED 2026-12-24 (holds lifted, see "Rulings 2026-12-24" at the end). Fable design 2026-12-16, main-session reviewed. The section 7 questions were put to the
 maintainer the same day; answer: "I don't have time to answer questions. Carry on what can do." Nothing here is a maintainer ruling
 except the fixed direction below. Working assumptions (main session, veto open), chosen so that no program that compiles today
 changes its result: (1) a plain-data struct MOVES into a leaving closure; (2) closure `.copy()` unchanged until phase 5; then a compile
@@ -206,6 +206,25 @@ taken (2026-09-03 slot-move rule); raw pointer and `this` captures stay untracke
 
 Not filed anywhere (read-only run), worth an issue each: p31 / q10 use-after-free through an escaping closure; p13b closure outliving
 a borrowed interface value's object; p33 garbage in an uninitialized `Lambda<>` local.
+
+### Leave completion as landed (box 23 LAMLEAVE cd39efda3, 2026-12-25)
+
+A closure LITERAL moves its captures wherever a borrow would be refused: a field or a store through a pointer, an element,
+`list.add` / `d[k] =`, a consuming argument, a wider scope, also in a loop when the source is declared in the loop. Kept refused:
+a destination whose root local is itself captured, a source another staying closure still borrows, `outerloop` (source declared
+outside the loop). `return s` after `p.h = () => s.v` reports the moved variable. Overwriting an element of a list / dictionary
+LOCAL whose address never escapes releases the old closure; through a pointer, parameter or heap object it still leaks.
+Open, by weight:
+- A callback that replaces itself (`gb.h = ...`, `this.h = ...`) and then reads a capture is a use after free: globals and own
+  fields release the old environment at the store. Older than this change for captures of an int; a literal over an owned local
+  now reaches it too. Cure: a busy mark in the environment header, set around each closure call and freed by the last leaving
+  call; that would also allow releasing through pointers.
+- A capture of a move-only type (owns a pointer or `unique` and has no `copy()`) stays refused at every leave until phase 5,
+  because a closure can still be copied; at a field store the message is still "bonded value cannot be stored ...".
+- Refused although fine: a closure over `s` as an earlier call argument (`count(d, (int x) => x > s.v); p.h = () => s.v;`), or
+  `&s` passed to a call before. `T c = s.copy();` and capturing `c` works; the message does not say so.
+- `f.bs.get(0).h = () => f.n` (accessor instead of `[]`) moves `f` into its own element: leaks with no message.
+- `b.h = nullptr` leaks the environment (`= default` releases it).
 
 ## Rulings 2026-12-24 (phases 4 and 5: holds lifted)
 

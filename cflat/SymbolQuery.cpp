@@ -1190,7 +1190,7 @@ static const SymbolDef* LookupFunction(const LspSymbolIndex& index,
     FunctionSymbolSpelling raw;
     std::string rawFunctionName;
     if (DemangleFunctionSymbol(compiler, name, raw))
-        rawFunctionName = raw.name;
+        rawFunctionName = std::string(StripConstTwinSuffix(raw.name));
     else if (name.size() > 2 && name.front() == '_')
     {
         const size_t end = name.find('$', 1);

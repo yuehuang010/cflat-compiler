@@ -109,6 +109,9 @@ public:
     }
 };
 
+// The call-like suffix that produces the whole value of `node`; null when no single suffix does.
+const void* CxxSretPostfixResultSite(antlr4::tree::ParseTree* node);
+
 // Arm one C++ result destination for a specific call site so nested calls keep their own slots.
 class CxxSretResultSlotScope
 {

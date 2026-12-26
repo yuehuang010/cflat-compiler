@@ -8,6 +8,8 @@ import "library/fnslot_nullmacro.h";
 import "library/c_variadic_aggregate.c";
 import "library/cinterop.c";
 import "thread.cb";
+import "library/lambda_callees.cb";
+import "atomic.cb";
 
 // ── Named functions used throughout ──────────────────────────────────────────
 
@@ -531,7 +533,7 @@ bool testVoidLambda()
 
 Lambda<int()> makeConst()           { return () => { return 7; }; }
 Lambda<int(int)> makeAdder(int n)   { return (int x) => { return x + n; }; }
-Lambda<int()> makeLen(string s)     { return () => { return s.length(); }; }
+Lambda<int()> makeLen(string s)     { string c = s.copy(); return () => { return c.length(); }; }
 
 bool testReturnLambdaLiteral()
 {
@@ -680,13 +682,13 @@ bool testCaptureString()
 {
     bool result = true;
 
-    // string - value copy taken at capture time; outer reassignment invisible
+    // string - borrowed while the closure stays (LAMMOVE4): an outer reassignment is seen
     {
         string label = "world";
         Lambda<int()> getLen = () => { return label.length(); };
         result &= Test("string capture len",    getLen(), 5);
         label = "hi";
-        result &= Test("string capture stable", getLen(), 5);
+        result &= Test("string capture sees outer write", getLen(), 2);
     }
 
     // string equality check inside lambda
@@ -823,17 +825,17 @@ bool testReturnCapturedOwningValue()
         string b = g();
         result &= Test("capture copied into local before rebind 1", a, "m");
         result &= Test("capture copied into local before rebind 2", b, "mn");
-        result &= Test("capture rebind source intact",              s, "m");
+        result &= Test("capture rebind writes reach source",            s, "mnn");
     }
 
-    // A by-value string capture owns one mutable copy; writes persist, but do not reach the source.
+    // A string capture is borrowed while the closure stays: its writes persist and reach the source.
     {
         string s = "xyz";
         Lambda<int()> g = () => { s = s + "!"; return s.length(); };
         result &= Test("mutated capture inner len 1", g(),     4);
         result &= Test("mutated capture inner len 2", g(),     5);
-        result &= Test("mutated capture outer len", s.length(), 3);
-        result &= Test("mutated capture outer val", s,          "xyz");
+        result &= Test("mutated capture outer len", s.length(), 5);
+        result &= Test("mutated capture outer val", s,          "xyz!!");
     }
 
     // Returned values are independent copies of the current environment slot.
@@ -844,7 +846,7 @@ bool testReturnCapturedOwningValue()
         string r2 = g();
         result &= Test("rebound capture value 1", r1, "xyz!");
         result &= Test("rebound capture value 2", r2, "xyz!!");
-        result &= Test("rebound capture source intact", s, "xyz");
+        result &= Test("rebound capture writes reach source", s, "xyz!!");
     }
 
     // The env dies BEFORE the result is read. Pre-fix these returned freed storage and
@@ -899,6 +901,680 @@ bool testReturnCapturedOwningValue()
         result &= Test("captured list read not returned", total(), 10);
     }
 
+    return result;
+}
+
+// LAMMOVE4: a string captured by a closure is borrowed while the closure stays and moved into it when
+// the closure leaves (return, global, consuming argument, nested, loop, Lambda<> parameter).
+Lambda<int()> lm4LeaveLiteral()
+{
+    string s = "ab";
+    return () => { return s.length(); };
+}
+
+Lambda<int()> lm4LeaveRuntime()
+{
+    string s = "" + "abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz";
+    return () => { return s.length(); };
+}
+
+Lambda<int()> lm4LeaveNamed()
+{
+    string s = "abc";
+    Lambda<int()> f = () => { return s.length(); };
+    return f;
+}
+
+Lambda<int()> lm4Global = default;
+
+void lm4SetGlobal()
+{
+    string s = "hello";
+    lm4Global = () => { return s.length(); };
+}
+
+int lm4Consume(move Lambda<int()> f) { return f(); }
+
+int lm4CallParam(Lambda<int()> f) { return f(); }
+
+Lambda<int()> lm4Nested()
+{
+    string s = "abc";
+    return () => { Lambda<int()> inner = () => { return s.length(); }; return inner(); };
+}
+
+Lambda<string()> lm4ReturnsString()
+{
+    string s = "xyz";
+    return () => { return s; };
+}
+
+bool testLammove4StringClosure()
+{
+    bool result = true;
+    result &= Test("lm4 literal leaves short", lm4LeaveLiteral()(), 2);
+    result &= Test("lm4 runtime string leaves", lm4LeaveRuntime()(), 62);
+    result &= Test("lm4 named closure leaves", lm4LeaveNamed()(), 3);
+    lm4SetGlobal();
+    result &= Test("lm4 global store leaves", lm4Global(), 5);
+    {
+        string s = "abcd";
+        result &= Test("lm4 consumed literal captures", lm4Consume(() => { return s.length(); }), 4);
+    }
+    {
+        string s = "abcd";
+        result &= Test("lm4 Lambda parameter borrows", lm4CallParam(() => { return s.length(); }), 4);
+    }
+    result &= Test("lm4 nested closure", lm4Nested()(), 3);
+    {
+        string s = "abc";
+        int total = 0;
+        for (int i = 0; i < 3; i++)
+        {
+            Lambda<int()> f = () => { return s.length(); };
+            total = total + f();
+        }
+        result &= Test("lm4 closure in loop", total, 9);
+    }
+    {
+        string s = "ab";
+        Lambda<int()> f = () => { return s.length(); };
+        s = s + "cd";
+        result &= Test("lm4 stays sees outer write", f(), 4);
+    }
+    {
+        string s = "xyz";
+        Lambda<string()> g = () => { return s; };
+        s = "changed";
+        result &= Test("lm4 string return sees write", g(), "changed");
+    }
+    result &= Test("lm4 returned string", lm4ReturnsString()(), "xyz");
+    return result;
+}
+
+// A callee that only calls its closure borrows it; one that may keep it gets a copy of the string.
+int lm4OnlyCalls(Lambda<int()> f) { return f(); }
+int lm4Forwards(Lambda<int()> f) { return lm4OnlyCalls(f); }
+void lm4Each(Lambda<void(int)> f) { for (int i = 0; i < 3; i++) { f(i); } }
+list<Lambda<int()>> lm4Kept = default;
+void lm4Keep(Lambda<int()> f) { lm4Kept.add(f); }
+void lm4Wrap(Lambda<int()> f) { lm4Global = () => f(); }
+struct Lm4Btn { Lambda<int()> h = default; };
+struct Lm4Src { int v = 0; };
+void lm4Touch(string* p) { }
+void lm4TakeString(move string s) { }
+int lm4Count(Lambda<bool(int)> f) { int n = 0; for (int i = 0; i < 9; i++) { if (f(i)) { n++; } } return n; }
+
+void lm4ArgThenStore(Lm4Btn* b)
+{
+    string s = "" + "abcde";
+    int n = lm4Count((int x) => x > s.length());
+    b.h = () => { return s.length() * 10; };
+}
+
+void lm4ArgThenStoreStruct(Lm4Btn* b)
+{
+    Lm4Src s = { v = 4 };
+    int n = lm4Count((int x) => x > s.v);
+    b.h = () => { return s.v * 10; };
+}
+
+void lm4AddressThenStore(Lm4Btn* b)
+{
+    string s = "" + "abcdef";
+    lm4Touch(&s);
+    b.h = () => { return s.length(); };
+}
+
+Lambda<int()> lm4UsedThenReturned()
+{
+    string s = "" + "abc";
+    Lambda<int()> f = () => { return s.length(); };
+    int n = s.length() + f();
+    return f;
+}
+
+Lambda<int()> lm4InnerCaptured()
+{
+    string s = "" + "abcd";
+    Lambda<int()> inner = () => { return s.length(); };
+    return () => { return inner() + 1; };
+}
+
+Lm4Btn lm4HolderReturned()
+{
+    Lm4Btn b = default;
+    string s = "" + "abcdefg";
+    b.h = () => { return s.length(); };
+    return b;
+}
+
+void lm4LoopOuter(list<Lambda<int()>>* out)
+{
+    string s = "" + "abc";
+    for (int i = 0; i < 3; i++) { out.add(() => { return s.length() + i; }); }
+}
+
+bool testLammove4CopyWhereNotStaying()
+{
+    bool result = true;
+    {
+        string s = "abc";
+        result &= Test("lm4 borrowing argument writes reach source", lm4Forwards(() => { s = s + "d"; return s.length(); }), 4);
+        result &= Test("lm4 borrowing argument source after", s, "abcd");
+        string acc = "";
+        lm4Each((int i) => { acc = acc + "x"; });
+        result &= Test("lm4 callback accumulates", acc, "xxx");
+    }
+    {
+        Lambda<int()> f = default;
+        string s = "abc";
+        f = () => { return s.length(); };
+        s = "abcdef";
+        result &= Test("lm4 assigned local sees write", f(), 6);
+    }
+    {
+        string s = "abc";
+        Lm4Btn b = default;
+        b.h = () => { return s.length(); };
+        s = "abcdefgh";
+        result &= Test("lm4 local holder sees write", b.h(), 8);
+    }
+    {
+        string s = "ab";
+        Lambda<int()> inner = () => { return 7; };
+        Lambda<int()> outer = () => { return inner() + s.length(); };
+        inner = () => { return 1; };
+        s = "abc";
+        result &= Test("lm4 staying closure sees closure write", outer(), 4);
+    }
+    {
+        { string s = "" + "abcde"; lm4Keep(() => { return s.length(); }); lm4Wrap(() => { return s.length() + 1; }); }
+        string junk = "" + "zzzzzzzzzz";
+        result &= Test("lm4 kept by callee", lm4Kept[0](), 5);
+        result &= Test("lm4 wrapped by callee", lm4Global(), 6);
+        lm4Kept.clear();
+    }
+    Lm4Btn b = default;
+    lm4ArgThenStore(&b);
+    result &= Test("lm4 argument then store", b.h(), 50);
+    lm4ArgThenStoreStruct(&b);
+    result &= Test("lm4 struct argument then store", b.h(), 40);
+    lm4AddressThenStore(&b);
+    result &= Test("lm4 address then store", b.h(), 6);
+    result &= Test("lm4 used then returned", lm4UsedThenReturned()(), 3);
+    result &= Test("lm4 inner captured returned", lm4InnerCaptured()(), 5);
+    Lm4Btn r = lm4HolderReturned();
+    result &= Test("lm4 holder returned", r.h(), 7);
+    list<Lambda<int()>> many = default;
+    lm4LoopOuter(&many);
+    result &= Test("lm4 loop over outer string", many[0]() + many[2](), 8);
+    {
+        string s = "" + "abcdefghij";
+        Lambda<int()> f = () => { string t = s + "x"; return t.length(); };
+        lm4TakeString(move s);
+        result &= Test("lm4 borrowed string moved away reads empty", f(), 1);
+    }
+    return result;
+}
+
+// LAMMOVE4: "stays" needs proof. A name with a second meaning, a pointer on the way to the slot or a
+// holder that outlives the string gives the closure a string of its own.
+int lm4Scrub(int n)
+{
+    int[64] a = default;
+    for (int i = 0; i < 64; i++) { a[i] = n * 7 + i; }
+    if (n == 0) { return a[3]; }
+    return lm4Scrub(n - 1) + a[5];
+}
+string lm4Long(string a) { return a + "-0123456789012345678901234567890123456789"; }
+
+void lm4Visit(Lambda<int()> f) { f(); }
+void lm4Slot(Lambda<int()> f) { f(); }
+
+struct Lm4Bus
+{
+    list<Lambda<int()>> hs = default;
+    Lambda<void(Lambda<int()>)> lm4Slot = default;
+    void lm4Visit(Lambda<int()> f) { hs.add(f); }
+    void byMethod() { string s = lm4Long("a"); lm4Visit(() => { return s.length(); }); }
+    void byNamed() { string s = lm4Long("ab"); Lambda<int()> f = () => { return s.length(); }; lm4Visit(f); }
+    void byField() { string s = lm4Long("abc"); lm4Slot(() => { return s.length(); }); }
+    void byClosure(int k) { Lambda<int()> base = () => { return k; }; lm4Visit(() => { return base() + 1; }); }
+};
+
+void lm4ParamNamedLikeFunction(Lambda<void(Lambda<int()>)> lm4Visit)
+{
+    string s = lm4Long("a");
+    lm4Visit(() => { return s.length(); });
+}
+
+namespace Lm4Ns
+{
+    void lm4Visit(Lambda<int()> f) { lm4Kept.add(f); }
+    void go() { string s = lm4Long("a"); lm4Visit(() => { return s.length(); }); }
+}
+
+void lm4ImportedOverload() { string s = lm4Long("a"); string k = "k"; lmImportedWhen(k, () => { return s.length(); }); }
+
+struct Lm4PtrHolder { Lm4Btn* w = nullptr; };
+
+void lm4ThroughField(Lm4Btn* p)
+{
+    string s = lm4Long("a");
+    Lm4PtrHolder f = default;
+    f.w = p;
+    f.w.h = () => { return s.length(); };
+}
+
+void lm4ThroughFieldList(Lm4Btn* p)
+{
+    list<int> xs = default;
+    xs.add(1); xs.add(2);
+    Lm4PtrHolder f = default;
+    f.w = p;
+    f.w.h = () => { return xs.count(); };
+}
+
+void lm4ThroughElement(Lm4Btn* p)
+{
+    string s = lm4Long("ab");
+    list<Lm4Btn*> f = default;
+    f.add(p);
+    f[0].h = () => { return s.length(); };
+}
+
+void lm4ThroughElementList(Lm4Btn* p)
+{
+    list<int> xs = default;
+    xs.add(1); xs.add(2); xs.add(3);
+    list<Lm4Btn*> f = default;
+    f.add(p);
+    f[0].h = () => { return xs.count(); };
+}
+
+struct Lm4Registry
+{
+    list<Lambda<int()>> l = default;
+    list<string> n = default;
+    void on(string k, move Lambda<int()> f) { l.add(move f); n.add(k); }
+};
+
+bool testLammove4StayNeedsProof()
+{
+    bool result = true;
+    {
+        Lm4Bus b = default;
+        b.lm4Slot = (Lambda<int()> f) => { lm4Kept.add(f); };
+        b.byMethod(); b.byNamed(); b.byClosure(5); b.byField();
+        lm4Scrub(20);
+        result &= Test("lm4 method hides a function", b.hs[0](), 42);
+        result &= Test("lm4 method hides a function, named", b.hs[1](), 43);
+        result &= Test("lm4 method hides a function, closure", b.hs[2](), 6);
+        result &= Test("lm4 closure field hides a function", lm4Kept[0](), 44);
+        lm4ParamNamedLikeFunction((Lambda<int()> f) => { lm4Kept.add(f); });
+        Lm4Ns.go();
+        lm4ImportedOverload();
+        lm4Scrub(20);
+        result &= Test("lm4 closure parameter hides a function", lm4Kept[1](), 42);
+        result &= Test("lm4 namespace function hides a function", lm4Kept[2](), 42);
+        result &= Test("lm4 imported overload keeps", lmImportedKept[0](), 42);
+        lm4Kept.clear();
+        lmImportedKept.clear();
+    }
+    {
+        Lm4Btn b = default;
+        lm4ThroughField(&b); lm4Scrub(20);
+        result &= Test("lm4 store through pointer field", b.h(), 42);
+        lm4ThroughFieldList(&b); lm4Scrub(20);
+        result &= Test("lm4 store through pointer field, list", b.h(), 2);
+        lm4ThroughElement(&b); lm4Scrub(20);
+        result &= Test("lm4 store through list element", b.h(), 43);
+        lm4ThroughElementList(&b); lm4Scrub(20);
+        result &= Test("lm4 store through list element, list", b.h(), 3);
+    }
+    {
+        list<Lambda<int()>> hs = default;
+        for (int i = 0; i < 3; i++)
+        {
+            string s = lm4Long("a");
+            Lambda<int()> f = () => { return s.length() + i; };
+            hs.add(f);
+        }
+        string t = lm4Long("ab");
+        Lambda<int()> g = () => { return t.length(); };
+        hs.add(g);
+        t = "abc";
+        result &= Test("lm4 named into an older list", hs[0]() + hs[2](), 86);
+        result &= Test("lm4 named into a same-scope older list", hs[3](), 43);
+        result &= Test("lm4 named into an older list, itself", g(), 43);
+    }
+    {
+        Lm4Registry g = default;
+        { string s = lm4Long("a"); g.on(s, () => { return s.length(); }); }
+        lm4Scrub(20);
+        result &= Test("lm4 string beside a moved closure", g.l[0](), 42);
+        result &= Test("lm4 string beside a moved closure, key", g.n[0].length(), 42);
+    }
+    {
+        string acc = "";
+        lmImportedEach(3, (int i) => { acc = acc + "x"; });
+        result &= Test("lm4 imported callee only calls", acc, "xxx");
+        string seen = "";
+        list<int> xs = default;
+        xs.add(3); xs.add(1); xs.add(2);
+        xs.sort((int a, int b) => { seen = seen + "c"; return a < b; });
+        result &= Test("lm4 sort comparator writes reach source", xs[0] == 1 && seen.length() > 0, true);
+    }
+    return result;
+}
+
+// LAMMOVE4: a use that no leave comes before, and a holder that dies with the string, keep the string.
+long long lm4Live = 0;
+void lm4CountAlloc(void* p, u64 size) { lm4Live++; }
+void lm4CountFree(void* p) { lm4Live--; }
+
+string lm4Seen = "";
+void lm4Use(string s) { lm4Seen = lm4Seen + s.substring(0, 1); }
+
+Lambda<int()> lm4ReturnInArm(int k)
+{
+    string s = lm4Long("a");
+    Lambda<int()> f = () => { return s.length(); };
+    if (k == 0) { return f; }
+    else if (k == 1) { lm4Use(s); return f; }
+    lm4Use(s);
+    return () => { return s.length() + 1; };
+}
+
+Lambda<int()> lm4ReturnInCase(int k)
+{
+    string s = lm4Long("ab");
+    Lambda<int()> f = () => { return s.length(); };
+    switch (k)
+    {
+        case 0: return f;
+        case 1: lm4Use(s); return move f;
+        default: break;
+    }
+    lm4Use(s);
+    return f;
+}
+
+Lambda<int()> lm4ReturnInLoop(int k)
+{
+    string s = lm4Long("abc");
+    Lambda<int()> f = () => { return s.length(); };
+    for (int i = 0; i < 2; i++) { if (i == k) { return f; } lm4Use(s); }
+    return f;
+}
+
+Lambda<int()> lm4StoreThenReturn(int k)
+{
+    string s = lm4Long("abcd");
+    Lambda<int()> f = () => { return s.length(); };
+    if (k == 0) { lm4Kept.add(move f); return () => { return 0; }; }
+    lm4Use(s);
+    return f;
+}
+
+Lambda<int()> lm4ReturnThenInterpolate(int k)
+{
+    string s = lm4Long("a");
+    Lambda<int()> f = () => { return s.length(); };
+    if (k == 0) { return f; }
+    string t = "{s}!";
+    return () => { return t.length(); };
+}
+
+struct Lm4Panel { Lambda<int()> h = default; list<Lambda<int()>> hs = default; };
+
+int lm4OlderHolders()
+{
+    Lm4Panel w = default;
+    list<Lambda<int()>> l = default;
+    Lambda<int()>[2] a = default;
+    string s = lm4Long("a");
+    Lambda<int()> f = () => { return s.length(); };
+    w.h = () => { return s.length(); };
+    w.hs.add(() => { return s.length(); });
+    l.add(() => { return s.length(); });
+    l.add(move f);
+    a[1] = () => { return s.length(); };
+    s = s + "b";
+    lm4Use(s);
+    return w.h() + w.hs[0]() + l[0]() + l[1]() + a[1]() + s.length();
+}
+
+bool testLammove4KeepsUsableString()
+{
+    bool result = true;
+    auto allocHook = __alloc_audit_hook;
+    auto freeHook = __free_audit_hook;
+    int[3] arm = default; int[3] arms = default; int[3] loops = default; int[2] stores = default;
+    int older = 0;
+    int kept = 0;
+    lm4Seen = "";
+    lm4Kept = default;
+    lm4Live = 0;
+    __alloc_audit_hook = lm4CountAlloc; __free_audit_hook = lm4CountFree;
+    for (int k = 0; k < 3; k++)
+    {
+        Lambda<int()> f = lm4ReturnInArm(k);
+        Lambda<int()> g = lm4ReturnInCase(k);
+        Lambda<int()> h = lm4ReturnInLoop(k);
+        lm4Scrub(20);
+        arm[k] = f(); arms[k] = g(); loops[k] = h();
+    }
+    for (int k = 0; k < 2; k++) { Lambda<int()> f = lm4StoreThenReturn(k); lm4Scrub(20); stores[k] = f(); }
+    kept = lm4Kept[0]();
+    lm4Kept = default;
+    older = lm4OlderHolders();
+    string seen = lm4Seen.copy();
+    lm4Seen = "";
+    long long live = lm4Live;
+    __alloc_audit_hook = allocHook; __free_audit_hook = freeHook;
+    result &= Test("lm4 return in an arm", arm[0] * 10000 + arm[1] * 100 + arm[2], 424243);
+    result &= Test("lm4 return in a case", arms[0] * 10000 + arms[1] * 100 + arms[2], 434343);
+    result &= Test("lm4 return in a loop", loops[0] * 10000 + loops[1] * 100 + loops[2], 444444);
+    result &= Test("lm4 store then return", stores[0] + stores[1], 45);
+    result &= Test("lm4 store then return, kept", kept, 45);
+    result &= Test("lm4 older holders of the block copy", older, 42 * 5 + 43);
+    result &= Test("lm4 kept string uses", seen, "aaaaaaaaa");
+    // Only `seen` is left.
+    result &= Test("lm4 kept string live", live == 1, true);
+    result &= Test("lm4 return then interpolate", lm4ReturnThenInterpolate(0)() * 100 + lm4ReturnThenInterpolate(1)(), 4243);
+    return result;
+}
+
+// A closure that writes a string the same expression reads: the read is a temporary copy.
+string lm4First(string a, string b) { return a; }
+string lm4Pair(string a, string b) { return a + "|" + b; }
+int lm4Run(string a, Lambda<int()> f) { int n = f(); return n * 1000 + a.length() + (a.data()[0] == 'a' ? 100 : 0); }
+string lm4Words(string line, Lambda<void(string)> f)
+{
+    string seen = "";
+    for (int i = 0; i < 2; i++) { f(line.substring(i * 5, 5)); seen = seen + line.substring(0, 6); }
+    return seen;
+}
+int lm4Apply(Lambda<int()> f, int k) { return f() + k; }
+
+string lm4ReturnBeside()
+{
+    string s = lm4Long("a");
+    Lambda<string()> g = () => { s = lm4Long("new"); return lm4Long("r"); };
+    return s + g();
+}
+
+string lm4InterpolateBeside()
+{
+    string s = lm4Long("a");
+    Lambda<string()> g = () => { s = lm4Long("new"); return lm4Long("r"); };
+    return "{s}|{g()}";
+}
+
+bool testLammove4ReadBesideWrite()
+{
+    bool result = true;
+    auto allocHook = __alloc_audit_hook;
+    auto freeHook = __free_audit_hook;
+    string[7] seen = default;
+    int[6] runs = default;
+    bool keptView = false;
+    bool keptPointer = false;
+    bool shared = false;
+    lm4Live = 0;
+    __alloc_audit_hook = lm4CountAlloc; __free_audit_hook = lm4CountFree;
+    {
+        string s = lm4Long("a");
+        Lambda<string()> g = () => { s = lm4Long("new"); return lm4Long("r"); };
+        seen[0] = s + g(); s = lm4Long("a");
+        seen[1] = lm4Pair(s, g()); s = lm4Long("a");
+        seen[2] = lm4First(s, g()); s = lm4Long("a");
+        s = s + g();
+        seen[3] = s;
+        seen[4] = lm4ReturnBeside();
+    }
+    {
+        string line = lm4Long("w");
+        seen[5] = lm4Words(line, (string w) => { line = line + w; });
+        seen[6] = line;
+        for (string part in line.split("-")) { line = lm4Long("z"); runs[0] += part.length(); }
+        line = lm4Long("a");
+        runs[1] = lm4Run(line, () => { lm4TakeString(move line); return 1; });
+        line = lm4Long("a");
+        runs[2] = lm4Run(line, () => { string* p = &line; *p = lm4Long("bb"); return 2; });
+        line = lm4Long("a");
+        runs[3] = lm4Run(line, () => { Lambda<void()> q = () => { line = lm4Long("bb"); }; q(); return 3; });
+    }
+    {
+        // A view and a pointer kept past the statement that reads the string.
+        string s = lm4Long("a");
+        Lambda<void()> g = () => { s = lm4Long("new"); };
+        string view = lm4First(s, "");
+        g();
+        keptView = view == lm4Long("a") && s == lm4Long("new");
+        string t = lm4Long("a");
+        Lambda<void()> h = () => { t = lm4Long("new"); };
+        (const char)* p = t.data();
+        h();
+        keptPointer = lm4Long("a") == string(p);
+    }
+    {
+        // Another block's variable of the same name keeps a pointer: this one is still shared.
+        { string s = lm4Long("a"); (const char)* p = s.data(); runs[1] += p[0] == 'a' ? 0 : 1; }
+        string s = lm4Long("a");
+        Lambda<void()> g = () => { s = lm4Long("new"); };
+        g();
+        shared = s == lm4Long("new");
+    }
+    long long live = lm4Live;
+    __alloc_audit_hook = allocHook; __free_audit_hook = freeHook;
+    {
+        // A closure that writes a captured closure has its own: the one that runs is never replaced.
+        int n = 1;
+        Lambda<int()> a = () => { return n; };
+        Lambda<int()> h = () => { a = () => { return n + 100; }; return 10; };
+        runs[4] = lm4Apply(a, h());
+        runs[5] = a();
+    }
+    string a = lm4Long("a"); string r = lm4Long("r");
+    {
+        // A closure called from another lambda's interpolated string is held there: it copies the string.
+        string s = lm4Long("a");
+        Lambda<int()> g = () => { s = s + "b"; return s.length(); };
+        Lambda<string()> o = () => { return "{g()}"; };
+        result &= Test("lm4 interpolated in a lambda", o(), "43");
+        result &= Test("lm4 interpolated in a lambda copies", s.length(), 42);
+    }
+    result &= Test("lm4 operand before a write", seen[0], a + r);
+    result &= Test("lm4 argument before a write", seen[1], a + "|" + r);
+    result &= Test("lm4 returned argument", seen[2], a);
+    result &= Test("lm4 assigned over a write", seen[3], a + r);
+    result &= Test("lm4 return beside a write", seen[4], a + r);
+    result &= Test("lm4 interpolated before a write", lm4InterpolateBeside(), a + "|" + r);
+    result &= Test("lm4 callback rewrites the argument", seen[5], "w-0123w-0123");
+    result &= Test("lm4 callback writes last", seen[6], lm4Long("w") + "w-012" + "34567");
+    result &= Test("lm4 range beside a write", runs[0], 50);
+    result &= Test("lm4 moved beside a read", runs[1], 1142);
+    result &= Test("lm4 written by address", runs[2], 2142);
+    result &= Test("lm4 written by a nested closure", runs[3], 3142);
+    result &= Test("lm4 closure operand", runs[4], 11);
+    result &= Test("lm4 closure not rewritten", runs[5], 1);
+    result &= Test("lm4 view kept over a write", keptView, true);
+    result &= Test("lm4 pointer kept over a write", keptPointer, true);
+    result &= Test("lm4 name of another block", shared, true);
+    // Only the seven strings of `seen` are left: every operand copy was dropped.
+    result &= Test("lm4 operand copies dropped", live == 7, true);
+    return result;
+}
+
+// A returned local lives in the caller's slot: a string it shares its block with is still copied.
+dictionary<string, Lambda<int()>> lm4ReturnedDictionary()
+{
+    dictionary<string, Lambda<int()>> d = default;
+    string s = lm4Long("a");
+    d["a"] = () => { return s.length(); };
+    d["b"] = () => { return s.length() + 1; };
+    lm4Use(s);
+    return d;
+}
+
+list<Lambda<int()>> lm4ReturnedList()
+{
+    list<Lambda<int()>> l = default;
+    string s = lm4Long("a");
+    l.add(() => { return s.length(); });
+    l.add(() => { return s.length() + 1; });
+    lm4Use(s);
+    return l;
+}
+
+struct Lm4Commands { dictionary<string, Lambda<int()>> table = default; Lambda<int()> last = default; };
+Lm4Commands lm4ReturnedCommands()
+{
+    Lm4Commands c = default;
+    string s = lm4Long("a");
+    c.table["a"] = () => { return s.length(); };
+    c.last = () => { return s.length() + 1; };
+    lm4Use(s);
+    return c;
+}
+
+Lambda<int()> lm4BondLength(bond string q) { return () => { return q.length(); }; }
+Lambda<int()> lm4BondNamed(bond string q, bool more)
+{
+    Lambda<int()> f = () => { return q.length(); };
+    if (more) { return () => { return q.length() + 1; }; }
+    return f;
+}
+
+bool testLammove4ReturnedHolder()
+{
+    bool result = true;
+    lm4Seen = "";
+    dictionary<string, Lambda<int()>> d = lm4ReturnedDictionary();
+    list<Lambda<int()>> l = lm4ReturnedList();
+    Lm4Commands c = lm4ReturnedCommands();
+    lm4Scrub(20);
+    result &= Test("lm4 returned dictionary", d["a"]() * 100 + d["b"](), 4243);
+    result &= Test("lm4 returned list", l[0]() * 100 + l[1](), 4243);
+    result &= Test("lm4 returned struct", c.table["a"]() * 100 + c.last(), 4243);
+    result &= Test("lm4 returned holder string uses", lm4Seen, "aaa");
+    // A returned closure over a `bond` parameter has its own copy: the callee's slot is gone.
+    string b = lm4Long("a");
+    Lambda<int()> bonded = lm4BondLength(b);
+    Lambda<int()> named = lm4BondNamed(b, false);
+    Lambda<int()> more = lm4BondNamed(b, true);
+    lm4Scrub(20);
+    result &= Test("lm4 returned bond parameter", bonded() * 10000 + named() * 100 + more(), 424243);
+    result &= Test("lm4 bond source kept", b.length(), 42);
+    // A core callee copies with and without the compiler cache.
+    atomic_flag flag = default;
+    string s = "";
+    flag.release(true, () => { s = s + "x"; });
+    flag.acquire((bool v) => { s = s + "y"; });
+    result &= Test("lm4 core callee copies", s.length(), 0);
     return result;
 }
 
@@ -10009,6 +10685,318 @@ bool testLamretInferredReturn()
     return result;
 }
 
+// LAMLEAVE: a literal moves its captures at a store or call that would otherwise refuse the borrow.
+void lamleavePtrStore(LamcapFnHolder* h) { LamcapDtor x = LamcapDtor(7); h.fn = () => { return x.id; }; }
+struct LamleaveOwner
+{
+    Lambda<int()> fn = default;
+    void setImplicit() { LamcapDtor x = LamcapDtor(8); fn = () => { return x.id; }; }
+    void setThis() { LamcapDtor x = LamcapDtor(9); this.fn = () => { return x.id; }; }
+    void take(move Lambda<int()> f) { fn = move f; }
+};
+void lamleaveGeneric<T>(LamcapFnHolder* h, T extra) { LamcapDtor x = LamcapDtor(5); h.fn = () => { return x.id + (int)extra; }; }
+interface ILamleaveSink { void install(LamcapFnHolder* h); };
+class LamleaveSink : ILamleaveSink { void install(LamcapFnHolder* h) { list<int> xs = default; xs.add(1); xs.add(2); h.fn = () => { return xs.count(); }; } };
+void lamleaveMaybe(LamcapFnHolder* h, bool store) { LamcapDtor x = LamcapDtor(6); if (store) { h.fn = () => { return x.id; }; } }
+Lambda<int()> lamleaveLoopReturn()
+{
+    for (int i = 0; i < 3; i++)
+    {
+        LamcapDtor x = LamcapDtor(i + 20);
+        if (i == 1) return () => { return x.id; };
+    }
+    return default;
+}
+
+bool testLamleaveStores()
+{
+    bool result = true;
+    lamcapDtors = 0;
+    { LamcapFnHolder h = default; lamleavePtrStore(&h); result &= Test("lamleave_pointer_field", h.fn(), 7); }
+    result &= Test("lamleave_pointer_field_dtors", lamcapDtors, 1);
+    lamcapDtors = 0;
+    {
+        LamcapFnHolder h = default;
+        { LamcapDtor x = LamcapDtor(4); h.fn = () => { return x.id; }; }
+        result &= Test("lamleave_holder_declared_first", h.fn(), 4);
+    }
+    result &= Test("lamleave_holder_declared_first_dtors", lamcapDtors, 1);
+    lamcapDtors = 0;
+    {
+        Lambda<int()> k = default;
+        { LamcapDtor x = LamcapDtor(3); k = () => { return x.id; }; }
+        result &= Test("lamleave_wider_scope", k(), 3);
+    }
+    result &= Test("lamleave_wider_scope_dtors", lamcapDtors, 1);
+    lamcapDtors = 0;
+    {
+        dictionary<string, Lambda<int()>> d = default;
+        { LamcapDtor x = LamcapDtor(2); d["a"] = () => { return x.id; }; }
+        result &= Test("lamleave_index_store", d["a"](), 2);
+    }
+    result &= Test("lamleave_index_store_dtors", lamcapDtors, 1);
+    lamcapDtors = 0;
+    {
+        LamleaveOwner o = default;
+        o.setImplicit();
+        result &= Test("lamleave_implicit_this_field", o.fn(), 8);
+        o.setThis();
+        result &= Test("lamleave_this_field", o.fn(), 9);
+        result &= Test("lamleave_this_field_overwrite_dtors", lamcapDtors, 1);
+    }
+    result &= Test("lamleave_this_field_dtors", lamcapDtors, 2);
+    lamcapDtors = 0;
+    {
+        LamcapFnHolder h = default;
+        lamleaveGeneric<int>(&h, 1);
+        result &= Test("lamleave_generic", h.fn(), 6);
+        LamleaveSink sink = default;
+        ILamleaveSink iface = sink;
+        LamcapFnHolder g = default;
+        iface.install(&g);
+        result &= Test("lamleave_interface_list", g.fn() + g.fn(), 4);
+    }
+    result &= Test("lamleave_generic_dtors", lamcapDtors, 1);
+    lamcapDtors = 0;
+    {
+        LamcapFnHolder h = default;
+        lamleaveMaybe(&h, false);
+        result &= Test("lamleave_not_reached_dtors", lamcapDtors, 1);
+        lamleaveMaybe(&h, true);
+        result &= Test("lamleave_reached", h.fn(), 6);
+        result &= Test("lamleave_reached_dtors", lamcapDtors, 1);
+    }
+    result &= Test("lamleave_reached_final_dtors", lamcapDtors, 2);
+    return result;
+}
+
+bool testLamleaveLoops()
+{
+    bool result = true;
+    lamcapDtors = 0;
+    {
+        list<Lambda<int()>> v = default;
+        for (int i = 0; i < 3; i++) { LamcapDtor x = LamcapDtor(i + 1); v.add(() => { return x.id; }); }
+        result &= Test("lamleave_loop_add", v[0]() * 100 + v[1]() * 10 + v[2](), 123);
+        result &= Test("lamleave_loop_add_live", lamcapDtors, 0);
+    }
+    result &= Test("lamleave_loop_add_dtors", lamcapDtors, 3);
+    lamcapDtors = 0;
+    {
+        list<Lambda<int()>> v = default;
+        { LamcapDtor x = LamcapDtor(4); v.add(() => { return x.id; }); }
+        result &= Test("lamleave_add_to_earlier_list", v[0](), 4);
+    }
+    result &= Test("lamleave_add_to_earlier_list_dtors", lamcapDtors, 1);
+    lamcapDtors = 0;
+    {
+        LamleaveOwner o = default;
+        for (int i = 0; i < 5; i++)
+        {
+            LamcapDtor x = LamcapDtor(i + 1);
+            if (i == 3) continue;
+            o.take(() => { return x.id; });
+            if (i == 4) break;
+        }
+        result &= Test("lamleave_loop_move_param", o.fn(), 5);
+        result &= Test("lamleave_loop_move_param_live", lamcapDtors, 4);
+    }
+    result &= Test("lamleave_loop_move_param_dtors", lamcapDtors, 5);
+    lamcapDtors = 0;
+    {
+        Lambda<int()> k = default;
+        LamcapFnHolder h = default;
+        LamcapFnHolder* p = &h;
+        int i = 0;
+        while (i < 3)
+        {
+            LamcapDtor x = LamcapDtor(i + 1);
+            LamcapDtor y = LamcapDtor(i + 7);
+            k = () => { return x.id; };
+            switch (i) { case 2: p.fn = () => { return y.id; }; break; default: break; }
+            i++;
+        }
+        result &= Test("lamleave_loop_wider_and_pointer", k() * 10 + h.fn(), 39);
+        result &= Test("lamleave_loop_wider_and_pointer_live", lamcapDtors, 4);
+    }
+    result &= Test("lamleave_loop_wider_and_pointer_dtors", lamcapDtors, 6);
+    for (int i = 0; i < 2; i++) { LamcapDtor x = LamcapDtor(30 + i); lamcapGlobal = () => { return x.id; }; }
+    result &= Test("lamleave_loop_global", lamcapGlobal(), 31);
+    lamcapGlobal = default;
+    lamcapDtors = 0;
+    { Lambda<int()> f = lamleaveLoopReturn(); result &= Test("lamleave_loop_return", f(), 21); }
+    result &= Test("lamleave_loop_return_dtors", lamcapDtors, 2);
+    return result;
+}
+
+bool testLamleaveStillBorrows()
+{
+    LamcapPlain s = default;
+    s.id = 1;
+    LamcapFnHolder h = default;
+    h.fn = () => { return s.id; };
+    Lambda<int()> k = default;
+    k = () => { return s.id; };
+    s.id = 5;
+    bool result = Test("lamleave_later_holder_borrows", h.fn() * 10 + k(), 55);
+    return result;
+}
+
+// LAMLEAVE r2: overwriting a list or dictionary element of a local frees the old env; through a
+// pointer the old env is kept, since another holder may still use it.
+Lambda<int()> lamleaveMk(int n) { LamcapDtor x = LamcapDtor(n); return () => { return x.id; }; }
+void lamleavePut(LamcapFnHolder* h, int n) { h.fn = lamleaveMk(n); }
+LamcapFnHolder* lamleaveSame(LamcapFnHolder* h) { return h; }
+struct LamleaveNest { LamcapFnHolder inner = default; void arm(int n) { this.inner.fn = lamleaveMk(n); } };
+struct LamleaveArray { Lambda<int()>[2] slots = default; };
+LamcapFnHolder lamleaveGlobalHolder = default;
+Lambda<int()> lamleaveWrap(move Lambda<int()> f) { LamcapFnHolder w = default; w.fn = move f; return () => { return w.fn() + 100; }; }
+struct LamleaveUnionHolder { Lambda<int()> fn = default; };
+union LamleaveUnion { i64[3] raw; LamleaveUnionHolder holder; };
+
+void lamleaveRearmPut(LamcapFnHolder* h) { h.fn = lamleaveMk(2); }
+Lambda<int()> lamleaveRearm(LamcapFnHolder* h, int n)
+{
+    LamcapDtor x = LamcapDtor(n);
+    return () => { lamleaveRearmPut(h); return x.id; };
+}
+
+// A callback that replaces itself keeps its captures, and so does a holder copied out of a list.
+bool testLamleaveRearm()
+{
+    bool result = true;
+    lamcapDtors = 0;
+    {
+        LamcapFnHolder b = default;
+        b.fn = lamleaveRearm(&b, 7);
+        result &= Test("lamleave_rearm_capture", b.fn(), 7);
+        result &= Test("lamleave_rearm_kept", lamcapDtors, 0);
+        result &= Test("lamleave_rearm_next", b.fn(), 2);
+        list<LamcapFnHolder> l = default;
+        LamcapFnHolder e = default;
+        l.add(e);
+        l[0].fn = lamleaveMk(4);
+        LamcapFnHolder copied = l[0];
+        l[0].fn = lamleaveMk(5);
+        result &= Test("lamleave_rearm_copied_element", copied.fn() * 10 + l[0].fn(), 45);
+    }
+    return result;
+}
+
+bool testLamleaveOverwrite()
+{
+    bool result = true;
+    lamcapDtors = 0;
+    {
+        LamcapFnHolder h = default;
+        for (int i = 0; i < 3; i++) { lamleavePut(&h, i + 1); }
+        result &= Test("lamleave_overwrite_pointer", h.fn(), 3);
+        result &= Test("lamleave_overwrite_pointer_live", lamcapDtors, 0);
+    }
+    result &= Test("lamleave_overwrite_pointer_dtors", lamcapDtors, 1);
+    lamcapDtors = 0;
+    {
+        dictionary<string, Lambda<int()>> d = default;
+        d["a"] = lamleaveMk(4);
+        d["a"] = lamleaveMk(5);
+        result &= Test("lamleave_overwrite_dict", d["a"](), 5);
+        result &= Test("lamleave_overwrite_dict_live", lamcapDtors, 1);
+    }
+    result &= Test("lamleave_overwrite_dict_dtors", lamcapDtors, 2);
+    // Each closure copy owns its own capture, so copies add one destroyed value apiece.
+    lamcapDtors = 0;
+    {
+        list<Lambda<int()>> v = default;
+        v.add(lamleaveMk(1));
+        v.add(lamleaveMk(2));
+        v[0] = v[1];
+        v[1] = lamleaveMk(3);
+        v[1] = v[1];
+        result &= Test("lamleave_overwrite_list", v[0]() * 10 + v[1](), 23);
+        list<LamcapFnHolder> l = default;
+        LamcapFnHolder e = default;
+        l.add(e);
+        l[0].fn = lamleaveMk(4);
+        l[0].fn = lamleaveMk(5);
+        result &= Test("lamleave_overwrite_list_field", l[0].fn(), 5);
+        result &= Test("lamleave_overwrite_list_live", lamcapDtors, 4);
+    }
+    result &= Test("lamleave_overwrite_list_dtors", lamcapDtors, 7);
+    lamcapDtors = 0;
+    {
+        LamcapFnHolder* heap = new LamcapFnHolder();
+        heap.fn = lamleaveMk(1);
+        heap.fn = lamleaveMk(2);
+        lamleaveSame(heap).fn = lamleaveMk(3);
+        result &= Test("lamleave_overwrite_heap", heap.fn(), 3);
+        result &= Test("lamleave_overwrite_heap_live", lamcapDtors, 0);
+        delete heap;
+        LamcapFnHolder* two = new LamcapFnHolder[2];
+        two[1].fn = lamleaveMk(4);
+        two[1].fn = lamleaveMk(5);
+        result &= Test("lamleave_overwrite_new_array", two[1].fn(), 5);
+        delete[2] two;
+    }
+    result &= Test("lamleave_overwrite_heap_dtors", lamcapDtors, 2);
+    lamcapDtors = 0;
+    {
+        LamleaveNest n = default;
+        LamleaveNest* pn = &n;
+        n.arm(1);
+        pn.arm(2);
+        pn.inner.fn = lamleaveMk(3);
+        LamleaveArray a = default;
+        LamleaveArray* pa = &a;
+        pa.slots[1] = lamleaveMk(4);
+        pa.slots[1] = lamleaveMk(5);
+        LamcapFnHolder[2] local = default;
+        local[1].fn = lamleaveMk(6);
+        local[1].fn = lamleaveMk(7);
+        result &= Test("lamleave_overwrite_nested", n.inner.fn() * 100 + a.slots[1]() * 10 + local[1].fn(), 357);
+        result &= Test("lamleave_overwrite_nested_live", lamcapDtors, 2);
+    }
+    result &= Test("lamleave_overwrite_nested_dtors", lamcapDtors, 5);
+    lamcapDtors = 0;
+    lamleavePut(&lamleaveGlobalHolder, 1);
+    lamleavePut(&lamleaveGlobalHolder, 2);
+    result &= Test("lamleave_overwrite_global", lamleaveGlobalHolder.fn(), 2);
+    lamleaveGlobalHolder.fn = default;
+    result &= Test("lamleave_overwrite_global_dtors", lamcapDtors, 1);
+    lamcapDtors = 0;
+    {
+        LamcapFnHolder h = default;
+        LamcapFnHolder other = default;
+        LamcapFnHolder* p = &h;
+        LamcapFnHolder* q = &other;
+        p.fn = lamleaveMk(1);
+        p.fn = p.fn;
+        q.fn = p.fn;
+        p.fn = lamleaveMk(2);
+        result &= Test("lamleave_overwrite_copies", q.fn() * 10 + p.fn(), 12);
+        p.fn = lamleaveWrap(move p.fn);
+        result &= Test("lamleave_overwrite_wrap", p.fn(), 102);
+        Lambda<int()> taken = move p.fn;
+        p.fn = lamleaveMk(3);
+        result &= Test("lamleave_overwrite_moved_out", taken() * 10 + p.fn(), 1023);
+    }
+    result &= Test("lamleave_overwrite_copies_dtors", lamcapDtors, 3);
+    // Raw bytes and union arms hold no closure to release.
+    {
+        u8* bytes = (u8*)malloc(64);
+        for (int i = 0; i < 64; i++) { bytes[i] = (u8)255; }
+        LamcapFnHolder* raw = (LamcapFnHolder*)bytes;
+        raw.fn = () => { return 3; };
+        result &= Test("lamleave_overwrite_raw_memory", raw.fn(), 3);
+        free((void*)bytes);
+        LamleaveUnion u = default;
+        LamleaveUnion* pu = &u;
+        pu.raw[1] = (i64)-1;
+        pu.holder.fn = () => { return 4; };
+        result &= Test("lamleave_overwrite_union", pu.holder.fn(), 4);
+    }
+    return result;
+}
+
 extern int main(int argc, char** argv)
 {
     // The tooling regression harness passes one argument and calls this twice. The second call
@@ -10062,6 +11050,12 @@ extern int main(int argc, char** argv)
     // Lambda capture tests
     total++; passed += testCapturePrimitives()         ? 1 : 0;
     total++; passed += testCaptureString()             ? 1 : 0;
+    total++; passed += testLammove4StringClosure()     ? 1 : 0;
+    total++; passed += testLammove4CopyWhereNotStaying() ? 1 : 0;
+    total++; passed += testLammove4StayNeedsProof() ? 1 : 0;
+    total++; passed += testLammove4KeepsUsableString() ? 1 : 0;
+    total++; passed += testLammove4ReadBesideWrite() ? 1 : 0;
+    total++; passed += testLammove4ReturnedHolder() ? 1 : 0;
     total++; passed += testCaptureStructRef()          ? 1 : 0;
     total++; passed += testCaptureStructRefBorrows()   ? 1 : 0;
     total++; passed += testCaptureOwningContainerByReference() ? 1 : 0;
@@ -10313,6 +11307,11 @@ extern int main(int argc, char** argv)
     total++; passed += testLammove3NamedDtors() ? 1 : 0;
     total++; passed += Test("lammove3_named_list_balance", lamselfBalance(testLammove3NamedList), 0) ? 1 : 0;
     total++; passed += testLammove3LocalMoveCapture() ? 1 : 0;
+    total++; passed += testLamleaveStores() ? 1 : 0;
+    total++; passed += testLamleaveLoops() ? 1 : 0;
+    total++; passed += testLamleaveStillBorrows() ? 1 : 0;
+    total++; passed += testLamleaveRearm() ? 1 : 0;
+    total++; passed += testLamleaveOverwrite() ? 1 : 0;
     total++; passed += Test("cloret_conditional_factory", cloretFactoryConditional(true)(2), 32) ? 1 : 0;
     total++; passed += Test("cloret_value_capture_conditional", cloretValueCaptureConditional(false)(2), 62) ? 1 : 0;
     total++; passed += Test("cloret_call_conditional_in_place", cloretCallConditionalInPlace(true), 72) ? 1 : 0;

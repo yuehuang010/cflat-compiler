@@ -201,8 +201,18 @@ bool MainListener::AllowBondedClosureFieldStore(
         LLVMBackend::NamedVariable& destination,
         llvm::Value* fieldStorage,
         const std::vector<std::string>& sources,
-        antlr4::ParserRuleContext* /*errCtx*/) {
+        antlr4::ParserRuleContext* /*errCtx*/, bool record) {
         if (destination.FieldPathThroughPointer || sources.empty()) return false;
+        // `holder.pointer.field` and an element of a list of pointers lie outside the holder.
+        bool throughPointer = false;
+        for (llvm::Value* path = fieldStorage; path != nullptr && !throughPointer;)
+        {
+            throughPointer = llvm::isa<llvm::LoadInst>(path);
+            auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(path);
+            path = gep != nullptr ? gep->getPointerOperand()
+                : compiler->CoreSubscriptReceiver(path, true, &throughPointer);
+        }
+        if (throughPointer) return false;
         // A local, or a native NRVO local living in the hidden result slot (scoped all the same).
         auto isFrameHolderStorage = [](const llvm::Value* storage) {
             const auto* argument = llvm::dyn_cast<llvm::Argument>(storage);
@@ -262,11 +272,11 @@ bool MainListener::AllowBondedClosureFieldStore(
             || holder->TypeAndValue.Pointer)
             return false;
 
-        const size_t holderDepth = compiler->FindVariableScopeDepth(holderName);
+        const size_t holderDepth = compiler->FindVariableFrameDepth(holderName);
         if (holderDepth == SIZE_MAX) return false;
         for (const auto& source : sources)
         {
-            const size_t sourceDepth = compiler->FindVariableScopeDepth(source);
+            const size_t sourceDepth = compiler->FindVariableFrameDepth(source);
             if (sourceDepth == SIZE_MAX || holderDepth < sourceDepth) return false;
             if (holderDepth == sourceDepth)
             {
@@ -293,6 +303,8 @@ bool MainListener::AllowBondedClosureFieldStore(
         }
 
         // Store the fact on the live binding so later moves, returns, and calls can reject it.
+        if (!record) return true;
+        compiler->MarkKeptClosureBorrow(sources);
         for (auto& frame : std::ranges::reverse_view(compiler->stackNamedVariable))
         {
             auto it = frame.namedVariable.find(holderName);
@@ -341,7 +353,7 @@ bool MainListener::IsCallArgumentThroughParens(antlr4::ParserRuleContext* ctx)
 {
     for (auto* node = ctx->parent; node != nullptr; )
     {
-        if (RuleAs<CFlatParser::ArgumentNamedExpressionContext>(node) != nullptr)
+        if (IsCallArgumentNode(node))
             return true;
         auto* rule = TreeAs<antlr4::ParserRuleContext>(node);
         if (rule == nullptr) return false;
@@ -511,7 +523,7 @@ LLVMBackend::NamedVariable MainListener::ParseAssignmentExpressionNamed(CFlatPar
         while (node != nullptr && node->parent != nullptr)
         {
             auto* parent = node->parent;
-            if (RuleAs<CFlatParser::ArgumentNamedExpressionContext>(parent) != nullptr)
+            if (IsCallArgumentNode(parent))
             {
                 directCallArgument = true;
                 break;
@@ -2365,6 +2377,27 @@ static llvm::Value* UntagClosureEnv(llvm::Value* value)
         }
         return value;
     }
+
+// The local of this function that holds `destination` by value: a field or element path on its stack
+// storage, or through a core list/dictionary subscript of it. Null behind any pointer.
+llvm::AllocaInst* MainListener::ClosureSlotHolder(LLVMBackend* compiler, llvm::Value* destination)
+{
+    llvm::Value* base = destination;
+    for (;;)
+    {
+        if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(base))
+            base = gep->getPointerOperand();
+        else if (auto* receiver = compiler->CoreSubscriptReceiver(base))
+            base = receiver;
+        else
+            break;
+    }
+    auto* root = llvm::dyn_cast<llvm::AllocaInst>(base);
+    if (root == nullptr || base == destination) return nullptr;
+    auto* local = compiler->FindStackVariableByStorage(root);
+    return local != nullptr && !local->IsBorrowed && !local->IsAliasBorrow && !local->IsRangeForBorrow
+        && compiler->OwnsDroppableResource(*local) ? root : nullptr;
+}
 
 // The values stored into a __closure_env_new environment's capture slots.
 static void ClosureEnvCaptures(const std::vector<llvm::CallBase*>& envs, std::vector<llvm::Value*>& captures)
@@ -5699,6 +5732,1362 @@ llvm::Value* MainListener::AssignWholeFixedArray(antlr4::ParserRuleContext* ctx,
         return destStorage;
 }
 
+// The assignments whose right side is being parsed first: their destinations are read later.
+static thread_local std::vector<CFlatParser::AssignmentExpressionContext*> rightFirstOpen;
+
+bool IsReadByOpenRightFirstDestination(antlr4::ParserRuleContext* useCtx, size_t token)
+{
+    if (rightFirstOpen.empty()) return false;
+    for (antlr4::tree::ParseTree* node = useCtx; node != nullptr; node = node->parent)
+        for (auto* assign : rightFirstOpen)
+        {
+            if (node != assign->assignmentExpression()) continue;
+            const auto range = assign->unaryExpression()->getSourceInterval();
+            if ((ssize_t)token >= range.a && (ssize_t)token <= range.b) return true;
+        }
+    return false;
+}
+
+namespace
+{
+struct RightFirstRhsScope
+{
+    explicit RightFirstRhsScope(CFlatParser::AssignmentExpressionContext* assign) { rightFirstOpen.push_back(assign); }
+    RightFirstRhsScope(const RightFirstRhsScope&) = delete;
+    RightFirstRhsScope& operator=(const RightFirstRhsScope&) = delete;
+    ~RightFirstRhsScope() { rightFirstOpen.pop_back(); }
+};
+}
+
+// The right side's last-call facts: the destination parse overwrites them and the store reads them.
+struct MainListener::RightFirstCallFacts
+{
+    LLVMBackend* compiler;
+    bool active = false;
+    bool owningResult = false, returnsOwned = false, bonded = false, bondByAddress = false, slotMove = false;
+    llvm::Value* cxxRetTemp = nullptr;
+    llvm::Value* cxxRetValue = nullptr;
+    llvm::Value* loweredRetTemp = nullptr;
+    llvm::Value* loweredRetValue = nullptr;
+    llvm::Value* loweredInPlaceRetTemp = nullptr;
+    llvm::Value* uniqueOwningResult = nullptr;
+    llvm::Value* ternaryJoinValue = nullptr;
+    int ternaryJoinArms = 0, returnValueCv = 0;
+    decltype(compiler->lastTernaryJoinShape) ternaryJoinShape{};
+    std::vector<std::string> bondedSources, captureNames, referenceCaptureNames;
+    std::vector<std::pair<llvm::Value*, std::string>> closureLenders;
+    LLVMBackend::TypeAndValue returnType;
+    uint64_t allocAlignment = 0, returnsAllocAlign = 0;
+
+    template <bool Save> void Exchange()
+    {
+        auto copy = [](auto& kept, auto& live) { if constexpr (Save) kept = live; else live = kept; };
+        copy(owningResult, compiler->lastOwningResult);
+        copy(returnsOwned, compiler->lastCallReturnsOwned);
+        copy(bonded, compiler->lastCallIsBonded);
+        copy(bondByAddress, compiler->lastCallBondByAddress);
+        copy(slotMove, compiler->lastMovedFromContainerSlot);
+        copy(cxxRetTemp, compiler->lastCxxRetTemp_);
+        copy(cxxRetValue, compiler->lastCxxRetValue_);
+        copy(loweredRetTemp, compiler->lastLoweredRetTemp_);
+        copy(loweredRetValue, compiler->lastLoweredRetValue_);
+        copy(loweredInPlaceRetTemp, compiler->lastLoweredInPlaceRetTemp_);
+        copy(uniqueOwningResult, compiler->lastUniqueOwningCallResult);
+        copy(ternaryJoinValue, compiler->lastTernaryJoinValue);
+        copy(ternaryJoinArms, compiler->lastTernaryJoinArms);
+        copy(ternaryJoinShape, compiler->lastTernaryJoinShape);
+        copy(returnValueCv, compiler->lastCallReturnValueCv_);
+        copy(bondedSources, compiler->lastCallBondedSources);
+        copy(captureNames, compiler->lastCallLambdaCaptureNames);
+        copy(referenceCaptureNames, compiler->lastLambdaReferenceCaptureNames);
+        copy(closureLenders, compiler->lastCallCxxClosureLenders_);
+        copy(returnType, compiler->lastCallReturnType);
+        copy(allocAlignment, compiler->lastAllocAlignment);
+        copy(returnsAllocAlign, compiler->lastCallReturnsAllocAlign);
+    }
+    void Capture() { active = true; Exchange<true>(); }
+    void Restore() { if (active) Exchange<false>(); active = false; }
+};
+
+// The postfix-free primary expression a chain of single-child rules reduces to, or nullptr.
+static CFlatParser::PrimaryExpressionContext* SolePrimaryOf(antlr4::tree::ParseTree* node)
+{
+    while (node != nullptr && RuleAs<CFlatParser::PrimaryExpressionContext>(node) == nullptr)
+    {
+        if (node->children.size() != 1) return nullptr;
+        node = node->children.front();
+    }
+    auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node);
+    return primary != nullptr && primary->children.size() == 1 ? primary : nullptr;
+}
+
+static bool NamesVariable(antlr4::tree::ParseTree* node, const std::string& name)
+{
+    auto* primary = SolePrimaryOf(node);
+    return primary != nullptr && primary->genericIdentifier() != nullptr && primary->getText() == name;
+}
+
+// Whether node is `name`, through any parentheses and single-child rules.
+static bool IsBareName(antlr4::tree::ParseTree* node, const std::string& name)
+{
+    while (node != nullptr)
+    {
+        auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node);
+        if (primary != nullptr && primary->expression() != nullptr && primary->children.size() == 3)
+            node = primary->expression();
+        else if (primary != nullptr)
+            return NamesVariable(primary, name);
+        else if (node->children.size() == 1)
+            node = node->children.front();
+        else
+            return false;
+    }
+    return false;
+}
+
+// Tree walks meet every primary expression: test the first token, StringLiteral() allocates.
+static CFlatParser::PrimaryExpressionContext* AsStringLiteralPrimary(antlr4::tree::ParseTree* node)
+{
+    auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node);
+    if (primary == nullptr || primary->children.empty()) return nullptr;
+    auto* first = TreeAs<antlr4::tree::TerminalNode>(primary->children.front());
+    return first != nullptr && first->getSymbol()->getType() == CFlatParser::StringLiteral ? primary : nullptr;
+}
+
+// An interpolated {expr} is re-parsed from its text: a tree walk reads it here, not through children.
+template <class Test>
+static bool AnyInterpolationSegment(antlr4::tree::ParseTree* node, const Test& test)
+{
+    auto* primary = AsStringLiteralPrimary(node);
+    if (primary == nullptr) return false;
+    bool found = false;
+    ForEachInterpolationSegmentTree(primary, nullptr,
+        [&](antlr4::tree::ParseTree* segment) { found = found || test(segment); });
+    return found;
+}
+
+// Whether a call or `new` in the right side takes the bare name: a reference or sink parameter.
+static bool RightSidePassesNameBare(antlr4::tree::ParseTree* node, const std::string& name)
+{
+    if (node == nullptr) return false;
+    if (auto* argument = RuleAs<CFlatParser::ArgumentNamedExpressionContext>(node);
+        argument != nullptr && IsBareName(argument->assignmentExpression(), name))
+        return true;
+    if (AnyInterpolationSegment(node, [&](auto* segment) { return RightSidePassesNameBare(segment, name); }))
+        return true;
+    return std::any_of(node->children.begin(), node->children.end(),
+        [&](auto* child) { return RightSidePassesNameBare(child, name); });
+}
+
+// Whether an argument inside an interpolation is the bare name.
+static bool InterpolationPassesNameBare(antlr4::tree::ParseTree* node, const std::string& name)
+{
+    if (node == nullptr) return false;
+    if (AnyInterpolationSegment(node, [&](auto* segment) { return RightSidePassesNameBare(segment, name); }))
+        return true;
+    return std::any_of(node->children.begin(), node->children.end(),
+        [&](auto* child) { return InterpolationPassesNameBare(child, name); });
+}
+
+// The call arguments under node that are the bare name.
+static void CollectBareArguments(antlr4::tree::ParseTree* node, const std::string& name,
+        std::vector<const antlr4::tree::ParseTree*>& out)
+{
+    if (node == nullptr) return;
+    if (auto* argument = RuleAs<CFlatParser::ArgumentNamedExpressionContext>(node);
+        argument != nullptr && IsBareName(argument->assignmentExpression(), name))
+        out.push_back(argument->assignmentExpression());
+    for (auto* child : node->children) CollectBareArguments(child, name, out);
+}
+
+// The names whose own address (`&name`, not `&name->f`) is taken anywhere under node.
+static void CollectAddressTakenNames(antlr4::tree::ParseTree* node, std::unordered_set<std::string>& out)
+{
+    if (auto* unary = RuleAs<CFlatParser::UnaryExpressionContext>(node);
+        unary != nullptr && unary->unaryOperator() != nullptr && unary->castExpression() != nullptr
+        && unary->unaryOperator()->getStart()->getText() == "&")
+    {
+        antlr4::tree::ParseTree* operand = unary->castExpression();
+        while (operand != nullptr)
+        {
+            auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(operand);
+            if (primary != nullptr && primary->expression() != nullptr && primary->children.size() == 3)
+                operand = primary->expression();
+            else if (primary != nullptr)
+            {
+                if (primary->genericIdentifier() != nullptr) out.insert(primary->getText());
+                break;
+            }
+            else
+                operand = operand->children.size() == 1 ? operand->children.front() : nullptr;
+        }
+    }
+    // `&` must be spelled in the literal (nested ones too), so other literals are not re-parsed.
+    if (auto* primary = AsStringLiteralPrimary(node);
+        primary != nullptr && std::ranges::any_of(primary->StringLiteral(),
+            [](auto* literal) { return literal->getText().find('&') != std::string::npos; }))
+        ForEachInterpolationSegmentTree(primary, nullptr,
+            [&](antlr4::tree::ParseTree* segment) { CollectAddressTakenNames(segment, out); });
+    for (auto* child : node->children) CollectAddressTakenNames(child, out);
+}
+
+// Collected once per function body; true outside any function.
+bool MainListener::IsOwnAddressTaken(antlr4::tree::ParseTree* node, const std::string& name)
+{
+    while (node != nullptr && RuleAs<CFlatParser::FunctionDefinitionContext>(node) == nullptr
+        && RuleAs<CFlatParser::DestructorDefinitionContext>(node) == nullptr)
+        node = node->parent;
+    if (node == nullptr) return true;
+    auto [entry, fresh] = addressTakenNames_.try_emplace(node);
+    if (fresh) CollectAddressTakenNames(node, entry->second);
+    return entry->second.count(name) != 0;
+}
+
+// Whether the right side assigns or increments the bare name, or hands it to a call.
+static bool RightSideMayChangeName(antlr4::tree::ParseTree* node, const std::string& name)
+{
+    if (node == nullptr) return false;
+    if (auto* assign = RuleAs<CFlatParser::AssignmentExpressionContext>(node);
+        assign != nullptr && assign->assignmentOperator() != nullptr && assign->unaryExpression() != nullptr
+        && NamesVariable(assign->unaryExpression(), name))
+        return true;
+    if (auto* postfix = RuleAs<CFlatParser::PostfixExpressionContext>(node);
+        postfix != nullptr && postfix->children.size() >= 2 && NamesVariable(postfix->children.front(), name)
+        && (postfix->children[1]->getText() == "++" || postfix->children[1]->getText() == "--"))
+        return true;
+    if (auto* argument = RuleAs<CFlatParser::ArgumentNamedExpressionContext>(node);
+        argument != nullptr && IsBareName(argument->assignmentExpression(), name))
+        return true;
+    if (AnyInterpolationSegment(node, [&](auto* segment) { return RightSideMayChangeName(segment, name); }))
+        return true;
+    return std::any_of(node->children.begin(), node->children.end(),
+        [&](auto* child) { return RightSideMayChangeName(child, name); });
+}
+
+// Whether the name is read anywhere but inside a `[...]`: there a by-reference operator could write it.
+static bool NameOutsideSubscript(antlr4::tree::ParseTree* node, const std::string& name)
+{
+    if (node == nullptr) return false;
+    if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node);
+        primary != nullptr && primary->genericIdentifier() != nullptr && primary->getText() == name)
+        return true;
+    if (AnyInterpolationSegment(node, [&](auto* segment) { return NameOutsideSubscript(segment, name); }))
+        return true;
+    const bool postfix = RuleAs<CFlatParser::PostfixExpressionContext>(node) != nullptr;
+    int depth = 0;
+    for (auto* child : node->children)
+    {
+        if (auto* term = TreeAs<antlr4::tree::TerminalNode>(child); term != nullptr && postfix)
+        {
+            depth += term->getSymbol()->getType() == CFlatParser::LeftBracket;
+            depth -= term->getSymbol()->getType() == CFlatParser::RightBracket;
+        }
+        else if (depth == 0 && NameOutsideSubscript(child, name))
+            return true;
+    }
+    return false;
+}
+
+static void CollectIdentifiers(antlr4::tree::ParseTree* node, std::set<std::string>& out);
+
+// The variable or field that `path` (its first `count` children) names: `i`, `this.len`, `o.a.len`, and
+// `b` for `b[k]`, `p` for `(*p)`. Empty for a call result.
+static std::string SteppedPathName(antlr4::tree::ParseTree* path, size_t count)
+{
+    while (count == 1 && path->children.size() == 1 && RuleAs<CFlatParser::PrimaryExpressionContext>(path) == nullptr)
+    {
+        path = path->children.front();
+        count = path->children.size();
+    }
+    auto whole = [](antlr4::tree::ParseTree* inner) { return SteppedPathName(inner, inner->children.size()); };
+    if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(path); primary != nullptr)
+    {
+        if (primary->genericIdentifier() != nullptr && primary->children.size() == 1) return primary->getText();
+        const bool grouped = primary->children.size() == 3 && primary->children.front()->getText() == "(";
+        return grouped ? whole(primary->children[1]) : std::string();
+    }
+    if (RuleAs<CFlatParser::UnaryExpressionContext>(path) != nullptr && count == 2
+        && path->children.front()->getText() == "*")
+        return whole(path->children[1]);
+    if (RuleAs<CFlatParser::PostfixExpressionContext>(path) == nullptr) return {};
+    while (count >= 4 && path->children[count - 1]->getText() == "]") count -= 3;
+    if (count == 1) return whole(path->children.front());
+    auto* member = RuleAs<CFlatParser::MemberNameTokenContext>(path->children[count - 1]);
+    return member != nullptr ? member->getText() : std::string();
+}
+
+// The names node steps (`i++`, `this.len++`) or assigns.
+static void CollectSteppedNames(antlr4::tree::ParseTree* node, std::set<std::string>& out)
+{
+    if (node == nullptr) return;
+    auto add = [&](const std::string& name) { if (!name.empty()) out.insert(name); };
+    // `p++.k` and `p++[1]` step in the middle of the path.
+    if (auto* postfix = RuleAs<CFlatParser::PostfixExpressionContext>(node))
+        for (size_t k = 1; k < postfix->children.size(); ++k)
+            if (auto* step = TreeAs<antlr4::tree::TerminalNode>(postfix->children[k]);
+                step != nullptr && (step->getText() == "++" || step->getText() == "--"))
+                add(SteppedPathName(postfix, k));
+    // An interpolated {expr} is parsed from its text: only one that can step is worth it.
+    if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node); primary != nullptr && !primary->StringLiteral().empty())
+        if (const std::string text = primary->getText(); text.find('{') != std::string::npos
+            && (text.find("++") != std::string::npos || text.find("--") != std::string::npos || text.find('=') != std::string::npos))
+            ForEachInterpolationSegmentTree(primary, nullptr,
+                [&](antlr4::tree::ParseTree* segment) { CollectSteppedNames(segment, out); });
+    if (auto* assign = RuleAs<CFlatParser::AssignmentExpressionContext>(node);
+        assign != nullptr && assign->assignmentOperator() != nullptr && assign->unaryExpression() != nullptr)
+        add(SteppedPathName(assign->unaryExpression(), assign->unaryExpression()->children.size()));
+    for (auto* child : node->children) CollectSteppedNames(child, out);
+}
+
+/*
+ * Whether node may hand the local `name`, or a field path of it, to a callee that could consume it.
+ * An element or method result of a C++ object is no path of the name, and a scalar read takes nothing.
+ */
+using FieldLookup = std::function<const LLVMBackend::TypeAndValue*(const std::string&, const std::string&)>;
+static bool MayGiveNameAway(antlr4::tree::ParseTree* node, const std::string& name,
+        const LLVMBackend::TypeAndValue& declared, LLVMBackend* compiler, const FieldLookup& fieldOf)
+{
+    // The precedence ladder: single-child rules down to the operand.
+    while (node != nullptr && node->children.size() == 1 && RuleAs<CFlatParser::PrimaryExpressionContext>(node) == nullptr)
+        node = node->children.front();
+    if (node == nullptr) return false;
+    if (RuleAs<CFlatParser::LambdaExpressionContext>(node) != nullptr)
+    {
+        std::set<std::string> names;
+        CollectIdentifiers(node, names);
+        return names.count(name) != 0;
+    }
+    if (AnyInterpolationSegment(node, [&](auto* segment) { return MayGiveNameAway(segment, name, declared, compiler, fieldOf); }))
+        return true;
+    auto below = [&](size_t from) {
+        return std::any_of(node->children.begin() + from, node->children.end(),
+            [&](auto* child) { return MayGiveNameAway(child, name, declared, compiler, fieldOf); });
+    };
+    if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node);
+        primary != nullptr && primary->genericIdentifier() != nullptr)
+        return primary->getText() == name;
+    auto* postfix = RuleAs<CFlatParser::PostfixExpressionContext>(node);
+    if (postfix == nullptr || postfix->children.size() == 1 || !NamesVariable(postfix->children.front(), name))
+        return below(0);
+    LLVMBackend::TypeAndValue type = declared;
+    const auto& kids = postfix->children;
+    for (size_t k = 1; k < kids.size(); ++k)
+    {
+        auto* term = TreeAs<antlr4::tree::TerminalNode>(kids[k]);
+        if (term == nullptr) return true;
+        const size_t token = term->getSymbol()->getType();
+        const bool array = type.IsArrayView || type.ConstArraySize > 0;
+        const std::string typeName = compiler->ResolveTypeAlias(type.TypeName);
+        if (type.IsFunctionPointer || type.ElemPointer || type.PointerDepth > 1) return true;
+        if (token == CFlatParser::LeftBracket && k + 2 < kids.size())
+        {
+            if (!array && !type.Pointer) return !compiler->IsCxxRecord(typeName) || below(1);
+            type.Pointer = type.IsArrayView = false;
+            type.ConstArraySize = 0;
+            k += 2;
+        }
+        else if ((token == CFlatParser::Dot || token == CFlatParser::Arrow) && k + 1 < kids.size() && !array)
+        {
+            const std::string member = kids[++k]->getText();
+            if (k + 1 < kids.size() && kids[k + 1]->getText() == "(")
+                return !compiler->IsCxxRecord(typeName) || below(1);
+            const auto* field = fieldOf(typeName, member);
+            if (field == nullptr) return true;
+            type = LLVMBackend::TypeAndValue(*field);
+        }
+        else
+            return true;
+    }
+    return type.Pointer || type.IsArrayView || type.ConstArraySize > 0 || type.IsFunctionPointer
+        || !LLVMBackend::IsPrimitiveTypeName(compiler->ResolveTypeAlias(type.TypeName)) || below(1);
+}
+
+bool MainListener::IsStableAssignDestination(CFlatParser::UnaryExpressionContext* unary,
+        antlr4::tree::ParseTree* rhs, bool noCall)
+{
+    if (unary == nullptr) return false;
+    auto* compiler = Compiler(unary);
+    CFlatParser::PostfixExpressionContext* postfix = unary->postfixExpression();
+    bool deref = false;
+    if (postfix == nullptr)
+    {
+        if (unary->unaryOperator() == nullptr || unary->unaryOperator()->Star() == nullptr
+            || unary->castExpression() == nullptr || unary->castExpression()->unaryExpression() == nullptr)
+            return false;
+        postfix = unary->castExpression()->unaryExpression()->postfixExpression();
+        deref = true;
+    }
+    if (postfix == nullptr) return false;
+    auto* primary = postfix->primaryExpression();
+    if (primary == nullptr || primary->genericIdentifier() == nullptr || primary->children.size() != 1)
+        return false;
+    // Suffixes after the name: 0 or 1 (a chain would need each field's type).
+    enum class Suffix { None, Index, Member, Arrow };
+    Suffix suffix = Suffix::None;
+    antlr4::tree::ParseTree* indexExpr = nullptr;
+    std::string memberName;
+    const auto& kids = postfix->children;
+    for (size_t k = 1; k < kids.size(); ++k)
+    {
+        auto* term = TreeAs<antlr4::tree::TerminalNode>(kids[k]);
+        if (term == nullptr) continue;
+        if (suffix != Suffix::None) return false;
+        const size_t type = term->getSymbol()->getType();
+        if (type == CFlatParser::LeftBracket && k + 2 < kids.size())
+        {
+            suffix = Suffix::Index;
+            indexExpr = kids[k + 1];
+            k += 2;
+        }
+        else if (type == CFlatParser::Dot && k + 1 < kids.size())
+        {
+            suffix = Suffix::Member;
+            memberName = kids[k + 1]->getText();
+            k += 1;
+        }
+        else if (type == CFlatParser::Arrow)
+        {
+            suffix = Suffix::Arrow;
+            k += 1;
+        }
+        else
+            return false;   // a call, ++ / --, `.~()`, `?.`
+    }
+    // A name keeps its address whatever the right side does.
+    if (suffix == Suffix::None && !deref) return true;
+    if (suffix != Suffix::None && deref) return false;
+
+    // A local whose value the right side cannot change. A static one is shared with other frames.
+    auto stableLocal = [&](const std::string& name, const LLVMBackend::NamedVariable& nv) {
+        return !nv.TypeAndValue.IsAlias && !llvm::isa_and_nonnull<llvm::GlobalVariable>(nv.Storage)
+            && !RightSideMayChangeName(rhs, name)
+            && !IsOwnAddressTaken(unary, name);
+    };
+    auto hasField = [&](const std::string& typeName, const std::string& field) {
+        auto data = compiler->dataStructures.find(compiler->ResolveTypeAlias(typeName));
+        return data != compiler->dataStructures.end()
+            && std::any_of(data->second.StructFields.begin(), data->second.StructFields.end(),
+                [&](const auto& member) { return member.VariableName == field; });
+    };
+    const std::string name = primary->getText();
+    const LLVMBackend::NamedVariable* local = compiler->FindLiveNamedVariable(name);
+    std::optional<LLVMBackend::NamedVariable> global;
+    // A bare field of `this` hides a global of the same name.
+    if (local == nullptr)
+        if (const auto* self = compiler->FindLiveNamedVariable("this");
+            self != nullptr && hasField(self->TypeAndValue.TypeName, name))
+            return false;
+    if (local == nullptr && compiler->GetGlobalVariable(name) != nullptr)
+        global = compiler->GetGlobalVariableNV(name);
+    const LLVMBackend::NamedVariable* nv = local != nullptr ? local : global.has_value() ? &*global : nullptr;
+    if (nv == nullptr || nv->TypeAndValue.IsAlias) return false;
+    const bool pointer = nv->TypeAndValue.Pointer || nv->TypeAndValue.IsArrayView;
+    const bool stablePointer = pointer && local != nullptr && stableLocal(name, *local);
+    switch (suffix)
+    {
+    case Suffix::None: return stablePointer;
+    // `.` on a type without that field forwards through operator->.
+    case Suffix::Member: return hasField(nv->TypeAndValue.TypeName, memberName) && (!pointer || stablePointer);
+    case Suffix::Arrow: return stablePointer;
+    case Suffix::Index: break;
+    }
+    const bool fixedArray = nv->TypeAndValue.ConstArraySize > 0 && !nv->TypeAndValue.IsArrayView;
+    if (!fixedArray && !stablePointer) return false;
+    if (auto* index = SolePrimaryOf(indexExpr); index != nullptr && index->Constant() != nullptr) return true;
+    // A global fixed array takes a constant index only.
+    if (local == nullptr) return false;
+    if (auto* index = SolePrimaryOf(indexExpr); index != nullptr && index->genericIdentifier() != nullptr)
+    {
+        const std::string indexName = index->getText();
+        const LLVMBackend::NamedVariable* indexLocal = compiler->FindLiveNamedVariable(indexName);
+        // With no call the gate saw a possible user operator: it may take the index by reference.
+        return indexLocal != nullptr && !indexLocal->TypeAndValue.Pointer && stableLocal(indexName, *indexLocal)
+            && !(noCall && NameOutsideSubscript(rhs, indexName));
+    }
+    // With a call on the right side anything else keeps the C++17 order.
+    if (!noCall) return false;
+    // +, - and * of constants and builtin-scalar locals the right side cannot change.
+    std::function<bool(antlr4::tree::ParseTree*)> stableIndex = [&](antlr4::tree::ParseTree* node) {
+        if (auto* index = RuleAs<CFlatParser::PrimaryExpressionContext>(node))
+        {
+            if (index->Constant() != nullptr) return true;
+            if (index->expression() != nullptr && index->children.size() == 3)
+                return stableIndex(index->expression());
+            if (index->genericIdentifier() == nullptr) return false;
+            const std::string indexName = index->getText();
+            const LLVMBackend::NamedVariable* indexLocal = compiler->FindLiveNamedVariable(indexName);
+            return indexLocal != nullptr && !indexLocal->TypeAndValue.Pointer
+                && LLVMBackend::IsPrimitiveTypeName(compiler->ResolveTypeAlias(indexLocal->TypeAndValue.TypeName))
+                && stableLocal(indexName, *indexLocal) && !NameOutsideSubscript(rhs, indexName);
+        }
+        if (node->children.size() == 1) return stableIndex(node->children.front());
+        if (node->children.size() < 3 || (RuleAs<CFlatParser::AdditiveExpressionContext>(node) == nullptr
+                && RuleAs<CFlatParser::MultiplicativeExpressionContext>(node) == nullptr))
+            return false;
+        for (size_t k = 0; k < node->children.size(); ++k)
+        {
+            auto* child = node->children[k];
+            auto* term = TreeAs<antlr4::tree::TerminalNode>(child);
+            if (k % 2 == 0 ? !stableIndex(child)
+                    : term == nullptr || term->getSymbol()->getType() == CFlatParser::Div
+                        || term->getSymbol()->getType() == CFlatParser::Mod)
+                return false;
+        }
+        return true;
+    };
+    return stableIndex(indexExpr);
+}
+
+// Whether an operator whose token may name a user overload has an operand that is not a builtin scalar,
+// pointer or array. Reads declared types of locals, parameters, globals and field paths: no parse.
+bool MainListener::MayRunUserOperator(antlr4::tree::ParseTree* rhs)
+{
+    auto* compiler = Compiler();
+    if (rhs == nullptr || !compiler->HasUserOperators()) return false;
+    struct Operand { std::string type; int stars = 0; bool array = false; };
+    using Kind = std::optional<Operand>;   // nullopt: not known, so it may have user operators
+    const Kind number = Operand{ "int" };
+    bool found = false;
+    auto resolve = [&](const std::string& name) { return compiler->ResolveTypeAlias(name); };
+    auto builtin = [&](const std::string& name) {
+        return LLVMBackend::IsPrimitiveTypeName(name) || LLVMBackend::IsPrimitiveTypeName(resolve(name));
+    };
+    auto scalar = [&](const Kind& kind) { return kind && (kind->array || kind->stars > 0 || builtin(kind->type)); };
+    auto declared = [](const LLVMBackend::TypeAndValue& type) -> Kind {
+        if (type.IsFunctionPointer) return std::nullopt;
+        Operand operand{ type.TypeName };
+        operand.array = type.IsArrayView || type.ConstArraySize > 0;
+        // A view carries Pointer for its own storage: only ElemPointer says the element is one.
+        if (type.IsArrayView) operand.stars = type.ElemPointer ? 1 : 0;
+        else if (type.Pointer) operand.stars = type.ElemPointer || type.PointerDepth > 1 ? 2 : 1;
+        return operand;
+    };
+    auto field = [&](const std::string& typeName, const std::string& name) -> std::optional<Kind> {
+        auto data = compiler->dataStructures.find(resolve(typeName));
+        if (data == compiler->dataStructures.end()) return std::nullopt;
+        for (const auto& member : data->second.StructFields)
+            if (member.VariableName == name) return declared(member);
+        return std::nullopt;
+    };
+    auto variable = [&](const std::string& name) -> Kind {
+        if (const auto* local = compiler->FindLiveNamedVariable(name)) return declared(local->TypeAndValue);
+        if (const auto* self = compiler->FindLiveNamedVariable("this"))
+            if (auto member = field(self->TypeAndValue.TypeName, name)) return *member;
+        if (compiler->GetGlobalVariable(name) != nullptr)
+            return declared(compiler->GetGlobalVariableNV(name).TypeAndValue);
+        return std::nullopt;
+    };
+    auto note = [&](const std::string& token, const Kind& operand) {
+        found = found || (!scalar(operand) && compiler->MayBeUserOperatorToken(token));
+    };
+    // What `[i]` or `*` yields; on a struct value it is that type's operator.
+    auto element = [&](Kind kind, const std::string& token) -> Kind {
+        if (kind && kind->array) { kind->array = false; return kind; }
+        if (kind && kind->stars > 0) { --kind->stars; return kind; }
+        if (!kind || token != "[")
+        {
+            found = found || compiler->MayBeUserOperatorToken(token);
+            return std::nullopt;
+        }
+        const auto overloads = compiler->functionTable.find("operator[]");
+        const std::string typeName = resolve(kind->type);
+        Kind result;
+        bool matched = false;
+        if (overloads != compiler->functionTable.end())
+            for (const auto& symbol : overloads->second)
+            {
+                if (symbol.Parameters.empty() || resolve(symbol.Parameters[0].TypeName) != typeName) continue;
+                matched = true;
+                found = found || !symbol.IsCoreLibraryFunction;
+                result = declared(symbol.ReturnType);
+            }
+        // None registered under this name (a C++ or generic one): it may be a user operator.
+        if (!matched) found = found || compiler->MayBeUserOperatorToken("[");
+        return result;
+    };
+    std::function<Kind(antlr4::tree::ParseTree*)> eval = [&](antlr4::tree::ParseTree* node) -> Kind {
+        // A lambda literal runs nothing here.
+        if (found || node == nullptr || RuleAs<CFlatParser::LambdaExpressionContext>(node) != nullptr)
+            return number;
+        // Most nodes are one level of the precedence ladder.
+        if (node->children.size() == 1 && TreeAs<antlr4::tree::TerminalNode>(node->children.front()) == nullptr
+            && RuleAs<CFlatParser::PrimaryExpressionContext>(node) == nullptr)
+            return eval(node->children.front());
+        if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node))
+        {
+            if (primary->Constant() != nullptr || primary->NullPtrConstant() != nullptr
+                || primary->Default() != nullptr)
+                return number;
+            if (primary->expression() != nullptr && primary->children.size() == 3) return eval(primary->expression());
+            if (primary->genericIdentifier() != nullptr) return variable(primary->getText());
+            if (!primary->StringLiteral().empty())
+            {
+                ForEachInterpolationSegmentTree(primary, nullptr,
+                    [&](antlr4::tree::ParseTree* segment) { eval(segment); });
+                return Operand{ "string" };
+            }
+            for (auto* child : primary->children)
+                if (TreeAs<antlr4::tree::TerminalNode>(child) == nullptr) eval(child);
+            return std::nullopt;
+        }
+        if (RuleAs<CFlatParser::PostfixExpressionContext>(node) != nullptr)
+        {
+            const auto& kids = node->children;
+            Kind kind = eval(kids.front());
+            for (size_t k = 1; k < kids.size(); ++k)
+            {
+                auto* term = TreeAs<antlr4::tree::TerminalNode>(kids[k]);
+                if (term == nullptr) continue;
+                const std::string token = term->getText();
+                if (token == "[" && k + 1 < kids.size())
+                {
+                    eval(kids[k + 1]);
+                    kind = element(kind, "[");
+                }
+                else if ((token == "." || token == "->" || token == "?.") && k + 1 < kids.size())
+                {
+                    std::optional<Kind> member;
+                    if (kind && !kind->array && kind->stars <= 1 && (token != "->" || kind->stars == 1))
+                        member = field(kind->type, kids[k + 1]->getText());
+                    // Not a field: operator-> may forward it.
+                    if (!member) found = found || compiler->MayBeUserOperatorToken(token == "->" ? "->" : ".");
+                    kind = member ? *member : Kind();
+                }
+                else if (token == "++" || token == "--")
+                    note(token, kind);
+            }
+            return kind;
+        }
+        if (auto* unary = RuleAs<CFlatParser::UnaryExpressionContext>(node))
+        {
+            if (auto* term = TreeAs<antlr4::tree::TerminalNode>(unary->children.front()))
+                return number;   // sizeof / alignof / offsetof do not run their operand
+            if (unary->unaryOperator() != nullptr && unary->castExpression() != nullptr)
+            {
+                const std::string token = unary->unaryOperator()->getStart()->getText();
+                Kind kind = eval(unary->castExpression());
+                if (token == "*") return element(kind, token);
+                if (token == "&")
+                {
+                    if (kind) ++kind->stars;
+                    return kind;
+                }
+                note(token, kind);
+                return scalar(kind) ? number : Kind();
+            }
+        }
+        if (auto* cast = RuleAs<CFlatParser::CastExpressionContext>(node);
+            cast != nullptr && cast->castTypeName() != nullptr)
+        {
+            eval(cast->castExpression());
+            const std::string type = cast->castTypeName()->getText();
+            if (type.ends_with('*') || builtin(type)) return number;
+            return std::nullopt;
+        }
+        bool allScalar = true;
+        for (auto* child : node->children)
+            if (TreeAs<antlr4::tree::TerminalNode>(child) == nullptr
+                && RuleAs<CFlatParser::AssignmentOperatorContext>(child) == nullptr)
+                allScalar = scalar(eval(child)) && allScalar;
+        if (allScalar) return number;
+        for (auto* child : node->children)
+            if (TreeAs<antlr4::tree::TerminalNode>(child) != nullptr
+                || RuleAs<CFlatParser::AssignmentOperatorContext>(child) != nullptr)
+                found = found || compiler->MayBeUserOperatorToken(child->getText());
+        return std::nullopt;
+    };
+    eval(rhs);
+    return found;
+}
+
+static void CollectIdentifiers(antlr4::tree::ParseTree* node, std::set<std::string>& out)
+{
+    if (node == nullptr) return;
+    if (auto* term = TreeAs<antlr4::tree::TerminalNode>(node);
+        term != nullptr && term->getSymbol()->getType() == CFlatParser::Identifier)
+        out.insert(term->getText());
+    // An interpolated {expr} is re-parsed from its text: the children do not hold its names.
+    if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node))
+        ForEachInterpolationSegmentTree(primary, nullptr,
+            [&](antlr4::tree::ParseTree* segment) { CollectIdentifiers(segment, out); });
+    for (auto* child : node->children) CollectIdentifiers(child, out);
+}
+
+// A `move` in the right side names something the destination reads (`d[m.key] = wrap(move m)`).
+static bool RightSideMovesDestinationName(antlr4::tree::ParseTree* rhs, const std::set<std::string>& destNames)
+{
+    if (rhs == nullptr) return false;
+    if (RuleAs<CFlatParser::MoveExpressionContext>(rhs) != nullptr)
+    {
+        std::set<std::string> moved;
+        CollectIdentifiers(rhs, moved);
+        return std::any_of(moved.begin(), moved.end(),
+            [&](const std::string& name) { return destNames.count(name) != 0; });
+    }
+    if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(rhs))
+    {
+        bool found = false;
+        ForEachInterpolationSegmentTree(primary, nullptr, [&](antlr4::tree::ParseTree* segment) {
+            found = found || RightSideMovesDestinationName(segment, destNames);
+        });
+        if (found) return true;
+    }
+    return std::any_of(rhs->children.begin(), rhs->children.end(),
+        [&](auto* child) { return RightSideMovesDestinationName(child, destNames); });
+}
+
+// Whether a sub-path was moved since `before`. A `!path` entry records a revival, which is no move.
+static bool HasNewMovedField(const std::unordered_set<std::string>& before,
+    const std::unordered_set<std::string>& after)
+{
+    return std::ranges::any_of(after,
+        [&](const std::string& field) { return !field.starts_with('!') && before.count(field) == 0; });
+}
+
+// A string / copyable struct lvalue whose store would copy it (a bare named slot may be moved instead).
+bool MainListener::CanCopyRightValueEarly(const LLVMBackend::NamedVariable& value, bool storeTakesAlias)
+{
+    auto* compiler = Compiler();
+    const auto& type = value.TypeAndValue;
+    if (type.Pointer || type.IsArrayView || type.ConstArraySize > 0 || type.IsFunctionPointer
+        || value.Storage == nullptr || value.IsRvalue || value.IsExplicitMove || value.BorrowsOwnedString)
+        return false;
+    const std::string name = compiler->ResolveTypeAlias(type.TypeName);
+    if (!compiler->IsDataStructure(name) || compiler->IsCxxRecord(name) || compiler->IsLoweredCFlatOnlyStruct(name))
+        return false;
+    if (!compiler->FindVariableNameByStorage(value.Storage).empty()) return false;
+    if (name == "string") return true;
+    // A `[unique]` struct needs no destructor to be move-only.
+    if (!compiler->HasNonTrivialDestructor(name)) return compiler->IsCopyableType(name);
+    // An owning struct borrowed or taken from a temporary is refused by most stores: keep that diagnostic.
+    return (storeTakesAlias || (!type.IsAlias && !value.IsAliasBorrow)) && !value.FromOwningTempField
+        && compiler->IsOwningValueType(name) && compiler->IsCopyableType(name);
+}
+
+void MainListener::CopyRightValueEarly(LLVMBackend::NamedVariable& value, bool storeTakesAlias,
+    antlr4::ParserRuleContext* ctx)
+{
+    auto* compiler = Compiler(ctx);
+    if (!CanCopyRightValueEarly(value, storeTakesAlias)) return;
+    const std::string name = compiler->ResolveTypeAlias(value.TypeAndValue.TypeName);
+    llvm::Value* current = value.Primary != nullptr ? value.Primary : LoadNamedVariable(value);
+    const bool owning = compiler->HasNonTrivialDestructor(name);
+    llvm::Value* copied = name == "string" ? compiler->EmitOwnedStringDeepCopy(current)
+        : owning ? EmitCopyableOwnerCopy(value, current, ctx) : current;
+    if (copied == nullptr) return;
+    auto type = value.TypeAndValue;
+    type.VariableName.clear();
+    if (type.Rare.engaged()) type.Rare.mut().ParentVariableName.clear();
+    type.IsAlias = false;
+    type.IsMove = owning;
+    value = {};
+    value.TypeAndValue = std::move(type);
+    value.BaseType = copied->getType();
+    value.Primary = copied;
+    value.IsRvalue = true;
+}
+
+// An owned value not yet stored and not a statement temp: note it for the unwind pad.
+void MainListener::NoteRightValueUnwind(const LLVMBackend::NamedVariable& value,
+        const LLVMBackend::OwnedTempMark& tempMark)
+{
+    auto* compiler = Compiler();
+    const auto& type = value.TypeAndValue;
+    using Kind = LLVMBackend::UnwindPartialEntry::Kind;
+    if (type.IsAlias) return;
+    llvm::Value* primary = value.Primary;
+    if (primary != nullptr
+        && (primary->getType()->isPointerTy() || compiler->IsOwningInterfaceTempValue(primary)))
+    {
+        compiler->NoteUnwindOwnedPointer(primary, type.TypeName, value.AllocAlignment,
+            type.Pointer && (compiler->lastOwningResult || compiler->lastCallReturnsOwned));
+        return;
+    }
+    if (type.Pointer || type.IsArrayView || type.ConstArraySize > 0) return;
+    const std::string typeName = compiler->ResolveTypeAlias(type.TypeName);
+    if (!value.IsRvalue) return;
+    if (primary != nullptr)
+    {
+        if (!compiler->IsPendingOwnedStringTemp(primary) && !compiler->IsOwnedClosureTemp(primary))
+            compiler->NoteUnwindPartial(Kind::Value, primary, typeName);
+    }
+    else if (value.Storage != nullptr && !compiler->IsOwnedStructTempSince(tempMark, value.Storage))
+        compiler->NoteUnwindPartial(Kind::Slot, value.Storage, typeName);
+}
+
+// The right side of a `=` on a C++ class object, evaluated and converted to what operator= takes:
+// before the destination expression when `beforeDest` names its type, else at the store.
+struct MainListener::CxxClassAssignSource
+{
+    LLVMBackend::OwnedTempMark TempMark;
+    LLVMBackend::NamedVariable Value, MoveSource;
+    llvm::Value* Temp = nullptr;             // the owned temporary the value lives in, if any
+    bool UseMove = false;
+    bool MoveHolderConsumed = false;
+    bool IsDefault = false;
+    bool ForcedTemp = false;                 // the right side was constructed straight into Temp
+    bool RvalueReferentOnly = false;         // the source class converts through `operator T&&` alone
+    bool Converted = false;                  // a converting constructor built Temp before the destination
+};
+
+MainListener::CxxClassAssignSource MainListener::PrepareCxxClassAssignSource(
+        CFlatParser::AssignmentExpressionContext* ctx, const std::string& tn, uint64_t allocAlign,
+        std::optional<LLVMBackend::NamedVariable> parsed, const LLVMBackend::TypeAndValue* beforeDest)
+{
+    auto* compiler = Compiler(ctx);
+    auto* assignCtx = ctx->assignmentExpression();
+    // `sf = (int x) => ...` on a std.function: its signature types the lambda.
+    LambdaExpectedTypeRestoreGuard stdFunctionLambdaRestore(&lambdaExpectedType);
+    if (const auto* signature = compiler->StdFunctionClosureSignature(tn))
+        lambdaExpectedType = *signature;
+    auto* mv = TopLevelMoveExpression(assignCtx);
+    bool useMove = mv != nullptr;
+    auto* rhsUnary = assignCtx != nullptr ? tryGetUnaryExpression(assignCtx) : nullptr;
+    auto* rhsPostfix = rhsUnary != nullptr ? rhsUnary->postfixExpression() : nullptr;
+    const bool rhsTemporary = rhsPostfix != nullptr && !rhsPostfix->LeftParen().empty();
+    const bool rhsConstructor = assignCtx != nullptr
+        && ForeignCxxConstructArgs(assignCtx, tn) != nullptr;
+    const bool rhsDefault = IsDefaultOnlyExpression(assignCtx, false)
+        || IsSameTypeCastOfDefault(assignCtx, tn);
+    auto ownedTempMark = compiler->MarkOwnedTemps();
+    compiler->lastCxxRetTemp_ = nullptr;
+    compiler->lastCxxRetValue_ = nullptr;
+    LLVMBackend::TypeAndValue tempType;
+    tempType.TypeName = tn;
+    llvm::Value* forcedTemp = nullptr;
+    bool consumed = false;
+    LLVMBackend::NamedVariable rhsNV;
+    LLVMBackend::NamedVariable moveSourceNV;
+    if (rhsDefault)
+    {
+        std::string defaultError;
+        compiler->TryBindCxxImplicitDefaultCtor(tn, defaultError);
+        if (!defaultError.empty()) LogErrorContext(ctx, defaultError);
+        const auto* ctor = compiler->FindCxxDefaultCtor(tn);
+        if (ctor == nullptr)
+        {
+            std::string ambiguityError;
+            if (compiler->CxxDefaultCtorAmbiguityError(tn, ambiguityError))
+                LogErrorContext(ctx, ambiguityError);
+            LogErrorContext(ctx, std::format(
+                "C++ class '{}' has no default constructor cflat can call",
+                compiler->DisplayCxxClassName(tn)));
+        }
+        forcedTemp = compiler->AllocaAtEntry(
+            compiler->GetType(tempType), nullptr, "cxx.assign.temp",
+            allocAlign);
+        compiler->EmitCxxStructorCall(tn, *ctor, forcedTemp, {});
+        compiler->RegisterOwnedStructTemp(forcedTemp, tn);
+    }
+    else
+    {
+        const bool armReturnTemp = rhsTemporary || rhsConstructor;
+        // One explicit move arm makes a C++ prvalue: each arm builds a temp, then move-assign.
+        // Both arms moved (xvalue) or neither (copy-assign) keep the direct path.
+        auto* assignTernary = SoleTernaryExpression(assignCtx);
+        auto moveSource = [&](antlr4::tree::ParseTree* arm) {
+            auto* mv = TopLevelMoveExpression(arm);
+            if (mv == nullptr || mv->unaryExpression() == nullptr)
+                return static_cast<LLVMBackend::NamedVariable*>(nullptr);
+            const std::string name = mv->unaryExpression()->getText();
+            if (!IsBareIdentifierText(name))
+                return static_cast<LLVMBackend::NamedVariable*>(nullptr);
+            return compiler->FindLiveNamedVariable(name);
+        };
+        // The target's own C++ operator=(Holder) / (Holder&&) or operator= template takes
+        // the join directly; only without one does the holder convert like `c = move h`.
+        auto targetAssignTakesClass = [&](const std::string& holder) {
+            compiler->EnsureCxxAssignmentProjected(tn);
+            if (compiler->HasCxxMemberOperatorTemplateAnyAccess(tn, "operator="))
+                return true;
+            const auto ops = compiler->functionTable.find("operator=");
+            const std::string target = compiler->ResolveTypeAlias(tn);
+            const std::string source = compiler->ResolveTypeAlias(holder);
+            return ops != compiler->functionTable.end()
+                && std::any_of(ops->second.begin(), ops->second.end(), [&](const auto& symbol) {
+                    return symbol.Parameters.size() == 2
+                        && compiler->ResolveTypeAlias(symbol.Parameters[0].TypeName) == target
+                        && compiler->ResolveTypeAlias(symbol.Parameters[1].TypeName) == source;
+                });
+        };
+        // Any explicit move leaf counts (field, deref, index); only the class pair
+        // below needs a bare-name lookup.
+        std::function<bool(antlr4::tree::ParseTree*)> allArmsMoved =
+            [&](antlr4::tree::ParseTree* arm) {
+            if (TopLevelMoveExpression(arm) != nullptr) return true;
+            auto* nested = SoleTernaryExpression(arm);
+            return nested != nullptr && nested->expression() != nullptr
+                && nested->conditionalExpression() != nullptr
+                && allArmsMoved(nested->expression()->assignmentExpression())
+                && allArmsMoved(nested->conditionalExpression());
+        };
+        auto hasXvalueJoin = [&](CFlatParser::ConditionalExpressionContext* ternary) {
+            auto* left = moveSource(ternary->expression()->assignmentExpression());
+            auto* right = moveSource(ternary->conditionalExpression());
+            if (left == nullptr || right == nullptr) return true;
+            if (left->TypeAndValue.Pointer || right->TypeAndValue.Pointer) return false;
+            auto leftType = left->TypeAndValue;
+            auto rightType = right->TypeAndValue;
+            if (!compiler->IsCxxRecord(leftType.TypeName)
+                || !compiler->IsCxxRecord(rightType.TypeName))
+                return true;
+            return compiler->ClassifyCxxTernary(leftType,
+                LLVMBackend::CxxArmCategory::Xvalue, rightType,
+                LLVMBackend::CxxArmCategory::Xvalue).kind
+                == LLVMBackend::CxxTernaryVerdict::Kind::XvalueRef;
+        };
+        const bool bothSidesMoved = assignTernary != nullptr
+            && assignTernary->expression() != nullptr
+            && assignTernary->conditionalExpression() != nullptr
+            && allArmsMoved(assignTernary->expression()->assignmentExpression())
+            && allArmsMoved(assignTernary->conditionalExpression());
+        const bool cxxClassAssign = compiler->IsCxxRecord(tn);
+        // Round 4: both arms moved, different C++ classes, and an arm that is not a bare
+        // name (field, deref, index). Arm types come from the arm's operand expression.
+        if (cxxClassAssign && bothSidesMoved && assignTernary != nullptr
+            && (moveSource(assignTernary->expression()->assignmentExpression()) == nullptr
+                || moveSource(assignTernary->conditionalExpression()) == nullptr))
+        {
+            auto armClassName = [&](antlr4::tree::ParseTree* arm) {
+                auto* mv = TopLevelMoveExpression(arm);
+                if (mv == nullptr || mv->unaryExpression() == nullptr) return std::string();
+                auto operand = EvaluateOperandTypeOnly([&]() {
+                    return ParseUnaryExpression(mv->unaryExpression(), ResultUse::Value);
+                });
+                return operand.HasValue && !operand.Type.Pointer
+                    ? compiler->ResolveTypeAlias(operand.Type.TypeName) : std::string();
+            };
+            const std::string leftClass = armClassName(assignTernary->expression()->assignmentExpression());
+            const std::string rightClass = armClassName(assignTernary->conditionalExpression());
+            if (!leftClass.empty() && !rightClass.empty() && leftClass != rightClass
+                && compiler->IsCxxRecord(leftClass) && compiler->IsCxxRecord(rightClass))
+                LogErrorContext(assignTernary, std::format(
+                    "ternary branches have incompatible types '{}' and '{}'",
+                    compiler->DisplayCxxClassName(leftClass),
+                    compiler->DisplayCxxClassName(rightClass)));
+        }
+        const bool oldMixedMoveJoin = assignTernary != nullptr
+            && assignTernary->expression() != nullptr
+            && assignTernary->conditionalExpression() != nullptr
+            && ((TopLevelMoveExpression(assignTernary->expression()->assignmentExpression())
+                    != nullptr)
+                != (TopLevelMoveExpression(assignTernary->conditionalExpression()) != nullptr));
+        // Two different C++ classes, both moved, with no derived/base xvalue join: the
+        // join stays refused (master). The temp path would convert the moved source.
+        auto differentCxxClassJoin = [&](CFlatParser::ConditionalExpressionContext* ternary) {
+            auto* left = moveSource(ternary->expression()->assignmentExpression());
+            auto* right = moveSource(ternary->conditionalExpression());
+            if (left == nullptr || right == nullptr) return false;
+            const std::string leftName = compiler->ResolveTypeAlias(left->TypeAndValue.TypeName);
+            const std::string rightName = compiler->ResolveTypeAlias(right->TypeAndValue.TypeName);
+            return leftName != rightName && compiler->IsCxxRecord(leftName)
+                && compiler->IsCxxRecord(rightName);
+        };
+        // A join with a nested arm and a non-bare move leaf: the direct path copies it, the temp moves.
+        std::function<bool(antlr4::tree::ParseTree*)> anyNonBareLeaf =
+            [&](antlr4::tree::ParseTree* arm) {
+            auto* nested = SoleTernaryExpression(arm);
+            if (nested == nullptr) return moveSource(arm) == nullptr;
+            return nested->expression() != nullptr && nested->conditionalExpression() != nullptr
+                && (anyNonBareLeaf(nested->expression()->assignmentExpression())
+                    || anyNonBareLeaf(nested->conditionalExpression()));
+        };
+        const bool recursiveClassMoveJoin = assignTernary != nullptr
+            && assignTernary->expression() != nullptr
+            && assignTernary->conditionalExpression() != nullptr
+            && (allArmsMoved(assignTernary->expression()->assignmentExpression())
+                != allArmsMoved(assignTernary->conditionalExpression())
+                || (bothSidesMoved && !hasXvalueJoin(assignTernary)
+                    && !differentCxxClassJoin(assignTernary))
+                || (bothSidesMoved
+                    && (SoleTernaryExpression(assignTernary->expression()->assignmentExpression()) != nullptr
+                        || SoleTernaryExpression(assignTernary->conditionalExpression()) != nullptr)
+                    && (anyNonBareLeaf(assignTernary->expression()->assignmentExpression())
+                        || anyNonBareLeaf(assignTernary->conditionalExpression()))));
+        // HOLDJOIN: a prvalue join of another class H claims the slot like a move join.
+        auto holderPrvalueJoin = [&](CFlatParser::ConditionalExpressionContext* ternary) {
+            LLVMBackend::CxxArmCategory category = LLVMBackend::CxxArmCategory::Lvalue;
+            const std::string holder = UnevaluatedMixedCxxJoinClass(ternary, &category);
+            const std::string target = compiler->ResolveTypeAlias(tn);
+            return category == LLVMBackend::CxxArmCategory::Prvalue && !holder.empty()
+                && holder != target && !compiler->IsCxxBaseOf(target, holder);
+        };
+        const bool holderPrvalueAssignJoin = cxxClassAssign && assignTernary != nullptr
+            && assignTernary->expression() != nullptr && assignTernary->conditionalExpression() != nullptr
+            && HolderJoinLeafTyped(assignTernary) && holderPrvalueJoin(assignTernary);
+        const bool ternaryAssignTemp = !armReturnTemp
+            && (cxxClassAssign ? (recursiveClassMoveJoin || holderPrvalueAssignJoin)
+                               : oldMixedMoveJoin);
+        if (armReturnTemp || ternaryAssignTemp)
+        {
+            forcedTemp = compiler->AllocaAtEntry(
+                compiler->GetType(tempType), nullptr, "cxx.assign.temp",
+                allocAlign);
+        }
+        if (armReturnTemp)
+        {
+            compiler->pendingCxxSretDest_ = forcedTemp;
+            compiler->pendingCxxSretTypeName_ = tn;
+        }
+        if (ternaryAssignTemp)
+        {
+            compiler->pendingCxxTernaryDeclDest_ = forcedTemp;
+            compiler->pendingCxxTernaryDeclTypeName_ = tn;
+            compiler->pendingCxxTernaryDeclConsumed_ = false;
+            compiler->pendingCxxTernaryDeclFailed_ = false;
+        }
+        rhsNV = [&] {
+            if (parsed.has_value())
+                return std::move(*parsed);
+            CxxCallArgumentScope cxxAssignRhsScope(inCxxCallArgument_,
+                compiler->IsCxxRecord(tn));
+            auto* savedBaseMoveSite = cxxBaseAssignMoveSite_;
+            std::string savedBaseMoveTarget = std::move(cxxBaseAssignMoveTarget_);
+            cxxBaseAssignMoveSite_ = useMove
+                    && !compiler->IsCppStructName(tn)
+                ? TopLevelMoveExpression(assignCtx) : nullptr;
+            cxxBaseAssignMoveTarget_ = tn;
+            auto parsed = ParseAssignmentExpressionNamed(assignCtx);
+            cxxBaseAssignMoveSite_ = savedBaseMoveSite;
+            cxxBaseAssignMoveTarget_ = std::move(savedBaseMoveTarget);
+            return parsed;
+        }();
+        // A moved ternary join zeroed its selected source: restore it before a conversion reads it.
+        compiler->RestoreZeroedMoveStorageJoin(rhsNV.Storage, rhsNV.Primary);
+        // Both arms moved (`k ? move h : move h2`): the joined holder is an xvalue source, as `move h`.
+        if (!useMove && assignTernary != nullptr && assignTernary->expression() != nullptr
+            && assignTernary->conditionalExpression() != nullptr
+            && allArmsMoved(assignTernary->expression()->assignmentExpression())
+            && allArmsMoved(assignTernary->conditionalExpression())
+            && llvm::isa_and_nonnull<llvm::PHINode>(rhsNV.Storage)
+            && rhsNV.TypeAndValue.TypeName != tn
+            && !targetAssignTakesClass(rhsNV.TypeAndValue.TypeName))
+            useMove = true;
+        compiler->LowerNonCapturingClosureForCxx(
+            rhsNV, compiler->StdFunctionClosureSignature(tn));
+        if (std::string refusal = compiler->CxxClosureArgumentRefusal(
+                rhsNV, compiler->DisplayCxxClassName(tn),
+                compiler->StdFunctionClosureSignature(tn));
+            !refusal.empty())
+            LogErrorContext(assignCtx, refusal);
+        consumed = armReturnTemp && compiler->pendingCxxSretDest_ == nullptr;
+        compiler->pendingCxxSretDest_ = nullptr;
+        compiler->pendingCxxSretTypeName_.clear();
+        if (ternaryAssignTemp)
+        {
+            consumed = compiler->pendingCxxTernaryDeclConsumed_
+                && !compiler->pendingCxxTernaryDeclFailed_;
+            compiler->pendingCxxTernaryDeclDest_ = nullptr;
+            compiler->pendingCxxTernaryDeclTypeName_.clear();
+            compiler->pendingCxxTernaryDeclConsumed_ = false;
+            compiler->pendingCxxTernaryDeclFailed_ = false;
+        }
+        if ((armReturnTemp || ternaryAssignTemp) && !consumed && rhsNV.Storage != forcedTemp)
+            forcedTemp = nullptr;
+    }
+    if (useMove) moveSourceNV = rhsNV;
+    // The holder is consumed by the move unless a converted lvalue referent is the source.
+    bool moveHolderConsumed = useMove;
+    // A conversion whose result is `tn` itself (`T`, `T&`, `const T&`, `T&&`); a conversion
+    // to another type (`int&&`) or a pointer result never counts.
+    // A deleted conversion still joins overload resolution (clang picks it or ties on it).
+    const auto declaredConversionTo = [&](const auto& member) {
+        if (!member.isConversion || member.isExplicit
+            || member.retType.find('*') != std::string::npos)
+            return false;
+        LLVMBackend::TypeAndValue result;
+        return compiler->MapCTypeToTypeAndValue(member.retType, result, true)
+            && !result.IsPrimitive() && !result.ElemPointer && result.TypeName == tn;
+    };
+    const auto convertsToTarget = [&](const auto& member) {
+        return !member.isDeleted && declaredConversionTo(member);
+    };
+    const auto rvalueReferenceToTarget = [&](const auto& member) {
+        return convertsToTarget(member) && member.retType.find("&&") != std::string::npos;
+    };
+    // `operator T&()` and `operator T&&()` (or a value conversion) into a target with a move
+    // assignment: clang reports the `operator=` choice as ambiguous. No direct bind here.
+    bool ambiguousReferentPair = false;
+    if (!rhsDefault && !rhsNV.TypeAndValue.Pointer
+        && compiler->IsCxxRecord(rhsNV.TypeAndValue.TypeName)
+        && compiler->HasImplicitClassConversionOperator(rhsNV.TypeAndValue.TypeName,
+                                                        false, true)
+        && rhsNV.TypeAndValue.TypeName != tn)
+    {
+    // `operator T&()` / `operator const T&()`: the referent itself is the source, as clang
+    // binds it (no temporary). An rvalue-ref conversion never binds here.
+    const auto boundReferent = [&](bool constReferent) {
+        LLVMBackend::NamedVariable referentNV = rhsNV;
+        LLVMBackend::TypeAndValue referentDest{ .TypeName = tn, .Pointer = true,
+                                                .IsAlias = true };
+        referentDest.SetCxxConstRef(constReferent);
+        if (!compiler->ApplyCxxConversionOperator(referentNV, referentDest, false)
+            || referentNV.Storage == nullptr)
+            return false;
+        referentNV.TypeAndValue = LLVMBackend::TypeAndValue{ .TypeName = tn };
+        referentNV.BaseType = compiler->GetType(tempType);
+        referentNV.IsRvalue = false;
+        referentNV.IsExplicitMove = false;
+        rhsNV = std::move(referentNV);
+        // Clang copy-assigns the lvalue referent of `move h`; `h` is not consumed.
+        useMove = false;
+        moveHolderConsumed = false;
+        return true;
+    };
+    // `operator T&&()` alone: the xvalue referent is the source (clang move-assigns it, or
+    // copy-assigns it into a target without a move assignment).
+    const auto boundRvalueReferent = [&]() {
+        LLVMBackend::NamedVariable xvalueNV = rhsNV;
+        const LLVMBackend::TypeAndValue xvalueDest{ .TypeName = tn, .Pointer = true,
+                                                    .IsRvalueRef = true };
+        if (!compiler->ApplyCxxConversionOperator(xvalueNV, xvalueDest, false)
+            || xvalueNV.Primary == nullptr || xvalueNV.Storage != nullptr)
+            return false;
+        rhsNV = std::move(xvalueNV);
+        // The referent is an xvalue: the move-assign takes it, and the holder is consumed.
+        useMove = false;
+        return true;
+    };
+    const auto sourceRecord = compiler->cxxRecordEntries_.find(rhsNV.TypeAndValue.TypeName);
+    // An rvalue-ref result alone never reaches the temporary route (clang copy-assigns it).
+    const auto* members = sourceRecord != compiler->cxxRecordEntries_.end()
+        ? &sourceRecord->second.members : nullptr;
+    const bool rvalueReferentConversion = members != nullptr
+        && std::any_of(members->begin(), members->end(), rvalueReferenceToTarget);
+    const bool valueConversion = members != nullptr
+        && std::any_of(members->begin(), members->end(), [](const auto& member) {
+            return member.isConversion && !member.isExplicit && !member.isDeleted
+                && member.retType.find('&') == std::string::npos;
+        });
+    // A conversion template keeps the converting-ctor route (its result is a prvalue).
+    const bool conversionTemplate = sourceRecord != compiler->cxxRecordEntries_.end()
+        && sourceRecord->second.hasConversionTemplate;
+    const auto targetRecord = compiler->cxxRecordEntries_.find(tn);
+    const bool targetMoveAssign = targetRecord != compiler->cxxRecordEntries_.end()
+        && std::any_of(targetRecord->second.members.begin(),
+                       targetRecord->second.members.end(), [](const auto& member) {
+                           // A deleted move-assign still joins overload resolution (C++).
+                           return member.name == "operator=" && member.isMoveAssign;
+                       });
+    // Clang's implicit object parameter decides viability: a non-const member needs a non-const
+    // source, a `&&` member an rvalue source, and an `&` member an lvalue source unless const.
+    const bool referentLvalueSource = rhsNV.Storage != nullptr && !rhsNV.IsRvalue && !useMove;
+    const bool constReferentSource = compiler->CxxConstReceiverKind(rhsNV) != 0;
+    const auto viableOnSource = [&](const auto& member) {
+        return (!constReferentSource || member.isConst)
+            && (member.refQualifier != cflat_cinterop::CxxRefQualifierRValue || !referentLvalueSource)
+            && (member.refQualifier != cflat_cinterop::CxxRefQualifierLValue
+                || referentLvalueSource || member.isConst);
+    };
+    const auto anyViableTo = [&](const auto& predicate) {
+        return members != nullptr && std::any_of(members->begin(), members->end(),
+            [&](const auto& member) {
+                return declaredConversionTo(member) && viableOnSource(member) && predicate(member);
+            });
+    };
+    const auto lvalueResult = [](const auto& member) {
+        return member.retType.find('&') != std::string::npos
+            && member.retType.find("&&") == std::string::npos;
+    };
+    const auto valueOrRvalueResult = [](const auto& member) {
+        return member.retType.find('&') == std::string::npos
+            || member.retType.find("&&") != std::string::npos;
+    };
+    const bool viableLvalueReferent = anyViableTo([&](const auto& member) {
+        return !member.isDeleted && lvalueResult(member);
+    });
+    // `operator=(const T&)` picks a referent when one is viable, `operator=(T&&)` never
+    // one: two different conversions, so clang reports the pick ambiguous.
+    const bool viableDeclaredLvalue = anyViableTo(lvalueResult);
+    const bool viableValueOrRvalue = anyViableTo(valueOrRvalueResult);
+    ambiguousReferentPair = targetMoveAssign && viableDeclaredLvalue && viableValueOrRvalue;
+    if (ambiguousReferentPair)
+    {
+        std::string competing;
+        for (const auto& member : *members)
+            if (declaredConversionTo(member) && viableOnSource(member))
+                competing += (competing.empty() ? "" : " and ") + std::string("'") + member.name + "'";
+        LogErrorContext(assignCtx, std::format(
+            "assignment to '{}' from '{}' is ambiguous between {}",
+            compiler->DisplayCxxClassName(tn),
+            compiler->DisplayCxxClassName(rhsNV.TypeAndValue.TypeName), competing));
+    }
+    // A non-const `&&` conversion outranks every value conversion on a non-const object
+    // (the implicit object parameter); the value overloads are all const here.
+    const bool rvalueOutranksValues = !constReferentSource
+        && anyViableTo([](const auto& member) {
+               return member.retType.find("&&") != std::string::npos && !member.isConst
+                   && !member.isDeleted; })
+        && !anyViableTo([](const auto& member) {
+               return member.retType.find('&') == std::string::npos && !member.isConst
+                   && !member.isDeleted; });
+    // A declared `T&` the receiver cannot use never binds while a value or rvalue
+    // overload is viable; with no alternative, the bind reports clang's refusal.
+    const bool declaredLvalueTo = members != nullptr && std::any_of(members->begin(), members->end(),
+        [&](const auto& member) { return declaredConversionTo(member) && lvalueResult(member); });
+    const bool lvalueReferentUsable = !declaredLvalueTo || viableLvalueReferent || !viableValueOrRvalue;
+    if (!conversionTemplate && !ambiguousReferentPair && lvalueReferentUsable
+        && (boundReferent(false) || ((!rvalueReferentConversion || viableLvalueReferent) && boundReferent(true))))
+    {
+    }
+    else if (!conversionTemplate && !ambiguousReferentPair && !viableDeclaredLvalue
+        && anyViableTo([](const auto& member) {
+               return member.retType.find("&&") != std::string::npos && !member.isDeleted;
+           })
+        && (!valueConversion || rvalueOutranksValues) && boundRvalueReferent())
+    {
+    }
+    else if ((valueConversion || !rvalueReferentConversion)
+             && compiler->HasImplicitClassConversionOperator(rhsNV.TypeAndValue.TypeName))
+    {
+        forcedTemp = compiler->AllocaAtEntry(
+            compiler->GetType(tempType), nullptr, "cxx.assign.converted");
+        std::string refusal;
+        const auto verdict = compiler->ConvertThroughCxxConvertingCtor(
+            rhsNV, tn, forcedTemp, refusal, /*directInit*/ false);
+        if (verdict == LLVMBackend::CxxConvertingCtorResult::Refused)
+            LogErrorContext(assignCtx, refusal);
+        if (verdict == LLVMBackend::CxxConvertingCtorResult::Converted)
+        {
+            rhsNV.Primary = nullptr;
+            rhsNV.Storage = forcedTemp;
+            rhsNV.BaseType = compiler->GetType(tempType);
+            rhsNV.TypeAndValue.TypeName = tn;
+            rhsNV.IsRvalue = true;
+            // The converted prvalue is the source: an ordinary (non-move) assignment from it.
+            useMove = false;
+        }
+        else
+            forcedTemp = nullptr;
+    }
+    }
+
+    auto* returnedTemp = compiler->lastCxxRetTemp_;
+    auto* returnedValue = compiler->lastCxxRetValue_;
+    // A returned temp of ANOTHER class (Eigen's `a + b` expression template) is a
+    // conversion source, never the T to move-assign from.
+    auto* returnedSlot = llvm::dyn_cast_or_null<llvm::AllocaInst>(returnedTemp);
+    const bool returnedHoldsTarget = returnedSlot == nullptr
+        || returnedSlot->getAllocatedType() == compiler->GetType(tempType);
+    const bool outermostTemp = returnedTemp != nullptr && returnedHoldsTarget
+        && ((rhsNV.Primary != nullptr && rhsNV.Primary == returnedValue)
+            || rhsNV.Storage == returnedTemp);
+    const bool forcedTempProduced = forcedTemp != nullptr
+        && (consumed || rhsNV.Storage == forcedTemp);
+    const bool unmarkedCxxTemp = !forcedTempProduced && !rhsDefault
+        && !outermostTemp && rhsNV.IsRvalue && rhsNV.Storage != nullptr
+        && !rhsNV.TypeAndValue.Pointer
+        && rhsNV.TypeAndValue.TypeName == tn;
+    llvm::Value* rhsTemp = forcedTempProduced || rhsDefault
+        ? forcedTemp : (outermostTemp ? returnedTemp
+                                      : (unmarkedCxxTemp ? rhsNV.Storage : nullptr));
+    // A '?:' of C++ temporaries joins the arms' SLOTS, so its storage looks like an
+    // lvalue; every incoming slot still pending destruction proves it a temporary.
+    std::function<bool(llvm::Value*, int)> pendingTempSlot =
+        [&](llvm::Value* slot, int depth) -> bool {
+        if (slot == nullptr || depth > 16) return false;
+        if (auto* phi = llvm::dyn_cast<llvm::PHINode>(slot))
+        {
+            if (phi->getNumIncomingValues() == 0) return false;
+            for (llvm::Value* incoming : phi->incoming_values())
+                if (!pendingTempSlot(incoming, depth + 1)) return false;
+            return true;
+        }
+        LLVMBackend::NamedVariable probe;
+        probe.Storage = slot;
+        return compiler->IsOwnedTempValue(probe);
+    };
+    if (rhsTemp == nullptr && !useMove && !rhsDefault
+        && rhsNV.Storage != nullptr && !rhsNV.TypeAndValue.Pointer
+        && rhsNV.TypeAndValue.TypeName == tn
+        && llvm::isa<llvm::PHINode>(rhsNV.Storage)
+        && pendingTempSlot(rhsNV.Storage, 0))
+        rhsTemp = rhsNV.Storage;
+    // ASGACC: a C++ call result the ABI returned in registers has no slot; it is
+    // still a prvalue, so spill it into a temp and take clang's rvalue operator= pick.
+    if (rhsTemp == nullptr && !useMove && !rhsDefault && returnedTemp == nullptr
+        && returnedValue != nullptr && rhsNV.Primary == returnedValue
+        && rhsNV.Storage == nullptr && !rhsNV.TypeAndValue.Pointer
+        && compiler->ResolveTypeAlias(rhsNV.TypeAndValue.TypeName) == tn
+        && returnedValue->getType() == compiler->GetType(tempType))
+    {
+        auto* spill = compiler->AllocaAtEntry(
+            compiler->GetType(tempType), nullptr, "cxx.assign.regret");
+        compiler->builder->CreateStore(returnedValue, spill);
+        compiler->RegisterOwnedStructTemp(spill, tn);
+        rhsNV.Storage = spill;
+        rhsNV.BaseType = compiler->GetType(tempType);
+        rhsNV.IsRvalue = true;
+        rhsTemp = spill;
+    }
+    if (forcedTempProduced && !rhsDefault)
+        compiler->RegisterOwnedStructTemp(forcedTemp, tn);
+    compiler->lastCxxRetTemp_ = nullptr;
+    compiler->lastCxxRetValue_ = nullptr;
+
+    CxxClassAssignSource result;
+    result.TempMark = ownedTempMark;
+    result.Value = std::move(rhsNV);
+    result.MoveSource = std::move(moveSourceNV);
+    result.Temp = rhsTemp;
+    result.UseMove = useMove;
+    result.MoveHolderConsumed = moveHolderConsumed;
+    result.IsDefault = rhsDefault;
+    result.ForcedTemp = forcedTempProduced;
+    // An rvalue-ref class conversion alone is never a converting-ctor temporary here:
+    // clang copy-assigns the xvalue in place.
+    if (const auto found = compiler->cxxRecordEntries_.find(result.Value.TypeAndValue.TypeName);
+        found != compiler->cxxRecordEntries_.end())
+    {
+        const auto& members = found->second.members;
+        result.RvalueReferentOnly = std::any_of(members.begin(), members.end(), rvalueReferenceToTarget)
+            && !std::any_of(members.begin(), members.end(), [](const auto& member) {
+                   return member.isConversion && !member.isExplicit && !member.isDeleted
+                       && member.retType.find('&') == std::string::npos;
+               });
+    }
+    if (beforeDest != nullptr) ConvertCxxAssignSourceEarly(ctx, tn, *beforeDest, result);
+    return result;
+}
+
+// `v[i] = g()` with a converting constructor: `T(g())` is part of the right side, so it is built
+// before the destination, unless T's own operator= takes the source or binds its base subobject.
+void MainListener::ConvertCxxAssignSourceEarly(CFlatParser::AssignmentExpressionContext* ctx,
+        const std::string& tn, const LLVMBackend::TypeAndValue& destType, CxxClassAssignSource& source)
+{
+    auto* compiler = Compiler(ctx);
+    auto& value = source.Value;
+    const LLVMBackend::TypeAndValue target{ .TypeName = tn };
+    if (source.UseMove || source.Temp != nullptr || source.IsDefault || source.RvalueReferentOnly
+        || value.TypeAndValue.IsRvalueRef
+        || (!value.TypeAndValue.Pointer && value.TypeAndValue.TypeName == tn)
+        || compiler->IsRawPointerForCxxUniquePtr(tn, value)
+        || (!value.TypeAndValue.Pointer
+            && (compiler->IsCxxAmbiguousBase(value.TypeAndValue.TypeName, tn)
+                || compiler->IsCxxDerivedToBaseValue(value.TypeAndValue, target, &value))))
+        return;
+    // The probe emits nothing here: only the destination's type counts.
+    LLVMBackend::NamedVariable probe;
+    probe.TypeAndValue = destType;
+    probe.BaseType = compiler->GetType(target);
+    probe.Storage = llvm::ConstantPointerNull::get(llvm::PointerType::getUnqual(*compiler->context));
+    std::string refusal;
+    if (TryDirectCxxAssignOperator(ctx, probe, tn, value, refusal, /*probeOnly*/ true) != nullptr
+        || !refusal.empty())
+        return;
+    LLVMBackend::NamedVariable converted = value;
+    compiler->SetCurrentDebugLocation(ctx->getStart()->getLine());
+    if (converted.LiteralIdentity.empty())
+        converted.LiteralIdentity = CxxLiteralOperandIdentity(ctx->assignmentExpression());
+    if (compiler->ConvertThroughCxxConvertingCtor(converted, tn, nullptr, refusal,
+            /*directInit*/ false, /*allowScalarNarrowing*/ true)
+        != LLVMBackend::CxxConvertingCtorResult::Converted)
+        return;
+    source.Temp = converted.Storage;
+    source.Converted = true;
+    value = std::move(converted);
+}
+
 llvm::Value* MainListener::ParseAssignmentOperatorExpression(
         CFlatParser::AssignmentExpressionContext* ctx,
         LLVMBackend::NamedVariable* assignmentResult) {
@@ -6047,6 +7436,306 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                         pointeeReinit.name = pointer->getText();
                         pointeeReinitTarget_ = unaryCtx;
                     }
+            // ASGORD S1: what the RHS takes from its destination, armed from a shape so the right-first
+            // path can arm it from a type-only query. Each arm keeps its place in the order below.
+            struct AssignDestShape
+            {
+                LLVMBackend::TypeAndValue TypeAndValue;
+                uint64_t AllocAlignment = 0;
+                std::string ThisFieldSlot;
+            };
+            // The assignment DESTINATION is the context an immediately-invoked literal in the RHS
+            // takes its return type from, exactly as a declarator's type is.
+            auto armExpectedFromDest = [&](const AssignDestShape& shape,
+                                           std::optional<DeclExpectedTypeScope>& expected) {
+                if (operatorText == "=")
+                    expected.emplace(&declExpectedType, shape.TypeAndValue, true);
+
+                // Thread expected function-pointer type into lambda RHS (for f = (x) => {...} reassignment)
+                if (operatorText == "=" && shape.TypeAndValue.IsFunctionPointer)
+                    lambdaExpectedType = shape.TypeAndValue;
+                // A generic-substituted closure field carries an ENCODED type name, not IsFunctionPointer;
+                // recover its call descriptor so the lambda RHS infers the same return type.
+                else if (operatorText == "=" && !shape.TypeAndValue.Pointer)
+                    if (const auto* enc = compiler->GetEncodedClosureType(shape.TypeAndValue.TypeName))
+                        lambdaExpectedType = *enc;
+            };
+            auto armAllocAlignFromDest = [&](const AssignDestShape& shape) {
+                const uint64_t targetAllocAlign = shape.AllocAlignment > 0
+                    ? shape.AllocAlignment
+                    : shape.TypeAndValue.AllocAlignValue;
+                if (operatorText == "=" && targetAllocAlign > LLVMBackend::kDefaultNewAlign
+                    && AsDirectNew(assignCtx) != nullptr)
+                    compiler->pendingInitAllocAlign = targetAllocAlign;
+            };
+            auto armArrayNewFromDest = [&](const AssignDestShape& shape) {
+                if (operatorText == "=")
+                    ArmArrayNewDesugar(assignCtx, shape.TypeAndValue);
+            };
+            // `k ? move a : (j ? move b : move d)`: every leaf arm is an explicit move (xvalue join).
+            std::function<bool(antlr4::tree::ParseTree*)> allMoveJoinArms =
+                [&](antlr4::tree::ParseTree* arm) {
+                if (TopLevelMoveExpression(arm) != nullptr) return true;
+                auto* nested = SoleTernaryExpression(arm);
+                return nested != nullptr && nested->expression() != nullptr
+                    && nested->conditionalExpression() != nullptr
+                    && allMoveJoinArms(nested->expression()->assignmentExpression())
+                    && allMoveJoinArms(nested->conditionalExpression());
+            };
+            auto isXvalueJoin = [&]() {
+                return operatorText == "=" && assignCtx != nullptr
+                    && TopLevelMoveExpression(assignCtx) == nullptr
+                    && SoleTernaryExpression(assignCtx) != nullptr && allMoveJoinArms(assignCtx);
+            };
+            // A call-free right side that names an existing object: a path, a `move` of one, a `?:` of them.
+            std::function<bool(antlr4::tree::ParseTree*)> namesPlace = [&](antlr4::tree::ParseTree* node) {
+                if (auto* moved = TopLevelMoveExpression(node)) return namesPlace(moved->unaryExpression());
+                if (auto* ternary = SoleTernaryExpression(node))
+                    return ternary->expression() != nullptr
+                        && namesPlace(ternary->expression()->assignmentExpression())
+                        && namesPlace(ternary->conditionalExpression());
+                while (node != nullptr && node->children.size() == 1
+                    && RuleAs<CFlatParser::PrimaryExpressionContext>(node) == nullptr)
+                    node = node->children.front();
+                if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node))
+                    return primary->genericIdentifier() != nullptr
+                        || (primary->expression() != nullptr && primary->children.size() == 3
+                            && namesPlace(primary->expression()));
+                if (auto* unary = RuleAs<CFlatParser::UnaryExpressionContext>(node))
+                    return unary->unaryOperator() != nullptr && unary->unaryOperator()->Star() != nullptr;
+                return RuleAs<CFlatParser::PostfixExpressionContext>(node) != nullptr;
+            };
+            // Whether `=` on this C++ class destination goes through the C++ special-member selection.
+            auto takesClassAssign = [&](const LLVMBackend::TypeAndValue& dest) {
+                if (operatorText != "=" || dest.Pointer) return false;
+                const std::string& typeName = dest.TypeName;
+                // A [cpp] struct `= move x` is lowered member-wise (see the struct path below), not
+                // through its generated operator=.
+                if (assignCtx != nullptr && compiler->IsCppStructName(typeName)
+                    && TopLevelMoveExpression(assignCtx) != nullptr)
+                    return false;
+                if (compiler->IsForeignNontrivialCxxClass(typeName)) return true;
+                const auto* info = compiler->GetCxxClassInfo(typeName);
+                if (assignCtx == nullptr || info == nullptr) return false;
+                if (info->hasCtorTemplate) return true;
+                const bool convertingCtor = std::any_of(info->constructors.begin(), info->constructors.end(),
+                    [](const auto& ctor) { return ctor.params.size() > 1 && !ctor.isCopyCtor && !ctor.isMoveCtor; });
+                const bool userAssignment = std::any_of(info->directMethods.begin(), info->directMethods.end(),
+                    [](const auto& method) { return method.raw.name == "operator=" && !method.raw.isImplicit; });
+                if (convertingCtor && !userAssignment && !info->hasAssignTemplate) return true;
+                // A trivially copyable class whose xvalue assignment is not the trivial copy (assignment
+                // template, deleted copy assignment, const operator=) takes clang's pick for that join.
+                return isXvalueJoin() && compiler->IsCxxTriviallyCopyableRecord(typeName)
+                    && (compiler->CxxTrivialMoveNeedsTransfer(typeName, false, true)
+                        || compiler->CxxTrivialMoveNeedsTransfer(typeName, true, true));
+            };
+            // The right side of a C++ class `=`, prepared before the destination.
+            std::optional<CxxClassAssignSource> classRight;
+            // The destination itself registered temporaries: they outlive the ones of the right side.
+            bool destMadeTemps = false;
+            // A right side that runs a call goes first when the destination address is not stable
+            // (C++17 order). Every other shape parses the destination first, as before.
+            RightFirstCallFacts rightFacts{ compiler };
+            // The right side's fresh value is released if a call in the destination throws.
+            LLVMBackend::UnwindPartialScope rightValueUnwind(*compiler);
+            bool rightFirst = false;
+            // The right side is a struct / string lvalue: the store's copy is taken before the destination.
+            bool copyRightEarly = false;
+            std::set<std::string> destNames;
+            // No order query inside another query: nested lambdas would parse 2^depth times.
+            // A user operator is a call too; whether one runs is only known after the type-only parse.
+            bool hasCall = false;
+            // `a[i++] = a[i]`, `a[i] = i++`: one side changes a name the other one reads.
+            bool sidesShareStep = false;
+            auto stepsNameOf = [](antlr4::tree::ParseTree* stepping, antlr4::tree::ParseTree* reading) {
+                std::set<std::string> stepped, read;
+                CollectSteppedNames(stepping, stepped);
+                if (stepped.empty()) return false;
+                CollectIdentifiers(reading, read);
+                return std::ranges::any_of(stepped, [&](const auto& name) { return read.count(name) != 0; });
+            };
+            if (unevaluatedOperandDepth_ == 0 && castTargetCtx == nullptr && unaryCtx != nullptr
+                && assignCtx != nullptr && operatorText != "?" "?=" && !castAssignmentRight.has_value()
+                && ((hasCall = ArgumentExpressionContainsCall(assignCtx, true))
+                    || (sidesShareStep = stepsNameOf(unaryCtx, assignCtx) || stepsNameOf(assignCtx, unaryCtx))
+                    || MayRunUserOperator(assignCtx))
+                && (sidesShareStep || !IsStableAssignDestination(unaryCtx, assignCtx, !hasCall)))
+                CollectIdentifiers(unaryCtx, destNames);
+            // `= move <path with a call>` moves an element or a referent: only moves inside the path count.
+            auto* topMove = destNames.empty() ? nullptr : TopLevelMoveExpression(assignCtx);
+            if (!destNames.empty() && !RightSideMovesDestinationName(topMove != nullptr
+                    ? static_cast<antlr4::tree::ParseTree*>(topMove->unaryExpression()) : assignCtx, destNames))
+            {
+                // Locals both sides name that a call could consume: a call may move them implicitly.
+                struct MoveState
+                {
+                    std::string name;
+                    bool moved, nulled;
+                    std::unordered_set<std::string> movedFields;
+                };
+                std::vector<MoveState> shared;
+                // Pointers whose own address was taken: a callee that may take one leaves no mark.
+                std::vector<std::pair<std::string, const llvm::Value*>> escaped;
+                std::set<std::string> rhsNames;
+                CollectIdentifiers(assignCtx, rhsNames);
+                for (const auto& name : destNames)
+                {
+                    if (rhsNames.count(name) == 0) continue;
+                    const auto* local = compiler->FindLiveNamedVariable(name);
+                    if (local == nullptr) continue;
+                    const auto& type = local->TypeAndValue;
+                    if (!type.Pointer && type.ConstArraySize == 0
+                        && !compiler->IsDataStructure(compiler->ResolveTypeAlias(type.TypeName))
+                        && compiler->interfaceTable.count(compiler->ResolveTypeAlias(type.TypeName)) == 0)
+                        continue;
+                    if (type.Pointer && IsOwnAddressTaken(unaryCtx, name))
+                        escaped.emplace_back(name, local->Storage);
+                    shared.push_back({ name, local->IsMoved, local->ExplicitlyMovedNull,
+                        local->MovedFields.get() });
+                }
+                // Type-only query of the destination: what the right side takes from it.
+                AssignDestShape shape;
+                bool elementOfField = false, prvalueDest = false;
+                [[maybe_unused]] auto queried = EvaluateOperandTypeOnly([&]() {
+                    FlexibleArrayKeepScope keep(flexibleArrayKeep_, DirectOperandPostfixes(unaryCtx));
+                    auto nv = ParseUnaryExpression(unaryCtx);
+                    shape = AssignDestShape{ nv.TypeAndValue, nv.AllocAlignment, ThisFieldSlotKey(nv) };
+                    prvalueDest = nv.IsRvalue;
+                    // The store's own struct-field test: such a destination refuses an alias source.
+                    const auto* gep = llvm::dyn_cast_or_null<llvm::GetElementPtrInst>(nv.Storage);
+                    elementOfField = !nv.FieldName.empty() && !nv.IsInterfaceField
+                        && !(gep && gep->getNumIndices() == 2 && gep->getSourceElementType()->isStructTy());
+                    return nv;
+                });
+                const auto& type = shape.TypeAndValue;
+                const std::string typeName = compiler->ResolveTypeAlias(type.TypeName);
+                // C++ binds a class lvalue on the right by reference: no copy is taken, nothing goes stale.
+                const bool cxxClass = !type.Pointer && !type.IsArrayView && compiler->IsCxxRecord(type.TypeName);
+                const bool classAssign = cxxClass && !prvalueDest && takesClassAssign(type);
+                // A struct / interface / closure value may convert or copy from the right side's storage.
+                const bool aggregate = !cxxClass && !type.Pointer && !type.IsArrayView
+                    && (type.IsFunctionPointer || compiler->IsDataStructure(typeName)
+                        || compiler->interfaceTable.count(typeName) != 0
+                        || compiler->GetEncodedClosureType(type.TypeName) != nullptr);
+                // A whole fixed array keeps the old order; so does `move <lvalue>` outside a C++ class `=`.
+                rightFirst = !type.TypeName.empty()
+                    && (classAssign || topMove == nullptr)
+                    // `add(v) = v[0]` binds v[0] by reference: the destination may move it, so it stays first.
+                    && !(cxxClass && !hasCall && !sidesShareStep && namesPlace(assignCtx))
+                    && (type.ConstArraySize == 0 || type.IsArrayView);
+                // Only the ordinary store takes an expected type; a C++ class `=` types a lambda itself.
+                auto armFromDest = [&](std::optional<DeclExpectedTypeScope>& expected) {
+                    if (cxxClass && (classAssign || prvalueDest)) return;
+                    armExpectedFromDest(shape, expected);
+                    armAllocAlignFromDest(shape);
+                    armArrayNewFromDest(shape);
+                };
+                RightFirstRhsScope rhsScope(ctx);
+                // Otherwise a C++ class destination comes second: only a callee that takes a shared name matters.
+                const FieldLookup fieldOf = [&](const std::string& owner, const std::string& member) {
+                    const LLVMBackend::TypeAndValue* found = nullptr;
+                    if (auto data = compiler->dataStructures.find(owner); data != compiler->dataStructures.end())
+                        for (const auto& candidate : data->second.StructFields)
+                            if (candidate.VariableName == member) { found = &candidate; break; }
+                    return found;
+                };
+                const bool probeRight = !cxxClass ? aggregate || !shared.empty() || !hasCall
+                    : (hasCall || compiler->userOperatorTakesByValue_ || compiler->HasGenericOperatorTemplates())
+                        && std::ranges::any_of(shared, [&](const auto& before) {
+                            const auto* local = compiler->FindLiveNamedVariable(before.name);
+                            return local == nullptr
+                                || MayGiveNameAway(assignCtx, before.name, local->TypeAndValue, compiler, fieldOf);
+                        });
+                // One type-only parse answers all three: the order, user operators, and what callees take.
+                if (rightFirst && probeRight)
+                {
+                    LLVMBackend::ArgumentBindings bindings;
+                    llvm::SaveAndRestore<LLVMBackend::ArgumentBindings*> savedBindings(
+                        compiler->argumentBindings_, escaped.empty() ? nullptr : &bindings);
+                    const int operatorsBefore = compiler->userOperatorCallCount_;
+                    llvm::SaveAndRestore<LLVMBackend::TypeAndValue> savedLambda(lambdaExpectedType);
+                    // Keep the old order for a struct lvalue (the store copies it after the destination)
+                    // and for a call that consumes a name the destination reads.
+                    bool keepOrder = false;
+                    [[maybe_unused]] auto right = EvaluateOperandTypeOnly([&]() {
+                        std::optional<DeclExpectedTypeScope> expected;
+                        armFromDest(expected);
+                        if (classAssign)
+                            if (const auto* signature = compiler->StdFunctionClosureSignature(type.TypeName))
+                                lambdaExpectedType = *signature;
+                        CxxCallArgumentScope rhsArgument(inCxxCallArgument_, cxxClass);
+                        auto nv = ParseAssignmentExpressionNamed(assignCtx);
+                        // A loaded struct value (a chained assignment's result) cannot go stale.
+                        const bool loaded = nv.Storage == nullptr && nv.Primary != nullptr
+                            && nv.Primary->getType()->isStructTy();
+                        keepOrder = aggregate && !loaded && (nv.TypeAndValue.IsAlias
+                            || (nv.Storage != nullptr && !nv.IsRvalue && !nv.IsExplicitMove));
+                        // Only a plain `=` of the destination's own type: anything else may borrow the source.
+                        if (keepOrder && operatorText == "=" && compiler->ResolveTypeAlias(nv.TypeAndValue.TypeName) == typeName
+                            && !ArgumentExpressionContainsCall(unaryCtx, true) && CanCopyRightValueEarly(nv, elementOfField))
+                        {
+                            keepOrder = false;
+                            copyRightEarly = true;
+                        }
+                        // `v[i] += v[i++]`: no call on either side can make the source's address stale.
+                        if (sidesShareStep && !hasCall && operatorText != "=" && !ArgumentExpressionContainsCall(unaryCtx, true))
+                            keepOrder = false;
+                        for (const auto& before : shared)
+                            if (const auto* after = compiler->FindLiveNamedVariable(before.name))
+                                keepOrder |= after->IsMoved != before.moved
+                                    || after->ExplicitlyMovedNull != before.nulled
+                                    || HasNewMovedField(before.movedFields, after->MovedFields.get());
+                        return nv;
+                    });
+                    // Every bare-name argument must have resolved to a parameter that only borrows.
+                    for (const auto& [name, storage] : escaped)
+                    {
+                        keepOrder |= bindings.TakenStorage.count(storage) != 0;
+                        // Its trees are not the parsed ones: the storage itself must have bound as a borrow.
+                        keepOrder |= InterpolationPassesNameBare(assignCtx, name)
+                            && bindings.BorrowedStorage.count(storage) == 0;
+                        std::vector<const antlr4::tree::ParseTree*> arguments;
+                        CollectBareArguments(assignCtx, name, arguments);
+                        for (const auto* argument : arguments)
+                            keepOrder |= bindings.Taken.count(argument) != 0 || bindings.Borrowed.count(argument) == 0;
+                    }
+                    rightFirst = !keepOrder && (hasCall || cxxClass || sidesShareStep
+                        || compiler->userOperatorCallCount_ != operatorsBefore);
+                }
+                if (rightFirst)
+                {
+                    llvm::SaveAndRestore<std::string> savedSlot(thisFieldAssignDestPath_,
+                        operatorText == "=" ? shape.ThisFieldSlot : std::string());
+                    llvm::SaveAndRestore<CFlatParser::UnaryExpressionContext*> savedReinit(pointeeReinitTarget_, nullptr);
+                    std::optional<DeclExpectedTypeScope> expected;
+                    armFromDest(expected);
+                    CxxCallArgumentScope cxxAssignRhsScope(inCxxCallArgument_, cxxClass);
+                    // The right side's pending ++ / -- run before the destination reads anything.
+                    BranchPostfixScope rhsPostfix(this);
+                    const auto tempMark = compiler->MarkOwnedTemps();
+                    if (classAssign)
+                        classRight = PrepareCxxClassAssignSource(ctx, type.TypeName,
+                            type.AllocAlignValue, std::nullopt, &type);
+                    else
+                        castAssignmentRight = ParseAssignmentExpressionNamed(assignCtx);
+                    if (copyRightEarly)
+                        CopyRightValueEarly(*castAssignmentRight, elementOfField, assignCtx);
+                    rhsPostfix.Flush();
+                    // A scalar / pointer lvalue is read now: the destination may free or change its storage.
+                    auto& value = classAssign ? classRight->Value : *castAssignmentRight;
+                    if (value.Primary == nullptr && value.Storage != nullptr
+                        && (value.TypeAndValue.ConstArraySize == 0 || value.TypeAndValue.IsArrayView)
+                        && (value.TypeAndValue.Pointer || !compiler->IsDataStructure(
+                                compiler->ResolveTypeAlias(value.TypeAndValue.TypeName))))
+                        value.Primary = LoadNamedVariable(value);
+                    rightFacts.Capture();
+                    // An assignment's result is owned by its own destination, a C++ temporary by its ledger.
+                    if (assignCtx->assignmentOperator() == nullptr
+                        && (value.TypeAndValue.Pointer || !compiler->IsCxxRecord(value.TypeAndValue.TypeName)))
+                        NoteRightValueUnwind(value, tempMark);
+                }
+            }
+            const auto destTempMark = compiler->MarkOwnedTemps();
             // The target of an assignment stays an array so a whole-member store is refused below.
             auto namedVar = [&]() {
                 if (castTargetCtx != nullptr)
@@ -6055,6 +7744,9 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                 return ParseUnaryExpression(unaryCtx);
             }();
             pointeeReinitTarget_ = nullptr;
+            rightFacts.Restore();
+            destMadeTemps = classRight.has_value() && compiler->MarkOwnedTemps() != destTempMark;
+            rightValueUnwind.Release();
             if (castTargetCtx != nullptr && namedVar.IsRvalue && namedVar.Storage != nullptr)
                 namedVar.IsRvalue = false;
             MaterializeCxxFunctionPointerReference(compiler, namedVar, true);
@@ -6102,9 +7794,17 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                 namedVar.TypeAndValue.IsRvalueRef = false;
                 namedVar.IsRvalue = true;
             }
+            // `f()?.field` of a C++ class reads as a bit copy of the field: assigning it would lose the store
+            // and free the field's own resources. A class returned by value (a proxy) is assigned as before.
+            if (auto* place = llvm::dyn_cast_or_null<llvm::PHINode>(
+                    namedVar.RarePtrs.get().NullConditionalBorrowStorage);
+                place != nullptr && !namedVar.TypeAndValue.Pointer
+                && compiler->IsCxxRecord(namedVar.TypeAndValue.TypeName)
+                && !llvm::isa<llvm::AllocaInst>(place->getIncomingValue(0)->stripInBoundsOffsets()))
+                LogErrorContext(unaryCtx, "Left side of assignment is not an addressable lvalue.");
             // ASGACC: `mk() = b` with a same-class source is operator= on the materialized
             // temporary (clang): the temp becomes the destination of the ordinary class path.
-            if (operatorText == "=" && castTargetCtx == nullptr && !castAssignmentRight.has_value()
+            if (operatorText == "=" && castTargetCtx == nullptr
                 && assignCtx != nullptr && namedVar.IsRvalue && !namedVar.IsExplicitMove
                 && !namedVar.TypeAndValue.Pointer
                 && compiler->IsCxxRecord(namedVar.TypeAndValue.TypeName)
@@ -6112,6 +7812,7 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                 && (namedVar.Storage != nullptr || namedVar.Primary != nullptr))
             {
                 const std::string prvalueClass = namedVar.TypeAndValue.TypeName;
+                if (!castAssignmentRight.has_value())
                 {
                     CxxCallArgumentScope cxxAssignRhsScope(inCxxCallArgument_, true);
                     castAssignmentRight = ParseAssignmentExpressionNamed(assignCtx);
@@ -6658,72 +8359,14 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                 assignmentResult->MovePathHasDynamicIndex = namedVar.MovePathHasDynamicIndex;
                 return loaded;
             };
-            const auto* assignmentClassInfo =
-                compiler->GetCxxClassInfo(namedVar.TypeAndValue.TypeName);
-            const bool convertingCtorCandidate = assignmentClassInfo != nullptr
-                && std::any_of(assignmentClassInfo->constructors.begin(),
-                    assignmentClassInfo->constructors.end(), [](const auto& ctor) {
-                        return ctor.params.size() > 1 && !ctor.isCopyCtor && !ctor.isMoveCtor;
-                    });
-            const bool hasUserDeclaredAssignment = assignmentClassInfo != nullptr
-                && std::any_of(assignmentClassInfo->directMethods.begin(),
-                    assignmentClassInfo->directMethods.end(), [](const auto& method) {
-                        return method.raw.name == "operator=" && !method.raw.isImplicit;
-                    });
-            // `k ? move a : (j ? move b : move d)`: every leaf arm is an explicit move (xvalue join).
-            std::function<bool(antlr4::tree::ParseTree*)> allMoveJoinArms =
-                [&](antlr4::tree::ParseTree* arm) {
-                if (TopLevelMoveExpression(arm) != nullptr) return true;
-                auto* nested = SoleTernaryExpression(arm);
-                return nested != nullptr && nested->expression() != nullptr
-                    && nested->conditionalExpression() != nullptr
-                    && allMoveJoinArms(nested->expression()->assignmentExpression())
-                    && allMoveJoinArms(nested->conditionalExpression());
-            };
-            const bool xvalueJoinRhs = operatorText == "=" && assignCtx != nullptr
-                && TopLevelMoveExpression(assignCtx) == nullptr
-                && SoleTernaryExpression(assignCtx) != nullptr && allMoveJoinArms(assignCtx);
-            // A trivially copyable class whose xvalue assignment is not the trivial copy (assignment
-            // template, deleted copy assignment, const operator=) takes clang's pick for that join.
-            const std::string& assignTypeName = namedVar.TypeAndValue.TypeName;
-            const bool xvalueJoinTransfer = xvalueJoinRhs && assignmentClassInfo != nullptr
-                && !compiler->IsForeignNontrivialCxxClass(assignTypeName)
-                && compiler->IsCxxTriviallyCopyableRecord(assignTypeName)
-                && (compiler->CxxTrivialMoveNeedsTransfer(assignTypeName, false, true)
-                    || compiler->CxxTrivialMoveNeedsTransfer(assignTypeName, true, true));
-            const bool templateCtorCandidate = operatorText == "=" && assignCtx != nullptr
-                && assignmentClassInfo != nullptr
-                && (assignmentClassInfo->hasCtorTemplate || xvalueJoinTransfer
-                    || (convertingCtorCandidate && !hasUserDeclaredAssignment
-                        && !assignmentClassInfo->hasAssignTemplate));
-            // A [cpp] struct `= move x` is lowered member-wise (see the struct path below), not
-            // through its generated operator=.
-            const bool cppStructMoveAssign = operatorText == "=" && assignCtx != nullptr
-                && compiler->IsCppStructName(namedVar.TypeAndValue.TypeName)
-                && TopLevelMoveExpression(assignCtx) != nullptr;
-            if (operatorText == "=" && destination != nullptr
-                && !namedVar.TypeAndValue.Pointer && !cppStructMoveAssign
-                && (compiler->IsForeignNontrivialCxxClass(namedVar.TypeAndValue.TypeName)
-                    || templateCtorCandidate))
+            if (destination != nullptr && takesClassAssign(namedVar.TypeAndValue))
             {
                 {
                     const std::string tn = namedVar.TypeAndValue.TypeName;
-                    // `sf = (int x) => ...` on a std.function: its signature types the lambda.
-                    LambdaExpectedTypeRestoreGuard stdFunctionLambdaRestore(&lambdaExpectedType);
-                    if (const auto* signature = compiler->StdFunctionClosureSignature(tn))
-                        lambdaExpectedType = *signature;
                     auto* mv = TopLevelMoveExpression(assignCtx);
-                    bool useMove = mv != nullptr;
-                    auto* srcCtx = useMove ? (antlr4::ParserRuleContext*)mv->unaryExpression()
-                                           : (antlr4::ParserRuleContext*)assignCtx;
+                    auto* srcCtx = mv != nullptr ? (antlr4::ParserRuleContext*)mv->unaryExpression()
+                                                 : (antlr4::ParserRuleContext*)assignCtx;
                     const std::string srcName = srcCtx != nullptr ? srcCtx->getText() : std::string();
-                    auto* rhsUnary = assignCtx != nullptr ? tryGetUnaryExpression(assignCtx) : nullptr;
-                    auto* rhsPostfix = rhsUnary != nullptr ? rhsUnary->postfixExpression() : nullptr;
-                    const bool rhsTemporary = rhsPostfix != nullptr && !rhsPostfix->LeftParen().empty();
-                    const bool rhsConstructor = assignCtx != nullptr
-                        && ForeignCxxConstructArgs(assignCtx, tn) != nullptr;
-                    const bool rhsDefault = IsDefaultOnlyExpression(assignCtx, false)
-                        || IsSameTypeCastOfDefault(assignCtx, tn);
                     // Created on demand by whichever of release/assignment is compiled first, so an
                     // assignment may precede the releasing function in source order.
                     auto* destinationGlobalLiveFlag = compiler->EnsureGlobalCxxLiveFlag(namedVar);
@@ -6778,245 +8421,21 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                         return nullptr;
                     };
 
-                    auto ownedTempMark = compiler->MarkOwnedTemps();
-                    compiler->lastCxxRetTemp_ = nullptr;
-                    compiler->lastCxxRetValue_ = nullptr;
+                    CxxClassAssignSource classSource = classRight.has_value() ? std::move(*classRight)
+                        : PrepareCxxClassAssignSource(ctx, tn, namedVar.TypeAndValue.AllocAlignValue,
+                              takeCastAssignmentRight(), nullptr);
+                    // A refusal below points at the source, whichever side was parsed last.
+                    if (classRight.has_value()) Compiler(assignCtx);
+                    const auto ownedTempMark = classSource.TempMark;
+                    auto& rhsNV = classSource.Value;
+                    auto& moveSourceNV = classSource.MoveSource;
+                    llvm::Value*& rhsTemp = classSource.Temp;
+                    const bool useMove = classSource.UseMove;
+                    const bool moveHolderConsumed = classSource.MoveHolderConsumed;
+                    const bool rhsDefault = classSource.IsDefault;
+                    const bool forcedTempProduced = classSource.ForcedTemp;
                     LLVMBackend::TypeAndValue tempType;
                     tempType.TypeName = tn;
-                    llvm::Value* forcedTemp = nullptr;
-                    bool consumed = false;
-                    LLVMBackend::NamedVariable rhsNV;
-                    LLVMBackend::NamedVariable moveSourceNV;
-                    if (rhsDefault)
-                    {
-                        std::string defaultError;
-                        compiler->TryBindCxxImplicitDefaultCtor(tn, defaultError);
-                        if (!defaultError.empty()) LogErrorContext(ctx, defaultError);
-                        const auto* ctor = compiler->FindCxxDefaultCtor(tn);
-                        if (ctor == nullptr)
-                        {
-                            std::string ambiguityError;
-                            if (compiler->CxxDefaultCtorAmbiguityError(tn, ambiguityError))
-                                LogErrorContext(ctx, ambiguityError);
-                            LogErrorContext(ctx, std::format(
-                                "C++ class '{}' has no default constructor cflat can call",
-                                compiler->DisplayCxxClassName(tn)));
-                        }
-                        forcedTemp = compiler->AllocaAtEntry(
-                            compiler->GetType(tempType), nullptr, "cxx.assign.temp",
-                            namedVar.TypeAndValue.AllocAlignValue);
-                        compiler->EmitCxxStructorCall(tn, *ctor, forcedTemp, {});
-                        compiler->RegisterOwnedStructTemp(forcedTemp, tn);
-                    }
-                    else
-                    {
-                        const bool armReturnTemp = rhsTemporary || rhsConstructor;
-                        // One explicit move arm makes a C++ prvalue: each arm builds a temp, then move-assign.
-                        // Both arms moved (xvalue) or neither (copy-assign) keep the direct path.
-                        auto* assignTernary = SoleTernaryExpression(assignCtx);
-                        auto moveSource = [&](antlr4::tree::ParseTree* arm) {
-                            auto* mv = TopLevelMoveExpression(arm);
-                            if (mv == nullptr || mv->unaryExpression() == nullptr)
-                                return static_cast<LLVMBackend::NamedVariable*>(nullptr);
-                            const std::string name = mv->unaryExpression()->getText();
-                            if (!IsBareIdentifierText(name))
-                                return static_cast<LLVMBackend::NamedVariable*>(nullptr);
-                            return compiler->FindLiveNamedVariable(name);
-                        };
-                        // The target's own C++ operator=(Holder) / (Holder&&) or operator= template takes
-                        // the join directly; only without one does the holder convert like `c = move h`.
-                        auto targetAssignTakesClass = [&](const std::string& holder) {
-                            compiler->EnsureCxxAssignmentProjected(tn);
-                            if (compiler->HasCxxMemberOperatorTemplateAnyAccess(tn, "operator="))
-                                return true;
-                            const auto ops = compiler->functionTable.find("operator=");
-                            const std::string target = compiler->ResolveTypeAlias(tn);
-                            const std::string source = compiler->ResolveTypeAlias(holder);
-                            return ops != compiler->functionTable.end()
-                                && std::any_of(ops->second.begin(), ops->second.end(), [&](const auto& symbol) {
-                                    return symbol.Parameters.size() == 2
-                                        && compiler->ResolveTypeAlias(symbol.Parameters[0].TypeName) == target
-                                        && compiler->ResolveTypeAlias(symbol.Parameters[1].TypeName) == source;
-                                });
-                        };
-                        // Any explicit move leaf counts (field, deref, index); only the class pair
-                        // below needs a bare-name lookup.
-                        std::function<bool(antlr4::tree::ParseTree*)> allArmsMoved =
-                            [&](antlr4::tree::ParseTree* arm) {
-                            if (TopLevelMoveExpression(arm) != nullptr) return true;
-                            auto* nested = SoleTernaryExpression(arm);
-                            return nested != nullptr && nested->expression() != nullptr
-                                && nested->conditionalExpression() != nullptr
-                                && allArmsMoved(nested->expression()->assignmentExpression())
-                                && allArmsMoved(nested->conditionalExpression());
-                        };
-                        auto hasXvalueJoin = [&](CFlatParser::ConditionalExpressionContext* ternary) {
-                            auto* left = moveSource(ternary->expression()->assignmentExpression());
-                            auto* right = moveSource(ternary->conditionalExpression());
-                            if (left == nullptr || right == nullptr) return true;
-                            if (left->TypeAndValue.Pointer || right->TypeAndValue.Pointer) return false;
-                            auto leftType = left->TypeAndValue;
-                            auto rightType = right->TypeAndValue;
-                            if (!compiler->IsCxxRecord(leftType.TypeName)
-                                || !compiler->IsCxxRecord(rightType.TypeName))
-                                return true;
-                            return compiler->ClassifyCxxTernary(leftType,
-                                LLVMBackend::CxxArmCategory::Xvalue, rightType,
-                                LLVMBackend::CxxArmCategory::Xvalue).kind
-                                == LLVMBackend::CxxTernaryVerdict::Kind::XvalueRef;
-                        };
-                        const bool bothSidesMoved = assignTernary != nullptr
-                            && assignTernary->expression() != nullptr
-                            && assignTernary->conditionalExpression() != nullptr
-                            && allArmsMoved(assignTernary->expression()->assignmentExpression())
-                            && allArmsMoved(assignTernary->conditionalExpression());
-                        const bool cxxClassAssign = compiler->IsCxxRecord(tn);
-                        // Round 4: both arms moved, different C++ classes, and an arm that is not a bare
-                        // name (field, deref, index). Arm types come from the arm's operand expression.
-                        if (cxxClassAssign && bothSidesMoved && assignTernary != nullptr
-                            && (moveSource(assignTernary->expression()->assignmentExpression()) == nullptr
-                                || moveSource(assignTernary->conditionalExpression()) == nullptr))
-                        {
-                            auto armClassName = [&](antlr4::tree::ParseTree* arm) {
-                                auto* mv = TopLevelMoveExpression(arm);
-                                if (mv == nullptr || mv->unaryExpression() == nullptr) return std::string();
-                                auto operand = EvaluateOperandTypeOnly([&]() {
-                                    return ParseUnaryExpression(mv->unaryExpression(), ResultUse::Value);
-                                });
-                                return operand.HasValue && !operand.Type.Pointer
-                                    ? compiler->ResolveTypeAlias(operand.Type.TypeName) : std::string();
-                            };
-                            const std::string leftClass = armClassName(assignTernary->expression()->assignmentExpression());
-                            const std::string rightClass = armClassName(assignTernary->conditionalExpression());
-                            if (!leftClass.empty() && !rightClass.empty() && leftClass != rightClass
-                                && compiler->IsCxxRecord(leftClass) && compiler->IsCxxRecord(rightClass))
-                                LogErrorContext(assignTernary, std::format(
-                                    "ternary branches have incompatible types '{}' and '{}'",
-                                    compiler->DisplayCxxClassName(leftClass),
-                                    compiler->DisplayCxxClassName(rightClass)));
-                        }
-                        const bool oldMixedMoveJoin = assignTernary != nullptr
-                            && assignTernary->expression() != nullptr
-                            && assignTernary->conditionalExpression() != nullptr
-                            && ((TopLevelMoveExpression(assignTernary->expression()->assignmentExpression())
-                                    != nullptr)
-                                != (TopLevelMoveExpression(assignTernary->conditionalExpression()) != nullptr));
-                        // Two different C++ classes, both moved, with no derived/base xvalue join: the
-                        // join stays refused (master). The temp path would convert the moved source.
-                        auto differentCxxClassJoin = [&](CFlatParser::ConditionalExpressionContext* ternary) {
-                            auto* left = moveSource(ternary->expression()->assignmentExpression());
-                            auto* right = moveSource(ternary->conditionalExpression());
-                            if (left == nullptr || right == nullptr) return false;
-                            const std::string leftName = compiler->ResolveTypeAlias(left->TypeAndValue.TypeName);
-                            const std::string rightName = compiler->ResolveTypeAlias(right->TypeAndValue.TypeName);
-                            return leftName != rightName && compiler->IsCxxRecord(leftName)
-                                && compiler->IsCxxRecord(rightName);
-                        };
-                        // A join with a nested arm and a non-bare move leaf: the direct path copies it, the temp moves.
-                        std::function<bool(antlr4::tree::ParseTree*)> anyNonBareLeaf =
-                            [&](antlr4::tree::ParseTree* arm) {
-                            auto* nested = SoleTernaryExpression(arm);
-                            if (nested == nullptr) return moveSource(arm) == nullptr;
-                            return nested->expression() != nullptr && nested->conditionalExpression() != nullptr
-                                && (anyNonBareLeaf(nested->expression()->assignmentExpression())
-                                    || anyNonBareLeaf(nested->conditionalExpression()));
-                        };
-                        const bool recursiveClassMoveJoin = assignTernary != nullptr
-                            && assignTernary->expression() != nullptr
-                            && assignTernary->conditionalExpression() != nullptr
-                            && (allArmsMoved(assignTernary->expression()->assignmentExpression())
-                                != allArmsMoved(assignTernary->conditionalExpression())
-                                || (bothSidesMoved && !hasXvalueJoin(assignTernary)
-                                    && !differentCxxClassJoin(assignTernary))
-                                || (bothSidesMoved
-                                    && (SoleTernaryExpression(assignTernary->expression()->assignmentExpression()) != nullptr
-                                        || SoleTernaryExpression(assignTernary->conditionalExpression()) != nullptr)
-                                    && (anyNonBareLeaf(assignTernary->expression()->assignmentExpression())
-                                        || anyNonBareLeaf(assignTernary->conditionalExpression()))));
-                        // HOLDJOIN: a prvalue join of another class H claims the slot like a move join.
-                        auto holderPrvalueJoin = [&](CFlatParser::ConditionalExpressionContext* ternary) {
-                            LLVMBackend::CxxArmCategory category = LLVMBackend::CxxArmCategory::Lvalue;
-                            const std::string holder = UnevaluatedMixedCxxJoinClass(ternary, &category);
-                            const std::string target = compiler->ResolveTypeAlias(tn);
-                            return category == LLVMBackend::CxxArmCategory::Prvalue && !holder.empty()
-                                && holder != target && !compiler->IsCxxBaseOf(target, holder);
-                        };
-                        const bool holderPrvalueAssignJoin = cxxClassAssign && assignTernary != nullptr
-                            && assignTernary->expression() != nullptr && assignTernary->conditionalExpression() != nullptr
-                            && HolderJoinLeafTyped(assignTernary) && holderPrvalueJoin(assignTernary);
-                        const bool ternaryAssignTemp = !armReturnTemp
-                            && (cxxClassAssign ? (recursiveClassMoveJoin || holderPrvalueAssignJoin)
-                                               : oldMixedMoveJoin);
-                        if (armReturnTemp || ternaryAssignTemp)
-                        {
-                            forcedTemp = compiler->AllocaAtEntry(
-                                compiler->GetType(tempType), nullptr, "cxx.assign.temp",
-                                namedVar.TypeAndValue.AllocAlignValue);
-                        }
-                        if (armReturnTemp)
-                        {
-                            compiler->pendingCxxSretDest_ = forcedTemp;
-                            compiler->pendingCxxSretTypeName_ = tn;
-                        }
-                        if (ternaryAssignTemp)
-                        {
-                            compiler->pendingCxxTernaryDeclDest_ = forcedTemp;
-                            compiler->pendingCxxTernaryDeclTypeName_ = tn;
-                            compiler->pendingCxxTernaryDeclConsumed_ = false;
-                            compiler->pendingCxxTernaryDeclFailed_ = false;
-                        }
-                        rhsNV = [&] {
-                            if (auto prepared = takeCastAssignmentRight())
-                                return std::move(*prepared);
-                            CxxCallArgumentScope cxxAssignRhsScope(inCxxCallArgument_,
-                                !namedVar.TypeAndValue.Pointer && compiler->IsCxxRecord(namedVar.TypeAndValue.TypeName));
-                            auto* savedBaseMoveSite = cxxBaseAssignMoveSite_;
-                            std::string savedBaseMoveTarget = std::move(cxxBaseAssignMoveTarget_);
-                            cxxBaseAssignMoveSite_ = useMove && !namedVar.TypeAndValue.Pointer
-                                    && !compiler->IsCppStructName(tn)
-                                ? TopLevelMoveExpression(assignCtx) : nullptr;
-                            cxxBaseAssignMoveTarget_ = tn;
-                            auto parsed = ParseAssignmentExpressionNamed(assignCtx);
-                            cxxBaseAssignMoveSite_ = savedBaseMoveSite;
-                            cxxBaseAssignMoveTarget_ = std::move(savedBaseMoveTarget);
-                            return parsed;
-                        }();
-                        // A moved ternary join zeroed its selected source: restore it before a conversion reads it.
-                        compiler->RestoreZeroedMoveStorageJoin(rhsNV.Storage, rhsNV.Primary);
-                        // Both arms moved (`k ? move h : move h2`): the joined holder is an xvalue source, as `move h`.
-                        if (!useMove && assignTernary != nullptr && assignTernary->expression() != nullptr
-                            && assignTernary->conditionalExpression() != nullptr
-                            && allArmsMoved(assignTernary->expression()->assignmentExpression())
-                            && allArmsMoved(assignTernary->conditionalExpression())
-                            && llvm::isa_and_nonnull<llvm::PHINode>(rhsNV.Storage)
-                            && rhsNV.TypeAndValue.TypeName != tn
-                            && !targetAssignTakesClass(rhsNV.TypeAndValue.TypeName))
-                            useMove = true;
-                        compiler->LowerNonCapturingClosureForCxx(
-                            rhsNV, compiler->StdFunctionClosureSignature(tn));
-                        if (std::string refusal = compiler->CxxClosureArgumentRefusal(
-                                rhsNV, compiler->DisplayCxxClassName(tn),
-                                compiler->StdFunctionClosureSignature(tn));
-                            !refusal.empty())
-                            LogErrorContext(assignCtx, refusal);
-                        consumed = armReturnTemp && compiler->pendingCxxSretDest_ == nullptr;
-                        compiler->pendingCxxSretDest_ = nullptr;
-                        compiler->pendingCxxSretTypeName_.clear();
-                        if (ternaryAssignTemp)
-                        {
-                            consumed = compiler->pendingCxxTernaryDeclConsumed_
-                                && !compiler->pendingCxxTernaryDeclFailed_;
-                            compiler->pendingCxxTernaryDeclDest_ = nullptr;
-                            compiler->pendingCxxTernaryDeclTypeName_.clear();
-                            compiler->pendingCxxTernaryDeclConsumed_ = false;
-                            compiler->pendingCxxTernaryDeclFailed_ = false;
-                        }
-                        if ((armReturnTemp || ternaryAssignTemp) && !consumed && rhsNV.Storage != forcedTemp)
-                            forcedTemp = nullptr;
-                    }
-                    if (useMove) moveSourceNV = rhsNV;
-                    // The holder is consumed by the move unless a converted lvalue referent is the source.
-                    bool moveHolderConsumed = useMove;
                     auto markMoveSource = [&]() {
                         if (moveSourceNV.Storage == nullptr) return;
                         const bool fieldPath = !moveSourceNV.FieldName.empty()
@@ -7040,244 +8459,8 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                             compiler->MarkVariableMoved(binding->TypeAndValue.VariableName);
                     };
 
-                    // A conversion whose result is `tn` itself (`T`, `T&`, `const T&`, `T&&`); a conversion
-                    // to another type (`int&&`) or a pointer result never counts.
-                    // A deleted conversion still joins overload resolution (clang picks it or ties on it).
-                    const auto declaredConversionTo = [&](const auto& member) {
-                        if (!member.isConversion || member.isExplicit
-                            || member.retType.find('*') != std::string::npos)
-                            return false;
-                        LLVMBackend::TypeAndValue result;
-                        return compiler->MapCTypeToTypeAndValue(member.retType, result, true)
-                            && !result.IsPrimitive() && !result.ElemPointer && result.TypeName == tn;
-                    };
-                    const auto convertsToTarget = [&](const auto& member) {
-                        return !member.isDeleted && declaredConversionTo(member);
-                    };
-                    const auto rvalueReferenceToTarget = [&](const auto& member) {
-                        return convertsToTarget(member) && member.retType.find("&&") != std::string::npos;
-                    };
-                    // `operator T&()` and `operator T&&()` (or a value conversion) into a target with a move
-                    // assignment: clang reports the `operator=` choice as ambiguous. No direct bind here.
-                    bool ambiguousReferentPair = false;
-                    if (!rhsDefault && !rhsNV.TypeAndValue.Pointer
-                        && compiler->IsCxxRecord(rhsNV.TypeAndValue.TypeName)
-                        && compiler->HasImplicitClassConversionOperator(rhsNV.TypeAndValue.TypeName,
-                                                                        false, true)
-                        && rhsNV.TypeAndValue.TypeName != tn)
-                    {
-                    // `operator T&()` / `operator const T&()`: the referent itself is the source, as clang
-                    // binds it (no temporary). An rvalue-ref conversion never binds here.
-                    const auto boundReferent = [&](bool constReferent) {
-                        LLVMBackend::NamedVariable referentNV = rhsNV;
-                        LLVMBackend::TypeAndValue referentDest{ .TypeName = tn, .Pointer = true,
-                                                                .IsAlias = true };
-                        referentDest.SetCxxConstRef(constReferent);
-                        if (!compiler->ApplyCxxConversionOperator(referentNV, referentDest, false)
-                            || referentNV.Storage == nullptr)
-                            return false;
-                        referentNV.TypeAndValue = LLVMBackend::TypeAndValue{ .TypeName = tn };
-                        referentNV.BaseType = compiler->GetType(tempType);
-                        referentNV.IsRvalue = false;
-                        referentNV.IsExplicitMove = false;
-                        rhsNV = std::move(referentNV);
-                        // Clang copy-assigns the lvalue referent of `move h`; `h` is not consumed.
-                        useMove = false;
-                        moveHolderConsumed = false;
-                        return true;
-                    };
-                    // `operator T&&()` alone: the xvalue referent is the source (clang move-assigns it, or
-                    // copy-assigns it into a target without a move assignment).
-                    const auto boundRvalueReferent = [&]() {
-                        LLVMBackend::NamedVariable xvalueNV = rhsNV;
-                        const LLVMBackend::TypeAndValue xvalueDest{ .TypeName = tn, .Pointer = true,
-                                                                    .IsRvalueRef = true };
-                        if (!compiler->ApplyCxxConversionOperator(xvalueNV, xvalueDest, false)
-                            || xvalueNV.Primary == nullptr || xvalueNV.Storage != nullptr)
-                            return false;
-                        rhsNV = std::move(xvalueNV);
-                        // The referent is an xvalue: the move-assign takes it, and the holder is consumed.
-                        useMove = false;
-                        return true;
-                    };
-                    const auto sourceRecord = compiler->cxxRecordEntries_.find(rhsNV.TypeAndValue.TypeName);
-                    // An rvalue-ref result alone never reaches the temporary route (clang copy-assigns it).
-                    const auto* members = sourceRecord != compiler->cxxRecordEntries_.end()
-                        ? &sourceRecord->second.members : nullptr;
-                    const bool rvalueReferentConversion = members != nullptr
-                        && std::any_of(members->begin(), members->end(), rvalueReferenceToTarget);
-                    const bool valueConversion = members != nullptr
-                        && std::any_of(members->begin(), members->end(), [](const auto& member) {
-                            return member.isConversion && !member.isExplicit && !member.isDeleted
-                                && member.retType.find('&') == std::string::npos;
-                        });
-                    // A conversion template keeps the converting-ctor route (its result is a prvalue).
-                    const bool conversionTemplate = sourceRecord != compiler->cxxRecordEntries_.end()
-                        && sourceRecord->second.hasConversionTemplate;
-                    const auto targetRecord = compiler->cxxRecordEntries_.find(tn);
-                    const bool targetMoveAssign = targetRecord != compiler->cxxRecordEntries_.end()
-                        && std::any_of(targetRecord->second.members.begin(),
-                                       targetRecord->second.members.end(), [](const auto& member) {
-                                           // A deleted move-assign still joins overload resolution (C++).
-                                           return member.name == "operator=" && member.isMoveAssign;
-                                       });
-                    // Clang's implicit object parameter decides viability: a non-const member needs a non-const
-                    // source, a `&&` member an rvalue source, and an `&` member an lvalue source unless const.
-                    const bool referentLvalueSource = rhsNV.Storage != nullptr && !rhsNV.IsRvalue && !useMove;
-                    const bool constReferentSource = compiler->CxxConstReceiverKind(rhsNV) != 0;
-                    const auto viableOnSource = [&](const auto& member) {
-                        return (!constReferentSource || member.isConst)
-                            && (member.refQualifier != cflat_cinterop::CxxRefQualifierRValue || !referentLvalueSource)
-                            && (member.refQualifier != cflat_cinterop::CxxRefQualifierLValue
-                                || referentLvalueSource || member.isConst);
-                    };
-                    const auto anyViableTo = [&](const auto& predicate) {
-                        return members != nullptr && std::any_of(members->begin(), members->end(),
-                            [&](const auto& member) {
-                                return declaredConversionTo(member) && viableOnSource(member) && predicate(member);
-                            });
-                    };
-                    const auto lvalueResult = [](const auto& member) {
-                        return member.retType.find('&') != std::string::npos
-                            && member.retType.find("&&") == std::string::npos;
-                    };
-                    const auto valueOrRvalueResult = [](const auto& member) {
-                        return member.retType.find('&') == std::string::npos
-                            || member.retType.find("&&") != std::string::npos;
-                    };
-                    const bool viableLvalueReferent = anyViableTo([&](const auto& member) {
-                        return !member.isDeleted && lvalueResult(member);
-                    });
-                    // `operator=(const T&)` picks a referent when one is viable, `operator=(T&&)` never
-                    // one: two different conversions, so clang reports the pick ambiguous.
-                    const bool viableDeclaredLvalue = anyViableTo(lvalueResult);
-                    const bool viableValueOrRvalue = anyViableTo(valueOrRvalueResult);
-                    ambiguousReferentPair = targetMoveAssign && viableDeclaredLvalue && viableValueOrRvalue;
-                    if (ambiguousReferentPair)
-                    {
-                        std::string competing;
-                        for (const auto& member : *members)
-                            if (declaredConversionTo(member) && viableOnSource(member))
-                                competing += (competing.empty() ? "" : " and ") + std::string("'") + member.name + "'";
-                        LogErrorContext(assignCtx, std::format(
-                            "assignment to '{}' from '{}' is ambiguous between {}",
-                            compiler->DisplayCxxClassName(tn),
-                            compiler->DisplayCxxClassName(rhsNV.TypeAndValue.TypeName), competing));
-                    }
-                    // A non-const `&&` conversion outranks every value conversion on a non-const object
-                    // (the implicit object parameter); the value overloads are all const here.
-                    const bool rvalueOutranksValues = !constReferentSource
-                        && anyViableTo([](const auto& member) {
-                               return member.retType.find("&&") != std::string::npos && !member.isConst
-                                   && !member.isDeleted; })
-                        && !anyViableTo([](const auto& member) {
-                               return member.retType.find('&') == std::string::npos && !member.isConst
-                                   && !member.isDeleted; });
-                    // A declared `T&` the receiver cannot use never binds while a value or rvalue
-                    // overload is viable; with no alternative, the bind reports clang's refusal.
-                    const bool declaredLvalueTo = members != nullptr && std::any_of(members->begin(), members->end(),
-                        [&](const auto& member) { return declaredConversionTo(member) && lvalueResult(member); });
-                    const bool lvalueReferentUsable = !declaredLvalueTo || viableLvalueReferent || !viableValueOrRvalue;
-                    if (!conversionTemplate && !ambiguousReferentPair && lvalueReferentUsable
-                        && (boundReferent(false) || ((!rvalueReferentConversion || viableLvalueReferent) && boundReferent(true))))
-                    {
-                    }
-                    else if (!conversionTemplate && !ambiguousReferentPair && !viableDeclaredLvalue
-                        && anyViableTo([](const auto& member) {
-                               return member.retType.find("&&") != std::string::npos && !member.isDeleted;
-                           })
-                        && (!valueConversion || rvalueOutranksValues) && boundRvalueReferent())
-                    {
-                    }
-                    else if ((valueConversion || !rvalueReferentConversion)
-                             && compiler->HasImplicitClassConversionOperator(rhsNV.TypeAndValue.TypeName))
-                    {
-                        forcedTemp = compiler->AllocaAtEntry(
-                            compiler->GetType(tempType), nullptr, "cxx.assign.converted");
-                        std::string refusal;
-                        const auto verdict = compiler->ConvertThroughCxxConvertingCtor(
-                            rhsNV, tn, forcedTemp, refusal, /*directInit*/ false);
-                        if (verdict == LLVMBackend::CxxConvertingCtorResult::Refused)
-                            LogErrorContext(assignCtx, refusal);
-                        if (verdict == LLVMBackend::CxxConvertingCtorResult::Converted)
-                        {
-                            rhsNV.Primary = nullptr;
-                            rhsNV.Storage = forcedTemp;
-                            rhsNV.BaseType = compiler->GetType(tempType);
-                            rhsNV.TypeAndValue.TypeName = tn;
-                            rhsNV.IsRvalue = true;
-                            // The converted prvalue is the source: an ordinary (non-move) assignment from it.
-                            useMove = false;
-                        }
-                        else
-                            forcedTemp = nullptr;
-                    }
-                    }
-
-                    auto* returnedTemp = compiler->lastCxxRetTemp_;
-                    auto* returnedValue = compiler->lastCxxRetValue_;
-                    // A returned temp of ANOTHER class (Eigen's `a + b` expression template) is a
-                    // conversion source, never the T to move-assign from.
-                    auto* returnedSlot = llvm::dyn_cast_or_null<llvm::AllocaInst>(returnedTemp);
-                    const bool returnedHoldsTarget = returnedSlot == nullptr
-                        || returnedSlot->getAllocatedType() == compiler->GetType(tempType);
-                    const bool outermostTemp = returnedTemp != nullptr && returnedHoldsTarget
-                        && ((rhsNV.Primary != nullptr && rhsNV.Primary == returnedValue)
-                            || rhsNV.Storage == returnedTemp);
-                    const bool forcedTempProduced = forcedTemp != nullptr
-                        && (consumed || rhsNV.Storage == forcedTemp);
-                    const bool unmarkedCxxTemp = !forcedTempProduced && !rhsDefault
-                        && !outermostTemp && rhsNV.IsRvalue && rhsNV.Storage != nullptr
-                        && !rhsNV.TypeAndValue.Pointer
-                        && rhsNV.TypeAndValue.TypeName == tn;
-                    llvm::Value* rhsTemp = forcedTempProduced || rhsDefault
-                        ? forcedTemp : (outermostTemp ? returnedTemp
-                                                      : (unmarkedCxxTemp ? rhsNV.Storage : nullptr));
-                    // A '?:' of C++ temporaries joins the arms' SLOTS, so its storage looks like an
-                    // lvalue; every incoming slot still pending destruction proves it a temporary.
-                    std::function<bool(llvm::Value*, int)> pendingTempSlot =
-                        [&](llvm::Value* slot, int depth) -> bool {
-                        if (slot == nullptr || depth > 16) return false;
-                        if (auto* phi = llvm::dyn_cast<llvm::PHINode>(slot))
-                        {
-                            if (phi->getNumIncomingValues() == 0) return false;
-                            for (llvm::Value* incoming : phi->incoming_values())
-                                if (!pendingTempSlot(incoming, depth + 1)) return false;
-                            return true;
-                        }
-                        LLVMBackend::NamedVariable probe;
-                        probe.Storage = slot;
-                        return compiler->IsOwnedTempValue(probe);
-                    };
-                    if (rhsTemp == nullptr && !useMove && !rhsDefault
-                        && rhsNV.Storage != nullptr && !rhsNV.TypeAndValue.Pointer
-                        && rhsNV.TypeAndValue.TypeName == tn
-                        && llvm::isa<llvm::PHINode>(rhsNV.Storage)
-                        && pendingTempSlot(rhsNV.Storage, 0))
-                        rhsTemp = rhsNV.Storage;
-                    // ASGACC: a C++ call result the ABI returned in registers has no slot; it is
-                    // still a prvalue, so spill it into a temp and take clang's rvalue operator= pick.
-                    if (rhsTemp == nullptr && !useMove && !rhsDefault && returnedTemp == nullptr
-                        && returnedValue != nullptr && rhsNV.Primary == returnedValue
-                        && rhsNV.Storage == nullptr && !rhsNV.TypeAndValue.Pointer
-                        && compiler->ResolveTypeAlias(rhsNV.TypeAndValue.TypeName) == tn
-                        && returnedValue->getType() == compiler->GetType(tempType))
-                    {
-                        auto* spill = compiler->AllocaAtEntry(
-                            compiler->GetType(tempType), nullptr, "cxx.assign.regret");
-                        compiler->builder->CreateStore(returnedValue, spill);
-                        compiler->RegisterOwnedStructTemp(spill, tn);
-                        rhsNV.Storage = spill;
-                        rhsNV.BaseType = compiler->GetType(tempType);
-                        rhsNV.IsRvalue = true;
-                        rhsTemp = spill;
-                    }
-                    if (forcedTempProduced && !rhsDefault)
-                        compiler->RegisterOwnedStructTemp(forcedTemp, tn);
-                    compiler->lastCxxRetTemp_ = nullptr;
-                    compiler->lastCxxRetValue_ = nullptr;
-
                     llvm::Value* sourceStorage = rhsNV.Storage;
+                    const bool xvalueJoinRhs = isXvalueJoin();
                     // R5: `p = new T();` / `p = move raw;` into a `unique T*` (std::unique_ptr<T>)
                     // adopts into a temp that is then move-assigned (the old pointee is released).
                     bool adoptedRaw = false;
@@ -7345,7 +8528,7 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                         && rhsNV.TypeAndValue.TypeName == tn;
                     // Same-class source, captured before any converting-ctor rewrite of rhsNV: a
                     // conversion temp (`t = 5`) keeps the copy-assign pick its own path reports.
-                    const bool sameTypeSource = !rhsNV.TypeAndValue.Pointer
+                    const bool sameTypeSource = !classSource.Converted && !rhsNV.TypeAndValue.Pointer
                         && !rhsNV.TypeAndValue.IsRvalueRef && rhsNV.TypeAndValue.TypeName == tn;
                     // A ?: join's own category is unproven here (its temp may hold an lvalue join).
                     const int sameTypeRvalue = assignTernaryArms != nullptr ? -1
@@ -7402,7 +8585,7 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                      * template: a same-class source is the plain trivial copy it always was, never
                      * a conversion or an operator call. Nontrivial classes keep the paths below.
                      */
-                    if (!compiler->IsForeignNontrivialCxxClass(tn) && !rhsDefault && !adoptedRaw
+                    if (!compiler->IsForeignNontrivialCxxClass(tn) && !rhsDefault && !adoptedRaw && !classSource.Converted
                         && !joinMoveTransfer && !(useMove && compiler->CxxCopyAssignImplicitlyDeleted(tn)))
                     {
                         if (sameTypeSource && !xvalueSource
@@ -7433,20 +8616,8 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                      * declared `operator=(U)` wins; otherwise `T(u)` is built and assigned as a
                      * moved temporary, exactly as the spelled `t = T(u);`.
                      */
-                    // An rvalue-ref class conversion alone is never a converting-ctor temporary here:
-                    // clang copy-assigns the xvalue in place.
-                    const bool rvalueOnlyReferentSource = [&]() {
-                        const auto found = compiler->cxxRecordEntries_.find(rhsNV.TypeAndValue.TypeName);
-                        if (found == compiler->cxxRecordEntries_.end()) return false;
-                        const auto& members = found->second.members;
-                        return std::any_of(members.begin(), members.end(), rvalueReferenceToTarget)
-                            && !std::any_of(members.begin(), members.end(), [](const auto& member) {
-                                   return member.isConversion && !member.isExplicit && !member.isDeleted
-                                       && member.retType.find('&') == std::string::npos;
-                               });
-                    }();
                     const bool convertibleSource = !useMove && !adoptedRaw && rhsTemp == nullptr
-                        && !rhsDefault && !xvalueSource && !rvalueOnlyReferentSource
+                        && !rhsDefault && !xvalueSource && !classSource.RvalueReferentOnly
                         && (rhsNV.TypeAndValue.Pointer || rhsNV.TypeAndValue.TypeName != tn);
                     if (convertibleSource && !destinationReleased && !destinationConditional)
                     {
@@ -8139,7 +9310,8 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                                                        destinationGlobalLiveFlag);
 
                     if (moveHolderConsumed && !adoptedRaw && !copyOnlyMove) markMoveSource();
-                    if (rhsTemp != nullptr)
+                    // Temporaries of a destination parsed after the right side live to the statement's end.
+                    if (rhsTemp != nullptr && !destMadeTemps)
                         compiler->FlushOwnedTempsSince(ownedTempMark, nullptr, nullptr);
                     if (namedVar.FieldName.empty() && !namedVar.CallerName.empty())
                     {
@@ -8862,20 +10034,11 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                 return resultValue;
             };
 
-            // The assignment DESTINATION is the context an immediately-invoked literal in the RHS
-            // takes its return type from, exactly as a declarator's type is.
+            const AssignDestShape destShape{ namedVar.TypeAndValue, namedVar.AllocAlignment };
             std::optional<DeclExpectedTypeScope> assignExpectedScope;
-            if (operatorText == "=")
-                assignExpectedScope.emplace(&declExpectedType, namedVar.TypeAndValue, true);
-
-            // Thread expected function-pointer type into lambda RHS (for f = (x) => {...} reassignment)
-            if (operatorText == "=" && namedVar.TypeAndValue.IsFunctionPointer)
-                lambdaExpectedType = namedVar.TypeAndValue;
-            // A generic-substituted closure field carries an ENCODED type name, not IsFunctionPointer;
-            // recover its call descriptor so the lambda RHS infers the same return type.
-            else if (operatorText == "=" && !namedVar.TypeAndValue.Pointer)
-                if (const auto* enc = compiler->GetEncodedClosureType(namedVar.TypeAndValue.TypeName))
-                    lambdaExpectedType = *enc;
+            if (!rightFirst) armExpectedFromDest(destShape, assignExpectedScope);
+            else if (operatorText == "=")
+                assignExpectedScope.emplace(&declExpectedType, destShape.TypeAndValue, true);
 
             // Bond source reassignment check: error if LHS is a live bond source.
             // Only fire when destination is the variable's own alloca/global - field assignments
@@ -8893,12 +10056,7 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
             // whose clause was stamped on read, or a local carrying its declared clause). A DIRECT
             // `new` RHS inherits the target's allocation alignment; the store-check below then
             // verifies agreement. Indirect RHS shapes are left to error on mismatch, never inferred.
-            uint64_t targetAllocAlign = namedVar.AllocAlignment > 0
-                ? namedVar.AllocAlignment
-                : namedVar.TypeAndValue.AllocAlignValue;
-            if (operatorText == "=" && targetAllocAlign > LLVMBackend::kDefaultNewAlign
-                && AsDirectNew(assignCtx) != nullptr)
-                compiler->pendingInitAllocAlign = targetAllocAlign;
+            if (!rightFirst) armAllocAlignFromDest(destShape);
             // unique<T> frees a SINGLE object - it has no element count. A `new T[n]` reaching a
             // unique local is rejected here for the same reason the field, parameter and return
             // legs already reject it.
@@ -8911,8 +10069,7 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                 LogErrorContext(ctx, std::format(
                     "cannot store a heap array in unique local '{}': unique<T> does not own "
                     "arrays - use 'array<T>'", namedVar.CallerName));
-            if (operatorText == "=")
-                ArmArrayNewDesugar(assignCtx, namedVar.TypeAndValue);
+            if (!rightFirst) armArrayNewFromDest(destShape);
 
             if (operatorText == "=" && !namedVar.TypeAndValue.Pointer
                 && compiler->ResolveTypeAlias(namedVar.TypeAndValue.TypeName) == "string"
@@ -8931,6 +10088,26 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                     return std::move(*prepared);
                 CxxCallArgumentScope cxxAssignRhsScope(inCxxCallArgument_,
                     !namedVar.TypeAndValue.Pointer && compiler->IsCxxRecord(namedVar.TypeAndValue.TypeName));
+                // A literal stored straight into a closure slot leaves when that store would be refused.
+                struct StoreHookScope
+                {
+                    MainListener* self;
+                    const CFlatParser::LambdaExpressionContext* lambda;
+                    std::function<bool(const std::vector<std::string>&)> refused;
+                    ~StoreHookScope() { self->closureStoreLambda_ = lambda; self->closureStoreRefused_ = std::move(refused); }
+                } restoreHook{ this, closureStoreLambda_, std::move(closureStoreRefused_) };
+                closureStoreLambda_ = nullptr;
+                const bool closureSlot = !namedVar.TypeAndValue.Pointer
+                    && (namedVar.TypeAndValue.TypeName == "__closure_fat_ptr"
+                        || (namedVar.TypeAndValue.IsFunctionPointer && !namedVar.TypeAndValue.IsThinFnPtr())
+                        || compiler->GetEncodedClosureType(namedVar.TypeAndValue.TypeName) != nullptr);
+                if (operatorText == "=" && closureSlot)
+                {
+                    closureStoreLambda_ = DirectLambdaLiteral(assignCtx);
+                    closureStoreRefused_ = [&](const std::vector<std::string>& sources) {
+                        return ClosureStoreWouldRefuse(compiler, namedVar, destination, sources);
+                    };
+                }
                 return ParseAssignmentExpressionNamed(assignCtx);
             }();
             if (operatorText == "=" && !namedVar.TypeAndValue.Pointer && NamedVarIsString(namedVar))
@@ -10018,6 +11195,8 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                         || rightNV.TypeAndValue.IsMove
                         || compiler->lastCallReturnsOwned
                         || compiler->FindOwnedReturnEntry(rightNV.Primary) != nullptr
+                        // `c ? move x : nullptr`: every arm hands its object over.
+                        || JoinSurrendersEveryArm(assignCtx, compiler)
                         || (llvm::isa<llvm::Constant>(right)
                             && llvm::cast<llvm::Constant>(right)->isNullValue());
                     if (sourceOwnsInterface)
@@ -11082,28 +12261,29 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                                           || compiler->lastCallIsBonded))
             {
                 const auto& bondedSources = rightNV.IsBonded ? rightNV.RareFields.get().BondedSources : compiler->lastCallBondedSources;
+                const std::string copyHint = compiler->BondedCopyHint(bondedSources);
                 if (rightNV.ContainsBondedClosure)
                     LogErrorContext(ctx,
-                        "bonded value cannot be stored in a struct field or through a pointer - bond lifetime would be untrackable");
+                        "bonded value cannot be stored in a struct field or through a pointer - bond lifetime would be untrackable" + copyHint);
                 else if (!llvm::isa<llvm::AllocaInst>(destination) && !llvm::isa<llvm::GlobalVariable>(destination))
                 {
                     if (!AllowBondedClosureFieldStore(compiler, namedVar, destination,
                                                        bondedSources, ctx))
-                        LogErrorContext(ctx, "bonded value cannot be stored in a struct field or through a pointer - bond lifetime would be untrackable");
+                        LogErrorContext(ctx, "bonded value cannot be stored in a struct field or through a pointer - bond lifetime would be untrackable" + copyHint);
                 }
                 else if (!namedVar.CallerName.empty())
                 {
-                    size_t lhsDepth = compiler->FindVariableScopeDepth(namedVar.CallerName);
+                    size_t lhsDepth = compiler->FindVariableFrameDepth(namedVar.CallerName);
                     for (const auto& source : bondedSources)
                     {
-                        size_t srcDepth = compiler->FindVariableScopeDepth(source);
+                        size_t srcDepth = compiler->FindVariableFrameDepth(source);
                         if (srcDepth != SIZE_MAX && lhsDepth < srcDepth)
-                            LogErrorContext(ctx, std::format("bonded value cannot be assigned to '{}' - '{}' is in a wider scope than its bond source '{}'", namedVar.CallerName, namedVar.CallerName, source));
+                            LogErrorContext(ctx, std::format("bonded value cannot be assigned to '{}' - '{}' is in a wider scope than its bond source '{}'{}", namedVar.CallerName, namedVar.CallerName, source, copyHint));
                     }
                 }
                 else if (llvm::isa<llvm::GlobalVariable>(destination))
                     LogErrorContext(ctx,
-                        "bonded value cannot be stored in a struct field or through a pointer - bond lifetime would be untrackable");
+                        "bonded value cannot be stored in a struct field or through a pointer - bond lifetime would be untrackable" + copyHint);
                 compiler->lastCallIsBonded = false;
                 compiler->lastCallBondByAddress = false;
                 compiler->lastCallBondedSources.clear();
@@ -12295,7 +13475,7 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
             };
 
             // Closure store (Option A): closures are clone-safe, so named-source assignment auto-clones.
-            // Old dest env freed for alloca/global only - skipped for struct-field GEP (slot may be uninitialized).
+            // The old env is freed for a local, global or `this` slot, and inside a local holder never shared.
             // Keyed on the REPRESENTATION, not the spelling: a generic-substituted fat field
             // carries an ENCODED name but is the same `__closure_fat_ptr` struct and owns an env.
             bool destIsClosureFat = namedVar.TypeAndValue.TypeName == "__closure_fat_ptr"
@@ -12374,6 +13554,11 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                 // bytes, so the current contents may be an unrelated arm's value.
                 if (namedVar.RarePtrs.get().UnionFieldType != nullptr)
                     destSlotInitialized = false;
+                // A slot inside a local holder releases too, unless the holder turns out to be shared.
+                llvm::AllocaInst* slotHolder = !destSlotInitialized
+                    && namedVar.RarePtrs.get().UnionFieldType == nullptr
+                    ? ClosureSlotHolder(compiler, destination) : nullptr;
+                destSlotInitialized = destSlotInitialized || slotHolder != nullptr;
                 if (destSlotInitialized)
                     if (auto* dtor = compiler->GetOrCreateFullDestructor("__closure_fat_ptr"))
                     {
@@ -12391,7 +13576,21 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                             released = compiler->AllocaAtEntry(fatTy, nullptr, "self.old");
                             compiler->builder->CreateStore(old, released);
                         }
-                        compiler->builder->CreateCall(dtor->getFunctionType(), dtor, { released });
+                        // A source that is the slot's own reference (not cloned) keeps its env.
+                        if (slotHolder != nullptr)
+                        {
+                            auto* fatTy = compiler->GetClosureFatPtrType();
+                            auto* old = compiler->CreateLoad(fatTy, destination);
+                            auto* same = compiler->builder->CreateICmpEQ(
+                                compiler->builder->CreateExtractValue(old, 1),
+                                compiler->builder->CreateExtractValue(right, 1));
+                            released = compiler->AllocaAtEntry(fatTy, nullptr, "slot.old");
+                            compiler->builder->CreateStore(compiler->builder->CreateSelect(
+                                same, llvm::Constant::getNullValue(fatTy), old), released);
+                        }
+                        auto* release = compiler->builder->CreateCall(dtor->getFunctionType(), dtor, { released });
+                        if (slotHolder != nullptr)
+                            compiler->DeferHolderSlotRelease(release, destination);
                     }
                 derefAssign(right, rhsUnsigned);
                 // The destination now owns this closure env, so drop the stored value from the
@@ -12524,6 +13723,7 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                 && compiler->IsOwningValueType(namedVar.TypeAndValue.TypeName)
                 && !namedVar.TypeAndValue.Pointer
                 && destination != rightNV.Storage
+                && !(assignedExpr != nullptr && IsDefaultOnlyExpression(assignedExpr, false))
                 && RejectAliasBorrowAdoption(rightNV, right,
                     namedVar.IsElementAccess ? "an owning array element" : "an owning variable", ctx))
                 return finishStore(right);
@@ -13140,6 +14340,36 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
             {
                 rightStringImplicitCopied = AdoptImplicitStringTempCopy(rightNV, right, ctx);
             }
+            // `x = d.n;` into a string local or global copies the field, as `string x = d.n;` does: a
+            // borrow would dangle once the field is assigned. So does a local that borrows a field.
+            if (operatorText == "=" && right != nullptr && !rightStringImplicitCopied
+                && !destIsStructField && namedVar.FieldName.empty() && !namedVar.TypeAndValue.IsAlias
+                && !namedVar.IsAliasBorrow && NamedVarIsString(namedVar) && NamedVarIsString(rightNV)
+                && rightNV.Storage != nullptr && !rightNV.TypeAndValue.IsMove && !rightNV.IsExplicitMove
+                && ((!rightNV.FieldName.empty() && !rightNV.OwningStructName.empty())
+                    || rightNV.RootIsBorrowedThisField || rightNV.BorrowsOwnedString))
+                rightStringImplicitCopied = AdoptImplicitStringTempCopy(rightNV, right, ctx, true);
+            // A global, a static member or a closure's own capture may own its text too, and be assigned
+            // while this local or global still reads it: copy when it owns.
+            if (operatorText == "=" && right != nullptr && !rightStringImplicitCopied
+                && !destIsStructField && namedVar.FieldName.empty() && !namedVar.TypeAndValue.IsAlias
+                && !namedVar.IsAliasBorrow && NamedVarIsString(namedVar) && NamedVarIsString(rightNV)
+                && rightNV.Storage != nullptr && rightNV.Storage != destination
+                && !rightNV.TypeAndValue.IsMove && !rightNV.IsExplicitMove
+                && (rightNV.IsClosureValueCapture || (llvm::isa<llvm::GlobalVariable>(rightNV.Storage)
+                    && !rightNV.IsStaticLocal && !rightNV.TypeAndValue.IsAlias && !rightNV.IsAliasBorrow)))
+                rightStringImplicitCopied = AdoptImplicitStringTempCopy(rightNV, right, ctx, false, true);
+            // A string local whose ownership is not known here (`string y = ""; while (..) { y += s; }`)
+            // may own its buffer at run time: a field copies exactly then, a wrapped literal stays shared.
+            if (operatorText == "=" && right != nullptr && !rightStringImplicitCopied
+                && destIsStructField && !sameFieldStore && !namedVar.TypeAndValue.IsAlias
+                && NamedVarIsString(namedVar) && NamedVarIsString(rightNV)
+                && rightNV.Storage != nullptr && llvm::isa<llvm::AllocaInst>(rightNV.Storage)
+                && !rightNV.CallerName.empty()
+                && rightNV.FieldName.empty() && !rightNV.IsElementAccess && !rightNV.IsOwningString
+                && !rightNV.BorrowsOwnedString && !rightNV.TypeAndValue.IsMove && !rightNV.IsExplicitMove
+                && !rightNV.TypeAndValue.IsAlias && !rightNV.IsAliasBorrow)
+                rightStringImplicitCopied = AdoptImplicitStringTempCopy(rightNV, right, ctx, false, true);
             // `t = e;` from a range-for variable: `e` borrows the live element slot, so a plain store
             // made the destination a second owner of the element's buffer (double free). Copy.
             if (operatorText == "=" && right != nullptr && !rightStringImplicitCopied
@@ -13199,13 +14429,16 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                 && NamedVarIsString(namedVar)
                 && rightNV.TypeAndValue.TypeName == "string"
                 && (rightNV.IsOwningString || rightNV.BorrowsOwnedString
-                    || rightHasProgramLifetimeStorage)
+                    || rightHasProgramLifetimeStorage || rightNV.IsFixedArrayElementRead
+                    || rightNV.IsClosureRefCapture)
                 && rightNV.Storage != nullptr
                 && !rightNV.TypeAndValue.IsMove
                 && !rightStringImplicitCopied
                 && !sameFieldStore)
             {
-                if ((rightNV.IsOwningString || rightHasProgramLifetimeStorage)
+                // A by-reference lambda capture is the outer owner's slot: it copies like an owner (LAMMOVE4).
+                if ((rightNV.IsOwningString || rightHasProgramLifetimeStorage
+                        || rightNV.IsFixedArrayElementRead || rightNV.IsClosureRefCapture)
                     && !rightNV.BorrowsOwnedString)
                 {
                     right = compiler->EmitOwnedStringDeepCopy(right);
@@ -13220,6 +14453,7 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                 }
             }
 
+            bool fieldToFieldCopied = false;
             // Field-to-field copy of an owning value. THE FLIP: a copyable owner COPIES field-to-field
             // (independent duplicate), leaving the source field live; the old destination field is
             // destructed below before the copy is stored. A NON-copyable owner (owns a `unique`, no
@@ -13239,7 +14473,12 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                     // (rejectCopied) - copying again would orphan (leak) the first copy. Only copy
                     // here when it bailed (e.g. a source with no CallerName it could not classify).
                     if (!rejectCopied && !rightStringImplicitCopied)
+                    {
                         right = EmitCopyableOwnerCopy(rightNV, right, ctx);
+                        // The arms below must not copy the copy (`o.n = d.n`, `o.v = k` leaked one).
+                        fieldToFieldCopied = true;
+                    }
+                    if (NamedVarIsString(namedVar)) rightStringImplicitCopied = true;
                 }
                 else
                 {
@@ -13271,10 +14510,13 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                 && !rightNV.IsExplicitMove && !rightNV.TypeAndValue.IsMove
                 && (compiler->IsLoweredCFlatOnlyStruct(rightNV.TypeAndValue.TypeName)
                     || compiler->IsImmovableCFlatStruct(rightNV.TypeAndValue.TypeName));
+            // `default` carries the storage it was built in, but is a value of its own: never an lvalue.
+            const bool srcIsDefault = !NamedVarIsString(namedVar) && assignedExpr != nullptr
+                && IsDefaultOnlyExpression(assignedExpr, false);
             // Both are writable, so both are consumable. Excluded: an `alias`/borrow binding (the
             // separate alias-launder family) and an indirect `string` (its own owned-bit paths).
             bool srcIsOwningAssignLvalue = rightNV.Storage != nullptr
-                && !srcIsLoweredPrvalue
+                && !srcIsLoweredPrvalue && !srcIsDefault
                 && !SourceIsDanglingAliasBorrow(compiler, rightNV)
                 && (srcIsNamedSlot || rightNV.TypeAndValue.TypeName != "string");
             // String-field copies must not recopy a materialized ternary join or owned temporary.
@@ -13313,16 +14555,20 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                 && !destIsStructField && namedVar.FieldName.empty()
                 && !namedVar.TypeAndValue.Pointer
                 && (llvm::isa<llvm::AllocaInst>(destination)
-                    || llvm::isa<llvm::GlobalVariable>(destination))
+                    || llvm::isa<llvm::GlobalVariable>(destination)
+                    || (!NamedVarIsString(namedVar)
+                        && (destIsFixedArrayElem || namedVar.IsElementAccess || isDerefStorage())))
                 && compiler->ResolveTypeAlias(rightNV.TypeAndValue.TypeName)
                     == compiler->ResolveTypeAlias(namedVar.TypeAndValue.TypeName)
                 && (NamedVarIsString(namedVar)
                     || compiler->IsOwningValueType(namedVar.TypeAndValue.TypeName)))
             {
                 emitOwningDestinationDrop();
-                // A struct's `default` is its field defaults, not zero (`int n = 3`).
+                // A struct's `default` is its field defaults, not zero (`int n = 3`). A constructor has
+                // already run for the right side: a second one would leak the first object.
                 auto* resetValue = NamedVarIsString(namedVar)
                     ? static_cast<llvm::Value*>(llvm::ConstantAggregateZero::get(right->getType()))
+                    : compiler->IsProducedTempValue(right) ? right
                     : DefaultValueOfType(namedVar.TypeAndValue, ctx);
                 compiler->builder->CreateStore(resetValue, destination);
                 compiler->RearmConditionalDropFlag(namedVar);
@@ -13602,7 +14848,19 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                 auto* rightJoin = SoleTernaryExpression(assignedExpr);
                 const bool srcIsPerArmOwnedJoin = rightNV.Storage == nullptr && rightJoin != nullptr
                     && perArmOwnedTopJoins_.count(rightJoin) != 0;
-                const bool srcHandsOverOwnedBuffer = srcIsPerArmOwnedJoin || (NamedVarIsString(namedVar)
+                // A fresh struct (constructor, by-value call result, copy()) has no source slot: it moves
+                // in, as the fixed-array element does. Copying it again leaks the fresh original.
+                const bool srcIsFreshStruct = !NamedVarIsString(namedVar)
+                    && rightNV.Storage == nullptr && !rightNV.TypeAndValue.Pointer
+                    && !rightNV.TypeAndValue.IsAlias && !rightNV.IsAliasBorrow
+                    && !rightNV.IsAliasReturnBorrow && !rightNV.IsBorrowed
+                    && !namedVar.TypeAndValue.Pointer
+                    && namedVar.TypeAndValue.TypeName != "__closure_fat_ptr"
+                    && !compiler->IsForeignNontrivialCxxClass(namedVar.TypeAndValue.TypeName)
+                    && compiler->IsProducedTempValue(right);
+                const bool srcHandsOverOwnedBuffer = srcIsPerArmOwnedJoin || srcIsFreshStruct || srcIsDefault
+                    || fieldToFieldCopied
+                    || (NamedVarIsString(namedVar)
                     && (rightStringImplicitCopied
                         || (rightNV.Storage == nullptr && compiler->IsProducedTempValue(right))));
                 AssignSourceKind kind = AssignSourceKind::Move;
@@ -14795,7 +16053,7 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
             if (operatorText == "=" && !namedVar.CallerName.empty() && namedVar.FieldName.empty()
                 && NamedVarIsString(namedVar))
             {
-                bool rhsBorrowsField = NamedVarIsString(rightNV)
+                bool rhsBorrowsField = NamedVarIsString(rightNV) && !rightStringImplicitCopied
                     && !rightNV.TypeAndValue.IsMove
                     && ((!rightNV.FieldName.empty() && !rightNV.OwningStructName.empty())
                         || rightNV.RootIsBorrowedThisField

@@ -2064,7 +2064,7 @@ std::string LLVMBackend::CxxSlotMisreadWithoutPlan(const TypeAndValue& ret,
             return false;
         auto record = dataStructures.find(ResolveTypeAlias(tv.TypeName));
         return record == dataStructures.end()
-            || cxxFpRecordLeaves_.find(record->second.StructType) == cxxFpRecordLeaves_.end();
+            || fpRecordLeaves_.find(record->second.StructType) == fpRecordLeaves_.end();
     };
     std::string found;
     if (misread(ret)) found = ret.TypeName;

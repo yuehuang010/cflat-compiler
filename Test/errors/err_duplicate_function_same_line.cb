@@ -21,3 +21,7 @@ expect_error("redefinition of") {
     T431DupLineGeneric<int> value;
     int result = value.get();
 }
+
+expect_error("redefinition of") {
+    struct T431DupConstTwin { int get() const { return 1; } int get() const { return 2; } };
+}

@@ -1,0 +1,8 @@
+import "list.cb";
+
+// Callees in another file for the closure legs of test_function_ptr.cb.
+void lmImportedEach(int n, Lambda<void(int)> f) { for (int i = 0; i < n; i++) { f(i); } }
+list<Lambda<int()>> lmImportedKept = default;
+// One overload only calls its closure, the other keeps it.
+void lmImportedWhen<T>(T v, Lambda<int()> f) { f(); }
+void lmImportedWhen(string v, Lambda<int()> f) { lmImportedKept.add(f); }

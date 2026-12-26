@@ -1701,12 +1701,14 @@ void LLVMBackend::DiscardPendingNullIfaceDispatch(llvm::Function* F)
     }
 
 void LLVMBackend::LogErrorMessage(const std::string& englishTemplate,
-                                  const std::vector<std::string>& arguments) const
+                                  const std::vector<std::string>& arguments, const std::string& hint) const
 {
-        EmitError(cflat_cinterop::DemangleGeneratedCflatStructNames(
-                      diagnosticLocalization_.Localize(englishTemplate, arguments)),
+        std::string text = diagnosticLocalization_.Localize(englishTemplate, arguments);
+        // The hint goes on with "; ...": a translation may have ended its sentence.
+        if (!hint.empty() && text.ends_with('.')) text.pop_back();
+        EmitError(cflat_cinterop::DemangleGeneratedCflatStructNames(text + hint),
                   cflat_cinterop::DemangleGeneratedCflatStructNames(
-                      DiagnosticLocalization::FormatSourceTemplate(englishTemplate, arguments)));
+                      DiagnosticLocalization::FormatSourceTemplate(englishTemplate, arguments) + hint));
 }
 
 bool LLVMBackend::CheckGenericNestingLimit(const GenericTemplateState::Chain& chain, size_t maxGrown) const
@@ -1861,6 +1863,7 @@ void LLVMBackend::EmitError(std::string message, const std::string& sourceMessag
         if (positioned && activeOrigin.valid && !activeOrigin.bodyFile.empty()
             && sourceFileName == activeOrigin.bodyFile)
             instantiationNote = activeOrigin.note;
+        if (positioned) instantiationNote += constructedFieldNote_;
         if (!instantiationNote.empty())
         {
             const size_t headlineEnd = message.find('\n');
@@ -2052,10 +2055,10 @@ void LLVMBackend::SetVariableRefCountStorage(const std::string& varName, llvm::V
 {
         for (auto& frame : stackNamedVariable)
         {
-            auto it = frame.namedVariable.find(varName);
-            if (it != frame.namedVariable.end())
+            auto* it = frame.FindVisibleLocal(varName);
+            if (it != nullptr)
             {
-                it->second.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::RefCountStorage, refStorage);
+                (*it).RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::RefCountStorage, refStorage);
                 return;
             }
         }
@@ -2068,20 +2071,20 @@ void LLVMBackend::SetVariableRawNewArray(const std::string& varName, bool value,
 {
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
-            auto it = frame.namedVariable.find(varName);
-            if (it != frame.namedVariable.end())
+            auto* it = frame.FindVisibleLocal(varName);
+            if (it != nullptr)
             {
-                it->second.AllocatedByRawNewArray = value;
-                if (value) it->second.IsCoreUniqueRelease = false;
-                StoreRawArrayLength(it->second, rawArrayLength);
+                (*it).AllocatedByRawNewArray = value;
+                if (value) (*it).IsCoreUniqueRelease = false;
+                StoreRawArrayLength((*it), rawArrayLength);
                 return;
             }
-            auto argIt = frame.functionArgument.find(varName);
-            if (argIt != frame.functionArgument.end())
+            auto* argIt = frame.FindVisibleArgument(varName);
+            if (argIt != nullptr)
             {
-                argIt->second.AllocatedByRawNewArray = value;
-                if (value) argIt->second.IsCoreUniqueRelease = false;
-                StoreRawArrayLength(argIt->second, rawArrayLength);
+                (*argIt).AllocatedByRawNewArray = value;
+                if (value) (*argIt).IsCoreUniqueRelease = false;
+                StoreRawArrayLength((*argIt), rawArrayLength);
                 return;
             }
         }
@@ -2095,10 +2098,10 @@ void LLVMBackend::SetVariableAllocAlignment(const std::string& varName, uint64_t
         if (varName.empty() || allocAlign == 0) return;
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
-            auto it = frame.namedVariable.find(varName);
-            if (it != frame.namedVariable.end())
+            auto* it = frame.FindVisibleLocal(varName);
+            if (it != nullptr)
             {
-                it->second.AllocAlignment = std::max(it->second.AllocAlignment, allocAlign);
+                (*it).AllocAlignment = std::max((*it).AllocAlignment, allocAlign);
                 return;
             }
         }
@@ -2945,29 +2948,29 @@ void LLVMBackend::SetVariableOwning(const std::string& varName, bool value)
 {
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
-            auto it = frame.namedVariable.find(varName);
-            if (it != frame.namedVariable.end())
+            auto* it = frame.FindVisibleLocal(varName);
+            if (it != nullptr)
             {
-                it->second.IsOwning = value;
-                if (it->second.TypeAndValue.IsArrayView && it->second.Storage != nullptr
-                    && llvm::isa<llvm::AllocaInst>(it->second.Storage)
-                    && it->second.FieldName.empty())
+                (*it).IsOwning = value;
+                if ((*it).TypeAndValue.IsArrayView && (*it).Storage != nullptr
+                    && llvm::isa<llvm::AllocaInst>((*it).Storage)
+                    && (*it).FieldName.empty())
                 {
-                    if (value) ownFlagDefinitelyReowned_.insert(it->second.Storage);
-                    else ownFlagDefinitelyReowned_.erase(it->second.Storage);
+                    if (value) ownFlagDefinitelyReowned_.insert((*it).Storage);
+                    else ownFlagDefinitelyReowned_.erase((*it).Storage);
                 }
-                if (it->second.OwnFlagMayBeFalse
-                    && IsOutsideOwnFlagControlPath(it->second))
+                if ((*it).OwnFlagMayBeFalse
+                    && IsOutsideOwnFlagControlPath((*it)))
                 {
-                    it->second.OwnFlagMayBeFalse = false;
-                    if (it->second.RareFields.engaged()) it->second.RareFields.mut().OwnFlagMayBeFalseControlPath.clear();
+                    (*it).OwnFlagMayBeFalse = false;
+                    if ((*it).RareFields.engaged()) (*it).RareFields.mut().OwnFlagMayBeFalseControlPath.clear();
                 }
                 // Keep an active ownership flag in step at the program point of the ownership event.
-                auto* flag = it->second.OwnFlag;
-                if (it->second.OwnFlagActive && flag != nullptr && IsInsertBlockLive()
+                auto* flag = (*it).OwnFlag;
+                if ((*it).OwnFlagActive && flag != nullptr && IsInsertBlockLive()
                     && flag->getFunction() == builder->GetInsertBlock()->getParent())
                 {
-                    if (value) MarkSlotOwned(it->second);
+                    if (value) MarkSlotOwned((*it));
                     else builder->CreateStore(builder->getInt1(false), flag);
                 }
                 return;
@@ -2980,12 +2983,12 @@ void LLVMBackend::SetVariableBorrowedFieldProvenance(const std::string& varName,
 {
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
-            auto it = frame.namedVariable.find(varName);
-            if (it == frame.namedVariable.end()) continue;
-            it->second.OwningStructName = source.OwningStructName;
-            it->second.FieldName = source.FieldName;
-            it->second.IsBorrowed = source.IsBorrowed;
-            it->second.BorrowedOrigin = source.BorrowedOrigin;
+            auto* it = frame.FindVisibleLocal(varName);
+            if (it == nullptr) continue;
+            (*it).OwningStructName = source.OwningStructName;
+            (*it).FieldName = source.FieldName;
+            (*it).IsBorrowed = source.IsBorrowed;
+            (*it).BorrowedOrigin = source.BorrowedOrigin;
             return;
         }
 }
@@ -2997,12 +3000,12 @@ void LLVMBackend::SetVariableJoinFieldProvenance(const std::string& varName,
         if (borrow == nullptr) return;
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
-            auto it = frame.namedVariable.find(varName);
-            if (it == frame.namedVariable.end()) continue;
-            it->second.OwningStructName = borrow->Struct;
-            it->second.FieldName = borrow->Field;
-            it->second.IsBorrowed = true;
-            it->second.BorrowedOrigin = borrow->Origin;
+            auto* it = frame.FindVisibleLocal(varName);
+            if (it == nullptr) continue;
+            (*it).OwningStructName = borrow->Struct;
+            (*it).FieldName = borrow->Field;
+            (*it).IsBorrowed = true;
+            (*it).BorrowedOrigin = borrow->Origin;
             return;
         }
 }
@@ -3014,9 +3017,9 @@ void LLVMBackend::SetVariableOwnFlagValue(const std::string& varName, bool mayOw
         if (varName.empty() || value == nullptr || !value->getType()->isIntegerTy(1)) return;
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
-            auto it = frame.namedVariable.find(varName);
-            if (it == frame.namedVariable.end()) continue;
-            auto& namedVar = it->second;
+            auto* it = frame.FindVisibleLocal(varName);
+            if (it == nullptr) continue;
+            auto& namedVar = (*it);
             namedVar.IsOwning = mayOwn;
             if (namedVar.TypeAndValue.IsArrayView && namedVar.Storage != nullptr
                 && llvm::isa<llvm::AllocaInst>(namedVar.Storage) && namedVar.FieldName.empty())
@@ -3237,10 +3240,10 @@ void LLVMBackend::RearmParamOwner(const std::string& name)
         NamedVariable* nv = nullptr;
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
-            if (frame.namedVariable.find(name) != frame.namedVariable.end()) return;
-            if (auto it = frame.functionArgument.find(name); it != frame.functionArgument.end())
+            if (frame.FindVisibleLocal(name) != nullptr) return;
+            if (auto* it = frame.FindVisibleArgument(name))
             {
-                nv = &it->second;
+                nv = &(*it);
                 break;
             }
         }
@@ -3302,10 +3305,10 @@ void LLVMBackend::ReleaseParamAdoptionForCapture(const std::string& name)
         if (name.empty()) return;
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
-            if (frame.namedVariable.find(name) != frame.namedVariable.end()) return;
-            auto it = frame.functionArgument.find(name);
-            if (it == frame.functionArgument.end()) continue;
-            auto& nv = it->second;
+            if (frame.FindVisibleLocal(name) != nullptr) return;
+            auto* it = frame.FindVisibleArgument(name);
+            if (it == nullptr) continue;
+            auto& nv = (*it);
             if (!nv.AdoptedParamOwner) return;
             // A by-value lambda capture cannot carry the adoption into the env (closure captures of an
             // owning raw local are not transferred either), so the parameter reverts to its borrow.
@@ -3326,10 +3329,10 @@ void LLVMBackend::ArmSuppressedOwnFlag(const std::string& name)
         NamedVariable* nv = nullptr;
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
-            if (auto it = frame.namedVariable.find(name); it != frame.namedVariable.end())
-                nv = &it->second;
-            else if (auto it2 = frame.functionArgument.find(name); it2 != frame.functionArgument.end())
-                nv = &it2->second;
+            if (auto* it = frame.FindVisibleLocal(name))
+                nv = &(*it);
+            else if (auto* it2 = frame.FindVisibleArgument(name))
+                nv = &(*it2);
             if (nv != nullptr) break;
         }
         if (nv == nullptr || !nv->BorrowSuppressedOwner || !nv->OwnFlagActive || nv->OwnFlag == nullptr
@@ -3953,10 +3956,10 @@ void LLVMBackend::ClearOwnFlag(const std::string& varName)
 {
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
-            auto it = frame.namedVariable.find(varName);
-            if (it == frame.namedVariable.end()) continue;
-            auto* flag = it->second.OwnFlag;
-            if (it->second.OwnFlagActive && flag != nullptr && IsInsertBlockLive()
+            auto* it = frame.FindVisibleLocal(varName);
+            if (it == nullptr) continue;
+            auto* flag = (*it).OwnFlag;
+            if ((*it).OwnFlagActive && flag != nullptr && IsInsertBlockLive()
                 && flag->getFunction() == builder->GetInsertBlock()->getParent())
                 builder->CreateStore(builder->getInt1(false), flag);
             return;
@@ -3988,6 +3991,404 @@ static const llvm::Value* AddressedObject(const llvm::Value* address)
         while (const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(root))
             root = gep->getPointerOperand()->stripPointerCasts();
         return root;
+}
+
+// A copy into a named local declared in an outer scope than the holder outlives it. Slots without a recorded
+// declaration (temporaries, arguments) are followed, and nothing outlives a holder without one.
+static std::function<bool(const llvm::AllocaInst*)> OutlivesHolder(
+    const std::unordered_map<const llvm::Value*, size_t>& declDepths, const llvm::AllocaInst* holder)
+{
+        auto found = declDepths.find(holder);
+        const size_t holderDepth = found != declDepths.end() ? found->second : 0;
+        return [&declDepths, holderDepth](const llvm::AllocaInst* slot) {
+            auto it = declDepths.find(slot);
+            return it != declDepths.end() && it->second < holderDepth;
+        };
+}
+
+// The one value a slot is ever given (null stores aside): a pointer local that is never re-pointed.
+static const llvm::Value* OnlyStoredValue(const llvm::AllocaInst* slot)
+{
+        const llvm::Value* only = nullptr;
+        for (const llvm::User* use : slot->users())
+        {
+            const auto* store = llvm::dyn_cast<llvm::StoreInst>(use);
+            if (store == nullptr || store->getPointerOperand() != slot
+                || llvm::isa<llvm::ConstantPointerNull>(store->getValueOperand())) continue;
+            if (only != nullptr) return nullptr;
+            only = store->getValueOperand();
+        }
+        return only;
+}
+
+// An i1 that only reads ownership flags no path ever sets: 0 or 1 when so, else -1.
+static int UnsetFlagValue(const llvm::Value* value, int depth = 0)
+{
+        if (const auto* constant = llvm::dyn_cast<llvm::ConstantInt>(value)) return constant->isZero() ? 0 : 1;
+        if (depth > 6) return -1;
+        if (const auto* read = llvm::dyn_cast<llvm::LoadInst>(value))
+        {
+            const auto* slot = llvm::dyn_cast<llvm::AllocaInst>(read->getPointerOperand());
+            if (slot == nullptr) return -1;
+            for (const llvm::User* use : slot->users())
+            {
+                if (llvm::isa<llvm::LoadInst>(use)) continue;
+                const auto* store = llvm::dyn_cast<llvm::StoreInst>(use);
+                if (store == nullptr || UnsetFlagValue(store->getValueOperand(), depth + 4) != 0) return -1;
+            }
+            return 0;
+        }
+        const auto* op = llvm::dyn_cast<llvm::Instruction>(value);
+        if (op == nullptr) return -1;
+        if (const auto* select = llvm::dyn_cast<llvm::SelectInst>(op))
+        {
+            const int which = UnsetFlagValue(select->getCondition(), depth + 1);
+            const int yes = UnsetFlagValue(select->getTrueValue(), depth + 1);
+            const int no = UnsetFlagValue(select->getFalseValue(), depth + 1);
+            if (which >= 0) return which == 1 ? yes : no;
+            return yes == no ? yes : -1;
+        }
+        if (op->getOpcode() != llvm::Instruction::And && op->getOpcode() != llvm::Instruction::Or
+            && op->getOpcode() != llvm::Instruction::Xor) return -1;
+        const int left = UnsetFlagValue(op->getOperand(0), depth + 1);
+        const int right = UnsetFlagValue(op->getOperand(1), depth + 1);
+        if (op->getOpcode() == llvm::Instruction::Xor) return left < 0 || right < 0 ? -1 : left ^ right;
+        const int decides = op->getOpcode() == llvm::Instruction::And ? 0 : 1;
+        if (left == decides || right == decides) return decides;
+        return left < 0 || right < 0 ? -1 : 1 - decides;
+    }
+
+// An owner's release that its flags never let run (a cursor reassigned in a loop owns nothing): no path from
+// the entry reaches it without an edge those flags rule out.
+static bool ReleaseNeverRuns(const llvm::Instruction* release)
+{
+        const llvm::BasicBlock* entry = &release->getFunction()->getEntryBlock();
+        std::vector<const llvm::BasicBlock*> work{ release->getParent() };
+        std::unordered_set<const llvm::BasicBlock*> seen{ release->getParent() };
+        for (size_t i = 0; i < work.size(); i++)
+        {
+            if (work[i] == entry || seen.size() > 64) return false;
+            for (const llvm::BasicBlock* above : llvm::predecessors(work[i]))
+            {
+                const auto* branch = llvm::dyn_cast<llvm::BranchInst>(above->getTerminator());
+                if (branch != nullptr && branch->isConditional() && branch->getSuccessor(0) != branch->getSuccessor(1))
+                {
+                    const int taken = UnsetFlagValue(branch->getCondition());
+                    if (taken >= 0 && branch->getSuccessor(taken == 1 ? 0 : 1) != work[i]) continue;
+                }
+                if (seen.insert(above).second) work.push_back(above);
+            }
+        }
+        return true;
+    }
+
+// The constant byte offset of an address step, and whether it names one field of a struct.
+static bool ConstantStep(const llvm::DataLayout& layout, const llvm::GEPOperator* step, int64_t& offset, bool& field)
+{
+        // `gep %S, p, 0, k`, the common member and element shape, without the general walk.
+        const auto* first = step->getNumIndices() == 2 ? llvm::dyn_cast<llvm::ConstantInt>(step->getOperand(1)) : nullptr;
+        const auto* member = first != nullptr ? llvm::dyn_cast<llvm::ConstantInt>(step->getOperand(2)) : nullptr;
+        if (member != nullptr && first->isZero())
+        {
+            if (auto* record = llvm::dyn_cast<llvm::StructType>(step->getSourceElementType()))
+            {
+                field = true;
+                offset = layout.getStructLayout(record)->getElementOffset(
+                    static_cast<unsigned>(member->getZExtValue())).getFixedValue();
+                return true;
+            }
+            if (auto* array = llvm::dyn_cast<llvm::ArrayType>(step->getSourceElementType()))
+            {
+                offset = member->getSExtValue()
+                    * static_cast<int64_t>(layout.getTypeAllocSize(array->getElementType()).getFixedValue());
+                return true;
+            }
+        }
+        llvm::APInt constant(64, 0);
+        if (!step->accumulateConstantOffset(layout, constant)) return false;
+        offset = constant.getSExtValue();
+        for (auto it = llvm::gep_type_begin(step), end = llvm::gep_type_end(step); it != end; ++it)
+            field = it.isStruct();
+        return true;
+    }
+
+/*
+ * Whether the block a chain stored into `holder` can still be reached, or is already freed, when the holder
+ * dies: it is returned, deleted, or copied into storage that outlives the holder. Only reads that overlap the
+ * chained field are followed. An argument counts when the callee may keep it (`judgeCalls`: bodies are
+ * lowered); a readable CFlat body is walked the same way. `holder` is null inside a callee, whose locals die
+ * with the call and whose return hands the block back.
+ */
+bool LLVMBackend::HolderRefEscapes(const HolderRef& root, const llvm::AllocaInst* holder,
+                                   std::vector<HolderRef>* handedBack, int64_t elementAt, bool judgeCalls, int depth)
+{
+        const llvm::DataLayout& layout = module->getDataLayout();
+        std::function<bool(const llvm::AllocaInst*)> outlives;
+        if (holder != nullptr) outlives = OutlivesHolder(localScopeDepth_, holder);
+        llvm::DenseMap<const llvm::Value*, llvm::SmallVector<HolderRef, 1>> seen;
+        std::vector<HolderRef> work;
+        bool escaped = false;
+        auto push = [&](const llvm::Value* value, unsigned level, int64_t at, unsigned locals) {
+            if (level > 7) { escaped = true; return; }
+            auto& states = seen[value];
+            // A pointer stepped in a loop never settles on one offset.
+            if (states.size() >= 8) at = -1;
+            const HolderRef ref{ value, level, at, locals & 255u };
+            if (std::ranges::any_of(states, [&](const HolderRef& have) {
+                    return have.Level == ref.Level && have.At == ref.At && have.Locals == ref.Locals; })) return;
+            states.push_back(ref);
+            work.push_back(ref);
+        };
+        auto ownStorage = [](const HolderRef& ref) { return ref.Level > 0 && (ref.Locals & 1u) != 0; };
+        // The object a `this` / holder pointer names now also carries the ref: at `level` loads from `object`.
+        auto intoObject = [&](const llvm::Value* object, unsigned level, int64_t at, unsigned locals) {
+            if (llvm::isa<llvm::AllocaInst>(object)) { push(object, level, at, locals); return true; }
+            // Through the `this` argument, or through a pointer local that only ever named that object.
+            const auto* read = llvm::dyn_cast<llvm::LoadInst>(object);
+            const auto* pointer = read == nullptr ? nullptr : llvm::dyn_cast<llvm::AllocaInst>(read->getPointerOperand());
+            const llvm::Value* named = pointer == nullptr ? nullptr : OnlyStoredValue(pointer);
+            const bool own = object == root.Value
+                || (named != nullptr && (holder != nullptr ? pointer == holder : named == root.Value));
+            if (!own)
+            {
+                // A block created here and named by one local: every place it was stored is among its uses.
+                const llvm::Value* block = IsRawNewResult(object) ? object : named;
+                if (block == nullptr || !IsRawNewResult(block)) return false;
+                push(block->stripPointerCasts(), level, at, locals & ~1u);
+                return true;
+            }
+            if (holder != nullptr ? root.Level != 2 : root.Level != 1) return false;
+            if (object == root.Value) push(object, level, at, locals);
+            else push(pointer, level + 1, at, (locals << 1) | 1u);
+            // The caller of a callee learns which field of its object was written.
+            if (handedBack != nullptr) handedBack->push_back({ nullptr, level, at, locals });
+            return true;
+        };
+        // The ref is copied to `address`: a local is followed, anything longer-lived keeps the block.
+        auto storeInto = [&](const llvm::Value* address, const HolderRef& ref, bool aggregate) {
+            // A whole local is the common target: it needs no walk to its base and offset.
+            const llvm::Value* object = address;
+            int64_t to = 0;
+            if (!llvm::isa<llvm::AllocaInst>(address))
+            {
+                llvm::APInt offset(64, 0);
+                const llvm::Value* base = address->stripAndAccumulateConstantOffsets(layout, offset, true);
+                object = AddressedObject(address);
+                to = base == object ? offset.getSExtValue() : -1;
+            }
+            int64_t at = ref.At;
+            if (ref.Level == 0) at = to < 0 || (aggregate && ref.At < 0) ? -1 : to + (aggregate ? ref.At : 0);
+            if (const auto* slot = llvm::dyn_cast<llvm::AllocaInst>(object))
+            {
+                if (slot != holder && !ownStorage(ref) && holder != nullptr && outlives(slot)) escaped = true;
+                else push(slot, ref.Level + 1, at, (ref.Locals << 1) | 1u);
+            }
+            else if (!intoObject(object, ref.Level + 1, at, (ref.Locals << 1) | 1u) && !ownStorage(ref)) escaped = true;
+        };
+        push(root.Value, root.Level, root.At, root.Locals);
+        for (size_t i = 0; i < work.size() && !escaped; i++)
+        {
+            const HolderRef ref = work[i];
+            const llvm::Value* node = ref.Value;
+            for (const llvm::Use& edge : node->uses())
+            {
+                if (escaped) break;
+                const llvm::User* use = edge.getUser();
+                if (const auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(use))
+                {
+                    if (gep->getPointerOperand() != node) continue;
+                    int64_t at = ref.At;
+                    if (ref.Level == 1 && at >= 0)
+                    {
+                        int64_t offset = 0;
+                    bool field = false;
+                    if (!ConstantStep(layout, llvm::cast<llvm::GEPOperator>(gep), offset, field)) at = -1;
+                    else
+                    {
+                        at -= offset;
+                        // The address of another field cannot reach the chained one.
+                        if (field && (at < 0 || at >= static_cast<int64_t>(
+                                layout.getTypeAllocSize(gep->getResultElementType()).getFixedValue()))) continue;
+                        if (at < 0) at = -1;
+                    }
+                }
+                push(gep, ref.Level, at, ref.Locals);
+                }
+                else if (const auto* read = llvm::dyn_cast<llvm::LoadInst>(use))
+                {
+                    // Only a pointer or an aggregate can carry the block; what the block itself holds is not it.
+                    llvm::Type* loaded = read->getType();
+                    if (read->getPointerOperand() != node || ref.Level == 0
+                        || (!loaded->isPointerTy() && !loaded->isAggregateType())) continue;
+                    // Offset 0 overlaps any load, so the common case asks no layout.
+                    if (ref.Level == 1 && ref.At > 0
+                        && ref.At >= static_cast<int64_t>(layout.getTypeStoreSize(loaded).getFixedValue())) continue;
+                    push(read, ref.Level - 1, ref.At, ref.Locals >> 1);
+                }
+                else if (const auto* store = llvm::dyn_cast<llvm::StoreInst>(use))
+                {
+                    if (store->getValueOperand() == node)
+                        storeInto(store->getPointerOperand(), ref, node->getType()->isAggregateType());
+                }
+                else if (llvm::isa<llvm::ReturnInst>(use))
+                {
+                    if (handedBack != nullptr) handedBack->push_back(ref);
+                    else if (!ownStorage(ref)) escaped = true;
+                }
+                else if (const auto* call = llvm::dyn_cast<llvm::CallBase>(use))
+                {
+                    if (const auto* copy = llvm::dyn_cast<llvm::MemTransferInst>(call))
+                    {
+                        if (ref.Level > 0 && copy->getSource()->stripPointerCasts() == node)
+                            storeInto(copy->getDest(), { node, ref.Level - 1, ref.At, ref.Locals >> 1 }, true);
+                        continue;
+                    }
+                    if (llvm::isa<llvm::IntrinsicInst>(call) || !call->isArgOperand(&edge)) continue;
+                    const unsigned index = call->getArgOperandNo(&edge);
+                    const llvm::Function* callee = call->getCalledFunction();
+                    const llvm::StringRef name = callee != nullptr ? callee->getName() : llvm::StringRef();
+                    // Deleting the block is a hand-over; deleting the object holding it is not.
+                    if (name.starts_with("_operator delete") || name.starts_with("__cflat_opdelete") || name == "free")
+                    {
+                        escaped = ref.Level == 0 && !ReleaseNeverRuns(call);
+                        continue;
+                    }
+                    if (name.starts_with("_~") || name.ends_with(".dtordeferred") || name.ends_with(".dtorfull")
+                        || name.ends_with(".dtormembers")) continue;
+                    // unique<T>::reset takes the block over into the owning local: it lives as long as that local.
+                    if (name.starts_with("_reset$") && name.contains("unique") && index > 0)
+                    {
+                        const auto* owner = llvm::dyn_cast<llvm::AllocaInst>(call->getArgOperand(0)->stripPointerCasts());
+                        if (owner != nullptr) { storeInto(owner, ref, node->getType()->isAggregateType()); continue; }
+                    }
+                    if (!judgeCalls) continue;
+                    if (callee == nullptr)
+                    {
+                        if (index != 0 || call->getMetadata("cflat.iface-dispatch") == nullptr
+                            || InterfaceDispatchMayRetainReceiver(call, 0)) escaped = true;
+                        continue;
+                    }
+                    const auto* symbol = FindSymbolForFunction(callee);
+                    // A core container instance is library code too: its buffer handling is not the holder's block.
+                const bool library = symbol != nullptr && (symbol->IsCxx || symbol->IsCoreLibraryFunction
+                    || (symbol->IsMethod && !symbol->Parameters.empty()
+                        && gts.coreGenericTemplates.count(std::string(MangledBase(symbol->Parameters[0].TypeName))) != 0));
+                    // A core or C++ member keeps nothing of the holder's own storage, but may hand back into it.
+                    if (library && ownStorage(ref))
+                    {
+                        const int64_t at = elementAt >= 0 ? elementAt : ref.At;
+                        if (call->getType()->isPointerTy() || call->getType()->isAggregateType())
+                        {
+                            push(call, 1, at, 0);
+                            if (!symbol->ReturnsAlias || call->getType()->isAggregateType()) push(call, 0, at, 0);
+                        }
+                        else if (call->arg_size() > 1 && index != 0 && call->paramHasAttr(0, llvm::Attribute::StructRet))
+                            storeInto(call->getArgOperand(0), { call, 0, at, 0 }, true);
+                        continue;
+                    }
+                    if (!CalleeMayRetainArgument(callee, index)) continue;
+                    if (library || depth >= 6 || index >= callee->arg_size() || !FunctionBodyIsComplete(callee))
+                    {
+                        escaped = true;
+                        continue;
+                    }
+                    // The entry stays "escapes" while it is being walked, so recursion is judged conservatively.
+                    auto [it, first] = holderCalleeVerdicts_.try_emplace({ callee, index, ref.Level, ref.At, ref.Locals });
+                    if (first)
+                    {
+                        std::vector<HolderRef> back;
+                        const bool kept = HolderRefEscapes({ callee->getArg(index), ref.Level, ref.At, ref.Locals },
+                                                           nullptr, &back, ref.At, true, depth + 1);
+                        it->second = { kept, std::move(back) };
+                    }
+                    if (it->second.Escapes) escaped = true;
+                    else for (const HolderRef& back : it->second.HandedBack)
+                    {
+                        if (back.Value != nullptr) push(call, back.Level, back.At, back.Locals);
+                        else if (!intoObject(AddressedObject(call->getArgOperand(index)), back.Level, back.At, back.Locals))
+                            escaped = true;
+                    }
+                }
+                else if (const auto* extract = llvm::dyn_cast<llvm::ExtractValueInst>(use))
+                {
+                    int64_t at = ref.At;
+                    if (ref.Level == 0 && at >= 0)
+                    {
+                        llvm::Type* type = extract->getAggregateOperand()->getType();
+                        for (unsigned member : extract->indices())
+                            if (auto* record = llvm::dyn_cast<llvm::StructType>(type))
+                            {
+                                at -= static_cast<int64_t>(layout.getStructLayout(record)->getElementOffset(member).getFixedValue());
+                                type = record->getElementType(member);
+                            }
+                            else
+                            {
+                                type = llvm::cast<llvm::ArrayType>(type)->getElementType();
+                                at -= static_cast<int64_t>(member * layout.getTypeAllocSize(type).getFixedValue());
+                            }
+                        if (at < 0 || at >= static_cast<int64_t>(layout.getTypeAllocSize(type).getFixedValue())) continue;
+                    }
+                    push(extract, ref.Level, at, ref.Locals);
+                }
+                else if (llvm::isa<llvm::InsertValueInst>(use))
+                    push(use, ref.Level, ref.Level == 0 ? -1 : ref.At, ref.Locals);
+                else if (llvm::isa<llvm::SelectInst, llvm::PHINode>(use))
+                    push(use, ref.Level, ref.At, ref.Locals);
+            }
+        }
+        return escaped;
+}
+
+bool LLVMBackend::SettledHolderEscapes(const llvm::AllocaInst* holder, unsigned level, int64_t at, int64_t elementAt)
+{
+        auto [it, first] = holderVerdicts_.try_emplace({ holder, level, at, elementAt });
+        if (first) it->second = HolderRefEscapes({ holder, level, at, 1u }, holder, nullptr, elementAt, true, 0);
+        return it->second;
+    }
+
+// A struct on the way to the chained field whose destructor frees or keeps it owns the block.
+bool LLVMBackend::DestructorKeepsField(const llvm::Value* destination)
+{
+        const llvm::DataLayout& layout = module->getDataLayout();
+        // Offset of the field in the struct reached so far, walking the address from the field outwards.
+        int64_t at = 0;
+        for (auto* step = llvm::dyn_cast_or_null<llvm::GEPOperator>(destination); step != nullptr;
+             step = llvm::dyn_cast<llvm::GEPOperator>(step->getPointerOperand()))
+        {
+            struct Index { llvm::StructType* Record; const llvm::Value* Operand; int64_t Stride; };
+            std::vector<Index> path;
+            for (auto it = llvm::gep_type_begin(step), end = llvm::gep_type_end(step); it != end; ++it)
+                path.push_back({ it.getStructTypeOrNull(), it.getOperand(), it.isStruct() ? 0
+                    : static_cast<int64_t>(it.getSequentialElementStride(layout).getFixedValue()) });
+            for (size_t i = path.size(); i-- > 0;)
+            {
+                auto [record, operand, stride] = path[i];
+                const auto* constant = llvm::dyn_cast<llvm::ConstantInt>(operand);
+                if (record == nullptr)
+                {
+                    at = constant == nullptr || at < 0 ? -1 : at + constant->getSExtValue() * stride;
+                    continue;
+                }
+                if (at >= 0)
+                    at += static_cast<int64_t>(layout.getStructLayout(record)->getElementOffset(
+                        static_cast<unsigned>(constant->getZExtValue())).getFixedValue());
+                for (const auto& [name, ds] : dataStructures)
+                {
+                    if (ds.StructType != record || ds.Destructor == nullptr || ds.Destructor->arg_size() != 1
+                        || !FunctionBodyIsComplete(ds.Destructor)) continue;
+                    auto [it, first] = holderCalleeVerdicts_.try_emplace({ ds.Destructor, 0u, 1u, at, 1u });
+                    if (first)
+                    {
+                        std::vector<HolderRef> back;
+                        it->second.Escapes = HolderRefEscapes({ ds.Destructor->getArg(0), 1, at, 1 }, nullptr, &back,
+                                                              at, true, 1);
+                    }
+                    if (it->second.Escapes) return true;
+                    break;
+                }
+            }
+        }
+        return false;
 }
 
 bool LLVMBackend::ReturnsOnlyItsArguments(const llvm::Function* fn, std::set<unsigned>& indexes, int depth) const
@@ -4400,8 +4801,14 @@ size_t LLVMBackend::ChainDestinationDepth(const llvm::Value* destination, ChainB
         for (const Place& place : targets)
         {
             const ChainBinding& binding = bindingOf(place.slot);
-            depth = std::min(depth, !place.ownedBlock ? binding.ObjectDepth
-                                    : givenAway(binding, place.slot) ? 0 : binding.Depth);
+            // A call is judged only once every body is lowered (`site` set); the emit-time answer is revisited there.
+            auto* self = const_cast<LLVMBackend*>(this);
+            const unsigned level = place.ownedBlock ? 2u : 1u;
+            const bool escaped = site != nullptr
+                ? self->SettledHolderEscapes(place.slot, level, place.offset, -1)
+                : self->HolderRefEscapes({ place.slot, level, place.offset, 1u }, place.slot, nullptr, -1, false, 0);
+            depth = std::min(depth, !place.ownedBlock ? (escaped ? 0 : binding.ObjectDepth)
+                                    : (escaped || givenAway(binding, place.slot)) ? 0 : binding.Depth);
         }
         return proven ? depth : 0;
 }
@@ -4524,19 +4931,63 @@ void LLVMBackend::ResolveChainKeptReleases()
 {
         std::vector<ChainKeptRelease> pending;
         pending.swap(chainKeptReleases_);
-        // Only a site on a cycle can be reached by a write lowered after it.
+        // Only a site on a cycle can be reached by a write lowered after it. Any other site is decided once more
+        // below, with every use of the holder lowered (a holder that escapes later, see HolderRefEscapes).
         std::unordered_map<const llvm::Function*, std::unordered_set<const llvm::BasicBlock*>> cycles;
-        std::erase_if(pending, [&](const ChainKeptRelease& kept) {
+        std::vector<ChainKeptRelease> acyclic;
+        // Every body is lowered and none changes below, so one answer per holder and field serves all its chains.
+        holderCalleeVerdicts_.clear();
+        holderVerdicts_.clear();
+        std::erase_if(pending, [&](ChainKeptRelease& kept) {
             const auto* site = llvm::dyn_cast_or_null<llvm::Instruction>(kept.Site);
             if (site == nullptr || kept.Target.Destination == nullptr || kept.OwnFlag == nullptr || kept.Slot == nullptr
                 || (kept.IsJoin && kept.Joined == nullptr)) return true;
+            if (DestructorKeepsField(kept.Target.Destination))
+            {
+                auto* after = llvm::cast<llvm::Instruction>(kept.Site);
+                llvm::IRBuilder<> at(after->getParent(), std::next(after->getIterator()));
+                EmitWithheldRelease(at, kept.OwnFlag, kept.Slot, kept.SlotType, kept.Joined);
+                return true;
+            }
             const llvm::Function* fn = site->getFunction();
             auto [it, first] = cycles.try_emplace(fn);
             if (first)
                 for (auto scc = llvm::scc_begin(fn); !scc.isAtEnd(); ++scc)
                     if (scc.hasCycle()) it->second.insert(scc->begin(), scc->end());
-            return !it->second.contains(site->getParent());
+            if (it->second.contains(site->getParent())) return false;
+            acyclic.push_back(kept);
+            return true;
         });
+        // A holder that escapes anywhere in the function (its uses are all lowered now) withholds the release.
+        for (ChainKeptRelease& kept : acyclic)
+        {
+            const llvm::Value* destination = kept.Target.Destination;
+            llvm::APInt offset(64, 0);
+            const llvm::Value* stripped = destination->stripAndAccumulateConstantOffsets(module->getDataLayout(), offset, true);
+            // A field or element of a holder, or the holder itself (an array the chain stored into).
+            const llvm::Value* base = AddressedObject(destination);
+            const int64_t at = stripped == base ? offset.getSExtValue() : -1;
+            unsigned level = 1;
+            int64_t rootAt = at;
+            // `a.next` is one load from the local, `l.head.next` one from a field of it, and so on.
+            while (const auto* read = llvm::dyn_cast<llvm::LoadInst>(base))
+            {
+                base = AddressedObject(read->getPointerOperand());
+                level++;
+            }
+            // An element reached through a call that takes the holder's address (list operator[]).
+            if (const auto* into = llvm::dyn_cast<llvm::CallBase>(base))
+            {
+                for (const llvm::Use& arg : into->args())
+                    if (llvm::isa<llvm::AllocaInst>(arg.get())) { base = arg.get(); level = 1; rootAt = -1; break; }
+            }
+            const auto* holder = llvm::dyn_cast<llvm::AllocaInst>(base);
+            if (holder == nullptr) continue;
+            if (!SettledHolderEscapes(holder, level, rootAt, at)) continue;
+            auto* site = llvm::cast<llvm::Instruction>(kept.Site);
+            llvm::IRBuilder<> builderAt(site->getParent(), std::next(site->getIterator()));
+            EmitWithheldRelease(builderAt, kept.OwnFlag, kept.Slot, kept.SlotType, kept.Joined);
+        }
         // Withholding one block can leave what was stored into it without an owner: repeat until nothing changes.
         for (bool changed = true; changed;)
         {
@@ -4566,10 +5017,10 @@ void LLVMBackend::SetVariableOwnsProducedInterfaceBox(const std::string& varName
         if (varName.empty()) return;
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
-            if (auto it = frame.namedVariable.find(varName); it != frame.namedVariable.end())
-                { it->second.OwnsProducedInterfaceBox = value; return; }
-            if (auto it = frame.functionArgument.find(varName); it != frame.functionArgument.end())
-                { it->second.OwnsProducedInterfaceBox = value; return; }
+            if (auto* it = frame.FindVisibleLocal(varName))
+                { (*it).OwnsProducedInterfaceBox = value; return; }
+            if (auto* it = frame.FindVisibleArgument(varName))
+                { (*it).OwnsProducedInterfaceBox = value; return; }
         }
     }
 
@@ -4577,10 +5028,10 @@ void LLVMBackend::SetVariableOwnsInterfaceBox(const std::string& varName, bool v
 {
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
-            auto it = frame.namedVariable.find(varName);
-            if (it != frame.namedVariable.end())
+            auto* it = frame.FindVisibleLocal(varName);
+            if (it != nullptr)
             {
-                it->second.OwnsInterfaceBox = value;
+                (*it).OwnsInterfaceBox = value;
                 return;
             }
         }
@@ -4590,10 +5041,10 @@ void LLVMBackend::SetVariableAdoptedInterfaceBox(const std::string& varName, boo
 {
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
-            auto it = frame.namedVariable.find(varName);
-            if (it != frame.namedVariable.end())
+            auto* it = frame.FindVisibleLocal(varName);
+            if (it != nullptr)
             {
-                it->second.AdoptedInterfaceBox = value;
+                (*it).AdoptedInterfaceBox = value;
                 return;
             }
         }
@@ -4604,10 +5055,10 @@ bool LLVMBackend::IsVariableOwning(const std::string& name) const
         if (name.empty()) return false;
         for (const auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
-            if (auto it = frame.namedVariable.find(name); it != frame.namedVariable.end())
-                return it->second.IsOwning;
-            if (auto it = frame.functionArgument.find(name); it != frame.functionArgument.end())
-                return it->second.IsOwning;
+            if (auto* it = frame.FindVisibleLocal(name))
+                return (*it).IsOwning;
+            if (auto* it = frame.FindVisibleArgument(name))
+                return (*it).IsOwning;
         }
         return false;
     }
@@ -4617,10 +5068,10 @@ bool LLVMBackend::IsVariableBorrowedOwningValue(const std::string& name) const
         if (name.empty()) return false;
         for (const auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
-            if (auto it = frame.namedVariable.find(name); it != frame.namedVariable.end())
-                return it->second.IsBorrowedOwningValue;
-            if (auto it = frame.functionArgument.find(name); it != frame.functionArgument.end())
-                return it->second.IsBorrowedOwningValue;
+            if (auto* it = frame.FindVisibleLocal(name))
+                return (*it).IsBorrowedOwningValue;
+            if (auto* it = frame.FindVisibleArgument(name))
+                return (*it).IsBorrowedOwningValue;
         }
         return false;
     }
@@ -4630,10 +5081,10 @@ LLVMBackend::VarStorageRef LLVMBackend::FindVariableStorage(const std::string& n
         if (name.empty()) return {};
         for (const auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
-            if (auto it = frame.namedVariable.find(name); it != frame.namedVariable.end())
-                return { it->second.Storage, it->second.BaseType };
-            if (auto it = frame.functionArgument.find(name); it != frame.functionArgument.end())
-                return { it->second.Storage, it->second.BaseType };
+            if (auto* it = frame.FindVisibleLocal(name))
+                return { (*it).Storage, (*it).BaseType };
+            if (auto* it = frame.FindVisibleArgument(name))
+                return { (*it).Storage, (*it).BaseType };
         }
         return {};
     }
@@ -4643,10 +5094,10 @@ LLVMBackend::NamedVariable* LLVMBackend::FindLiveNamedVariable(const std::string
         if (name.empty()) return nullptr;
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
-            if (auto it = frame.namedVariable.find(name); it != frame.namedVariable.end())
-                return &it->second;
-            if (auto it = frame.functionArgument.find(name); it != frame.functionArgument.end())
-                return &it->second;
+            if (auto* it = frame.FindVisibleLocal(name))
+                return &(*it);
+            if (auto* it = frame.FindVisibleArgument(name))
+                return &(*it);
         }
         return nullptr;
     }
@@ -4656,10 +5107,10 @@ bool LLVMBackend::IsVariableOwningString(const std::string& name) const
         if (name.empty()) return false;
         for (const auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
-            if (auto it = frame.namedVariable.find(name); it != frame.namedVariable.end())
-                return it->second.IsOwningString;
-            if (auto it = frame.functionArgument.find(name); it != frame.functionArgument.end())
-                return it->second.IsOwningString;
+            if (auto* it = frame.FindVisibleLocal(name))
+                return (*it).IsOwningString;
+            if (auto* it = frame.FindVisibleArgument(name))
+                return (*it).IsOwningString;
         }
         return false;
     }
@@ -4669,10 +5120,10 @@ bool LLVMBackend::IsVariableBorrowingOwnedString(const std::string& name) const
         if (name.empty()) return false;
         for (const auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
-            if (auto it = frame.namedVariable.find(name); it != frame.namedVariable.end())
-                return it->second.BorrowsOwnedString;
-            if (auto it = frame.functionArgument.find(name); it != frame.functionArgument.end())
-                return it->second.BorrowsOwnedString;
+            if (auto* it = frame.FindVisibleLocal(name))
+                return (*it).BorrowsOwnedString;
+            if (auto* it = frame.FindVisibleArgument(name))
+                return (*it).BorrowsOwnedString;
         }
         return false;
     }
@@ -4700,10 +5151,10 @@ void LLVMBackend::SetVariableBorrowsOwnedString(const std::string& name, bool va
         };
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
-            if (auto it = frame.namedVariable.find(name); it != frame.namedVariable.end())
-                { apply(it->second); return; }
-            if (auto it = frame.functionArgument.find(name); it != frame.functionArgument.end())
-                { apply(it->second); return; }
+            if (auto* it = frame.FindVisibleLocal(name))
+                { apply((*it)); return; }
+            if (auto* it = frame.FindVisibleArgument(name))
+                { apply((*it)); return; }
         }
     }
 
@@ -4902,10 +5353,10 @@ void LLVMBackend::SetVariableBorrowsOwnedElement(const std::string& name, bool v
         };
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
-            if (auto it = frame.namedVariable.find(name); it != frame.namedVariable.end())
-                { apply(it->second); return; }
-            if (auto it = frame.functionArgument.find(name); it != frame.functionArgument.end())
-                { apply(it->second); return; }
+            if (auto* it = frame.FindVisibleLocal(name))
+                { apply((*it)); return; }
+            if (auto* it = frame.FindVisibleArgument(name))
+                { apply((*it)); return; }
         }
     }
 
@@ -5504,15 +5955,15 @@ void LLVMBackend::ClearOwningLocalBorrow(const std::string& name)
         if (name.empty()) return;
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
-            auto it = frame.namedVariable.find(name);
-            if (it == frame.namedVariable.end()) continue;
-            it->second.BorrowsOwningLocal = false;
-            if (it->second.RareFields.engaged())
+            auto* it = frame.FindVisibleLocal(name);
+            if (it == nullptr) continue;
+            (*it).BorrowsOwningLocal = false;
+            if ((*it).RareFields.engaged())
             {
-                it->second.RareFields.mut().OwningLocalOrigin.clear();
-                it->second.RareFields.mut().IfaceCopyOfOwner.clear();
+                (*it).RareFields.mut().OwningLocalOrigin.clear();
+                (*it).RareFields.mut().IfaceCopyOfOwner.clear();
             }
-            if (it->second.RarePtrs.engaged()) it->second.RarePtrs.mut().OwningLocalStorage = nullptr;
+            if ((*it).RarePtrs.engaged()) (*it).RarePtrs.mut().OwningLocalStorage = nullptr;
             return;
         }
 }
@@ -9437,8 +9888,60 @@ void LLVMBackend::RecordFunctionSymbolPlace(const std::string& key, size_t index
         else place = { key, index };
     }
 
+// The "operator.." tail of a function table key, or empty.
+static std::string OperatorNameOfKey(const std::string& key)
+{
+    const size_t at = key.rfind("operator");
+    return at == std::string::npos || (at != 0 && key[at - 1] != '.') ? std::string() : key.substr(at);
+}
+
+bool LLVMBackend::HasGenericOperatorTemplates() const
+{
+    // Asked per assignment: rescan only when a template name was added.
+    auto& [size, found] = genericOperatorTemplates_;
+    if (size != gts.genericFunctionTemplates.size())
+    {
+        size = gts.genericFunctionTemplates.size();
+        found = std::any_of(gts.genericFunctionTemplates.begin(), gts.genericFunctionTemplates.end(),
+            [](const auto& entry) { return !OperatorNameOfKey(entry.first).empty(); });
+    }
+    return found;
+}
+
+bool LLVMBackend::MayBeUserOperatorToken(const std::string& token) const
+{
+    static const std::unordered_set<std::string> operators = {
+        "+", "-", "*", "/", "%", "&", "|", "^", "~", "!", "<", ">", "<=", ">=", "==", "!=", "<=>", "<<", ">>",
+        "&&", "||", "[", "->", ".", "++", "--", "=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=" };
+    if (operators.count(token) == 0) return false;
+    if (!cxxRecordEntries_.empty()) return true;
+    auto known = [&](const std::string& spelling) {
+        const std::string name = "operator" + spelling;
+        return userOperatorNames_.count(name) != 0 || gts.genericFunctionTemplates.count(name) != 0;
+    };
+    if (token == "[") return known("[]");
+    if (token == ".") return known("->");
+    if (token == "!=" && known("==")) return true;
+    if ((token == "<" || token == ">" || token == "<=" || token == ">=") && known("<=>")) return true;
+    if (token == ">" && known(">>")) return true;
+    if (token.size() > 1 && token.back() == '=' && known(token.substr(0, token.size() - 1))) return true;
+    return known(token);
+}
+
+void LLVMBackend::NoteUserOperator(const std::string& name, const FunctionSymbol& symbol)
+{
+    if (symbol.IsCoreLibraryFunction) return;
+    userOperatorNames_.insert(name);
+    userOperatorTakesByValue_ = userOperatorTakesByValue_ || (!symbol.IsCxx
+        && std::any_of(symbol.Parameters.begin(), symbol.Parameters.end(),
+            [](const auto& p) { return !p.Pointer && !IsPrimitiveTypeName(p.TypeName); }));
+}
+
 void LLVMBackend::RecordFunctionSymbols(const std::string& key)
 {
+        if (const std::string name = OperatorNameOfKey(key); !name.empty())
+            if (const auto entry = functionTable.find(key); entry != functionTable.end())
+                for (const auto& symbol : entry->second) NoteUserOperator(name, symbol);
         if (!functionSymbolPlacesBuilt_) return;
         const auto entry = functionTable.find(key);
         if (entry == functionTable.end()) return;
@@ -9447,6 +9950,9 @@ void LLVMBackend::RecordFunctionSymbols(const std::string& key)
 
 void LLVMBackend::RecordLastFunctionSymbol(const std::string& key)
 {
+        if (const std::string name = OperatorNameOfKey(key); !name.empty())
+            if (const auto entry = functionTable.find(key); entry != functionTable.end() && !entry->second.empty())
+                NoteUserOperator(name, entry->second.back());
         if (!functionSymbolPlacesBuilt_) return;
         const auto entry = functionTable.find(key);
         if (entry != functionTable.end() && !entry->second.empty())
@@ -10401,11 +10907,11 @@ bool LLVMBackend::FieldHoldsBorrowedAddress(const NamedVariable& field) const
         for (const auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
             const NamedVariable* root = nullptr;
-            if (auto it = frame.namedVariable.find(field.CallerName); it != frame.namedVariable.end())
-                root = &it->second;
-            else if (auto it2 = frame.functionArgument.find(field.CallerName);
-                it2 != frame.functionArgument.end())
-                root = &it2->second;
+            if (auto* it = frame.FindVisibleLocal(field.CallerName))
+                root = &(*it);
+            else if (auto* it2 = frame.FindVisibleArgument(field.CallerName);
+                it2 != nullptr)
+                root = &(*it2);
             if (root == nullptr) continue;
             if (!SlotPathTrackedOn(*root, fieldPath)) return false;
             if (root->BorrowedAddressFields.contains(fieldPath)) return true;
@@ -11157,6 +11663,73 @@ void LLVMBackend::RegisterOwnedStructTemp(llvm::Value* alloca, const std::string
         pendingOwnedStructTemps.push_back({ alloca, typeName, builder->GetInsertBlock(), liveFlag });
     }
 
+// A block that only runs while an exception passes through: a cleanup pad or a step of its releases.
+static bool IsUnwindCleanupBlock(const llvm::BasicBlock* block)
+{
+        for (unsigned steps = 0; block != nullptr && steps < 16; ++steps)
+        {
+            if (const llvm::LandingPadInst* pad = block->getLandingPadInst())
+                return pad->isCleanup() && pad->getNumClauses() == 0;
+            block = llvm::pred_empty(block) ? nullptr : *llvm::pred_begin(block);
+        }
+        return false;
+}
+
+void LLVMBackend::RegisterOwnedArgumentTemp(llvm::Value* alloca, const std::string& typeName,
+                                            const llvm::Value* made)
+{
+        RegisterOwnedStructTemp(alloca, typeName);
+        const auto* origin = llvm::dyn_cast_or_null<llvm::Instruction>(made);
+        const llvm::BasicBlock* block = builder->GetInsertBlock();
+        const size_t last = pendingOwnedStructTemps.size() - 1;
+        if (pendingOwnedStructTemps.empty() || pendingOwnedStructTemps[last].Alloca != alloca) return;
+        const auto* read = llvm::dyn_cast_or_null<llvm::LoadInst>(origin);
+        pendingOwnedStructTemps[last].FilledAtCall = read == nullptr || read->getPointerOperand() != alloca;
+        pendingOwnedStructTemps[last].Made = origin;
+        if (origin == nullptr || last == 0) return;
+        llvm::SmallPtrSet<const llvm::Value*, 8> copied, copiedSince;
+        // No more entries than walked instructions can be younger than `made`.
+        for (size_t i = last > 512 ? last - 512 : 0; i < last; ++i)
+            if (pendingOwnedStructTemps[i].FilledAtCall) copied.insert(pendingOwnedStructTemps[i].Made);
+        // A slot whose every use follows `made` was created after it. The walk back crosses the blocks an
+        // argument in between opened (a `?:`, the continuation of an invoke).
+        llvm::SmallDenseMap<const llvm::Value*, unsigned, 16> usesSince;
+        llvm::SmallSetVector<const llvm::BasicBlock*, 8> blocks;
+        blocks.insert(block);
+        unsigned steps = 0;
+        bool reached = false;
+        for (size_t i = 0; i < blocks.size(); ++i)
+        {
+            const llvm::BasicBlock* walked = blocks[i];
+            const llvm::Instruction* at = walked->empty() ? nullptr : &walked->back();
+            for (; at != nullptr && at != origin; at = at->getPrevNode())
+            {
+                if (++steps > 512) return;
+                if (copied.contains(at)) copiedSince.insert(at);
+                for (const llvm::Value* operand : at->operands())
+                    if (llvm::isa<llvm::AllocaInst>(operand)) ++usesSince[operand];
+            }
+            if (at == origin) reached = true;
+            else blocks.insert(llvm::pred_begin(walked), llvm::pred_end(walked));
+        }
+        if (!reached) return;
+        const auto createdSince = [&](const PendingOwnedStructTemp& temp) {
+            if (temp.FilledAtCall) return copiedSince.contains(temp.Made);
+            const unsigned since = usesSince.lookup(temp.Alloca);
+            if (since == 0 || !blocks.contains(temp.Block)) return false;
+            unsigned unwinding = 0;
+            for (const llvm::User* user : temp.Alloca->users())
+                if (const auto* at = llvm::dyn_cast<llvm::Instruction>(user);
+                    at != nullptr && !blocks.contains(at->getParent()) && IsUnwindCleanupBlock(at->getParent()))
+                    ++unwinding;
+            return since + unwinding == temp.Alloca->getNumUses();
+        };
+        size_t to = last;
+        while (to > 0 && createdSince(pendingOwnedStructTemps[to - 1])) --to;
+        std::rotate(pendingOwnedStructTemps.begin() + static_cast<std::ptrdiff_t>(to),
+            pendingOwnedStructTemps.end() - 1, pendingOwnedStructTemps.end());
+    }
+
 void LLVMBackend::SetNullConditionalBuiltFlag(llvm::AllocaInst* slot, llvm::AllocaInst* flag)
 {
         slot->setMetadata("cflat.cxx.nc.built", llvm::MDNode::get(*context, {}));
@@ -11272,16 +11845,11 @@ void LLVMBackend::RegisterOwnedBraceListTemp(llvm::Value* array, const std::stri
         pendingOwnedStructTemps.push_back({ array, typeName, builder->GetInsertBlock(), nullptr, count });
     }
 
-// Full-expression C++ class temps, including by-value parameter slots, die in reverse order.
-// CFlat temps retain their ledger order.
-template <class Temp, class IsCxxTemp>
-static void ReverseCxxStructTemps(std::vector<Temp>& temps, size_t from, IsCxxTemp isCxxTemp)
+// The temps of a full expression, by-value argument slots included, die in reverse order of creation.
+template <class Temp>
+static void ReverseFullExprTemps(std::vector<Temp>& temps, size_t from)
 {
-        std::vector<size_t> slots;
-        for (size_t i = from; i < temps.size(); ++i)
-            if (isCxxTemp(temps[i])) slots.push_back(i);
-        for (size_t a = 0, b = slots.size(); a + 1 < b; ++a, --b)
-            std::swap(temps[slots[a]], temps[slots[b - 1]]);
+        if (from < temps.size()) std::reverse(temps.begin() + static_cast<std::ptrdiff_t>(from), temps.end());
     }
 
 std::vector<LLVMBackend::PendingOwnedStructTemp> LLVMBackend::HoistBraceListTempsSince(
@@ -12515,9 +13083,7 @@ void LLVMBackend::FlushOwnedStructTemps()
 
         auto temps = std::move(pendingOwnedStructTemps);
         pendingOwnedStructTemps.clear();
-        ReverseCxxStructTemps(temps, 0, [&](const PendingOwnedStructTemp& temp) {
-            return IsCxxRecord(temp.TypeName);
-        });
+        ReverseFullExprTemps(temps, 0);
         // ONE pass in ledger order. A guarded free opens blocks, so the insert block is re-read
         // per temp and the dominator tree is dropped after one - batching the guarded temps last
         // instead would silently reverse two temps' destruction order within a statement.
@@ -12605,8 +13171,7 @@ void LLVMBackend::HoldOwnedTempsSince(const OwnedTempMark& mark, size_t frame)
         if (!IsInsertBlockLive() || frame >= stackNamedVariable.size()) return;
         NoteNativeCtorResultRelocations();
         ClaimIntLaunderedPtrTemps(mark.Ptrs, nullptr);
-        ReverseCxxStructTemps(pendingOwnedStructTemps, mark.Structs,
-            [&](const PendingOwnedStructTemp& temp) { return IsCxxRecord(temp.TypeName); });
+        ReverseFullExprTemps(pendingOwnedStructTemps, mark.Structs);
         auto held = std::make_shared<ScopeHeldTemps>();
         std::optional<llvm::DominatorTree> domTree;
         auto dominates = [&](llvm::BasicBlock* bb) {
@@ -12699,11 +13264,12 @@ llvm::Value* LLVMBackend::OperatorReceiverTempSlot(const NamedVariable& arg)
     return tempAlloca;
 }
 
-void LLVMBackend::OwnOperatorReceiverTemp(llvm::Value* slot, const std::string& typeName)
+void LLVMBackend::OwnOperatorReceiverTemp(llvm::Value* slot, const std::string& typeName,
+                                          const llvm::Value* made)
 {
     if (slot != nullptr && std::none_of(pendingOwnedStructTemps.begin(), pendingOwnedStructTemps.end(),
             [&](const PendingOwnedStructTemp& e) { return e.Alloca == slot; }))
-        RegisterOwnedStructTemp(slot, typeName);
+        RegisterOwnedArgumentTemp(slot, typeName, made);
 }
 
 bool LLVMBackend::IsNativeOperandStruct(const std::string& typeName)
@@ -12901,7 +13467,7 @@ llvm::Value* LLVMBackend::RegisterBorrowedOwningStructTemp(const NamedVariable& 
 
         auto* tempAlloca = AllocaAtEntry(arg.BaseType, nullptr, "argtemp");
         builder->CreateStore(arg.Primary, tempAlloca);
-        RegisterOwnedStructTemp(tempAlloca, arg.TypeAndValue.TypeName);
+        RegisterOwnedArgumentTemp(tempAlloca, arg.TypeAndValue.TypeName, arg.Primary);
         return tempAlloca;
     }
 
@@ -12995,7 +13561,7 @@ void LLVMBackend::RegisterBorrowedOwningStructTempAt(const NamedVariable& arg, l
             && std::any_of(pendingOwnedStructTemps.begin(), pendingOwnedStructTemps.end(),
                 [&](const PendingOwnedStructTemp& e) { return e.Alloca == produced->getPointerOperand(); }))
             return;
-        RegisterOwnedStructTemp(slot, arg.TypeAndValue.TypeName);
+        RegisterOwnedArgumentTemp(slot, arg.TypeAndValue.TypeName, arg.Primary);
     }
 
 LLVMBackend::OwnedTempMark LLVMBackend::MarkOwnedTemps() const
@@ -13345,12 +13911,8 @@ void LLVMBackend::FlushOwnedTempsSince(const OwnedTempMark& mark, llvm::Value* k
                 if (!OwnedTempDominatesHere(bb, curBlock, domTree)) continue;
                 EmitOwnedClosureTempFree(value);
             }
-            ReverseCxxStructTemps(pendingOwnedStructTemps, mark.Structs,
-                [&](const PendingOwnedStructTemp& temp) {
-                    return IsCxxRecord(temp.TypeName);
-                });
-            // C++ temps are reversed in place among their ledger slots; CFlat temps retain their
-            // relative order. A guarded free opens blocks, so re-read the insert block per temp.
+            ReverseFullExprTemps(pendingOwnedStructTemps, mark.Structs);
+            // A guarded free opens blocks, so re-read the insert block per temp.
             // A temp freed here stays consumed for the rest of the loop: this list is not trimmed
             // until after it, so a later temp's throwing dtor would otherwise pad-destroy it again.
             std::vector<llvm::Value*> freedHere;
@@ -14085,10 +14647,56 @@ void LLVMBackend::NoteUnwindPartial(UnwindPartialEntry::Kind kind, llvm::Value* 
                                    allocAlign, count });
 }
 
+void LLVMBackend::NoteUnwindOwnedPointer(llvm::Value* v, const std::string& typeName,
+                                         uint64_t allocAlign, bool owned)
+{
+        if (!cppInteropUsed_ || v == nullptr || builder->GetInsertBlock() == nullptr) return;
+        for (const auto& t : pendingOwnedPtrTemps)
+            if (t.Value == v) return;
+        std::string pointee = typeName;
+        if (const OwnedReturnReleaseTemp* e = FindOwnedReturnEntry(v);
+            e != nullptr && (e->IsOwningPtr || e->IsOwningInterface))
+        {
+            pointee = e->TypeName;
+            allocAlign = e->AllocAlign;
+        }
+        else if (const OwnedNewTemp* n = FindOwnedNewTemp(v); n != nullptr && !n->TypeName.empty())
+        {
+            pointee = n->TypeName;
+            allocAlign = n->AllocAlign;
+        }
+        else if (!owned || !v->getType()->isPointerTy()) return;
+        unwindPartial_.push_back({ UnwindPartialEntry::Kind::OwnedPtr, v, ResolveTypeAlias(pointee),
+                                   builder->GetInsertBlock()->getParent(), allocAlign, RawArrayCountOf(v) });
+}
+
 void LLVMBackend::EmitUnwindPartialRelease(const UnwindPartialEntry& e)
 {
         switch (e.K)
         {
+        case UnwindPartialEntry::Kind::OwnedPtr:
+        {
+            // A class 'operator delete' releases its own single object, as `delete` does.
+            if (e.Count != nullptr || !e.V->getType()->isPointerTy()
+                || !HasCflatClassAllocFunction(e.TypeName, "operator delete"))
+            {
+                EmitOwnedPtrTempFree(e.V, e.TypeName, e.AllocAlign, e.Count);
+                return;
+            }
+            auto* fn = builder->GetInsertBlock()->getParent();
+            auto* freeBB = llvm::BasicBlock::Create(*context, "unwind.del", fn);
+            auto* doneBB = llvm::BasicBlock::Create(*context, "unwind.deldone", fn);
+            builder->CreateCondBr(builder->CreateIsNull(e.V), doneBB, freeBB);
+            builder->SetInsertPoint(freeBB);
+            NamedVariable owner;
+            EmitOwningPtrDestructor(owner, e.V, e.TypeName, nullptr);
+            llvm::Type* objectType = GetType(TypeAndValue{ .TypeName = e.TypeName });
+            EmitUserNewHeapFree(e.TypeName, e.V, objectType != nullptr && objectType->isSized()
+                ? builder->getInt64(module->getDataLayout().getTypeAllocSize(objectType)) : nullptr);
+            builder->CreateBr(doneBB);
+            builder->SetInsertPoint(doneBB);
+            return;
+        }
         case UnwindPartialEntry::Kind::Value:
         {
             llvm::Function* dtor = GetOrCreateFullDestructor(e.TypeName);
@@ -14897,10 +15505,7 @@ llvm::CallBase* LLVMBackend::CreateCallOrInvoke(llvm::FunctionType* fnTy, llvm::
             // normal flush; never include an argument this call hands to a sink parameter.
             auto* invokeBlock = invoke->getParent();
             auto unwindStructTemps = pendingOwnedStructTemps;
-            ReverseCxxStructTemps(unwindStructTemps, 0,
-                [&](const PendingOwnedStructTemp& temp) {
-                    return IsCxxRecord(temp.TypeName);
-                });
+            ReverseFullExprTemps(unwindStructTemps, 0);
             for (const auto& t : unwindStructTemps)
             {
                 std::optional<llvm::DominatorTree> domTree;

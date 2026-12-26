@@ -12438,6 +12438,145 @@ int testGlobalAliasAndFoldDefaults()
     return passed;
 }
 
+// CTORINIT: `: field(value)` builds each named field once, in declaration order.
+int ciBuilt = 0;
+int ciDefaults = 0;
+int ciShadow = 7;
+int ciDefaultValue() { ciDefaults++; return 5; }
+struct CiK { int v = 0; CiK() { ciBuilt++; } CiK(int x) { v = x; ciBuilt++; } };
+struct CiQ { CiK k; int y = 0; CiQ(int a) : k(CiK(a)), y(a + 1) { } };
+struct CiRev { int a = 0; int b = 0; CiRev(int x) : b(a + 1), a(x) { } };
+struct CiSame { int x = 0; CiSame(int x) : x(x) { } };
+struct CiStep { int x = 0; int y = 0; CiStep(int c) : x(c++), y(c) { } };
+struct CiShadowed { int a = ciShadow; int b = 0; CiShadowed(int ciShadow) : b(ciShadow) { } };
+struct CiSelf { CiSelf* me = nullptr; int n = 0; CiSelf() : me(this), n(3) { } };
+struct CiBody { int a = 0; int b = 0; CiBody(int x) : a(x) { b = a * 2; } };
+struct CiValue { int a = ciDefaultValue(); int b = ciDefaultValue(); CiValue() : a() { } };
+struct CiBits { int low : 4 = 1; int high : 4; int tail = 9; CiBits(int v) : high(v) { } };
+struct CiFn { Lambda<int()> f; CiFn(int k) : f(() => k + 1) { } };
+struct CiDefArg { int a = 0; CiDefArg(int x = 4) : a(x * 2) { } };
+class CiClass { int a = 0; int b = 0; CiClass(int x) : a(x), b(a + 1) { } int get() { return this.a * 10 + this.b; } };
+CiQ ciGlobal = CiQ(2);
+
+// CTORIN2: two constructor arguments on a native struct field, const fields, const char* fields.
+int ci2Live = 0;
+int ci2Dropped = 0;
+struct Ci2K { int a = 0; int b = 0; Ci2K(int x, int y) { ci2Live++; a = x; b = y; } ~Ci2K() { ci2Dropped++; } };
+struct Ci2Holder { Ci2K k = default; int tag = 0; Ci2Holder(int a) : k(a, 2), tag(1) { } };
+struct Ci2Order { int n = 0; Ci2K k = default; Ci2Order(int a) : n(a), k(a, n) { } };
+struct Ci2Const { const Ci2K k = default; Ci2Const(int a) : k(a, a + 1) { } };
+struct Ci2Same { Ci2K k = default; Ci2Same(int k) : k(k, 2) { } };
+struct Ci2Early { Ci2Late k = default; Ci2Early(int a) : k(a, 4) { } };
+struct Ci2Late { int a = 0; int b = 0; Ci2Late(int x, int y) { a = x; b = y; } };
+struct Ci2Gen<T> { T v = default; int tag = 0; Ci2Gen(T a, int t) { v = a; tag = t; } };
+struct Ci2GenHolder { Ci2Gen<int> g = default; Ci2GenHolder(int x) : g(x, 3) { } };
+struct Ci2Sink { int n = 0; string s = ""; Ci2Sink(int x, move string t) { s = move t; n = x; } };
+struct Ci2Owner { Ci2Sink k = default; Ci2Owner(int a, move string t) : k(a, move t) { } };
+// The arguments of `k(a, b)` and `new K(a, b)` convert and rank as in the call `K(a, b)`.
+struct Ci2Text { int n = 0; Ci2Text(string s, int x) { n = (int)s.length() * 10 + x; } Ci2Text(int* p, int x) { n = -1; } };
+struct Ci2TextHolder { Ci2Text k = default; Ci2TextHolder(int a) : k("x{a}y", 2) { } Ci2TextHolder() : k("literal", 3) { } };
+struct Ci2Wide { u32 a = 0; i64 b = 0; Ci2Wide(u32 x, i64 y) { a = x; b = y; } };
+struct Ci2WideHolder { Ci2Wide k = default; Ci2WideHolder(int a) : k(a, a + 1) { } };
+struct Ci2Hidden { Ci2K k = default; Ci2Hidden(int Ci2K) : k(Ci2K, Ci2K + 1) { } };
+// A method, static method or field named like the type is never the constructor.
+struct Ci2Kind { int a = 0; Ci2Kind(int x, int y) { a = x * 10 + y; } };
+struct Ci2MethodNamed {
+    Ci2Kind k = default;
+    int calls = 0;
+    int Ci2Kind(int x, int y) { calls++; return 1; }
+    Ci2MethodNamed(int p) : k(p, 3) { }
+    int viaNew(int p) { Ci2Kind* n = new Ci2Kind(p, 4); int r = n.a; delete n; return r * 10 + calls; }
+};
+struct Ci2StaticNamed {
+    Ci2Kind k = default;
+    static int Ci2Kind(int x, int y) { return 1; }
+    Ci2StaticNamed(int p) : k(p, 5) { }
+    int viaNew(int p) { Ci2Kind* n = new Ci2Kind(p, 6); int r = n.a; delete n; return r; }
+};
+struct CiCStr { const char* name = ""; int n = 0; CiCStr(const char* a) : name(a), n(2) { } };
+struct CiConstInt { const int a = 1; int b = 0; CiConstInt(int x) : a(x), b(a + 1) { } };
+
+bool testCtorInitList()
+{
+    bool result = true;
+    ciBuilt = 0;
+    ciDefaults = 0;
+    CiQ q = CiQ(4);
+    result &= Test("ctor list values", q.k.v * 10 + q.y, 45);
+    result &= Test("ctor list builds the field once", ciBuilt, 1);
+    CiRev r = CiRev(3);
+    result &= Test("ctor list runs in declaration order", r.a * 10 + r.b, 34);
+    CiSame s = CiSame(8);
+    result &= Test("ctor list x(x) reads the parameter", s.x, 8);
+    CiStep st = CiStep(0);
+    result &= Test("ctor list element is one full expression", st.x * 10 + st.y, 1);
+    CiShadowed sh = CiShadowed(2);
+    result &= Test("ctor list default does not see the parameter", sh.a * 10 + sh.b, 72);
+    CiSelf self = CiSelf();
+    result &= Test("ctor list stores this", self.me == &self ? self.n : 0, 3);
+    CiBody body = CiBody(5);
+    result &= Test("ctor body runs after the list", body.a * 100 + body.b, 510);
+    CiValue v = CiValue();
+    result &= Test("ctor list empty value-initializes", v.a * 10 + v.b, 5);
+    result &= Test("ctor list listed field skips its default", ciDefaults, 1);
+    CiBits bits = CiBits(3);
+    result &= Test("ctor list bitfield", bits.low * 100 + bits.high * 10 + bits.tail, 139);
+    CiFn fn = CiFn(6);
+    result &= Test("ctor list closure", fn.f(), 7);
+    CiDefArg d = CiDefArg();
+    CiDefArg[2] da = default;
+    result &= Test("ctor list default argument", d.a * 10 + da[1].a, 88);
+    CiClass c = CiClass(2);
+    result &= Test("ctor list in a class", c.get(), 23);
+    CiQ* p = new CiQ(6);
+    result &= Test("ctor list through new", p.k.v * 10 + p.y, 67);
+    delete p;
+    result &= Test("ctor list in a global", ciGlobal.k.v * 10 + ciGlobal.y, 23);
+    // CTORIN2: `: field(a, b)` on a native struct field runs one constructor, in place.
+    ci2Live = 0;
+    ci2Dropped = 0;
+    int ci2Seen = 0;
+    {
+        Ci2Holder h = Ci2Holder(3);
+        ci2Seen = h.k.a * 10 + h.k.b + h.tag * 100;
+    }
+    result &= Test("ctor list two arguments", ci2Seen, 132);
+    result &= Test("ctor list two arguments build once", ci2Live, 1);
+    result &= Test("ctor list two arguments destroy once", ci2Dropped, 1);
+    Ci2Order order = Ci2Order(7);
+    result &= Test("ctor list two arguments in declaration order", order.k.a * 10 + order.k.b, 77);
+    Ci2Const cc = Ci2Const(4);
+    result &= Test("ctor list const field takes two arguments", cc.k.a * 10 + cc.k.b, 45);
+    Ci2Same same = Ci2Same(6);
+    result &= Test("ctor list two arguments read a same-named parameter", same.k.a * 10 + same.k.b, 62);
+    Ci2Early early = Ci2Early(5);
+    result &= Test("ctor list two arguments before the type", early.k.a * 10 + early.k.b, 54);
+    Ci2GenHolder gh = Ci2GenHolder(9);
+    result &= Test("ctor list two arguments on a generic field", gh.g.v * 10 + gh.g.tag, 93);
+    string ci2Text = "abc";
+    Ci2Owner owner = Ci2Owner(4, move ci2Text);
+    result &= Test("ctor list two arguments move a string", owner.k.n * 10 + owner.k.s.length(), 43);
+    Ci2TextHolder literalText = Ci2TextHolder();
+    result &= Test("ctor list literal picks the string overload", literalText.k.n, 73);
+    Ci2TextHolder formatted = Ci2TextHolder(12);
+    result &= Test("ctor list interpolated string argument", formatted.k.n, 42);
+    Ci2WideHolder wide = Ci2WideHolder(5);
+    result &= Test("ctor list int into u32 and i64 parameters", (int)wide.k.a * 10 + (int)wide.k.b, 56);
+    Ci2Hidden hidden = Ci2Hidden(3);
+    result &= Test("ctor list two arguments under a parameter named as the type", hidden.k.a * 10 + hidden.k.b, 34);
+    Ci2MethodNamed methodNamed = Ci2MethodNamed(2);
+    result &= Test("ctor list two arguments, a method named as the type", methodNamed.k.a * 10 + methodNamed.calls, 230);
+    result &= Test("new two arguments, a method named as the type", methodNamed.viaNew(2), 240);
+    Ci2StaticNamed staticNamed = Ci2StaticNamed(2);
+    result &= Test("ctor list two arguments, a static method named as the type", staticNamed.k.a, 25);
+    result &= Test("new two arguments, a static method named as the type", staticNamed.viaNew(2), 26);
+    CiCStr cs = CiCStr("hi");
+    result &= Test("ctor list const char* field", cs.name[1] == 'i' && cs.n == 2 ? 1 : 0, 1);
+    CiConstInt ci = CiConstInt(4);
+    result &= Test("ctor list const int field", ci.a * 10 + ci.b, 45);
+    return result;
+}
+
 extern int main()
 {
     MyStruct my = MyStruct();
@@ -12653,6 +12792,7 @@ extern int main()
     total++; passed += testStringNullptrConcatAccept() ? 1 : 0;
     total++; passed += testStaticStorageRules() ? 1 : 0;
     total++; passed += testDefinitionOrder() ? 1 : 0;
+    total++; passed += testCtorInitList() ? 1 : 0;
     printf("%d/%d tests passed.\n", passed, total);
     return passed == total ? 0 : 1;
 }
@@ -14214,6 +14354,45 @@ struct FldOwnCat { int k = 1; int j = k; string s = "ab" + "cd"; };
 struct FldOwnStr { string first = "a"; string shown = first; string last = shown; };
 struct FldOwnSib { FldOwnD a; FldOwnD b = a; };
 struct FldOwnLamS { int k = 2; Lambda<int(int)> f = fldOwnLam(3); Lambda<int(int)> h = f; };
+// DEFSCOPE: a field default names the struct's own fields and globals, never a constructor
+// parameter; bitfield defaults apply; each brace element is one full expression (clang twin).
+int defscopeG = 7;
+int defscopeK = 0;
+struct DefScopeQ { int a = defscopeG; int b = a + 1; DefScopeQ() { } DefScopeQ(int defscopeG) { } };
+struct DefScopeSh { int x = 1; int y = x + 1; DefScopeSh() { } DefScopeSh(int x) { } };
+struct DefScopeW { int f : 3 = 1; int g : 5 = -2; int y = 0; DefScopeW(int g) { } };
+struct DefScopeWS { int s : 4 = -3; unsigned u : 3 = 5; bool b : 1 = true; int after = 9; };
+struct DefScopeC { int x = 0; int y = 0; };
+int dfsBitG = 2;
+struct DfsW1 { int f : 6 = 3; int g : 6 = f + 1; int h = g + 1; };
+struct DfsBH { int f : 6 = 3; int h = f + 1; };
+struct DfsOB { int a : 3 = 1; int b : 3 = a + 1; int c : 4 = 2; int d : 4 = c + b; int e = d * 2; };
+struct DfsPH { int h = 5; int f : 6 = h + 1; int k = f + 1; };
+struct DfsNW { int f : 6 = 3; int g : 6 = f + 1; DfsNW(int g) { } };
+struct DfsGB { int f : 6 = dfsBitG + 1; int g : 6 = f + 1; int h = g + 1; };
+struct DfsGen<T> { T v = default; int f : 6 = 3; int g : 6 = f + 1; };
+// DEFSCOPE r3: names of a hidden parameter or local, bitfield constants and given bitfields.
+double defscopeGd;
+int defscopeNc = -5;
+const int defscopeK70 = 70;
+int defscopeTwice(int x) { return x * 2; }
+struct DefScopeSz { int v = sizeof(defscopeGd); DefScopeSz() { } DefScopeSz(int defscopeGd) { } };
+struct DefScopeCall { int v = defscopeTwice(3); DefScopeCall() { } DefScopeCall(int defscopeTwice) { } };
+struct DefScopeBs { int f0 : 6 = 2; int g = f0 + 1; };
+struct DefScopeNeg { int f : 20 = -200; i64 w : 40 = defscopeNc; uint u : 20 = -1; int z = 0; };
+struct DefScopeGv { int f : 6; int g : 6 = f + 1; };
+struct DefScopeNcB { int f : 6 = defscopeNc; int z = 0; };
+struct DefScopeNcA { DefScopeNcB[2] w = default; DefScopeNcB v = default; };
+struct DefScopeBl { bool b : 1 = 2; bool c : 1 = defscopeK70; int z = 0; };
+struct DefScopeBlC { bool b : 1 = 2; int f : 6 = 3; int g : 6 = f + 1; };
+DefScopeBlC defscopeBlg = default;
+int defscopeG7 = 40;
+struct DefScopeGw { int defscopeG7 : 7 = defscopeTwice(3); int f : 7 = 5; };
+struct DefScopeQw { int f : 7; int z = defscopeTwice(4); };
+namespace DefScopeNa { int nq = 11; int nh() { return 12; } struct W { int f : 7; int e : 7 = nq; int z = nh(); int g : 7 = nh(); }; }
+namespace DefScopeNb { int nq = 33; int nh() { return 34; }
+    int both() { DefScopeNa.W w = { f = nq }; DefScopeNa.W v = { z = 1 }; return w.f * 1000 + w.e * 10 + w.g - 12 + v.e + v.g; } }
+struct DefScopeQb { int q = 33; int m() { DefScopeQw w = { f = q }; return w.f * 100 + w.z; } };
 FldOrdBuf fldOrdMake() { return {.id = 4}; }
 int fldOrdTake(FldOrdBuf b) { return b.id * 10000 + b.cap * 100 + b.half; }
 int fldOrdPrm(FldOrdN a = {.id = 9}) { return a.id; }
@@ -14305,6 +14484,86 @@ bool testFieldInitOrder()
     result &= Test("fldown struct sibling destroyed once each", fldOwnDtors, 2);
     FldOwnLamS ownLam = {.k = 3};
     result &= Test("fldown lambda sibling is a copy", ownLam.h(4) + ownLam.f(1), 11);
+    // Old master: a=100, b=101, y=51, f=0, g=0, s=0, u=0, b=0, c.x=0, c.y=0 (ctor args or unapplied).
+    DefScopeQ dq = DefScopeQ(100);
+    result &= Test("defscope default reads global, not ctor argument", dq.a, 7);
+    result &= Test("defscope default reads sibling field", dq.b, 8);
+    DefScopeSh dsh = DefScopeSh(50);
+    result &= Test("defscope default reads own field, not ctor argument", dsh.y, 2);
+    DefScopeW dw = DefScopeW(5);
+    result &= Test("defscope bitfield default applied", dw.f, 1);
+    result &= Test("defscope signed bitfield default applied", dw.g, -2);
+    result &= Test("defscope bitfield neighbour default", dw.y, 0);
+    DefScopeWS dws = default;
+    result &= Test("defscope negative bitfield default", dws.s, -3);
+    result &= Test("defscope unsigned bitfield default", dws.u, 5);
+    result &= Test("defscope bool bitfield default", dws.b ? 1 : 0, 1);
+    result &= Test("defscope field after bitfields default", dws.after, 9);
+    DefScopeC dc = { x = defscopeK++, y = defscopeK };
+    result &= Test("defscope brace element x", dc.x, 0);
+    result &= Test("defscope brace element sees earlier ++", dc.y, 1);
+    DfsW1 dfsL1 = default;
+    result &= Test("defscope2 bitfield sibling default", dfsL1.f * 1000 + dfsL1.g * 100 + dfsL1.h, 3405);
+    DfsW1 dfsL2 = { f = 7 };
+    result &= Test("defscope2 given bitfield seen by bitfield sibling", dfsL2.f * 1000 + dfsL2.g * 100 + dfsL2.h, 7809);
+    DfsW1 dfsL3 = { g = 9 };
+    result &= Test("defscope2 given bitfield seen by plain sibling", dfsL3.f * 1000 + dfsL3.g * 100 + dfsL3.h, 3910);
+    DfsW1* dfsL4 = new DfsW1 { f = 7 };
+    result &= Test("defscope2 new with given bitfield", dfsL4->f * 1000 + dfsL4->g * 100 + dfsL4->h, 7809);
+    delete dfsL4;
+    DfsBH dfsL5 = default;
+    result &= Test("defscope2 plain sibling of bitfield default", dfsL5.f * 100 + dfsL5.h, 304);
+    DfsOB dfsL6 = { b = 3 };
+    result &= Test("defscope2 shared word given middle bitfield", dfsL6.a * 100000 + dfsL6.b * 10000 + dfsL6.c * 1000 + dfsL6.d * 100 + dfsL6.e, 132510);
+    DfsOB dfsL7 = { c = 5 };
+    result &= Test("defscope2 shared word given later bitfield", dfsL7.a * 100000 + dfsL7.b * 10000 + dfsL7.c * 1000 + dfsL7.d * 100 + dfsL7.e, 125714);
+    DfsPH dfsL8 = default;
+    result &= Test("defscope2 plain before bitfield default", dfsL8.f * 100 + dfsL8.k, 607);
+    DfsPH dfsL9 = { h = 10 };
+    result &= Test("defscope2 given plain seen by bitfield", dfsL9.f * 100 + dfsL9.k, 1112);
+    DfsNW* dfsL10 = new DfsNW(5);
+    result &= Test("defscope2 ctor parameter same name", dfsL10->f * 100 + dfsL10->g, 304);
+    delete dfsL10;
+    DfsGB dfsL11 = default;
+    result &= Test("defscope2 global in bitfield default", dfsL11.f * 1000 + dfsL11.g * 100 + dfsL11.h, 3405);
+    DfsGen<int> dfsL12 = default;
+    result &= Test("defscope2 generic bitfield default", dfsL12.f * 100 + dfsL12.g, 304);
+    DefScopeSz dsz = DefScopeSz(1);
+    result &= Test("defscope3 sizeof ignores hidden parameter", dsz.v, 8);
+    DefScopeCall dcall = DefScopeCall(1);
+    result &= Test("defscope3 call ignores hidden parameter", dcall.v, 6);
+    {
+        int f0 = 40;
+        DefScopeBs[2] dbs = default;
+        result &= Test("defscope3 array element reads bitfield sibling", dbs[1].g * 100 + f0, 340);
+    }
+    DefScopeNeg dneg = default;
+    result &= Test("defscope3 negative into wider bitfield", dneg.f, -200);
+    result &= Test("defscope3 negative global into wide bitfield", (int)dneg.w, -5);
+    result &= Test("defscope3 minus one into unsigned bitfield", (int)dneg.u, 1048575);
+    DefScopeGv dgv = { f = 7 };
+    DefScopeGv* dgvn = new DefScopeGv { f = 9 };
+    result &= Test("defscope3 given bitfield without default is seen", dgv.g * 100 + dgvn->g, 810);
+    delete dgvn;
+    DefScopeNcB[2] dnc = default;
+    static DefScopeNcB[2] dncS = default;
+    DefScopeNcA dncA = default;
+    result &= Test("defscope3 non-constant bitfield in array", dnc[1].f, -5);
+    result &= Test("defscope3 non-constant bitfield in static", dncS[1].f, -5);
+    result &= Test("defscope3 non-constant bitfield in array field", dncA.w[1].f + dncA.v.f, -10);
+    DefScopeBl dbl = default;
+    result &= Test("defscope3 bool bitfield is a truth test", (dbl.b ? 1 : 0) * 10 + (dbl.c ? 1 : 0), 11);
+    DefScopeBlC[2] dblc = default;
+    result &= Test("defscope3 constant bitfields global and array",
+        (defscopeBlg.b ? 1 : 0) * 1000 + defscopeBlg.g * 100 + (dblc[1].b ? 1 : 0) * 10 + dblc[1].g, 1414);
+    int defscopeI = 0;
+    int[] dview = { defscopeI++, defscopeI, defscopeI };
+    result &= Test("defscope3 view element sees earlier ++", dview[0] * 100 + dview[1] * 10 + dview[2], 11);
+    DefScopeGw dgw = { f = defscopeG7 };
+    result &= Test("defscope4 given bitfield value reads the caller's global", dgw.f * 100 + dgw.defscopeG7, 4006);
+    result &= Test("defscope4 bitfield default reads its own namespace", DefScopeNb.both(), 33133);
+    DefScopeQb dqb = default;
+    result &= Test("defscope4 given bitfield value reads the caller's field", dqb.m(), 3308);
     return result;
 }
 

@@ -1,6 +1,8 @@
 
 import "library/cinterop.c";
 import "library/c_interop_deepptr.h";
+import "library/c_union_hfa.h";
+import "list.cb";
 
 extern short cbf_ext_def_ret(int value) { return (short)value; }
 extern u8 cbf_ext_def_retu(int value) { return (u8)value; }
@@ -1205,6 +1207,10 @@ bool testRuntimeFloatToInt(int argc)
     return byteValue >= 0 && byteValue <= 255 && tableValue >= 0 && tableValue <= 255;
 }
 
+// ANONUNION: a C union of floats is an HFA (returned and passed in FP registers) even when it has an
+// unnamed struct member; CFlat functions taking it are called from C and from CFlat.
+int anuFirst(CuhQuat q) { return (int)(q.v[0] + q.v[3]); }
+
 extern int main(int argc, char** argv)
 {
     bool result = true;
@@ -1400,6 +1406,37 @@ extern int main(int argc, char** argv)
     int** dpOneFieldAddr = &dpH4.one;
     int* dpOneFieldVoid = dpH4.vp;
     result &= Test("c_one_field_uses", **dpOneFieldAddr * 10 + *dpOneFieldVoid, 74);
+
+    CuhQuat anuQ = cuhMakeQuat(3);
+    result &= Test("ANONUNION C quat return", (int)anuQ.q.w, 6);
+    result &= Test("ANONUNION C quat return vector", (int)anuQ.v[1], 4);
+    result &= Test("ANONUNION C quat param first", cuhFirst(anuQ), 9);
+    result &= Test("ANONUNION C quat param ninth", cuhNine(1, 2, 3, 4, 5, 6, 7, 8, anuQ), 58);
+    result &= Test("ANONUNION C quat CFlat callback from C", cuhCall(anuFirst, anuQ), 9);
+    function<int(CuhQuat)> anuG = anuFirst;
+    result &= Test("ANONUNION C quat function value", anuG(anuQ), 9);
+    CuhHolder anuH = default;
+    anuH.q = anuQ;
+    result &= Test("ANONUNION C quat struct field", (int)anuH.q.q.z, 5);
+    list<CuhQuat> anuL = default;
+    anuL.add(anuQ);
+    result &= Test("ANONUNION C quat list element", (int)anuL[0].q.x, 3);
+    CuhQuat anuY = default;
+    anuY = anuQ;
+    result &= Test("ANONUNION C quat assignment", (int)anuY.q.y, 4);
+    CuhQuat anuD = default;
+    result &= Test("ANONUNION C quat default", (int)anuD.q.w, 0);
+    CuhTail anuT = cuhMakeTail(3);
+    result &= Test("ANONUNION C zero-length tail return", cuhTailFirst(anuT), 9);
+    CuhColor anuC = cuhMakeColor(5);
+    CuhColor anuC2 = anuC;
+    result &= Test("ANONUNION C color copy", cuhColorSum(anuC2), 26);
+    CuhVec2 anuV = cuhMakeVec2(2);
+    result &= Test("ANONUNION C vec2 return", (int)(anuV.p.x * 10.0), 25);
+    CuhMixed anuM = default;
+    anuM.s.i = 4;
+    anuM.s.f = 2.5f;
+    result &= Test("ANONUNION C mixed struct", cuhMixedSum(anuM), 6);
 
     if (result)
     {

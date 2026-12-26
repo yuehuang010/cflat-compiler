@@ -1293,6 +1293,15 @@ static std::vector<Result*> MemberFilter(const std::vector<Member*>& members, Ge
         if (auto* x = g(m)) out.push_back(x);
     return out;
 }
+// Non-const members first (stable): a `const` twin names itself after its non-const twin, which
+// must already be declared when its name is computed (LLVMBackend::ComputeMangledName).
+static std::vector<CFlatParser::FunctionDefinitionContext*> NonConstMembersFirst(
+    std::vector<CFlatParser::FunctionDefinitionContext*> funcs)
+{
+    std::stable_partition(funcs.begin(), funcs.end(),
+        [](auto* func) { return func->trailingConst() == nullptr; });
+    return funcs;
+}
 
 // The per-kind flatteners (MemberDeclarations, MemberFunctionDefinitions, ...) are defined as
 // member functions of ForwardRefScanner and of MainListener via this macro, so unqualified call
@@ -1657,6 +1666,10 @@ bool IsLastUseOfForeignCxxParam(
 // lambda inside it, no later use; uses under a shadowing inner declaration are skipped.
 bool IsLastBareUseInScope(antlr4::ParserRuleContext* useCtx, const std::string& name,
                           antlr4::tree::ParseTree* scope, bool returnEndsPath);
+// Whether an argument expression runs a call (a call, `new T(...)` or `delete`).
+bool ArgumentExpressionContainsCall(antlr4::tree::ParseTree* node, bool skipLambdaBodies = false);
+// Whether `token` sits in a destination that is read AFTER useCtx (right side parsed first).
+bool IsReadByOpenRightFirstDestination(antlr4::ParserRuleContext* useCtx, size_t token);
 // At its final bare use, a by-value parameter or local of a CFlat struct holding a class whose copy
 // clang refuses, or a by-value parameter of such a trivially copyable class: consumed, so moved.
 bool IsLastUseOfUncopyableStruct(
@@ -1764,6 +1777,8 @@ bool ReturnsOnlyMovedByValueParam(
 
 // True when a lambda in the body names a by-value parameter of the return type (a capture).
 // Any Identifier token spelling that parameter counts: shadowing is treated as a capture.
+// The literal that is the whole value (parentheses aside), or null.
+CFlatParser::LambdaExpressionContext* DirectLambdaLiteral(antlr4::tree::ParseTree* value);
 bool LambdaNamesReturnTypeParam(CFlatParser::FunctionDefinitionContext* func,
     const LLVMBackend::DeclTypeAndValue& returnType,
     const std::vector<LLVMBackend::TypeAndValue>& allParams);
@@ -2007,7 +2022,8 @@ void ApplyOwningSinkInferenceToBody(const LLVMBackend* compiler,
                                      antlr4::tree::ParseTree* body,
                                      std::vector<LLVMBackend::TypeAndValue>& allParams,
                                      const IfConstEvaluator& evalIfConst = {},
-                                     const CFlatParser::LambdaExpressionContext* functionLambda = nullptr);
+                                     const CFlatParser::LambdaExpressionContext* functionLambda = nullptr,
+                                     CFlatParser::ConstructorInitializerListContext* ctorList = nullptr);
 
 // A declared `Lambda<...>` / `function<...>` spelling cannot express an INFERRED owning sink, so a
 // funcptr destination adopts the flags of the lambda literal (or funcptr value) it is bound to.
@@ -3169,7 +3185,7 @@ void ScanInterfaceDefinition(CFlatParser::InterfaceDefinitionContext* ctx,
         // Pre-declare member functions (and detect constructor overloads).
         // Ctor signatures seen so far in this body, keyed by mangled name -> declaring line.
         std::map<std::string, size_t> seenCtorSignatures;
-        for (auto func : MemberFunctionDefinitions(ctx))
+        for (auto func : NonConstMembersFirst(MemberFunctionDefinitions(ctx)))
         {
             // Ctors are written with the bare type name - match baseTypeName, not the
             // namespace-qualified typeName, or a namespaced class's ctor falls through below.
@@ -3217,6 +3233,9 @@ void ScanInterfaceDefinition(CFlatParser::InterfaceDefinitionContext* ctx,
         for (auto dtor : MemberDestructorDefinitions(ctx))
         {
             if (isCppStruct) continue;
+            // A core type may come from the compiler cache, unscanned: its destructor is not recorded either.
+            if (!compiler->CurrentSourceIsCoreLibrary() || MangledBase(typeName) != typeName)
+                compiler->gts.userDestructorTypes.insert(typeName);
             LLVMBackend::DeclTypeAndValue thisParam;
             thisParam.TypeName = typeName;
             thisParam.VariableName = typeName + "__";
@@ -3528,6 +3547,13 @@ struct FoldConstructedValueState;
  */
 enum class PointerValueRootKind { Borrowed, Undecided, Owned, OwnedLocal, AliasOfOwnedLocal, FrameLocal };
 
+// Where a named closure leaves; `holder` is the by-value local whose method takes it, else null.
+struct ClosureLeave
+{
+    antlr4::tree::ParseTree* node = nullptr;
+    antlr4::tree::ParseTree* holder = nullptr;
+};
+
 class MainListener : public CFlatBaseListener
 {
 private:
@@ -3568,9 +3594,25 @@ private:
         bool pointeeMove = false;
     };
     std::vector<DeferredMovedRead>* deferredMovedReads_ = nullptr;
-    std::unordered_map<std::string, bool> namedLambdaLeaves_;
+    std::unordered_map<std::string, std::vector<ClosureLeave>> namedLambdaLeaves_; // by literal location
     std::unordered_set<std::string> namedLambdaMoveBlocked_;
     std::unordered_map<std::string, std::string> namedLambdaInvalidUses_;
+    // Per literal location, for a leave only codegen sees: an earlier named closure blocks the move, or
+    // these later (reference location, source) uses die with it.
+    std::unordered_set<std::string> namedLambdaCandidateBlocked_;
+    std::unordered_map<std::string, std::vector<std::pair<std::string, std::string>>> namedLambdaCandidateUses_;
+    // The `=` whose right side is this literal: would the store of a by-reference closure be refused?
+    const CFlatParser::LambdaExpressionContext* closureStoreLambda_ = nullptr;
+    std::function<bool(const std::vector<std::string>&)> closureStoreRefused_;
+    // Set by the probe: the store has no proven holder, so a borrow there is an error though no move helps.
+    bool closureStoreUnproven_ = false;
+    // Set by the probe: the destination lies in a local, with no pointer followed on the way.
+    bool closureStoreByValue_ = false;
+    std::string closureStoreHolder_; // the name of that local
+    // A call argument bound to a `move` parameter whose closure type came from a generic argument.
+    const antlr4::tree::ParseTree* encodedMoveArgument_ = nullptr;
+    // Per loop body being emitted: the loop and the first DeclSequence its body hands out.
+    std::vector<std::pair<const antlr4::tree::ParseTree*, uint64_t>> loopBodyDeclFloors_;
     std::unordered_map<std::string, std::unordered_set<llvm::Value*>> lambdaCaptureStorageByLocation_;
     // Owning rvalue receivers of operator-> forwarding (`mk()->v`) registered for cleanup.
     struct ArrowOwnedTemp
@@ -3812,6 +3854,61 @@ private:
             else self->ProcessPlusPlus();
         }
     };
+    // Registers `self` as `this` of `structName` in a frame of its own for the scope's duration.
+    // A null `self` registers nothing.
+    struct WalkThisFrame
+    {
+        LLVMBackend* compiler;
+        bool active = false;
+        WalkThisFrame(LLVMBackend* c, const std::string& structName, llvm::Value* self,
+                      llvm::StructType* structType)
+            : compiler(c)
+        {
+            if (self == nullptr) return;
+            active = true;
+            compiler->stackNamedVariable.emplace_back();
+            LLVMBackend::TypeAndValue thisTv;
+            thisTv.TypeName = structName;
+            thisTv.VariableName = structName + "__";
+            thisTv.Pointer = true;
+            compiler->RegisterThisPointer(thisTv, self, structType);
+        }
+        ~WalkThisFrame()
+        {
+            if (active) compiler->stackNamedVariable.pop_back();
+        }
+        WalkThisFrame(const WalkThisFrame&) = delete;
+        WalkThisFrame& operator=(const WalkThisFrame&) = delete;
+    };
+
+    // A field default names the struct's own members (through `this`), globals and namespaces, never
+    // the parameters or locals of the constructor or function that evaluates it. Flags the enclosing
+    // frames so name lookup skips their locals and arguments; `this` stays visible, and frames,
+    // cleanups and ownership scans are untouched.
+    struct FieldDefaultScopeGuard
+    {
+        LLVMBackend* compiler = nullptr;
+        std::vector<size_t> flagged;
+        explicit FieldDefaultScopeGuard(LLVMBackend* c) : compiler(c)
+        {
+            if (compiler == nullptr) return;
+            for (size_t i = 0; i < compiler->stackNamedVariable.size(); ++i)
+            {
+                auto& frame = compiler->stackNamedVariable[i];
+                if (frame.fieldDefaultHidden) continue;
+                frame.fieldDefaultHidden = true;
+                flagged.push_back(i);
+            }
+        }
+        ~FieldDefaultScopeGuard()
+        {
+            if (compiler == nullptr) return;
+            for (size_t i : flagged) compiler->stackNamedVariable[i].fieldDefaultHidden = false;
+        }
+        FieldDefaultScopeGuard(const FieldDefaultScopeGuard&) = delete;
+        FieldDefaultScopeGuard& operator=(const FieldDefaultScopeGuard&) = delete;
+    };
+
     // True when a parse tree holds a postfix ++/-- (a full expression that owes a flush).
     static bool ExpressionHasPostfixIncDec(antlr4::tree::ParseTree* node);
     // Aggregate initialization order: which defaults can tell when (or whether) they run.
@@ -3902,6 +3999,9 @@ private:
     bool HasGlobalCxxFieldDefaultConstruction(const LLVMBackend::TypeAndValue& typeValue);
     // True when a field default parse tree names one of the members isMember accepts.
     static bool FieldDefaultNamesMember(antlr4::tree::ParseTree* node,
+        const std::function<bool(const std::string&)>& isMember);
+    // True when a plain or bitfield default of `fields` names a member isMember accepts.
+    bool FieldDefaultsNameMember(const std::vector<LLVMBackend::DeclTypeAndValue>& fields,
         const std::function<bool(const std::string&)>& isMember);
     // Run a no-arg native ctor straight into `dest` (an in-place ctor takes it as its sret slot),
     // or produce its value (an in-place ctor builds in an entry temporary that is loaded).
@@ -5371,6 +5471,9 @@ private:
     llvm::Constant* StructuralDefaultConstant(const LLVMBackend::DeclTypeAndValue& typeValue,
         const std::string& ownerName, CFlatParser::AssignmentExpressionContext* expr,
         FoldConstructedValueState& foldState, unsigned depth);
+    llvm::Constant* BitfieldStorageDefaultConstant(const std::string& ownerName,
+        const LLVMBackend::DeclTypeAndValue& storage, llvm::Type* storageType,
+        FoldConstructedValueState& foldState);
     llvm::Constant* EvaluateFieldDefaultConstant(const std::string& ownerName,
         const LLVMBackend::DeclTypeAndValue& typeValue, CFlatParser::AssignmentExpressionContext* expr,
         FoldConstructedValueState& foldState);
@@ -6532,7 +6635,7 @@ public:
      */
     bool AdoptImplicitStringTempCopy(LLVMBackend::NamedVariable& nv, llvm::Value*& value,
                                      antlr4::ParserRuleContext* ctx,
-                                     bool forceCopy = false);
+                                     bool forceCopy = false, bool copyOnlyIfOwned = false);
 
     /*
      * The whole-ELEMENT sibling of the temp-FIELD case above: `fields.get(0)` / `fields[0]` on a
@@ -8357,7 +8460,7 @@ public:
     // Same text, reported at ctx (the position LogErrorContext gives the moved-use refusal).
     void LogMovedUse(antlr4::ParserRuleContext* ctx, const std::string& subject, bool pointeeMove = false,
                      bool nonDerefUse = false);
-    static std::string MovedUseMessage(const std::string& subject, bool pointeeMove, bool nonDerefUse);
+    std::string MovedUseMessage(const std::string& subject, bool pointeeMove, bool nonDerefUse);
 
     // Give an untyped literal argument the shape a C++ constructor overload can match on.
     // sourceTwin: the argument's own TypeAndValue that lowering reads; a typed join is mirrored there.
@@ -8595,10 +8698,16 @@ public:
         CFlatParser parser;
         // Start of the callee name when the fragment re-spells `(name)(args)`; npos otherwise.
         size_t parenCallee = std::string::npos;
+        antlr4::tree::ParseTree* host = nullptr; // the expression this text re-spells
         explicit CallFragmentParse(const std::string& text)
             : input(text), lexer(&input), tokens(&lexer), parser(&tokens) {}
     };
     std::deque<std::unique_ptr<CallFragmentParse>> callFragmentParses_;
+    // Callee tokens of ConstructionCallArgument trees, with the resolved type each one constructs.
+    std::unordered_map<const antlr4::Token*, std::string> constructionCallees_;
+    const std::string* ConstructionCallee(CFlatParser::PrimaryExpressionContext* primary) const;
+    CFlatParser::ArgumentNamedExpressionContext* ConstructionCallArgument(antlr4::ParserRuleContext* site,
+        CFlatParser::ArgumentExpressionListContext* args, const std::string& typeName);
     // `(name)(args)` is a call, not a conversion to type `name`. Decided from the current scope; every
     // caller that would read the cast name as a type asks this first.
     bool CastIsCallSpelling(CFlatParser::CastExpressionContext* ctx);
@@ -8607,12 +8716,15 @@ public:
     LLVMBackend::NamedVariable ParseCastAssignmentTarget(
         CFlatParser::CastAssignmentTargetContext* ctx, ResultUse use = ResultUse::Value);
     CFlatParser::AssignmentExpressionContext* CastCallInitializer(CFlatParser::AssignmentExpressionContext* assign);
-    CallFragmentParse* NewCallFragment(LLVMBackend* compiler, const std::string& text);
+    CallFragmentParse* NewCallFragment(LLVMBackend* compiler, const std::string& text,
+                                       antlr4::tree::ParseTree* host);
+    // Where a tree parsed on its own (an interpolated segment, a re-spelled call) belongs; null when unknown.
+    antlr4::tree::ParseTree* HostOfDetachedTree(antlr4::tree::ParseTree* root, LLVMBackend* compiler) const;
     bool TryReparseCastAsCall(CFlatParser::CastExpressionContext* ctx, bool lvalue, ResultUse use,
                               LLVMBackend::NamedVariable& out);
     bool TryReparseParenthesizedGenericCallee(CFlatParser::PostfixExpressionContext* ctx, bool lValue,
                                               ResultUse use, LLVMBackend::NamedVariable& out);
-    bool ReparseFragmentAsCast(LLVMBackend* compiler, const std::string& fragment, bool lvalue,
+    bool ReparseFragmentAsCast(antlr4::ParserRuleContext* host, const std::string& fragment, bool lvalue,
                                ResultUse use, LLVMBackend::NamedVariable& out,
                                size_t parenCallee = std::string::npos);
     LLVM_ATTRIBUTE_NOINLINE LLVMBackend::NamedVariable ParseCastExpressionImpl(CFlatParser::CastExpressionContext* ctx, bool lvalue,
@@ -8698,14 +8810,27 @@ public:
         const std::unordered_map<std::string, std::string>* substitutions,
         const std::string& namespaceName);
 
+    // Which overloads of a brace argument's callee can take it: the call's own kind, receiver and
+    // arity. An empty shape keeps every overload of the name (constructors are keyed by type).
+    struct BraceArgShape
+    {
+        enum class Scope { Any, FreeFunction, Member };
+        Scope scope = Scope::Any;
+        std::string receiverType;             // Member: empty = any receiver
+        size_t arity = 0;                     // 0 = any arity; else the call's argument count
+        CFlatParser::InitializerListContext* braceList = nullptr;  // for field narrowing
+    };
     // Resolves the struct type expected at a call-site field initializer argument.
     // Pass effectiveParamIdx >= 0 for positional args (already offset by implicit 'this').
     // Pass effectiveParamIdx = -1 and non-empty namedParam for named-parameter form.
+    // Overloads that disagree on the struct are narrowed by the brace's named fields; if
+    // several still remain the call is refused and the text names them.
     std::string ResolveInitializerArgType(
         antlr4::ParserRuleContext* ctx,
         const std::string& functionName,
         int effectiveParamIdx,
-        const std::string& namedParam);
+        const std::string& namedParam,
+        const BraceArgShape& shape);
     static void ReleaseRetainedBraceArgumentUnwinds(LLVMBackend& compiler,
         std::vector<std::pair<llvm::Value*, std::string>>& retained);
     // A brace argument `{...}` / `name: {...}` to an INTERFACE method: builds the CFlat struct the
@@ -8736,6 +8861,11 @@ public:
         llvm::Value* val,
         const std::string& ifaceName,
         antlr4::ParserRuleContext* errCtx);
+
+    // The operand trees a '?:' / '??' can yield; any other expression is its own single arm.
+    void CollectJoinArmTrees(antlr4::tree::ParseTree* node, std::vector<antlr4::tree::ParseTree*>& arms);
+    // Every non-null arm of a join hands its object over: `move x` or `new`.
+    bool JoinSurrendersEveryArm(antlr4::tree::ParseTree* source, LLVMBackend* compiler);
 
     /*
      * Field-destination twin of LLVMBackend::RejectValueIntoArrayViewParam. A 'T[]' field indexes
@@ -8791,6 +8921,9 @@ public:
         const LLVMBackend::OwnedTempMark& ownedTempMark,
         antlr4::ParserRuleContext* errCtx,
         bool destinationIsFresh);
+    bool UnwrapUniqueForInterfaceField(LLVMBackend::NamedVariable& source, llvm::Value*& value,
+        const LLVMBackend::TypeAndValue& field, bool joinArm, bool uniqueInterfaceField,
+        bool uniqueFieldRead, antlr4::ParserRuleContext* errCtx);
     bool EmitOneFieldInit(
         llvm::Value* structPtr,
         const LLVMBackend::StructData& sd,
@@ -8975,6 +9108,25 @@ public:
 
     // Build field initialization for a native constructor without a user ctor body. Only the
     // first `fieldCount` fields are initialized (a program's synthetic fields follow its own).
+    // The sole argument of a `: field(e)` entry while it is emitted as the store `{ field = e }`.
+    static inline thread_local const antlr4::tree::ParseTree* ctorFieldArgument_ = nullptr;
+    // A call argument node: every ArgumentNamedExpression except a constructor's field store.
+    static bool IsCallArgumentNode(antlr4::tree::ParseTree* node)
+    {
+        return node != ctorFieldArgument_
+            && RuleAs<CFlatParser::ArgumentNamedExpressionContext>(node) != nullptr;
+    }
+    // The `: field(args)` entries of one constructor, by field name.
+    using CtorFieldInits = std::unordered_map<std::string, CFlatParser::ConstructorInitializerContext*>;
+    // Checks a plain struct constructor's initializer list; false after a diagnostic.
+    bool CollectCtorFieldInits(CFlatParser::FunctionDefinitionContext* func,
+        const std::string& structName, CtorFieldInits& out);
+    CFlatParser::ArgumentNamedExpressionContext* CtorListConstructionArgument(
+        const LLVMBackend::DeclTypeAndValue& field, const std::string& fieldName,
+        CFlatParser::ConstructorInitializerContext* entry);
+    // Initializes one listed field of `structPtr` as one full expression.
+    void EmitCtorListFieldInit(llvm::Value* structPtr, const std::string& structName,
+        const std::string& fieldName, CFlatParser::ConstructorInitializerContext* entry);
     llvm::Value* EmitAggregateFieldInitialization(
         const std::string& structName,
         llvm::StructType*& structType,
@@ -8984,7 +9136,8 @@ public:
         CFlatParser::InitializerListContext* braceOverrides = nullptr,
         bool preservePartialScope = false,
         bool storeEachField = false,
-        size_t onlyField = SIZE_MAX);
+        size_t onlyField = SIZE_MAX,
+        const CtorFieldInits* ctorList = nullptr);
 
     // A declared field default that is one construction, which can write straight into the slot.
     bool FieldDefaultBuildsInSlot(const LLVMBackend::DeclTypeAndValue& field);
@@ -8992,12 +9145,26 @@ public:
     // Some by-value field's native ctor may capture 'this', so it must be built in its slot.
     bool HasNativeInPlaceField(const std::vector<LLVMBackend::DeclTypeAndValue>& fields);
 
+    // The storage word of a bitfield slot whose packed members have declared defaults; nullptr if none.
+    // storageSlot (nullable): the word is stored there as each bitfield default is computed, so a later
+    // default in the same word reads it through `this`.
+    llvm::Value* EmitBitfieldStorageDefault(const std::string& structName,
+        const LLVMBackend::DeclTypeAndValue& storage, llvm::Type* storageType,
+        llvm::Value* storageSlot = nullptr);
+    // One bitfield's default, truncated to its width and shifted to its offset (nullptr: no value).
+    llvm::Value* EmitBitfieldMemberDefault(const std::string& structName,
+        const LLVMBackend::BitfieldDefault& member, llvm::Type* storageType);
+    // Writes one member's bits into the storage word at slot, keeping the word's other bits.
+    void MergeBitfieldBits(llvm::Value* slot, llvm::Type* storageType,
+        const LLVMBackend::BitfieldDefault& member, llvm::Value* placed);
+    // structPtr (nullable): the struct under construction, the `this` that sibling defaults read.
     llvm::Value* ComputeAggregateFieldDefault(
         const std::string& structName,
         llvm::StructType*& structType,
         std::vector<LLVMBackend::DeclTypeAndValue>& fields,
         size_t fieldIndex,
-        bool& fieldSrcUnsigned);
+        bool& fieldSrcUnsigned,
+        llvm::Value* structPtr = nullptr);
     llvm::Value* ResolveAggregateFieldValue(
         llvm::StructType* structType,
         std::vector<LLVMBackend::DeclTypeAndValue>& fields,
@@ -9117,6 +9284,51 @@ public:
         const std::string& what,
         const LLVMBackend::TypeAndValue& tv);
 
+    void EmitEmptyFieldInit(llvm::Value* structPtr, const LLVMBackend::StructData& sd,
+        const std::string& typeName, const std::string& fieldName, antlr4::ParserRuleContext* site,
+        bool destinationIsFresh, bool insideUnion, bool copyListInit);
+    // Runs between a field source's evaluation and its store; `store` emits the store.
+    using FieldValueHook = std::function<void(LLVMBackend::NamedVariable& value, const std::function<void()>& store)>;
+    void EmitExpressionFieldInit(llvm::Value* structPtr, const LLVMBackend::StructData& sd,
+        const std::string& typeName, const std::string& fieldName,
+        CFlatParser::AssignmentExpressionContext* expr, antlr4::ParserRuleContext* site,
+        bool destinationIsFresh, bool deferForeignReplacementDrop,
+        const std::function<void(const std::string*)>& suspendCompletedObject,
+        const std::function<void()>& resumeCompletedObject,
+        const FieldValueHook& onValue = {});
+    // The store `field = expr` of one brace / constructor-list entry, as a function of its source.
+    using FieldSourceStore = std::function<void(CFlatParser::AssignmentExpressionContext*, const FieldValueHook&)>;
+    // `{ f = c ? A : B }` into an interface or unique field is `c ? { f = A } : { f = B }`: each arm
+    // stores in its own block. False when the entry is no such join (nothing emitted).
+    bool TryEmitFieldJoinPerArm(const LLVMBackend::DeclTypeAndValue& field,
+        CFlatParser::AssignmentExpressionContext* expr, antlr4::ParserRuleContext* site,
+        const FieldSourceStore& store);
+    // The '?:' or '??' that is all of `node`, parentheses included.
+    static CFlatParser::ConditionalExpressionContext* SoleJoinExpression(antlr4::tree::ParseTree* node);
+    // Some `?:` of the join has two whole `unique T*` variables as its arms.
+    bool JoinsTwoWholeOwners(antlr4::tree::ParseTree* node, LLVMBackend* compiler);
+    // Some node of the join has `move` of a borrowed pointer parameter beside a fresh allocation.
+    bool JoinsMovedBorrowWithAllocation(antlr4::tree::ParseTree* node, LLVMBackend* compiler);
+    void CollectFieldJoinArms(antlr4::ParserRuleContext* arm,
+        std::vector<CFlatParser::AssignmentExpressionContext*>& arms);
+    void EmitFieldJoinArm(antlr4::ParserRuleContext* arm, const FieldSourceStore& store);
+    void EmitFieldJoinBranches(antlr4::ParserRuleContext* site, llvm::BasicBlock* first,
+        llvm::BasicBlock* second, const std::function<void()>& emitFirst,
+        const std::function<void()>& emitSecond);
+    // One join operand as the assignmentExpression a sole source would be.
+    CFlatParser::AssignmentExpressionContext* AsAssignmentExpression(antlr4::ParserRuleContext* operand);
+    struct JoinOperandNodes
+    {
+        std::unique_ptr<CFlatParser::AssignmentExpressionContext> assignment;
+        std::unique_ptr<CFlatParser::ConditionalExpressionContext> conditional;
+    };
+    std::unordered_map<antlr4::ParserRuleContext*, JoinOperandNodes> joinOperandNodes_;
+    // The source EmitOneFieldInit is storing when it is one arm of the entry's expression.
+    CFlatParser::AssignmentExpressionContext* fieldValueSource_ = nullptr;
+    // The join being stored has an interface or unique arm beside its raw pointers.
+    bool fieldJoinMixesShapes_ = false;
+    // Its raw locals are only lent to a plain interface field: an interface arm beside them, or `??`.
+    bool fieldJoinLendsLocals_ = false;
     void EmitFieldInitializer(
         llvm::Value* structPtr,
         const std::string& typeName,
@@ -9498,6 +9710,25 @@ public:
     bool RejectImplicitUniqueFieldConsumeOfGlobalRoot(
         LLVMBackend* compiler, const LLVMBackend::NamedVariable& srcNV,
         const llvm::Value* destination, antlr4::ParserRuleContext* ctx);
+    // A nested type, so it reads the private last-call fields MainListener may read.
+    struct RightFirstCallFacts;
+    struct CxxClassAssignSource;
+    CxxClassAssignSource PrepareCxxClassAssignSource(CFlatParser::AssignmentExpressionContext* ctx,
+        const std::string& tn, uint64_t allocAlign, std::optional<LLVMBackend::NamedVariable> parsed,
+        const LLVMBackend::TypeAndValue* beforeDest);
+    void ConvertCxxAssignSourceEarly(CFlatParser::AssignmentExpressionContext* ctx, const std::string& tn,
+        const LLVMBackend::TypeAndValue& destType, CxxClassAssignSource& source);
+    void NoteRightValueUnwind(const LLVMBackend::NamedVariable& value, const LLVMBackend::OwnedTempMark& tempMark);
+    bool IsOwnAddressTaken(antlr4::tree::ParseTree* node, const std::string& name);
+    bool CanCopyRightValueEarly(const LLVMBackend::NamedVariable& value, bool storeTakesAlias);
+    void CopyRightValueEarly(LLVMBackend::NamedVariable& value, bool storeTakesAlias,
+        antlr4::ParserRuleContext* ctx);
+    std::unordered_map<const antlr4::tree::ParseTree*, std::unordered_set<std::string>> addressTakenNames_;
+    // Whether the destination's address is the same after the right side ran as before it.
+    bool IsStableAssignDestination(CFlatParser::UnaryExpressionContext* unary, antlr4::tree::ParseTree* rhs,
+        bool noCall);
+    // Whether a binary operator in rhs dispatches to a user (non-core) operator, a call the tree cannot show.
+    bool MayRunUserOperator(antlr4::tree::ParseTree* rhs);
     // Slot key of the `=` destination being lowered; `item = item;` is no transfer out.
     std::string thisFieldAssignDestPath_;
     // Field path + constant index path; empty (never exempt) for a dynamic index or non-this slot.
@@ -9806,7 +10037,42 @@ public:
         LLVMBackend::NamedVariable& destination,
         llvm::Value* fieldStorage,
         const std::vector<std::string>& sources,
-        antlr4::ParserRuleContext* errCtx);
+        antlr4::ParserRuleContext* errCtx, bool record = true);
+
+    llvm::AllocaInst* ClosureSlotHolder(LLVMBackend* compiler, llvm::Value* destination);
+    // Mirror of the `=` bonded refusals: would this closure store of borrows of `sources` be an error?
+    bool ClosureStoreWouldRefuse(LLVMBackend* compiler, LLVMBackend::NamedVariable& destination,
+        llvm::Value* storage, const std::vector<std::string>& sources);
+    // True when every by-reference capture may be moved into a closure leaving at such a store.
+    bool LeavingCapturesMovable(const std::vector<CaptureInfo>& captures,
+        const CFlatParser::IterationStatementContext* loop, antlr4::ParserRuleContext* ctx,
+        const std::string& location);
+    bool CaptureSourceMovable(LLVMBackend* compiler, const std::string& name,
+        const CFlatParser::IterationStatementContext* loop);
+    struct ClosureStayScan;
+    // Every use of one name inside one function; `tokens` counts all its spellings but member names.
+    struct ClosureNameUses
+    {
+        std::vector<antlr4::tree::ParseTree*> references, declarations;
+        std::vector<size_t> tokens;
+        std::vector<size_t> interpolations; // the strings that name it
+        // Where a string names it, in which function or lambda, and whether that only calls it.
+        struct Interpolated { size_t at; antlr4::tree::ParseTree* frame; bool onlyCalled; };
+        std::vector<Interpolated> interpolated;
+        // The closure literals that may write it (one inside an interpolated string: that string).
+        std::vector<size_t> hiddenWriters;
+        std::optional<std::vector<size_t>> writers;
+    };
+    using ClosureFunctionUses = std::unordered_map<std::string, ClosureNameUses>;
+    // Holds tree nodes: ReleaseCompiledBodies clears it before a body can leave the tree.
+    std::map<const antlr4::tree::ParseTree*, ClosureFunctionUses> closureUses_;
+    std::unordered_map<const antlr4::tree::ParseTree*, bool> bodyHoldsLambda_; // cleared with closureUses_
+
+    // Is this read of a local string part of an expression that may run a closure writing it?
+    bool ReadBesideClosureWrite(antlr4::tree::TerminalNode* node, LLVMBackend* compiler,
+                                const LLVMBackend::NamedVariable& variable);
+    // The temporary copy such a read yields, dropped at the end of the full expression.
+    LLVMBackend::NamedVariable OperandCopy(LLVMBackend* compiler, const LLVMBackend::NamedVariable& variable);
 
     bool IsBondedClosureContainer(
         LLVMBackend* compiler, const LLVMBackend::DeclTypeAndValue& type);

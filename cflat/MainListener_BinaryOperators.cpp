@@ -4458,7 +4458,17 @@ void MainListener::LogMovedUse(antlr4::ParserRuleContext* ctx, const std::string
 
 std::string MainListener::MovedUseMessage(const std::string& subject, bool pointeeMove, bool nonDerefUse)
 {
-        if (!pointeeMove) return std::format("use of moved variable '{}'", subject);
+        if (!pointeeMove)
+        {
+            const auto* source = Compiler()->FindScopedLocalOrArgumentNV(subject);
+            if (source == nullptr || !source->MovedByLeavingClosure || !source->IsMoved)
+                return std::format("use of moved variable '{}'", subject);
+            // The move is not spelled in the source: name it, and the way to keep the variable.
+            if (source->TypeAndValue.TypeName == "string")
+                return std::format("use of moved variable '{0}': a closure that outlives this scope took it; "
+                    "let the closure capture a copy ('string c = {0}.copy();')", subject);
+            return std::format("use of moved variable '{}': a closure that outlives this scope took it", subject);
+        }
         auto message = std::format("pointee of '{}' was moved", subject);
         if (nonDerefUse)
             message += std::format("; reassign '{}' before using it", subject);
@@ -5044,6 +5054,9 @@ llvm::Value* MainListener::TryUnaryOperatorOverload(
                 thisNV.CallerName = operandSource->CallerName;
                 thisNV.FieldName = operandSource->FieldName;
             }
+            if (operandSource != nullptr && !operandSource->IsRvalue)
+                thisNV.ConstReceiverText = operandSource->CallerName.empty()
+                    ? operandSource->TypeAndValue.VariableName : operandSource->CallerName.get();
             thisNV.Primary = tempAlloca;
             // An lvalue receiver lets C++ pick the non-const overload.
             if (tempAlloca == operandStorage) thisNV.Storage = operandStorage;
@@ -11017,7 +11030,7 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
             receiverTempAlreadyRegistered = true;
             if (receiverTempSlot != nullptr)
             {
-                if (!ownerDecidedByOverload) compiler->OwnOperatorReceiverTemp(receiverTempSlot, typeName);
+                if (!ownerDecidedByOverload) compiler->OwnOperatorReceiverTemp(receiverTempSlot, typeName, lvalue);
                 compiler->NoteOperandTempRegistered(lvalue, typeName);
             }
         }
@@ -11767,6 +11780,7 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                 thisNV.CallerName = lhsCallerName;
                 thisNV.FieldName = lhsFieldName;
             }
+            if (!lhsIsRvalue && !lhsCallerName.empty()) thisNV.ConstReceiverText = lhsCallerName;
             if (tempAlloca != lhsStorage && !lhsIsRvalue) thisNV.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::ConstReceiverStorage, lhsStorage);
             thisNV.TernaryTempAlreadyRegistered = receiverTempAlreadyRegistered;
             // The caller's own storage is an lvalue: a ref-qualified C++ member ranks it as one.
@@ -11793,7 +11807,7 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                     freeReceiverNV.Storage = lhsStorage;
             }
             if (ownerDecidedByOverload && receiverTempSlot != nullptr && receiverTempSlot != lhsHome)
-                compiler->pendingOperatorReceiver_ = { receiverTempSlot, typeName, consumingOverloads };
+                compiler->pendingOperatorReceiver_ = { receiverTempSlot, typeName, consumingOverloads, lvalue };
             auto* result = compiler->CreateOverloadedFunctionCall(opName, { thisNV, rightNV },
                 false, {}, {}, false, {}, /*allowOperatorAliasReturnStringTemp*/ true, lhsStorage,
                 nullptr, {}, nullptr, false, nullptr,

@@ -3858,7 +3858,9 @@ llvm::Constant* MainListener::EvaluateFieldDefaultConstant(const std::string& ow
         // with the ruling diagnostic instead of the parser's "without an object argument" error.
         if (FieldDefaultNamesMember(expr, [&](const std::string& name) {
                 const bool fieldName = std::any_of(owner.StructFields.begin(), owner.StructFields.end(),
-                    [&](const auto& field) { return field.VariableName == name; });
+                    [&](const auto& field) { return field.VariableName == name; })
+                    || std::any_of(owner.Bitfields.begin(), owner.Bitfields.end(),
+                        [&](const auto& bitfield) { return bitfield.Name == name; });
                 if (fieldName) return true;
                 for (const auto& [_, overloads] : compiler->functionTable)
                     for (const auto& symbol : overloads)
@@ -3904,9 +3906,14 @@ llvm::Constant* MainListener::EvaluateFieldDefaultConstant(const std::string& ow
         if (folded->getType() == target) return folded;
         // An integer literal stored into a narrower or wider integer field converts like the ctor does.
         auto* source = llvm::dyn_cast<llvm::ConstantInt>(folded);
+        if (source != nullptr && target->isIntegerTy(1))
+            return llvm::ConstantInt::get(target, source->isZero() ? 0 : 1);
         if (source != nullptr && target->isIntegerTy())
-            return llvm::ConstantInt::get(target,
-                source->getValue().sextOrTrunc(target->getIntegerBitWidth()));
+        {
+            const unsigned width = target->getIntegerBitWidth();
+            return llvm::ConstantInt::get(target, sourceIsUnsigned
+                ? source->getValue().zextOrTrunc(width) : source->getValue().sextOrTrunc(width));
+        }
         if (source != nullptr && target->isFloatingPointTy())
         {
             const bool isUnsigned = sourceIsUnsigned || source->getType()->isIntegerTy(1);
@@ -4174,6 +4181,13 @@ llvm::Constant* MainListener::StructuralDefaultConstant(const LLVMBackend::DeclT
                     elements.push_back(llvm::Constant::getNullValue(elementType));
                     continue;
                 }
+                if (field.IsBitfieldStorage && !field.BitfieldDefaults.empty())
+                {
+                    auto* word = BitfieldStorageDefaultConstant(typeValue.TypeName, field, elementType, foldState);
+                    if (word == nullptr) return nullptr;
+                    elements.push_back(word);
+                    continue;
+                }
                 CFlatParser::AssignmentExpressionContext* fieldExpr = nullptr;
                 if (field.IsBitfield || !FieldDefaultSpelling(field, fieldExpr)) return nullptr;
                 auto* value = StructuralDefaultConstant(field, typeValue.TypeName, fieldExpr, foldState, depth + 1);
@@ -4185,6 +4199,35 @@ llvm::Constant* MainListener::StructuralDefaultConstant(const LLVMBackend::DeclT
         // Scalars: an absent or `= default` default is zero.
         if (expr == nullptr) return llvm::Constant::getNullValue(type);
         return EvaluateFieldDefaultConstant(ownerName, typeValue, expr, foldState);
+}
+
+// A storage word with declared bitfield defaults: a constant only when every one of them is.
+llvm::Constant* MainListener::BitfieldStorageDefaultConstant(const std::string& ownerName,
+    const LLVMBackend::DeclTypeAndValue& storage, llvm::Type* storageType,
+    FoldConstructedValueState& foldState)
+{
+        auto* wordType = llvm::dyn_cast<llvm::IntegerType>(storageType);
+        if (wordType == nullptr) return nullptr;
+        const unsigned width = wordType->getBitWidth();
+        llvm::APInt word(width, 0);
+        for (const auto& member : storage.BitfieldDefaults)
+        {
+            if (member.Initializer->Default() != nullptr) continue;
+            auto* expr = member.Initializer->assignmentExpression();
+            if (expr == nullptr || member.BitOffset >= width) return nullptr;
+            LLVMBackend::DeclTypeAndValue memberField;
+            memberField.TypeName = member.TypeName;
+            memberField.VariableName = member.Name;
+            memberField.Initializer = member.Initializer;
+            auto* value = llvm::dyn_cast_or_null<llvm::ConstantInt>(
+                EvaluateFieldDefaultConstant(ownerName, memberField, expr, foldState));
+            if (value == nullptr) return nullptr;
+            llvm::APInt bits = member.IsUnsigned
+                ? value->getValue().zextOrTrunc(width) : value->getValue().sextOrTrunc(width);
+            bits &= llvm::APInt::getLowBitsSet(width, std::min(member.BitWidth, width));
+            word |= bits.shl(member.BitOffset);
+        }
+        return llvm::ConstantInt::get(wordType, word);
 }
 
 // A user-written constructor whose body reads memory runs user logic: a global never folds it (T524).
@@ -4415,6 +4458,27 @@ bool MainListener::HasGlobalCxxFieldDefaultConstruction(
             return false;
         };
         return contains(typeValue);
+}
+
+bool MainListener::FieldDefaultsNameMember(const std::vector<LLVMBackend::DeclTypeAndValue>& fields,
+        const std::function<bool(const std::string&)>& isMember)
+{
+        // A bitfield's default is an expression of the struct's scope, like a plain field's.
+        auto namesIn = [&](CFlatParser::InitializerContext* init, CFlatParser::InitializerListContext* brace) {
+            if (init != nullptr && init->assignmentExpression() != nullptr
+                && FieldDefaultNamesMember(init->assignmentExpression(), isMember))
+                return true;
+            return FieldDefaultNamesMember(brace, isMember);
+        };
+        for (const auto& field : fields)
+        {
+            if (namesIn(field.Initializer, FieldDefaultBraceList(field))) return true;
+            for (const auto& member : field.BitfieldDefaults)
+                if (namesIn(member.Initializer,
+                        member.Initializer != nullptr ? member.Initializer->initializerList() : nullptr))
+                    return true;
+        }
+        return false;
 }
 
 bool MainListener::FieldDefaultNamesMember(antlr4::tree::ParseTree* node,
@@ -6431,6 +6495,9 @@ void MainListener::enterExternalDeclaration(CFlatParser::ExternalDeclarationCont
 
 void MainListener::ParseFunctionDefinition(CFlatParser::FunctionDefinitionContext* func, const std::string& structName, const std::string& namespaceName, const std::string& nameOverride, std::optional<std::string> bodyNamespace) {
         auto* compiler = Compiler(func);
+        if (auto* initializers = func->constructorInitializerList())
+            LogErrorContext(initializers,
+                "a constructor initializer list is only valid on a constructor with a body");
         // A generic instantiated from a file-scope initializer: its body's locals are still locals.
         GlobalScopeGuard functionScope(global_scope);
         ScanNamedLambdaLeaves(func);
@@ -14197,6 +14264,7 @@ bool MainListener::EmitCxxParenConstructorArgs(const std::string& typeName,
                     arg.Storage = address.Storage;
                 }
             }
+            LLVMBackend::ConstructingScope slotWritable(compiler, slotValue);
             compiler->CreateOverloadedFunctionCall(wrapperName, wrapperArguments);
             return true;
         }
@@ -14341,6 +14409,8 @@ bool MainListener::EmitCxxParenConstructorArgs(const std::string& typeName,
                 compiler->SetCurrentDebugLocation(line);
                 ctorArgumentPostfix.Flush();
                 compiler->ConvertCxxCtorThunkArguments(wrapperName, wrapperArguments);
+                // The slot of a const field is writable while its constructor runs.
+                LLVMBackend::ConstructingScope slotWritable(compiler, slotValue);
                 compiler->CreateOverloadedFunctionCall(wrapperName, wrapperArguments, false,
                                                       compiler->DisplayCxxClassName(typeName));
                 return true;
@@ -16832,7 +16902,8 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                             CFlatParser::InitializerListContext* explicitFields = nullptr) {
             if (global_scope || value.Pointer || value.ConstArraySize != 0
                 || compiler->IsCxxRecord(value.TypeName)
-                || compiler->GetFunction(value.TypeName) == nullptr)
+                || compiler->GetFunction(value.TypeName) == nullptr
+                || compiler->HasNoArgListConstructor(value.TypeName))
                 return;
             const auto fields = compiler->GetDataStructure(value.TypeName).StructFields;
             const auto supplied = explicitFields != nullptr
@@ -19675,9 +19746,10 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                 }
                                 // Alias if the RHS is an `alias` call result OR a read of an
                                 // alias-borrow local (chained `Token t2 = t1;`) - both borrow.
-                                // A lambda's string capture lives in the env slot, which a later
-                                // rebind frees: a local copies it (below) instead of borrowing it.
-                                const bool srcIsClosureStringCapture = rightNV.IsClosureValueCapture
+                                // A lambda's string capture (by value, or by reference since LAMMOVE4) is
+                                // rebound in place by the closure or its outer owner: a local copies it.
+                                const bool srcIsClosureStringCapture = (rightNV.IsClosureValueCapture
+                                        || rightNV.IsClosureRefCapture)
                                     && NamedVarIsString(rightNV) && !rightNV.TypeAndValue.IsMove;
                                 srcIsAlias = (rightNV.TypeAndValue.IsAlias || rightNV.IsAliasBorrow)
                                     && !srcIsClosureStringCapture;
@@ -21539,6 +21611,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                         {
                             alloc = srcCxxRetTemp;
                             compiler->GetOrCreateStackVariable(name).Storage = alloc;
+                            compiler->RecordLocalScopeDepth(alloc);
                         }
                         else if (alloc != srcCxxRetTemp)
                             srcCxxRetTemp->replaceAllUsesWith(alloc);
@@ -21567,11 +21640,13 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                             // temp is kept, not erased: srcStorage and lastCxxRetTemp_ still use it.
                             srcCxxRetTemp->replaceAllUsesWith(alloc);
                             compiler->GetOrCreateStackVariable(name).Storage = alloc;
+                            compiler->RecordLocalScopeDepth(alloc);
                         }
                         else
                         {
                             alloc = srcCxxRetTemp;
                             compiler->GetOrCreateStackVariable(name).Storage = alloc;
+                            compiler->RecordLocalScopeDepth(alloc);
                         }
                         compiler->UnregisterOwnedStructTemp(srcCxxRetTemp);
                     }
@@ -23434,7 +23509,7 @@ bool MainListener::IsImplicitCopyableStringTemp(const LLVMBackend::NamedVariable
 
 bool MainListener::AdoptImplicitStringTempCopy(LLVMBackend::NamedVariable& nv, llvm::Value*& value,
                                                antlr4::ParserRuleContext* ctx,
-                                               bool forceCopy) {
+                                               bool forceCopy, bool copyOnlyIfOwned) {
         auto* compiler = Compiler(ctx);
         if (compiler == nullptr || value == nullptr) return false;
         // By REPRESENTATION, not by spelling: a temp field's NamedVariable can carry the declared
@@ -23442,7 +23517,7 @@ bool MainListener::AdoptImplicitStringTempCopy(LLVMBackend::NamedVariable& nv, l
         auto* strTy = llvm::StructType::getTypeByName(*compiler->context, "string");
         if (strTy == nullptr || value->getType() != strTy) return false;
         if (nv.TypeAndValue.Pointer || nv.TypeAndValue.IsMove) return false;
-        if (IsMoveArgumentStorage(compiler, nv) && !forceCopy)
+        if (copyOnlyIfOwned || (IsMoveArgumentStorage(compiler, nv) && !forceCopy))
         {
             // A move parameter's static owner bit is conservative. An owning local can still hold
             // a borrowed literal, so copy only when this particular string value owns its buffer.
@@ -23485,6 +23560,7 @@ bool MainListener::AdoptImplicitStringTempCopy(LLVMBackend::NamedVariable& nv, l
         nv.MovableTempField = false;
         nv.IsBorrowed = false;
         nv.BorrowsOwnedString = false;
+        nv.RootIsBorrowedThisField = false;
         // An OWNED temp with no Storage: the two field-store paths both read that pair as
         // "already hands us sole ownership", which is exactly what the copy is, and so neither
         // emits a second deep copy on top of it.
@@ -24331,13 +24407,22 @@ void MainListener::CopyWrittenCopyableParams(CFlatParser::FunctionDefinitionCont
             && !compiler->IsForeignNontrivialCxxClass(p.TypeName);
     });
     if (!hasCopyableOwningParam) return;
+    // A constructor's initializer list writes its parameters as the body does.
+    std::vector<antlr4::ParserRuleContext*> roots{ func->compoundStatement() };
+    if (auto* list = func->constructorInitializerList()) roots.push_back(list);
     std::unordered_set<std::string> written;
-    CollectWholeNameStoreDestinations(func->compoundStatement(), written);
-    CollectAddressAliasWholeNameStores(func->compoundStatement(), params, written, true);
+    for (auto* root : roots)
+    {
+        CollectWholeNameStoreDestinations(root, written);
+        CollectAddressAliasWholeNameStores(root, params, written, true);
+    }
     // A lambda owns its by-value string capture, so a store there leaves the param untouched.
     std::unordered_set<std::string> writtenOutsideLambdas;
-    CollectWholeNameStoreDestinations(func->compoundStatement(), writtenOutsideLambdas, true);
-    CollectAddressAliasWholeNameStores(func->compoundStatement(), params, writtenOutsideLambdas, true);
+    for (auto* root : roots)
+    {
+        CollectWholeNameStoreDestinations(root, writtenOutsideLambdas, true);
+        CollectAddressAliasWholeNameStores(root, params, writtenOutsideLambdas, true);
+    }
     std::unordered_map<std::string, std::string> paramTypes;
     for (const auto& p : params)
         if (!p.VariableName.empty()) paramTypes.emplace(p.VariableName, p.TypeName);
@@ -24919,8 +25004,9 @@ void MainListener::CopyWrittenCopyableParams(CFlatParser::FunctionDefinitionCont
         return containsContainerField(containsContainerField, p.TypeName, visited);
     });
     if (hasByValueContainerParam)
-        collectContainerMutationRoots(collectContainerMutationRoots, func->compoundStatement());
-    const std::string bodyText = func->compoundStatement()->getText();
+        for (auto* root : roots) collectContainerMutationRoots(collectContainerMutationRoots, root);
+    std::string bodyText = func->compoundStatement()->getText();
+    if (roots.size() > 1) bodyText += ";" + roots[1]->getText();
     for (const auto& p : params)
     {
         if (p.VariableName.empty()) continue;

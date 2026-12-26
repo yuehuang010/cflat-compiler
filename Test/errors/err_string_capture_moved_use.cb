@@ -1,0 +1,90 @@
+import "list.cb";
+
+// A string captured by a closure that leaves (named closure passed to a move parameter) is moved
+// into the closure, as a list is: a later use of the string is a use-after-move (LAMMOVE4).
+int lm4Take(move Lambda<int()> f) { return f(); }
+
+extern int main()
+{
+    string s = "abc";
+    Lambda<int()> f = () => { return s.length(); };
+    lm4Take(move f);
+    expect_error("use of moved variable 's'");
+    int n = s.length();
+    return n;
+}
+
+// A later capture is a use too: it must not borrow the moved-from string.
+int lm4CaptureAfterLeave()
+{
+    string s = "abc";
+    Lambda<int()> f = () => { return s.length(); };
+    lm4Take(move f);
+    expect_error("use of moved variable 's'");
+    Lambda<int()> g = () => { return s.length(); };
+    return g();
+}
+
+// A borrowed string parameter cannot be taken: the refusal names the copy to write.
+expect_error("copy it first: 'string c = name.copy();'")
+{
+    Lambda<int()> lm4BorrowedParam(string name) { return () => { return name.length(); }; }
+}
+
+struct Lm4Hook { Lambda<int()> h = default; };
+
+expect_error("copy it first: 'string c = name.copy();'")
+{
+    void lm4BorrowedStore(Lm4Hook* b, string name) { b.h = () => { return name.length(); }; }
+}
+
+struct Lm4Owner { int* p = nullptr; ~Lm4Owner() { if (p != nullptr) { delete p; } } };
+
+expect_error("'Lm4Owner' has no copy() and cannot be captured by a closure that leaves")
+{
+    void lm4MoveOnly(Lm4Hook* b) { Lm4Owner owner; b.h = () => { return owner.p == nullptr ? 1 : 0; }; }
+}
+
+struct Lm4Ui { int n = 4; list<Lm4Hook> hooks = default; };
+
+// An accessor destination inside the captured value is refused like the subscript form.
+expect_error("bond lifetime would be untrackable")
+{
+    void lm4SelfElement() { Lm4Ui f = default; Lm4Hook e = default; f.hooks.add(e); f.hooks.get(0).h = () => { return f.n; }; }
+}
+
+// The callee keeps the closure in a list: that borrow of 'xs' counts although the callee was read twice,
+// once for the captured string and once for the list.
+void lm4AddTo(list<Lambda<int()>>* l, Lambda<int()> f) { l.add(f); }
+
+expect_error("bond lifetime would be untrackable")
+{
+    void lm4KeptBorrow(Lm4Hook* b)
+    {
+        list<Lambda<int()>> l = default;
+        list<int> xs = default;
+        string s = "a";
+        lm4AddTo(&l, () => { return xs.count() + s.length(); });
+        b.h = () => { return xs.count(); };
+    }
+}
+
+// An arm that falls through brings the leave to the use; one that returns does not.
+expect_error("use of moved variable 's'")
+{
+    int lm4FallsThrough(bool c, Lm4Hook* b)
+    {
+        string s = "abc";
+        Lambda<int()> f = () => { return s.length(); };
+        if (c) { b->h = f; }
+        return s.length();
+    }
+}
+
+int lm4LeavesAndReturns(bool c, Lm4Hook* b)
+{
+    string s = "abc";
+    Lambda<int()> f = () => { return s.length(); };
+    if (c) { b->h = f; return 0; }
+    return s.length();
+}

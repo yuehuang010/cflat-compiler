@@ -3797,3 +3797,16 @@ RULED 2026-12-12 (maintainer): win-x64-release keeps MSVC. Measured in the 2026-
 slower hardware; a clang-cl build of cflat lands at that ratio (test_basic 6.00 s vs ~3.17 s on the Mac), MSVC with /Ob3 (landed) trails it.
 Do not re-propose a clang-cl Release preset as a perf fix; compiler-side wins (the same box: noopunits, typeonlyset, cohortdigest, defindex)
 help both toolchains.
+
+## Design record 2026-12-25: assignment runs its right side first (ASGORD done; issue cpp-class-assignment-false-refusals and its plan retired)
+
+RULED 2026-12-16 and 2026-12-24 (delegated; veto open): every assignment operator evaluates its RIGHT operand completely, then the destination (index, receiver, call),
+then drops the old value and stores - C++17, one order for native and C++ targets. The safety reason decides it over C#'s left-first order: no destination address is
+held across user code (`l[i] = grow(l)`). Binary operators and call arguments stay left to right; inside a destination left to right (`a[f()][g()] = h()` runs h, f, g).
+Landed: native 62a359fc5, C++ classes 1b4af1130, stepped names 18f74c6c3. Destination first only where nothing can tell (no call, no shared stepped name).
+Still old order: `??=`; a whole fixed array; `v[bump(&i)] = v[i]` (a call in the destination changes what a call-free right side reads); a call-free right side that only names an
+object (`addErr(v) = v[0]`: right first is a use after free, in clang++ too); an argument a C++ compound operator converts; a move-only struct from an lvalue; a right side that moves
+a name the destination reads (`d[m.key] = wrap(move m)`).
+Do not retry: moving the destination's emitted instructions behind the right side (2026-12-16) - it works only for straight-line code, so the order depended on `noexcept`.
+Rulings kept from the retired issue (maintainer, 2026-12-05): cflat's own refusal text for C++ assignment stays (no relayed clang wording); assignment of a class whose copy assignment
+is implicitly deleted for a reference member is refused; assignment to a class prvalue is accepted where clang accepts it, an `&`-qualified operator= on a prvalue is refused.

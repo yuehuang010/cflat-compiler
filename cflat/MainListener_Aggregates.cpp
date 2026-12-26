@@ -85,6 +85,14 @@ std::string CppStructThunkStem(const std::string& name)
 }
 }
 
+// The struct member a `: name(...)` entry spells: a plain identifier, or empty for a base spelling.
+static std::string CtorInitializerFieldName(CFlatParser::ConstructorInitializerContext* entry)
+{
+    auto* base = entry->baseSpecifier();
+    return base->Identifier().size() == 1 && base->genericTypeParameters() == nullptr
+        ? base->Identifier(0)->getText() : std::string();
+}
+
 void MainListener::PrepareLaterCppStructDefinitions(
     CFlatParser::StructDefinitionContext* ctx, const std::string& namespaceName)
 {
@@ -134,6 +142,17 @@ void MainListener::PrepareLaterCppStructDefinitions(
     }
 }
 
+// A bitfield declared in the struct is a name a field default may read, though it is packed into a
+// storage slot that carries a synthetic `__bfN` name.
+static bool DeclaresBitfieldNamed(LLVMBackend* compiler, const std::string& structName,
+    const std::string& memberName)
+{
+    const auto* data = compiler->FindDataStructure(structName);
+    return data != nullptr
+        && std::any_of(data->Bitfields.begin(), data->Bitfields.end(),
+            [&](const auto& bitfield) { return bitfield.Name == memberName; });
+}
+
 llvm::Value* MainListener::EmitAggregateFieldInitialization(
         const std::string& structName,
         llvm::StructType*& structType,
@@ -143,9 +162,12 @@ llvm::Value* MainListener::EmitAggregateFieldInitialization(
         CFlatParser::InitializerListContext* braceOverrides,
         bool preservePartialScope,
         bool storeEachField,
-        size_t onlyField)
+        size_t onlyField,
+        const CtorFieldInits* ctorList)
 {
     auto* compiler = Compiler();
+    // A constructor's list reads earlier fields, as C++ does: each one is stored before the next.
+    storeEachField = storeEachField || ctorList != nullptr;
     // A struct whose construction is observable builds each field before the next default runs.
     // (An `auto` field retypes the struct mid-walk, so a by-value build of one stays two-pass.)
     storeEachField = storeEachField || (NeedsDeclarationOrderConstruction(structName)
@@ -160,6 +182,32 @@ llvm::Value* MainListener::EmitAggregateFieldInitialization(
     std::unordered_set<std::string> skippedFields;
     // A field given in the braces never runs its declared default.
     std::unordered_set<std::string> givenFields;
+    // `f = {}` / `f()` on a plain CFlat struct field: the seed builds it from its type alone.
+    auto seedBuildsEmptyField = [&](const std::string& fieldName) {
+        auto field = std::find_if(fields.begin(), fields.end(), [&](const auto& value) {
+            return value.VariableName == fieldName;
+        });
+        if (field != fields.end() && !field->Pointer && !field->ElemPointer
+            && !field->IsAlias && !field->IsArrayView && !field->IsFunctionPointer
+            && field->ConstArraySize == 0 && field->Rare.get().ConstInnerDimensions.empty()
+            && !compiler->IsCxxRecord(field->TypeName)
+            && !compiler->IsCoreUniqueType(field->TypeName)
+            && !compiler->HasUnavailableNestedCxxDefault(field->TypeName)
+            && !compiler->GetDataStructure(structName).IsUnion)
+        {
+            auto* fieldType = compiler->GetType(*field);
+            return fieldType != nullptr && fieldType->isStructTy();
+        }
+        return false;
+    };
+    if (ctorList != nullptr)
+        for (const auto& [fieldName, entry] : *ctorList)
+        {
+            givenFields.insert(fieldName);
+            if (!entry->argumentExpressionList()->argumentNamedExpression().empty()
+                || !seedBuildsEmptyField(fieldName))
+                skippedFields.insert(fieldName);
+        }
     if (braceOverrides != nullptr)
     {
         for (auto* fi : braceOverrides->fieldInit())
@@ -202,26 +250,9 @@ llvm::Value* MainListener::EmitAggregateFieldInitialization(
             }
             // `f = {}` on a plain CFlat struct field: the seed builds it once, like an omitted field.
             // Every other empty brace stays with the override arm.
-            if (fi->initializerList() == nullptr && fi->assignmentExpression().empty())
-            {
-                auto field = std::find_if(fields.begin(), fields.end(), [&](const auto& value) {
-                    return value.VariableName == fieldName;
-                });
-                if (field != fields.end() && !field->Pointer && !field->ElemPointer
-                    && !field->IsAlias && !field->IsArrayView && !field->IsFunctionPointer
-                    && field->ConstArraySize == 0 && field->Rare.get().ConstInnerDimensions.empty()
-                    && !compiler->IsCxxRecord(field->TypeName)
-                    && !compiler->IsCoreUniqueType(field->TypeName)
-                    && !compiler->HasUnavailableNestedCxxDefault(field->TypeName)
-                    && !compiler->GetDataStructure(structName).IsUnion)
-                {
-                    auto* fieldType = compiler->GetType(*field);
-                    if (fieldType != nullptr && fieldType->isStructTy())
-                    {
-                        continue; // the seed builds it from its type alone
-                    }
-                }
-            }
+            if (fi->initializerList() == nullptr && fi->assignmentExpression().empty()
+                && seedBuildsEmptyField(fieldName))
+                continue;
             skippedFields.insert(fieldName);
         }
     }
@@ -399,7 +430,10 @@ llvm::Value* MainListener::EmitAggregateFieldInitialization(
         auto& field = *fieldSlot;
         if (skippedFields.count(field.VariableName) != 0)
         {
-            if (destination != nullptr)
+            if (ctorList != nullptr)
+                EmitCtorListFieldInit(destination, structName, field.VariableName,
+                                      ctorList->at(field.VariableName));
+            else if (destination != nullptr)
                 EmitFieldInitializer(destination, structName, braceOverrides, true,
                                      &field.VariableName);
             initializers.push_back(nullptr);
@@ -567,6 +601,76 @@ llvm::Value* MainListener::EmitAggregateFieldInitialization(
             }
         }
         // A field already built in its slot is not defaulted again: a second temporary would leak.
+        // A bitfield storage word takes the declared defaults of the bitfields packed into it.
+        if (rvalue == nullptr && field.IsBitfieldStorage)
+        {
+            std::vector<std::string> wordMembers;
+            bool givenMember = false;
+            if ((braceOverrides != nullptr || ctorList != nullptr) && destination != nullptr)
+                if (const auto* data = compiler->FindDataStructure(structName))
+                    for (const auto& bitfield : data->Bitfields)
+                        if (bitfield.StorageFieldIndex == fieldIndex)
+                        {
+                            wordMembers.push_back(bitfield.Name);
+                            givenMember = givenMember || givenFields.count(bitfield.Name) != 0;
+                        }
+            if (givenMember || !field.BitfieldDefaults.empty())
+            {
+                llvm::Type* storageType = structType->getTypeAtIndex((unsigned)fieldIndex);
+                // A brace list emits these defaults in the caller, so the struct's namespace is set here.
+                auto defaultNamespaceName = [&]() -> std::string {
+                    if (braceOverrides == nullptr || field.BitfieldDefaults.empty())
+                        return compiler->GetCurrentNamespace();
+                    std::string name = NamespaceNameFromContext(
+                        nullptr, field.BitfieldDefaults.front().Initializer);
+                    const size_t dot = structName.substr(0, structName.find('$')).rfind('.');
+                    // `import ... namespace N` leaves no namespace node in the tree.
+                    if (name.empty() && dot != std::string::npos)
+                        name = compiler->ResolveNamespace(structName.substr(0, dot), true);
+                    return name;
+                };
+                if (givenMember)
+                {
+                    // Every bitfield of the word in declaration order: a given one is written in its
+                    // place, as a skipped plain field is; an omitted one takes its default.
+                    llvm::Value* slot = compiler->builder->CreateStructGEP(structType, destination,
+                        (unsigned)fieldIndex);
+                    for (const auto& name : wordMembers)
+                    {
+                        if (givenFields.count(name) != 0)
+                        {
+                            if (ctorList != nullptr)
+                                EmitCtorListFieldInit(destination, structName, name, ctorList->at(name));
+                            else
+                                EmitFieldInitializer(destination, structName, braceOverrides, true, &name);
+                            continue;
+                        }
+                        // Only a default reads the struct under construction; a given value is the caller's.
+                        GlobalScopeGuard bitfieldScope(global_scope);
+                        LLVMBackend::NamespaceScope defaultNamespace(compiler, defaultNamespaceName());
+                        WalkThisFrame walkThis(compiler, structName, destination, structType);
+                        for (const auto& member : field.BitfieldDefaults)
+                            if (member.Name == name)
+                                if (auto* placed = EmitBitfieldMemberDefault(structName, member, storageType))
+                                    MergeBitfieldBits(slot, storageType, member, placed);
+                    }
+                    initializers.push_back(nullptr);
+                    initializerUnsigned.push_back(0);
+                    initializedInPlace.push_back(0);
+                    skippedOverride.push_back(1);
+                    continue;
+                }
+                // The bitfield defaults read the struct under construction through `this`, in a frame
+                // of their own so the caller's scope is untouched.
+                GlobalScopeGuard bitfieldScope(global_scope);
+                LLVMBackend::NamespaceScope defaultNamespace(compiler, defaultNamespaceName());
+                WalkThisFrame walkThis(compiler, structName, destination, structType);
+                llvm::Value* slot = storeEachField && destination != nullptr
+                    ? compiler->builder->CreateStructGEP(structType, destination, (unsigned)fieldIndex)
+                    : nullptr;
+                rvalue = EmitBitfieldStorageDefault(structName, field, storageType, slot);
+            }
+        }
         if (rvalue == nullptr && !builtByCxxCtor && !initializedArrayInPlace && !builtInPlace)
         {
             auto* fieldType = compiler->GetType(field);
@@ -687,7 +791,8 @@ llvm::Value* MainListener::ComputeAggregateFieldDefault(
         llvm::StructType*& structType,
         std::vector<LLVMBackend::DeclTypeAndValue>& fields,
         size_t fieldIndex,
-        bool& fieldSrcUnsigned)
+        bool& fieldSrcUnsigned,
+        llvm::Value* structPtr)
 {
     auto* compiler = Compiler();
     auto& typeValue = fields[fieldIndex];
@@ -749,9 +854,77 @@ llvm::Value* MainListener::ComputeAggregateFieldDefault(
             rvalue = GenerateDefaultValue(typeValue);
         }
     }
+    if (rvalue == nullptr && typeValue.IsBitfieldStorage && !typeValue.BitfieldDefaults.empty())
+    {
+        GlobalScopeGuard bitfieldScope(global_scope);
+        rvalue = EmitBitfieldStorageDefault(structName, typeValue,
+            structType->getTypeAtIndex((unsigned)fieldIndex),
+            structPtr != nullptr
+                ? compiler->builder->CreateStructGEP(structType, structPtr, (unsigned)fieldIndex)
+                : nullptr);
+    }
     compiler->NoteUnwindPartial(LLVMBackend::UnwindPartialEntry::Kind::Value,
                                 rvalue, typeValue.TypeName);
     return rvalue;
+}
+
+llvm::Value* MainListener::EmitBitfieldMemberDefault(const std::string& structName,
+        const LLVMBackend::BitfieldDefault& member, llvm::Type* storageType)
+{
+    auto* compiler = Compiler();
+    // Each default is an expression of the struct's scope, truncated to its width at its offset.
+    LLVMBackend::DeclTypeAndValue memberField;
+    memberField.TypeName = member.TypeName;
+    memberField.VariableName = member.Name;
+    memberField.Initializer = member.Initializer;
+    llvm::Value* value = nullptr;
+    bool srcUnsigned = false;
+    if (auto* expression = member.Initializer->assignmentExpression(); expression != nullptr)
+        value = ParseFieldDefaultInitializer(structName, memberField, expression, &srcUnsigned);
+    else if (auto* list = member.Initializer->initializerList(); list != nullptr)
+        value = ParseFieldDefaultBraceInitializer(structName, memberField, list);
+    if (value == nullptr) return nullptr;
+    // Convert to the declared type as a plain field does (bool is a truth test), then widen.
+    auto* memberType = compiler->GetType(memberField);
+    value = compiler->Upconvert(value, memberType, srcUnsigned);
+    if (value->getType() != memberType)
+    {
+        compiler->RefuseImplicitFloatToInt(value, memberType, member.IsUnsigned);
+        value = compiler->CreateCast(value, memberType, !srcUnsigned, member.IsUnsigned);
+    }
+    value = compiler->CreateCast(value, storageType, !member.IsUnsigned, member.IsUnsigned);
+    const uint64_t mask = member.BitWidth >= 64 ? ~0ULL : ((1ULL << member.BitWidth) - 1);
+    return compiler->builder->CreateShl(
+        compiler->builder->CreateAnd(value, llvm::ConstantInt::get(storageType, mask)),
+        member.BitOffset);
+}
+
+void MainListener::MergeBitfieldBits(llvm::Value* slot, llvm::Type* storageType,
+        const LLVMBackend::BitfieldDefault& member, llvm::Value* placed)
+{
+    auto* compiler = Compiler();
+    const uint64_t mask = member.BitWidth >= 64 ? ~0ULL : ((1ULL << member.BitWidth) - 1);
+    const uint64_t bits = mask << member.BitOffset;
+    auto* current = compiler->builder->CreateLoad(storageType, slot);
+    auto* kept = compiler->builder->CreateAnd(current, llvm::ConstantInt::get(storageType, ~bits));
+    compiler->builder->CreateStore(compiler->builder->CreateOr(kept, placed), slot);
+}
+
+llvm::Value* MainListener::EmitBitfieldStorageDefault(const std::string& structName,
+        const LLVMBackend::DeclTypeAndValue& storage, llvm::Type* storageType,
+        llvm::Value* storageSlot)
+{
+    auto* compiler = Compiler();
+    llvm::Value* word = nullptr;
+    for (const auto& member : storage.BitfieldDefaults)
+    {
+        llvm::Value* placed = EmitBitfieldMemberDefault(structName, member, storageType);
+        if (placed == nullptr) continue;
+        word = word == nullptr ? placed : compiler->builder->CreateOr(word, placed);
+        // A later default of this word reads the bits an earlier one stored, through `this`.
+        if (storageSlot != nullptr) MergeBitfieldBits(storageSlot, storageType, member, placed);
+    }
+    return word;
 }
 
 llvm::Value* MainListener::ResolveAggregateFieldValue(
@@ -915,6 +1088,13 @@ bool MainListener::NeedsDeclarationOrderConstruction(const std::string& typeName
             const bool bareNew = forBraces && field.Initializer != nullptr
                 && IsBareNewDefault(field.Initializer->assignmentExpression());
             if (bareNew ? !keepsReplace : HasNonConstantFieldDefault(field)) return true;
+            // A bitfield's default lives in its storage slot; a non-constant one orders the same way.
+            if (field.IsBitfieldStorage && std::any_of(field.BitfieldDefaults.begin(),
+                    field.BitfieldDefaults.end(), [&](const auto& member) {
+                        LLVMBackend::DeclTypeAndValue memberField;
+                        memberField.Initializer = member.Initializer;
+                        return HasNonConstantFieldDefault(memberField); }))
+                return true;
             if (field.Pointer || field.ElemPointer || field.IsAlias || field.IsArrayView
                 || field.IsFunctionPointer || field.TypeName == name
                 || compiler->IsCoreUniqueType(field.TypeName))
@@ -1161,7 +1341,8 @@ bool MainListener::EmitFreshBraceInitializeAggregate(
         auto field = std::find_if(fields.begin(), fields.end(), [&](const auto& value) {
             return value.VariableName == fieldName;
         });
-        if (field == fields.end())
+        // A given bitfield was written with its storage word, in declaration order.
+        if (field == fields.end() && !DeclaresBitfieldNamed(compiler, typeName, fieldName))
             EmitFieldInitializer(destination, typeName, list, true, &fieldName);
     }
     return true;
@@ -2016,6 +2197,12 @@ void MainListener::PreRegisterInlineDestructors(const std::vector<InlineAggregat
                 PreRegisterDestructor(body.typeName);
 }
 
+static bool IsNoArgListConstructor(CFlatParser::FunctionDefinitionContext* ctor)
+{
+    return ctor->constructorInitializerList() != nullptr
+        && (ctor->parameterTypeList() == nullptr || AllParametersDefaulted(ctor->parameterTypeList()));
+}
+
 // The constructors, methods and destructor of an inline aggregate field. In a generic instance this
 // runs after the layout: a layout may be parsed twice, so it must emit nothing.
 void MainListener::EmitInlineAggregateBody(const InlineAggregateBody& body)
@@ -2036,9 +2223,10 @@ void MainListener::EmitInlineAggregateBody(const InlineAggregateBody& body)
                     && (!func->parameterTypeList()
                         || AllParametersDefaulted(func->parameterTypeList()));
             });
-        if (std::any_of(functionDefinitions.begin(), functionDefinitions.end(), [&](auto* func) {
-                return !FunctionDeclaresReturnType(func) && getFunctionName(func) == baseName; }))
-            compiler->NoteUserConstructor(typeName, hasExplicitNoArgCtor);
+        for (auto* func : functionDefinitions)
+            if (!FunctionDeclaresReturnType(func) && getFunctionName(func) == baseName)
+                compiler->NoteUserConstructor(typeName, hasExplicitNoArgCtor,
+                                              func->constructorInitializerList() != nullptr, IsNoArgListConstructor(func));
         if (hasExplicitNoArgCtor)
             explicitNoArgConstructors_.insert(typeName);
         else
@@ -2051,19 +2239,11 @@ void MainListener::EmitInlineAggregateBody(const InlineAggregateBody& body)
             else
             {
                 auto namesMember = [&](const std::string& memberName) {
-                    return std::any_of(storedFields.begin(), storedFields.end(),
+                    return DeclaresBitfieldNamed(compiler, typeName, memberName)
+                        || std::any_of(storedFields.begin(), storedFields.end(),
                         [&](const auto& field) { return field.VariableName == memberName; });
                 };
-                bool usesImplicitMember = false;
-                for (const auto& field : storedFields)
-                {
-                    if (field.Initializer != nullptr
-                        && field.Initializer->assignmentExpression() != nullptr)
-                        usesImplicitMember = usesImplicitMember || FieldDefaultNamesMember(
-                            field.Initializer->assignmentExpression(), namesMember);
-                    usesImplicitMember = usesImplicitMember || FieldDefaultNamesMember(
-                        FieldDefaultBraceList(field), namesMember);
-                }
+                bool usesImplicitMember = FieldDefaultsNameMember(storedFields, namesMember);
                 LLVMBackend::UnwindPartialScope partialFields(*compiler);
                 const bool inSlot = compiler->currentFunctionAbiRecipe.retSlot.kind
                         == LLVMBackend::AbiSlot::SRetReturn
@@ -2102,7 +2282,8 @@ void MainListener::EmitInlineAggregateBody(const InlineAggregateBody& body)
                     {
                         bool fieldSrcUnsigned = false;
                         auto* value = ComputeAggregateFieldDefault(
-                            typeName, structType, storedFields, fieldIndex, fieldSrcUnsigned);
+                            typeName, structType, storedFields, fieldIndex, fieldSrcUnsigned,
+                            fieldDefaultsThis);
                         value = ResolveAggregateFieldValue(
                             structType, storedFields, fieldIndex, value, fieldSrcUnsigned);
                         if (value != nullptr)
@@ -5792,7 +5973,8 @@ struct StaticTraitWalk
                     && !(parameter->declarator() == nullptr && parameter->declarationSpecifiers()->getText() == "void"))
                     return false;
         auto* body = constructor->compoundStatement();
-        return constructor->baseSpecifier() != nullptr || (body != nullptr && body->blockItemList() != nullptr);
+        return constructor->constructorInitializerList() != nullptr
+            || (body != nullptr && body->blockItemList() != nullptr);
     }
 
     // Whether the file-scope fold is known to reproduce this field default.
@@ -7356,7 +7538,8 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
         // Known with the layout, as the no-arg fact: brace lists over it keep construct-then-replace.
         for (auto* f : MemberFunctionDefinitions(ctx))
             if (!FunctionDeclaresReturnType(f) && getFunctionName(f) == baseName)
-                compiler->NoteUserConstructor(structName, hasExplicitNoArgCtor);
+                compiler->NoteUserConstructor(structName, hasExplicitNoArgCtor,
+                                              f->constructorInitializerList() != nullptr, IsNoArgListConstructor(f));
         // [Capability(I, ...)] interfaces, known with the layout; diagnosed once the members exist.
         std::vector<std::string> capIfaces;
         for (const auto& ann : structAnnotations)
@@ -7855,8 +8038,33 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
             auto baseInitializerFor = [&](CFlatParser::FunctionDefinitionContext* func,
                                           const std::vector<LLVMBackend::DeclTypeAndValue>& params,
                                           std::string& result) {
-                if (func->baseSpecifier() == nullptr) return true;
-                auto* initializerBase = func->baseSpecifier();
+                if (func->constructorInitializerList() == nullptr) return true;
+                // An entry naming a member is refused; the rest name the base.
+                CFlatParser::ConstructorInitializerContext* baseEntry = nullptr;
+                for (auto* entry : func->constructorInitializerList()->constructorInitializer())
+                {
+                    const std::string name = CtorInitializerFieldName(entry);
+                    if (!name.empty()
+                        && (std::any_of(declList.begin(), declList.end(),
+                                [&](const auto& field) { return field.VariableName == name; })
+                            || std::any_of(packedBitfields.begin(), packedBitfields.end(),
+                                [&](const auto& bitfield) { return bitfield.Name == name; })))
+                    {
+                        LogErrorContext(entry, std::format(
+                            "a constructor initializer list cannot initialize the [cpp] struct field '{}' yet",
+                            name));
+                        return false;
+                    }
+                    if (baseEntry != nullptr)
+                    {
+                        LogErrorContext(entry, std::format("Duplicate field initializer for '{}'",
+                            entry->baseSpecifier()->getText()));
+                        return false;
+                    }
+                    baseEntry = entry;
+                }
+                if (baseEntry == nullptr) return true;
+                auto* initializerBase = baseEntry->baseSpecifier();
                 const std::string initializerSpelling = initializerBase->getText();
                 std::string initializerName = BaseSpecifierName(initializerBase);
                 std::vector<std::string> initializerArgs;
@@ -7883,7 +8091,7 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
                 for (const auto& param : params)
                     if (!param.VariableName.empty()) parameterNames.insert(param.VariableName);
                 std::vector<std::string> args;
-                if (auto* list = func->argumentExpressionList())
+                if (auto* list = baseEntry->argumentExpressionList())
                     for (auto* arg : list->argumentNamedExpression())
                     {
                         auto* assignment = arg->assignmentExpression();
@@ -8404,18 +8612,11 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
                     functionList.end(), [&](auto* function) {
                         return getFunctionName(function) == memberName;
                     });
-                return fieldName || methodName;
+                return fieldName || methodName
+                    || DeclaresBitfieldNamed(compiler, structName, memberName);
             };
             // A brace default ('P p { v = a }', 'int b { rd() }') names members the same way.
-            for (const auto& typeValue : declList)
-            {
-                if (typeValue.Initializer != nullptr
-                    && typeValue.Initializer->assignmentExpression() != nullptr)
-                    usesImplicitMember = usesImplicitMember || FieldDefaultNamesMember(
-                        typeValue.Initializer->assignmentExpression(), namesMember);
-                usesImplicitMember = usesImplicitMember || FieldDefaultNamesMember(
-                    FieldDefaultBraceList(typeValue), namesMember);
-            }
+            usesImplicitMember = FieldDefaultsNameMember(declList, namesMember);
 
             // Member-naming defaults with a field built in its slot take the slot-wise path too.
             const bool implicitInSlot = sretCtor && usesImplicitMember
@@ -8470,7 +8671,8 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
                     {
                         bool fieldSrcUnsigned = false;
                         llvm::Value* rvalue = ComputeAggregateFieldDefault(
-                            structName, structType, declList, fieldIndex, fieldSrcUnsigned);
+                            structName, structType, declList, fieldIndex, fieldSrcUnsigned,
+                            fieldDefaultsThis);
                         rvalue = ResolveAggregateFieldValue(
                             structType, declList, fieldIndex, rvalue, fieldSrcUnsigned);
                         if (rvalue != nullptr)
@@ -11557,7 +11759,8 @@ void MainListener::ParseClassDefinition(CFlatParser::ClassDefinitionContext* ctx
         // Known with the layout, as the no-arg fact: brace lists over it keep construct-then-replace.
         for (auto* f : MemberFunctionDefinitions(ctx))
             if (!FunctionDeclaresReturnType(f) && getFunctionName(f) == baseName)
-                compiler->NoteUserConstructor(structName, hasExplicitNoArgCtor);
+                compiler->NoteUserConstructor(structName, hasExplicitNoArgCtor,
+                                              f->constructorInitializerList() != nullptr, IsNoArgListConstructor(f));
         // Known with the layout: a body built while this instance waits asks for its interfaces.
         auto resolveImplsTypeArgs = [&](CFlatParser::GenericTypeParametersContext* gtp) -> std::vector<std::string>
         {
@@ -11703,17 +11906,10 @@ void MainListener::ParseClassDefinition(CFlatParser::ClassDefinitionContext* ctx
                 [&](const auto& field) { return field.VariableName == memberName; });
             const bool methodName = std::any_of(functionList.begin(), functionList.end(),
                 [&](auto* function) { return getFunctionName(function) == memberName; });
-            return fieldName || methodName;
+            return fieldName || methodName
+                    || DeclaresBitfieldNamed(compiler, structName, memberName);
         };
-        for (const auto& typeValue : declList)
-        {
-            if (typeValue.Initializer != nullptr
-                && typeValue.Initializer->assignmentExpression() != nullptr)
-                usesImplicitMember = usesImplicitMember || FieldDefaultNamesMember(
-                    typeValue.Initializer->assignmentExpression(), namesMember);
-            usesImplicitMember = usesImplicitMember || FieldDefaultNamesMember(
-                FieldDefaultBraceList(typeValue), namesMember);
-        }
+        usesImplicitMember = FieldDefaultsNameMember(declList, namesMember);
         if (predeclareConcreteMembers && !drainBeforeStatics)
             PreDeclareInstantiationMembers(compiler, declaredFunctions, baseName, structName, returnType,
                 false, true);
@@ -11794,7 +11990,8 @@ void MainListener::ParseClassDefinition(CFlatParser::ClassDefinitionContext* ctx
                 {
                     bool fieldSrcUnsigned = false;
                     llvm::Value* rvalue = ComputeAggregateFieldDefault(
-                        structName, structType, declList, fieldIndex, fieldSrcUnsigned);
+                        structName, structType, declList, fieldIndex, fieldSrcUnsigned,
+                        fieldDefaultsThis);
                     rvalue = ResolveAggregateFieldValue(
                         structType, declList, fieldIndex, rvalue, fieldSrcUnsigned);
                     if (rvalue != nullptr)
@@ -12670,6 +12867,195 @@ void MainListener::EmitCppStructMoveThunk(antlr4::ParserRuleContext* ctx,
         compiler->ClearCurrentSubprogram();
 }
 
+bool MainListener::CollectCtorFieldInits(CFlatParser::FunctionDefinitionContext* func,
+        const std::string& structName, CtorFieldInits& out)
+{
+    auto* compiler = Compiler(func);
+    const auto data = compiler->GetDataStructure(structName);
+    const std::string ctorName = getFunctionName(func);
+    auto spellStruct = [&]() {
+        return SpellType(*compiler, LLVMBackend::TypeAndValue{ .TypeName = structName });
+    };
+    for (auto* entry : func->constructorInitializerList()->constructorInitializer())
+    {
+        const std::string name = CtorInitializerFieldName(entry);
+        const std::string lastName = entry->baseSpecifier()->Identifier().back()->getText();
+        const auto field = std::find_if(data.StructFields.begin(), data.StructFields.end(),
+            [&](const auto& value) { return !name.empty() && value.VariableName == name; });
+        const bool isField = field != data.StructFields.end();
+        const bool isBitfield = std::any_of(data.Bitfields.begin(), data.Bitfields.end(),
+            [&](const auto& value) { return value.Name == name; });
+        std::vector<unsigned> path;
+        const bool isAnonymousMember = !isField && !isBitfield && !name.empty()
+            && FindTransparentAnonFieldPath(structName, name, path) && !path.empty();
+        if (!isField && !isBitfield && !isAnonymousMember && lastName == ctorName)
+        {
+            LogErrorContext(entry, "delegating constructors are not supported");
+            return false;
+        }
+        if (!isField && !isBitfield && !isAnonymousMember)
+        {
+            LogErrorContext(entry, std::format(
+                "'{}' has no field named '{}'; a base initializer is only valid in a [cpp] struct",
+                spellStruct(), entry->baseSpecifier()->getText()));
+            return false;
+        }
+        if (data.IsUnion)
+        {
+            LogErrorContext(entry, "a constructor initializer list is not supported on a union constructor");
+            return false;
+        }
+        if (isAnonymousMember)
+        {
+            LogErrorContext(entry, std::format(
+                "a constructor initializer list cannot initialize the anonymous member field '{}' yet",
+                name));
+            return false;
+        }
+        if (!out.emplace(name, entry).second)
+        {
+            LogErrorContext(entry, std::format("Duplicate field initializer for '{}'", name));
+            return false;
+        }
+        const auto args = entry->argumentExpressionList()->argumentNamedExpression();
+        bool cxxClass = false;
+        if (isField)
+        {
+            if (field->IsAlias)
+            {
+                LogErrorContext(entry, std::format(
+                    "a constructor initializer list cannot initialize the alias field '{}' yet", name));
+                return false;
+            }
+            const bool fixedArray = !field->Pointer && !field->ElemPointer && !field->IsArrayView
+                && !field->IsSimd && (field->ConstArraySize > 0
+                    || !field->Rare.get().ConstInnerDimensions.empty());
+            if (fixedArray && !args.empty())
+            {
+                LogErrorContext(entry, std::format(
+                    "a constructor initializer list cannot initialize the fixed array field '{}' "
+                    "from a value; only '{}()' is supported", name, name));
+                return false;
+            }
+            cxxClass = !field->Pointer && !field->ElemPointer && !field->IsArrayView
+                && !fixedArray && compiler->IsCxxRecord(field->TypeName);
+        }
+        if (cxxClass) continue;
+        // Several arguments build a native struct field through its constructor.
+        const bool nativeAggregate = isField && !field->Pointer && !field->ElemPointer
+            && !field->IsArrayView && !field->IsFunctionPointer
+            && compiler->GetDataStructureType(field->TypeName) != nullptr;
+        if (args.size() > 1 && !nativeAggregate)
+        {
+            LogErrorContext(entry, std::format(
+                "field '{}' takes exactly one initializer argument", name));
+            return false;
+        }
+        if (std::any_of(args.begin(), args.end(), [](auto* arg) {
+                return arg->Identifier() != nullptr || arg->assignmentExpression() == nullptr; }))
+        {
+            LogErrorContext(entry, std::format(
+                "a named or braced initializer argument for field '{}' is not supported yet", name));
+            return false;
+        }
+    }
+    return true;
+}
+
+// The value `T(a, b)` that the entry `field(a, b)` of a native struct field stands for; null after a
+// diagnostic.
+CFlatParser::ArgumentNamedExpressionContext* MainListener::CtorListConstructionArgument(
+        const LLVMBackend::DeclTypeAndValue& field, const std::string& fieldName,
+        CFlatParser::ConstructorInitializerContext* entry)
+{
+    auto* compiler = Compiler(entry);
+    const std::string typeName = compiler->ResolveTypeAlias(field.TypeName);
+    auto* list = entry->argumentExpressionList();
+    const size_t argumentCount = list->argumentNamedExpression().size();
+    const auto ctors = compiler->functionTable.find(typeName);
+    const bool takesArity = ctors != compiler->functionTable.end()
+        && std::any_of(ctors->second.begin(), ctors->second.end(), [&](const LLVMBackend::FunctionSymbol& ctor) {
+            return !ctor.IsCxx && (ctor.Variadic || ctor.Parameters.size() >= argumentCount); });
+    auto* argument = takesArity ? ConstructionCallArgument(entry, list, typeName) : nullptr;
+    if (argument == nullptr)
+        LogErrorContext(entry, std::format(
+            "field '{}' cannot be built from {} arguments: '{}' has no constructor taking {} arguments",
+            fieldName, argumentCount, SpellType(*compiler,
+                LLVMBackend::TypeAndValue{ .TypeName = typeName }), argumentCount));
+    return argument;
+}
+
+void MainListener::EmitCtorListFieldInit(llvm::Value* structPtr, const std::string& structName,
+        const std::string& fieldName, CFlatParser::ConstructorInitializerContext* entry)
+{
+    auto* compiler = Compiler(entry);
+    compiler->SetCurrentDebugLocation(entry->getStart()->getLine());
+    // By value: binding a std member or instantiating a template below can touch the struct table.
+    const LLVMBackend::StructData data = compiler->GetDataStructure(structName);
+    auto* list = entry->argumentExpressionList();
+    const auto args = list->argumentNamedExpression();
+    unsigned fieldIndex = 0;
+    while (fieldIndex < data.StructFields.size()
+        && data.StructFields[fieldIndex].VariableName != fieldName)
+        ++fieldIndex;
+    const LLVMBackend::DeclTypeAndValue* field = fieldIndex < data.StructFields.size()
+        ? &data.StructFields[fieldIndex] : nullptr;
+    const bool cxxClass = field != nullptr && !field->Pointer && !field->ElemPointer
+        && !field->IsAlias && !field->IsArrayView && field->ConstArraySize == 0
+        && compiler->IsCxxRecord(field->TypeName);
+    {
+        auto* sole = args.size() == 1 && args[0]->Identifier() == nullptr
+            ? args[0]->assignmentExpression() : nullptr;
+        auto yieldsFieldClass = [&](CFlatParser::AssignmentExpressionContext* expr) {
+            if (!FieldInitializerIsSingleCall(expr) && SoleTernaryExpression(expr) == nullptr) return false;
+            bool same = false;
+            [[maybe_unused]] auto queried = EvaluateOperandTypeOnly([&]() {
+                auto nv = ParseAssignmentExpressionNamed(expr);
+                const auto& type = nv.TypeAndValue;
+                same = !type.Pointer && !type.IsAlias && !type.IsArrayView && type.ConstArraySize == 0
+                    && compiler->ResolveTypeAlias(type.TypeName) == compiler->ResolveTypeAlias(field->TypeName);
+                return nv;
+            });
+            return same;
+        };
+        FullExpressionPostfixScope entryPostfix(this, ExpressionHasPostfixIncDec(entry));
+        if (args.empty())
+            EmitEmptyFieldInit(structPtr, data, structName, fieldName, entry, true, false,
+                               /*copyListInit*/ false);
+        // C++ direct-initialization: explicit constructors apply. A call or `?:` that yields the class
+        // itself by value is built into the field, which the brace arm already does.
+        else if (cxxClass && (sole == nullptr || !yieldsFieldClass(sole)))
+        {
+            llvm::Value* slot = compiler->CreateCxxFieldGEP(data, structPtr, fieldIndex,
+                                                             fieldName + "_ctor_init");
+            if (EmitCxxParenConstructorArgs(field->TypeName, slot, list, entry,
+                                            entry->getStart()->getLine(), false))
+                compiler->NoteUnwindPartial(LLVMBackend::UnwindPartialEntry::Kind::Slot,
+                                            slot, field->TypeName);
+        }
+        else
+        {
+            // `f(a, b)` on a native struct field is `f(T(a, b))`.
+            auto* argument = args.size() == 1 ? args[0]
+                : CtorListConstructionArgument(*field, fieldName, entry);
+            if (argument == nullptr) return;
+            // The callee is not written in the source: the diagnostics of its call name the field.
+            llvm::SaveAndRestore fieldNote(compiler->constructedFieldNote_, args.size() == 1
+                ? compiler->constructedFieldNote_ : std::format(" (initializing field '{}')", fieldName));
+            if (args.size() != 1)
+                compiler->RefuseUnavailableNestedCxxDefault(compiler->ResolveTypeAlias(field->TypeName), true);
+            // The argument is the store's site: it holds the expression as a field initializer does.
+            llvm::SaveAndRestore<const antlr4::tree::ParseTree*> fieldArgument(ctorFieldArgument_, argument);
+            EmitExpressionFieldInit(structPtr, data, structName, fieldName,
+                                    argument->assignmentExpression(), argument, true, false,
+                                    [](const std::string*) {}, []() {});
+        }
+    }
+    ProcessPlusPlus();
+    compiler->FlushOwnedTemps();
+    compiler->FlushIndirectNullSets();
+}
+
 void MainListener::ParseConstructorDefinition(CFlatParser::FunctionDefinitionContext* func,
                                                const std::string& structName,
                                                bool suppliesNoArgCtor,
@@ -12677,9 +13063,23 @@ void MainListener::ParseConstructorDefinition(CFlatParser::FunctionDefinitionCon
                                                bool hasExplicitNoArgCtor) {
         auto* compiler = Compiler(func);
         LexicalLocalTypeScope lexicalLocalTypeScope(compiler);
-        if (func->baseSpecifier() != nullptr && !compiler->HasTypeAnnotation(structName, "cpp"))
+        auto* ctorInitializers = func->constructorInitializerList();
+        if (ctorInitializers != nullptr && func->compoundStatement() == nullptr)
         {
-            Compiler(func)->LogErrorMessage("base initializer is only valid in a [cpp] struct");
+            LogErrorContext(ctorInitializers,
+                "a constructor initializer list is only valid on a constructor with a body");
+            return;
+        }
+        // '= default' is the no-argument constructor with an empty body: fields keep their defaults.
+        if (func->compoundStatement() == nullptr && func->parameterTypeList() != nullptr)
+        {
+            LogErrorContext(func, "only a constructor with no parameters can be '= default'; "
+                "give the parameters a body that assigns the fields");
+            return;
+        }
+        if (func->compoundStatement() == nullptr && cppCtorIndex != SIZE_MAX)
+        {
+            LogErrorContext(func, "'= default' is not supported on a [cpp] struct constructor yet");
             return;
         }
         // A constructor initializes its object, so it can never be const (C++ rule).
@@ -12689,6 +13089,30 @@ void MainListener::ParseConstructorDefinition(CFlatParser::FunctionDefinitionCon
             return;
         }
         auto params = ParseParameterTypeList(func->parameterTypeList());
+        CtorFieldInits ctorFieldInits;
+        if (ctorInitializers != nullptr && cppCtorIndex == SIZE_MAX
+            && !CollectCtorFieldInits(func, structName, ctorFieldInits))
+            return;
+        if (ctorInitializers != nullptr && cppCtorIndex != SIZE_MAX)
+        {
+            const auto data = compiler->GetDataStructure(structName);
+            for (auto* entry : ctorInitializers->constructorInitializer())
+            {
+                const std::string name = CtorInitializerFieldName(entry);
+                std::vector<unsigned> path;
+                if (name.empty()
+                    || (std::none_of(data.StructFields.begin(), data.StructFields.end(),
+                            [&](const auto& value) { return value.VariableName == name; })
+                        && std::none_of(data.Bitfields.begin(), data.Bitfields.end(),
+                            [&](const auto& value) { return value.Name == name; })
+                        && !(FindTransparentAnonFieldPath(structName, name, path) && !path.empty())))
+                    continue;
+                LogErrorContext(entry, std::format(
+                    "a constructor initializer list cannot initialize the [cpp] struct field '{}' yet",
+                    name));
+                return;
+            }
+        }
         if (cppCtorIndex != SIZE_MAX)
         {
             LLVMBackend::CppStructAccessScope cppStructAccessScope(compiler, structName);
@@ -12706,7 +13130,10 @@ void MainListener::ParseConstructorDefinition(CFlatParser::FunctionDefinitionCon
         if (auto* paramTypeList = func->parameterTypeList())
             ScanAndQueueGenericTypeUses(paramTypeList, true, &ctorLocalEnumNames, false, false, true);
         // Pre-scan body for generic instantiations (same as ParseFunctionDefinition)
-        if (auto* blockItemList = func->compoundStatement()->blockItemList())
+        if (ctorInitializers != nullptr)
+            ScanAndQueueGenericTypeUses(ctorInitializers, true, &ctorLocalEnumNames, false, false, true);
+        if (auto* blockItemList = func->compoundStatement() != nullptr
+                ? func->compoundStatement()->blockItemList() : nullptr)
         {
             ScanAndQueueGenericTypeUses(blockItemList, true, nullptr, false, false, true);
             ProcessPendingInstantiations();
@@ -12752,6 +13179,9 @@ void MainListener::ParseConstructorDefinition(CFlatParser::FunctionDefinitionCon
         else
             thisAlloca = compiler->AllocaAtEntry(structLLVMType, nullptr, structName + "__");
 
+        // As in a function: a by-value owner the body writes is copied, never the caller's value.
+        CopyWrittenCopyableParams(func, allParams);
+
         // Field defaults run inside this constructor and use the object under construction as this.
         LLVMBackend::TypeAndValue thisTv;
         thisTv.TypeName = structName;
@@ -12762,9 +13192,41 @@ void MainListener::ParseConstructorDefinition(CFlatParser::FunctionDefinitionCon
         // An unwind out of a field initializer destroys the fields already built; one out of
         // the body destroys every member but never runs the user ~T (construction never ended).
         LLVMBackend::UnwindPartialScope partialCtor(*compiler);
+        // A list entry may capture `this` in a closure, so the capture scope opens before the walk.
+        std::optional<LLVMBackend::CtorThisClosureScope> ctorClosures;
         // suppliesNoArgCtor: this ctor's own cutoff-0 wrapper IS structName(), so delegating to
         // it would be self-recursive exactly as in the bare no-arg case. Seed fields in line.
-        if (allParams.empty() || suppliesNoArgCtor)
+        // A field this constructor does not list needs a default that builds its C++ members. The check at
+        // the call covers types without lists; a type with a listed no-argument constructor skips it.
+        if (!ctorFieldInits.empty() || (cppCtorIndex == SIZE_MAX && compiler->HasNoArgListConstructor(structName)))
+        {
+            const auto fields = compiler->GetDataStructure(structName).StructFields;
+            for (const auto& field : fields)
+            {
+                std::string unavailableType;
+                // A listed constructor reports its own omitted C++ class members.
+                if (field.Pointer || field.ElemPointer || field.IsAlias || field.IsArrayView
+                    || (!ctorFieldInits.empty() && compiler->IsCxxRecord(field.TypeName))
+                    || ctorFieldInits.count(field.VariableName) != 0
+                    || field.BraceInitializer != nullptr || field.HasEmptyBareBraceInitializer
+                    || (field.Initializer != nullptr && field.Initializer->Default() == nullptr)
+                    || !compiler->HasUnavailableNestedCxxDefault(field.TypeName, &unavailableType, true))
+                    continue;
+                const auto* info = compiler->GetCxxClassInfo(unavailableType);
+                LogErrorContext(func, std::format("C++ class '{}' has no default constructor cflat can call{}",
+                    compiler->DisplayCxxClassName(unavailableType),
+                    info != nullptr && info->hasDeletedDefaultCtor ? " (it is deleted)" : ""));
+            }
+        }
+        if (!ctorFieldInits.empty())
+        {
+            // Listed fields and defaults run once each, in declaration order, in their slots.
+            ctorClosures.emplace(compiler, structName, thisAlloca);
+            auto fields = compiler->GetDataStructure(structName).StructFields;
+            EmitAggregateFieldInitialization(structName, structLLVMType, fields, fields.size(),
+                thisAlloca, nullptr, true, true, SIZE_MAX, &ctorFieldInits);
+        }
+        else if (allParams.empty() || suppliesNoArgCtor)
         {
             // No-arg constructor: calling structName() would be self-recursive.
             // Zero-initialize the struct, then apply field defaults from the data structure.
@@ -12980,6 +13442,12 @@ void MainListener::ParseConstructorDefinition(CFlatParser::FunctionDefinitionCon
                             fieldVal = GenerateDefaultValue(field);
                     }
                 }
+                if (!fieldInitializedInPlace && fieldVal == nullptr && field.IsBitfieldStorage
+                    && !field.BitfieldDefaults.empty())
+                {
+                    GlobalScopeGuard bitfieldScope(global_scope);
+                    fieldVal = EmitBitfieldStorageDefault(structName, field, destType, fieldPtr);
+                }
                 // No initializer at all on a struct-typed field - call its default ctor, matching
                 // the synthetic default-ctor path.
                 if (!fieldInitializedInPlace && fieldVal == nullptr
@@ -13088,15 +13556,18 @@ void MainListener::ParseConstructorDefinition(CFlatParser::FunctionDefinitionCon
         // Parse user-written constructor body; its own const fields are still being built.
         {
             LLVMBackend::ConstructingScope constructing(compiler, thisAlloca);
-            LLVMBackend::CtorThisClosureScope ctorClosures(compiler, structName, thisAlloca);
-            if (auto* blockItemList = func->compoundStatement()->blockItemList())
+            if (!ctorClosures)
+                ctorClosures.emplace(compiler, structName, thisAlloca);
+            if (auto* blockItemList = func->compoundStatement() != nullptr
+                    ? func->compoundStatement()->blockItemList() : nullptr)
                 ParseBlockItemList(blockItemList);
             // T407: a closure capturing `this` that the object keeps makes its copies dangle.
-            if (compiler->CtorThisClosureEscapes(ctorClosures.state))
+            if (compiler->CtorThisClosureEscapes(ctorClosures->state))
             {
                 if (compiler->dataStructures.count(structName))
                     compiler->dataStructures[structName].StoresThisClosure = true;
             }
+            ctorClosures.reset();
         }
 
         // Classified aggregates already occupy the caller's sret slot.
@@ -13116,9 +13587,16 @@ void MainListener::ParseConstructorDefinition(CFlatParser::FunctionDefinitionCon
 void MainListener::ParseDestructorDefinition(CFlatParser::DestructorDefinitionContext* ctx, const std::string& structName) {
         auto* compiler = Compiler(ctx);
         LexicalLocalTypeScope lexicalLocalTypeScope(compiler);
+        // '= default' is the implicit destructor: an empty body here, the fields tear down as usual.
+        if (ctx->compoundStatement() == nullptr && compiler->HasTypeAnnotation(structName, "cpp"))
+        {
+            LogErrorContext(ctx, "'= default' is not supported on a [cpp] struct destructor yet");
+            return;
+        }
         // The body is a function body: queue the generic instances it names before any block opens
         // (ParseFunctionDefinition and ParseConstructorDefinition do the same).
-        if (auto* body = ctx->compoundStatement()->blockItemList())
+        if (auto* body = ctx->compoundStatement() != nullptr
+                ? ctx->compoundStatement()->blockItemList() : nullptr)
         {
             const auto localEnumNames = CollectBodyLocalEnumNames(ctx->compoundStatement(), GetTokens());
             ScanAndQueueGenericTypeUses(body, true, &localEnumNames, false, false, true);
@@ -13194,7 +13672,8 @@ void MainListener::ParseDestructorDefinition(CFlatParser::DestructorDefinitionCo
         if (receiver.Storage != nullptr)
             compiler->RegisterThisPointer(params.front(), receiver.Storage, receiver.BaseType);
 
-        auto blockItemList = ctx->compoundStatement()->blockItemList();
+        auto blockItemList = ctx->compoundStatement() != nullptr
+            ? ctx->compoundStatement()->blockItemList() : nullptr;
         if (blockItemList)
             ParseBlockItemList(blockItemList);
 
@@ -13206,6 +13685,11 @@ void MainListener::ParseDestructorDefinition(CFlatParser::DestructorDefinitionCo
 void MainListener::ParseProgramDestructorDefinition(CFlatParser::DestructorDefinitionContext* ctx, const std::string& name) {
         auto* compiler = Compiler(ctx);
         LexicalLocalTypeScope lexicalLocalTypeScope(compiler);
+        if (ctx->compoundStatement() == nullptr)
+        {
+            LogErrorContext(ctx, "a program destructor cannot be '= default'; write its teardown body");
+            return;
+        }
         // Same body scan as ParseDestructorDefinition: a `program` teardown body is a function body too.
         if (auto* body = ctx->compoundStatement()->blockItemList())
         {
