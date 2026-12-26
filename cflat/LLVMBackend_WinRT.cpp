@@ -7103,6 +7103,7 @@ llvm::Value* LLVMBackend::CallInterfaceMethod(llvm::Value* ifacePtr, const std::
             for (size_t i = 0; i < paramCallArgIndexes.size(); ++i)
                 paramOperands.push_back(paramCallArgIndexes[i] < callArgs.size()
                     ? callArgs[paramCallArgIndexes[i]] : nullptr);
+            OwnMoveTupleArguments(transferParams, callArgNVs, paramOperands);
             NullAliasedUniqueByValueArgs(transferParams, callArgNVs, paramOperands);
             for (size_t i = 0; i < paramCallArgIndexes.size(); ++i)
                 if (paramCallArgIndexes[i] < callArgs.size() && paramOperands[i] != nullptr)

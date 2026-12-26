@@ -1653,6 +1653,10 @@ void MainListener::ParseDestructuringDeclaration(CFlatParser::DestructuringDecla
             return;
         }
 
+        // A literal owns its elements once prepared, so its fields transfer like a call result's.
+        if (rhsNV.IsTupleLiteral)
+            PrepareTupleLiteralStringsForAdoption(rhsNV, ctx->assignmentExpression());
+
         // Load the tuple value into a temporary alloca so we can GEP its fields
         llvm::Value* tupleAlloca = rhsNV.Storage;
         if (!tupleAlloca)
@@ -1666,7 +1670,8 @@ void MainListener::ParseDestructuringDeclaration(CFlatParser::DestructuringDecla
         const bool tupleSourceIsOwnedTemp = compiler->IsOwnedTempValue(rhsNV);
         const bool tupleSourceIsTemporary = rhsNV.IsRvalue
             || tupleSourceIsOwnedTemp
-            || rhsNV.Storage == nullptr;
+            || rhsNV.Storage == nullptr
+            || (rhsNV.IsTupleLiteral && rhsNV.TupleStagePrepared);
         auto entries = ctx->destructuringEntry();
 
         if (entries.size() != structData.StructFields.size())
@@ -4981,6 +4986,10 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                 ~ReturnOperandScope() { slot = outer; }
             } returnOperandScope{ compiler->returnOperandFunction_, compiler->returnOperandFunction_ };
             compiler->returnOperandFunction_ = compiler->currentFunction;
+            // An owned call of an earlier statement (a field default `"a" + "b"`) must not make this
+            // operand look owned: `return s;` of a field would then hand out a second owner.
+            compiler->lastCallReturnsOwned = false;
+            compiler->lastOwningResult = false;
             returnNV = ParseAssignmentExpressionNamed(assignExpr, ResultUse::ReturnOperand);
             trivialCxxMoveSite_ = nullptr;
             // Ruling C2: a borrowing C macro's pointer result is a plain `T*` return value.
@@ -7713,6 +7722,8 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
             }
         }
 
+        // A function value's result may own its buffer (its owned bit tells): the caller gets it as it is.
+        const bool returnedPendingString = compiler->IsPendingOwnedStringTemp(right);
         compiler->UnregisterOwnedStringTemp(right);
         compiler->FlushOwnedStringTemps();
         // Same for a returned closure literal (`return () => {...};`): the closure
@@ -7734,7 +7745,7 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
         // Borrow returns: hand the caller a non-owning copy (see the classification
         // above). Done after the temp-flush so the unregister logic above still sees
         // the original loaded value; a borrow is never a registered owned temp.
-        if (clearReturnedStringBorrowBit)
+        if (clearReturnedStringBorrowBit && !returnedPendingString)
             right = compiler->ClearStringOwnedBit(right);
         else if (clearReturnedStructBorrowBits)
             right = compiler->ClearStructOwnedBits(right, returnNV.TypeAndValue.TypeName);

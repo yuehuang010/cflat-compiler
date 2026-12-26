@@ -3862,6 +3862,7 @@ std::string LLVMBackend::CxxRejectedOwnerProbesKey(const CxxRequestGroup& group)
         raw.assignRefusedMask = cached.assignRefusedMask;
         raw.copyCtorRefusedMask = cached.copyCtorRefusedMask;
         raw.isAggregate = cached.isAggregate;
+        raw.isSyntheticAggregate = cached.isSyntheticAggregate;
         raw.members = cached.members;
         raw.ctorTemplates = cached.ctorTemplates;
         raw.staticVars = cached.staticVars;

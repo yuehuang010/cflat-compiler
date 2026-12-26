@@ -5507,6 +5507,49 @@ bool LLVMBackend::IsProducedStringCallResult(llvm::Value* value) const
         return load != nullptr && load->getMetadata("cflat.abi.call.result") != nullptr;
 }
 
+bool LLVMBackend::IsUnownedStringView(const NamedVariable& value) const
+{
+        return value.Storage == nullptr && value.Primary != nullptr && !value.IsOwningString
+            && !value.IsStringLiteral && !value.IsExplicitMove && !value.TypeAndValue.IsMove
+            && value.Primary->getType() == llvm::StructType::getTypeByName(*context, "string")
+            && !llvm::isa<llvm::Constant>(value.Primary) && !IsPendingOwnedStringTemp(value.Primary);
+}
+
+llvm::Value* LLVMBackend::OwnTupleLiteralStringViews(const NamedVariable& literal, llvm::Value* value)
+{
+        const auto& elements = literal.RareFields.get().TupleLiteralElements;
+        auto* tupleType = llvm::dyn_cast<llvm::StructType>(value->getType());
+        if (tupleType == nullptr || tupleType->getNumElements() != elements.size()) return value;
+        for (unsigned i = 0; i < elements.size(); ++i)
+        {
+            const auto& element = elements[i];
+            if (element.IsTupleLiteral && tupleType->getElementType(i)->isStructTy())
+            {
+                auto* inner = builder->CreateExtractValue(value, i);
+                if (auto* owned = OwnTupleLiteralStringViews(element, inner); owned != inner)
+                    value = builder->CreateInsertValue(value, owned, i);
+                continue;
+            }
+            // The transfer moves an owning field out of its temporary; no copy is needed.
+            if (element.MovableTempField || !IsUnownedStringView(element)
+                || tupleType->getElementType(i) != element.Primary->getType())
+                continue;
+            if (IsProducedStringCallResult(element.Primary)) RegisterOwnedStringTemp(element.Primary);
+            value = builder->CreateInsertValue(value, EmitOwnedStringDeepCopy(element.Primary), i);
+        }
+        return value;
+}
+
+void LLVMBackend::OwnMoveTupleArguments(const std::vector<TypeAndValue>& params,
+                                        const std::vector<NamedVariable>& args,
+                                        std::vector<llvm::Value*>& operands)
+{
+        for (size_t i = 0; i < params.size() && i < args.size() && i < operands.size(); ++i)
+            if (params[i].IsMove && !params[i].Pointer && !params[i].IsAlias
+                && args[i].IsTupleLiteral && operands[i] != nullptr)
+                operands[i] = OwnTupleLiteralStringViews(args[i], operands[i]);
+}
+
 bool LLVMBackend::IsProducedTempValue(llvm::Value* value) const
 {
         if (value == nullptr) return false;
@@ -10440,6 +10483,49 @@ void LLVMBackend::RegisterOwnedStructTemp(llvm::Value* alloca, const std::string
 {
         if (alloca == nullptr || typeName.empty()) return;
         pendingOwnedStructTemps.push_back({ alloca, typeName, builder->GetInsertBlock(), liveFlag });
+    }
+
+void LLVMBackend::SetNullConditionalBuiltFlag(llvm::AllocaInst* slot, llvm::AllocaInst* flag)
+{
+        slot->setMetadata("cflat.cxx.nc.built", llvm::MDNode::get(*context, {}));
+        nullConditionalBuiltFlags_[slot] = flag;
+    }
+
+void LLVMBackend::NoteAdoptedNullConditionalSlot(llvm::Value* slot, const llvm::Value* dest)
+{
+        auto* alloca = llvm::dyn_cast_or_null<llvm::AllocaInst>(slot);
+        if (alloca == nullptr) return;
+        // What `slot` had itself adopted moves on with it: one `?:` arm retargets into the other's slot.
+        for (auto& [adoptedInto, flag] : adoptedNullConditionalFlags_)
+            if (adoptedInto == alloca) adoptedInto = dest;
+        if (alloca->getMetadata("cflat.cxx.nc.built") == nullptr) return;
+        if (auto it = nullConditionalBuiltFlags_.find(alloca); it != nullConditionalBuiltFlags_.end())
+            adoptedNullConditionalFlags_.push_back({ dest, it->second });
+    }
+
+llvm::AllocaInst* LLVMBackend::TakeNullConditionalJoinFlag(size_t mark, llvm::BasicBlock* branchBlock,
+                                                           llvm::AllocaInst* joinSlot)
+{
+        if (adoptedNullConditionalFlags_.size() <= mark || branchBlock == nullptr) return nullptr;
+        llvm::AllocaInst* flag = nullptr;
+        std::vector<llvm::AllocaInst*> merged;
+        for (size_t i = mark; i < adoptedNullConditionalFlags_.size(); ++i)
+        {
+            auto [dest, other] = adoptedNullConditionalFlags_[i];
+            if (dest != joinSlot || std::find(merged.begin(), merged.end(), other) != merged.end()) continue;
+            if (flag == nullptr) flag = other;
+            else other->replaceAllUsesWith(flag);
+            merged.push_back(other);
+        }
+        adoptedNullConditionalFlags_.resize(mark);
+        auto* terminator = cflat_llvm::GetTerminatorOrNull(branchBlock);
+        if (flag == nullptr || terminator == nullptr) return nullptr;
+        // Built unless an arm takes a `?.` null path, so the arms need no store of their own.
+        llvm::IRBuilderBase::InsertPointGuard guard(*builder);
+        builder->SetInsertPoint(terminator);
+        builder->CreateStore(builder->getInt1(true), flag);
+        SetNullConditionalBuiltFlag(joinSlot, flag);
+        return flag;
     }
 
 void LLVMBackend::RegisterOwnedCxxParamTempAt(llvm::Value* alloca, const std::string& typeName,

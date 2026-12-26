@@ -1569,6 +1569,81 @@ XREOF
       fi
     fi
   fi
+  if [ -z "$cc_fail" ]; then
+    # (16) A class-typed global's request names the class by the spelling its writer knew. On
+    # one fresh cache, the global's size (a) then std.vector<int> of it (b), and b then a, must
+    # run as each does alone: a served entry must not bind a class name the program never registered.
+    # A const class global stays const both ways (cgv.k() is 1, the non-const overload is 2).
+    mkdir -p "$cc_dir/order/c1" "$cc_dir/order/c2"
+    printf '%s\n' '#pragma once' '#include <vector>' '#include <map>' \
+      'namespace ccorder { inline std::vector<int> gv{1, 2, 3}; inline std::map<int, int> gm{{1, 2}};' \
+      'template <class T> struct Cg { T t{}; int k() const { return 1; } int k() { return 2; } };' \
+      'inline const Cg<int> cgv; }' \
+      >"$cc_dir/order/ccorder.h"
+    printf '%s\n' 'import cpp {"vector", "map", "ccorder.h"};' 'extern int main()' '{' \
+      '    printf("%d\n", (int)ccorder.gv.size());' '    return 0;' '}' >"$cc_dir/order/a.cb"
+    printf '%s\n' 'import cpp {"vector", "map", "ccorder.h"};' 'extern int main()' '{' \
+      '    std.vector<int> p = ccorder.gv;' '    printf("%d\n", (int)p.size() * ccorder.cgv.k());' '    return 0;' '}' \
+      >"$cc_dir/order/b.cb"
+    cc_order_run() { # <program> <cache dir>: compile into that cache, print the program's output
+      local bin="$cc_dir/order/$1.$(basename "$2").bin"
+      CFLAT_CACHE_DIR="$2" $TIMEOUT "$CFLAT" "$cc_dir/order/$1.cb" -i "$cc_dir/order" -B \
+        -o "$bin" >"$cc_dir/order/$1.$(basename "$2").log" 2>&1 || return 1
+      "$bin"
+    }
+    cc_order_fresh() { # <cache dir> <first> <second>: both print 3 on a fresh cache, in order
+      rm -rf "$1"; mkdir -p "$1"
+      [ -d "$cc_dir/cache/runtime" ] && cp -R "$cc_dir/cache/runtime" "$1/"
+      cc_order_run "$2" "$1" >/dev/null 2>&1 || return 1
+      cc_order_run "$3" "$1" >"$cc_dir/order/$3.$(basename "$1").out" 2>&1 || return 1
+      [ "$(cat "$cc_dir/order/$3.$(basename "$1").out")" = "3" ]
+    }
+    cc_order_fresh "$cc_dir/order/c1" a b || cc_fail="(16) b compiled after a on one fresh cache did not run as b alone"
+    [ -z "$cc_fail" ] && { cc_order_fresh "$cc_dir/order/c2" b a \
+      || cc_fail="(16) a compiled after b on one fresh cache did not run as a alone"; }
+  fi
+  if [ -z "$cc_fail" ]; then
+    # (17) A header harvest parsed under one macOS SDK is not served to a parse under another
+    # spelling of it: after a compile against the SDK by its real path, the same program against
+    # a symlink to that SDK must compile as a cold compile does (std::function's owner is the
+    # group that declares it, so a stale harvest must not name the other group as its owner).
+    sr_sdk="$(cd "${SDKROOT:-$(xcrun --show-sdk-path 2>/dev/null)}" 2>/dev/null && pwd -P)"
+    if [ -n "$sr_sdk" ] && [ -d "$sr_sdk/usr/include/c++/v1" ]; then
+      sr="$cc_dir/sysroot"
+      mkdir -p "$sr/cache"
+      [ -d "$cc_dir/cache/runtime" ] && cp -R "$cc_dir/cache/runtime" "$sr/cache/"
+      ln -s "$sr_sdk" "$sr/Linked.sdk"
+      printf '%s\n' 'import cpp "cpp_interop_sfinae.h";' 'import cpp "cpp_interop_basic.h";' \
+        'import cpp "cpp_interop_t520_callable.h";' 'import cpp "functional";' 'extern int main()' '{' \
+        '    std.function<int(cpptw.Twin*)> a;' '    std.function<void*()> b;' '    return 0;' '}' \
+        >"$sr/sr.cb"
+      # IR only: the link step shells out to xcodebuild, which rejects a symlinked -sdk path.
+      if ! SDKROOT="$sr_sdk" CFLAT_CACHE_DIR="$sr/cache" $TIMEOUT "$CFLAT" "$sr/sr.cb" -i "$LIB" \
+          --out-lli "$sr/real.ll" >"$sr/real.log" 2>&1; then
+        cc_fail="(17) compile against the SDK by its real path failed"
+      elif ! SDKROOT="$sr/Linked.sdk" CFLAT_CACHE_DIR="$sr/cache" $TIMEOUT "$CFLAT" "$sr/sr.cb" \
+          -i "$LIB" --out-lli "$sr/link.ll" >"$sr/link.log" 2>&1; then
+        cc_fail="(17) compile against a symlink spelling of the same SDK failed (stale harvest served)"
+      fi
+      # (18) The -o output, and the cached object of a .c file, name the SDK too: the same output
+      # path is up to date only while SDKROOT is unchanged.
+      printf '%s\n' 'int sr_c(void) { return 3; }' >"$sr/sr.c"
+      printf '%s\n' 'import "sr.c";' 'extern int main() { return sr_c() - 3; }' >"$sr/srm.cb"
+      sr_build() { SDKROOT="$1" CFLAT_CACHE_DIR="$sr/cache" $TIMEOUT "$CFLAT" "$sr/srm.cb" -v -o "$sr/srm" >"$sr/$2.log" 2>&1; }
+      if [ -z "$cc_fail" ]; then
+        CFLAT_CACHE_DIR="$sr/cache" $TIMEOUT "$CFLAT" --init >"$sr/init.log" 2>&1 || true  # an exe links the cached runtime
+        if ! sr_build "$sr_sdk" c1 || ! sr_build "$sr_sdk" c2; then
+          cc_fail="(18) a .c import against the SDK by its real path failed"
+        elif ! grep -q '^up to date' "$sr/c2.log"; then
+          cc_fail="(18) an unchanged compile was not up to date"
+        else
+          sr_build "$sr/Linked.sdk" c3 || true  # the link may refuse a symlinked SDK; the object compile comes first
+          grep -q '#1 (object compile)' "$sr/c3.log" \
+            || cc_fail="(18) another SDKROOT reused the output or the .c object of the first"
+        fi
+      fi
+    fi
+  fi
   cat "$cc_dir"/*.log >"$cc_log" 2>/dev/null
   if [ -z "$cc_fail" ]; then
     write_result "$cc_name" "PASS" "$cc_t0"

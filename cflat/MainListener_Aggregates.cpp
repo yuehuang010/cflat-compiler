@@ -4980,7 +4980,9 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
                         valid = false;
                         break;
                     }
-                    source += ", " + spelling + " "
+                    // A by-value C++ class parameter arrives by address: the caller's object, never a copy.
+                    source += ", " + spelling
+                           + (compiler->CxxCtorParamPassedByAddress(params[i]) ? " *" : " ")
                            + (params[i].VariableName.empty()
                               ? "p" + std::to_string(i) : params[i].VariableName);
                 }
@@ -5246,8 +5248,13 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
                 source += ")" + ctor.BaseInitializer + " { __cflat_ctor_" + shortName + "_"
                        + std::to_string(ctor.Index) + "(this";
                 for (size_t i = 0; i < ctor.Params.size(); ++i)
-                    source += ", " + (ctor.Params[i].VariableName.empty()
-                                      ? "p" + std::to_string(i) : ctor.Params[i].VariableName);
+                {
+                    const std::string name = ctor.Params[i].VariableName.empty()
+                        ? "p" + std::to_string(i) : ctor.Params[i].VariableName;
+                    // Never `&name`: the class may overload unary &.
+                    source += ", " + (compiler->CxxCtorParamPassedByAddress(ctor.Params[i])
+                                      ? "__builtin_addressof(" + name + ")" : name);
+                }
                 source += "); }\n";
             }
             source += "    " + shortName + "(const " + shortName + "&) = delete;\n";
@@ -9216,8 +9223,10 @@ void MainListener::EmitCppStructConstructorThunk(
         LLVMBackend::TypeAndValue voidReturn{ .TypeName = "void" };
         const std::string thunkName = "__cflat_ctor_" + CppStructThunkStem(structName)
             + "_" + std::to_string(ctorIndex);
+        compiler->definingCppStructCtorThunk_ = true;
         auto fn = compiler->CreateFunctionDefinition(thunkName, voidReturn, allParams,
                                                       true, false, ctx->getStart()->getLine());
+        compiler->definingCppStructCtorThunk_ = false;
         if (fn->isMaterializable()
             || (!fn->empty() && cflat_llvm::GetTerminatorOrNull(&fn->getEntryBlock()) != nullptr))
             return;

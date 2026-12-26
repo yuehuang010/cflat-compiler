@@ -9,6 +9,15 @@
 #include "llvm/Analysis/ConstantFolding.h"
 #include "llvm/Support/SaveAndRestore.h"
 
+// True when this postfix chain itself has a `?.` link; arguments and lambda bodies do not count.
+static bool HasOwnNullConditionalLink(CFlatParser::PostfixExpressionContext* postfix)
+{
+        for (auto* child : postfix->children)
+            if (auto* terminal = dynamic_cast<antlr4::tree::TerminalNode*>(child))
+                if (terminal->getSymbol()->getType() == CFlatParser::QuestionDot) return true;
+        return false;
+}
+
 static bool IsFunctionBodyDeclaration(
     CFlatParser::DeclarationSpecifiersContext* declSpecs)
 {
@@ -9159,6 +9168,139 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInit(
             preParsedElement, preParsedValue);
 }
 
+CFlatParser::InitializerListContext* MainListener::DesignatedCxxDiagnosticList(
+        const std::string& typeName,
+        const std::vector<CFlatParser::FieldInitContext*>& fields,
+        antlr4::ParserRuleContext* errorContext,
+        std::vector<std::string>& onlyDesignators)
+{
+        auto* compiler = Compiler(errorContext);
+        // A positional list asks nothing more of the class.
+        if (diagnosingDesignatedCxxList_
+            || std::none_of(fields.begin(), fields.end(),
+                [](auto* field) { return field->Identifier() != nullptr; })
+            || !compiler->IsForeignCxxAggregateClass(typeName)
+            || HasForeignCxxAggregateReferenceMember(typeName, errorContext))
+            return nullptr;
+        // Only shapes the field pass reads: designators throughout, or a one-value leaf brace.
+        // A string literal into an opaque class blob (std::string) is beyond the field pass.
+        auto readable = [&](auto&& self, const std::vector<CFlatParser::FieldInitContext*>& list,
+                            const std::string& ownerType, bool rows) -> bool {
+            const auto owner = compiler->GetDataStructure(ownerType);
+            return std::all_of(list.begin(), list.end(), [&](auto* field) {
+                if (field->Identifier() == nullptr && !rows) return false;
+                std::string fieldType = ownerType;
+                if (field->Identifier() != nullptr)
+                {
+                    const std::string name = field->Identifier()->getText();
+                    auto member = std::find_if(owner.StructFields.begin(), owner.StructFields.end(),
+                        [&](const auto& value) { return value.VariableName == name; });
+                    if (member == owner.StructFields.end()) return true;
+                    fieldType = compiler->ResolveTypeAlias(member->TypeName);
+                    const bool scalar = member->ConstArraySize == 0
+                        && LLVMBackend::IsPrimitiveTypeName(fieldType);
+                    const bool charArray = member->ConstArraySize > 0 && fieldType == "char";
+                    auto* shape = !member->Pointer && !scalar && !charArray
+                        && !compiler->IsCxxRecord(fieldType)
+                        && field->assignmentExpression().size() == 1
+                        ? SolePostfixExpressionShape(field->assignmentExpression(0)) : nullptr;
+                    if (shape != nullptr && shape->children.size() == 1
+                        && shape->primaryExpression() != nullptr
+                        && !shape->primaryExpression()->StringLiteral().empty())
+                        return false;
+                }
+                auto* nested = field->initializerList();
+                if (nested == nullptr) return true;
+                const auto inner = nested->fieldInit();
+                if (inner.size() == 1 && inner[0]->Identifier() == nullptr
+                    && inner[0]->initializerList() == nullptr)
+                    return true;
+                const bool innerRows = !inner.empty() && std::all_of(inner.begin(), inner.end(),
+                    [](auto* row) {
+                        // `{}` parses to an element with neither a list nor an expression.
+                        return row->Identifier() == nullptr
+                            && (row->initializerList() != nullptr || row->assignmentExpression().empty());
+                    });
+                return self(self, inner, fieldType, innerRows);
+            });
+        };
+        // All designated: check each readable field by itself; otherwise the whole list or nothing.
+        if (std::all_of(fields.begin(), fields.end(),
+                [](auto* field) { return field->Identifier() != nullptr; }))
+        {
+            for (auto* field : fields)
+                if (readable(readable, { field }, typeName, false))
+                    onlyDesignators.push_back(field->Identifier()->getText());
+            if (onlyDesignators.empty()) return nullptr;
+        }
+        else if (!readable(readable, fields, typeName, false)) return nullptr;
+        return dynamic_cast<CFlatParser::InitializerListContext*>(fields.front()->parent);
+}
+
+/*
+ * DESIGBRACE: true when a designator gives a value to a class member declared in a base, or
+ * reaches into a non-aggregate member class. The wrapper cannot spell either: the whole
+ * initializer then takes the field-by-field path.
+ */
+bool MainListener::CxxDesignationNeedsFieldPath(
+        const std::string& typeName,
+        const std::vector<CFlatParser::FieldInitContext*>& fields,
+        antlr4::ParserRuleContext* errorContext)
+{
+        auto* compiler = Compiler(errorContext);
+        const auto owner = compiler->GetDataStructure(typeName);
+        const bool hasBases = compiler->CxxAggregateBaseCount(typeName) != 0;
+        size_t cursor = 0;
+        for (auto* element : fields)
+        {
+            const std::string name = element->Identifier() != nullptr
+                ? element->Identifier()->getText()
+                : compiler->CxxAggregateFlattenedFieldNameAt(typeName, cursor);
+            ++cursor;
+            auto member = std::find_if(owner.StructFields.begin(), owner.StructFields.end(),
+                [&](const auto& value) { return value.VariableName == name; });
+            if (member == owner.StructFields.end()) continue;
+            std::string spelling;
+            if (element->Identifier() != nullptr && hasBases
+                && !compiler->CxxDirectRecordFieldTypeSpelling(typeName, name, spelling)
+                && compiler->CxxRecordFieldTypeSpelling(typeName, name, spelling)
+                && !compiler->CxxFieldStoresBitwise(*member, spelling))
+                return true;
+            if (element->initializerList() == nullptr) continue;
+            const std::string memberType = compiler->ResolveTypeAlias(member->TypeName);
+            const size_t rank = member->ConstArraySize > 0
+                ? 1 + member->Rare.get().ConstInnerDimensions.size() : 0;
+            auto level = [&](auto&& self,
+                const std::vector<CFlatParser::FieldInitContext*>& inner, size_t depth) -> bool {
+                if (depth < rank)
+                    return std::any_of(inner.begin(), inner.end(), [&](auto* row) {
+                        return row->initializerList() != nullptr
+                            && self(self, row->initializerList()->fieldInit(), depth + 1);
+                    });
+                if (compiler->IsCxxRecord(memberType)
+                    && !compiler->CxxRecordTakesDesignators(memberType)
+                    && std::any_of(inner.begin(), inner.end(),
+                        [](auto* field) { return field->Identifier() != nullptr; }))
+                    return true;
+                return CxxDesignationNeedsFieldPath(memberType, inner, errorContext);
+            };
+            if (level(level, element->initializerList()->fieldInit(), 0)) return true;
+        }
+        return false;
+}
+
+// True for a designated C++ aggregate that takes the field path and so needs a built object first.
+bool MainListener::CxxDesignatedFieldPathNeedsSeed(
+        const std::string& typeName,
+        CFlatParser::InitializerListContext* list,
+        antlr4::ParserRuleContext* errorContext)
+{
+        auto* compiler = Compiler(errorContext);
+        return IsDesignatedList(list) && compiler->IsForeignCxxAggregateClass(typeName)
+            && compiler->CxxAggregateBracesBuildInPlace(typeName)
+            && CxxDesignationNeedsFieldPath(typeName, list->fieldInit(), errorContext);
+}
+
 bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
         const std::string& typeName,
         const std::vector<CFlatParser::FieldInitContext*>& fields,
@@ -9172,6 +9314,17 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
         const LLVMBackend::NamedVariable* preParsedValue)
 {
         auto* compiler = Compiler(errorContext);
+        // State before the elements run, for the field-by-field diagnostic of a refused list.
+        std::vector<std::string> diagnosticDesignators;
+        auto* diagnosticList = DesignatedCxxDiagnosticList(typeName, fields, errorContext,
+            diagnosticDesignators);
+        std::optional<LLVMBackend::MovedStateSnapshot> movedBeforeElements;
+        std::optional<LLVMBackend::OwnedTempMark> tempsBeforeElements;
+        if (diagnosticList != nullptr)
+        {
+            movedBeforeElements = compiler->SaveMovedState();
+            tempsBeforeElements = compiler->MarkOwnedTemps();
+        }
         auto simpleBraceCall = [&](antlr4::tree::ParseTree* node)
             -> CFlatParser::PostfixExpressionContext* {
             auto* postfix = SolePostfixExpression(node);
@@ -9271,6 +9424,37 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
             // a leaf bound to a reference member keeps the caller temp and its lifetime extension.
             const bool referenceMemberAggregate = aggregateClass
                 && HasForeignCxxAggregateReferenceMember(typeName, errorContext);
+            // A C++ aggregate array, of any rank, whose rows are braced and designated.
+            auto rowFields = [](CFlatParser::FieldInitContext* row) {
+                // `{}` parses without an initializer list.
+                return row->initializerList() != nullptr ? row->initializerList()->fieldInit()
+                    : std::vector<CFlatParser::FieldInitContext*>();
+            };
+            auto designatedAggregateRows = [&](const LLVMBackend::DeclTypeAndValue& field,
+                const std::vector<CFlatParser::FieldInitContext*>& rows) {
+                if (field.ConstArraySize <= 0 || field.Pointer || field.ElemPointer
+                    || !compiler->CxxRecordTakesDesignators(field.TypeName))
+                    return false;
+                const size_t rank = 1 + field.Rare.get().ConstInnerDimensions.size();
+                bool anyDesignated = false;
+                auto level = [&](auto&& self,
+                    const std::vector<CFlatParser::FieldInitContext*>& list, size_t depth) -> bool {
+                    for (auto* row : list)
+                    {
+                        if (row->LeftBrace() == nullptr) return false;
+                        const auto inner = rowFields(row);
+                        if (depth + 1 < rank)
+                        {
+                            if (!self(self, inner, depth + 1)) return false;
+                            continue;
+                        }
+                        for (auto* element : inner)
+                            anyDesignated = anyDesignated || element->Identifier() != nullptr;
+                    }
+                    return true;
+                };
+                return level(level, rows, 0) && anyDesignated;
+            };
             if (referenceMemberAggregate
                 || (!HasForeignCxxAggregateReferenceMember(typeName, errorContext)
                     && (aggregateClass || soleElement || hasInitializerListConstructor
@@ -9295,8 +9479,11 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                     size_t fieldIndex = 0;
                     for (auto* element : list)
                     {
-                        const std::string fieldName = compiler->CxxAggregateFlattenedFieldNameAt(
-                            ownerType, fieldIndex++);
+                        // A designator names its field; positions only count unnamed elements.
+                        const std::string fieldName = element->Identifier() != nullptr
+                            ? element->Identifier()->getText()
+                            : compiler->CxxAggregateFlattenedFieldNameAt(ownerType, fieldIndex);
+                        ++fieldIndex;
                         auto field = std::find_if(owner.StructFields.begin(), owner.StructFields.end(),
                             [&](const auto& value) { return value.VariableName == fieldName; });
                         if (field == owner.StructFields.end()) continue;
@@ -9307,6 +9494,22 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                                 && field->ConstArraySize <= 0
                                 && field->Rare.get().ConstInnerDimensions.empty())
                                 self(self, element->initializerList()->fieldInit(), fieldType);
+                            // Each braced row of a C++ aggregate array is an element of that type.
+                            else if (designatedAggregateRows(*field, element->initializerList()->fieldInit()))
+                            {
+                                const size_t rank = 1 + field->Rare.get().ConstInnerDimensions.size();
+                                auto level = [&](auto&& rowsSelf,
+                                    const std::vector<CFlatParser::FieldInitContext*>& rows,
+                                    size_t depth) -> void {
+                                    for (auto* row : rows)
+                                    {
+                                        const auto inner = rowFields(row);
+                                        if (depth + 1 < rank) rowsSelf(rowsSelf, inner, depth + 1);
+                                        else self(self, inner, fieldType);
+                                    }
+                                };
+                                level(level, element->initializerList()->fieldInit(), 0);
+                            }
                             continue;
                         }
                         if (element->LeftBrace() == nullptr && !field->Pointer
@@ -10969,15 +11172,80 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                 };
                 return appendArrayLevel(fields, firstElement, 0, out);
             };
+            // Non-class designated fields clang cannot take, stored once the wrapper has built.
+            struct LateFieldStore
+            {
+                llvm::Value* Dest; llvm::Value* Source; llvm::Type* Type;
+                uint64_t BitWindow = 0; // nonzero: only these bits of the storage word
+            };
+            std::vector<LateFieldStore> lateFieldStores;
+            llvm::Value* pendingOwnerSlot = slotValue;
+            auto braceFieldSlot = [&](llvm::Value* owner, const std::string& ownerTypeName,
+                                      const std::string& fieldName) -> llvm::Value* {
+                auto data = compiler->dataStructures.find(ownerTypeName);
+                if (owner == nullptr || data == compiler->dataStructures.end()) return nullptr;
+                const auto& fields = data->second.StructFields;
+                for (unsigned index = 0; index < fields.size(); ++index)
+                    if (fields[index].VariableName == fieldName)
+                        return data->second.IsUnion ? owner : compiler->CreateCxxFieldGEP(
+                            data->second, owner, index, fieldName + "_brace");
+                return nullptr;
+            };
+            auto lateBitfieldStore = [&](const LLVMBackend::StructData& data,
+                const LLVMBackend::BitfieldInfo& bitfield, llvm::Value* dest, llvm::Value* source) {
+                const unsigned index = bitfield.StorageFieldIndex;
+                auto storage = [&](llvm::Value* object) -> llvm::Value* {
+                    return data.IsUnion ? object : compiler->builder->CreateStructGEP(
+                        data.StructType, object, index, bitfield.Name + "_bf");
+                };
+                const uint64_t mask = bitfield.BitWidth >= 64 ? ~uint64_t(0)
+                    : (uint64_t(1) << bitfield.BitWidth) - 1;
+                lateFieldStores.push_back({ storage(dest), storage(source),
+                    compiler->GetType(data.StructFields[index]), mask << bitfield.BitOffset });
+            };
+            // A braced struct member copies only what the braces name: the built object keeps
+            // its own member defaults for the rest.
+            auto lateBracedStore = [&](auto&& self, const std::string& type, llvm::Value* dest,
+                llvm::Value* source, CFlatParser::InitializerListContext* list) -> void {
+                auto data = compiler->dataStructures.find(type);
+                if (list == nullptr || data == compiler->dataStructures.end()) return;
+                size_t cursor = 0;
+                for (auto* item : list->fieldInit())
+                {
+                    const auto& members = data->second.StructFields;
+                    const std::string name = item->Identifier() != nullptr
+                        ? item->Identifier()->getText()
+                        : cursor < members.size() ? members[cursor].VariableName : std::string();
+                    ++cursor;
+                    for (const auto& bitfield : data->second.Bitfields)
+                        if (bitfield.Name == name)
+                            lateBitfieldStore(data->second, bitfield, dest, source);
+                    auto member = std::find_if(members.begin(), members.end(),
+                        [&](const auto& value) { return value.VariableName == name; });
+                    if (member == members.end()) continue;
+                    llvm::Value* memberDest = braceFieldSlot(dest, type, name);
+                    llvm::Value* memberSource = braceFieldSlot(source, type, name);
+                    const std::string memberType = compiler->ResolveTypeAlias(member->TypeName);
+                    if (item->LeftBrace() != nullptr && !member->Pointer && member->ConstArraySize <= 0
+                        && compiler->dataStructures.count(memberType) != 0)
+                        self(self, memberType, memberDest, memberSource, item->initializerList());
+                    else
+                        lateFieldStores.push_back(
+                            { memberDest, memberSource, compiler->GetType(*member) });
+                }
+            };
             appendFields = [&](const BraceFields& fields, std::string& out, bool topLevel,
                                const std::string& ownerTypeName, size_t sourceParameterIndex) -> void {
+                llvm::Value* const ownerSlot = std::exchange(pendingOwnerSlot, nullptr);
                 if (!topLevel)
                 {
                     auto unsupported = std::find_if(fields.begin(), fields.end(),
                         [&](auto* field) {
+                            // A nested designator names a field of an aggregate.
                             return field->Colon() != nullptr
                                 || (field->Identifier() != nullptr
-                                    && !HasForeignCxxAggregateReferenceMember(ownerTypeName, errorContext));
+                                    && !HasForeignCxxAggregateReferenceMember(ownerTypeName, errorContext)
+                                    && !compiler->CxxRecordTakesDesignators(ownerTypeName));
                         });
                     if (unsupported != fields.end())
                     {
@@ -10992,11 +11260,28 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                 size_t positionalBaseIndex = 0;
                 size_t positionalBaseFieldStart = 0;
                 const size_t baseCount = compiler->CxxAggregateBaseCount(ownerTypeName);
+                // clang only warns on a repeated designator; CFlat refuses it.
+                const bool takesDesignators = compiler->CxxRecordTakesDesignators(ownerTypeName)
+                    && !HasForeignCxxAggregateReferenceMember(ownerTypeName, errorContext);
+                std::unordered_set<std::string> designated;
+                bool emitted = false;
                 for (size_t i = 0; i < fields.size() && valid; ++i)
                 {
                     auto* element = fields[i];
                     const size_t elementParameterIndex = topLevel ? i : sourceParameterIndex;
-                    if (i != 0) out += ", ";
+                    if (takesDesignators && element->Identifier() != nullptr
+                        && !designated.insert(element->Identifier()->getText()).second)
+                    {
+                        LogErrorContext(element, std::format("Duplicate field initializer for '{}'",
+                            element->Identifier()->getText()));
+                        valid = false;
+                        break;
+                    }
+                    // A late-stored element leaves no text and no separator behind.
+                    const size_t elementStart = out.size();
+                    const bool emittedBefore = emitted;
+                    if (emitted) out += ", ";
+                    emitted = true;
                     const LLVMBackend::DeclTypeAndValue* targetField = nullptr;
                     std::string targetBaseType;
                     std::string targetSpelling;
@@ -11062,8 +11347,23 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                             ++positionalFieldCursor;
                         }
                     }
+                    const LLVMBackend::BitfieldInfo* targetBitfield = nullptr;
+                    bool baseMember = false;
+                    if (element->Identifier() != nullptr)
+                    {
+                        const std::string name = element->Identifier()->getText();
+                        auto data = compiler->dataStructures.find(ownerTypeName);
+                        if (targetField == nullptr && data != compiler->dataStructures.end())
+                            for (const auto& bitfield : data->second.Bitfields)
+                                if (bitfield.Name == name) targetBitfield = &bitfield;
+                        std::string directSpelling;
+                        baseMember = baseCount != 0
+                            && (targetField != nullptr || targetBitfield != nullptr)
+                            && !compiler->CxxDirectRecordFieldTypeSpelling(
+                                ownerTypeName, name, directSpelling);
+                    }
                     if (element->LeftBrace() == nullptr && targetBaseType.empty()
-                        && targetField != nullptr
+                        && targetField != nullptr && !baseMember
                         && !targetField->Pointer && !targetField->ElemPointer
                         && targetField->ConstArraySize <= 0
                         && targetField->Rare.get().ConstInnerDimensions.empty())
@@ -11141,18 +11441,189 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                         refuseGlobalReference(element, targetField->VariableName);
                         break;
                     }
+                    // A designated non-class value takes CFlat's store; clang gets the converted result.
+                    if (element->Identifier() != nullptr && !targetIsReference && takesDesignators
+                        && (element->LeftBrace() != nullptr
+                            || element->assignmentExpression().size() == 1))
+                    {
+                        const std::string fieldName = element->Identifier()->getText();
+                        const bool braced = element->LeftBrace() != nullptr;
+                        const bool isDefault = !braced
+                            && IsDefaultOnlyExpression(element->assignmentExpression(0));
+                        if (!baseMember && isDefault)
+                        {
+                            // Value-initialize; the direct form also takes an explicit constructor.
+                            out.resize(out.size() - 3);
+                            out += "{}";
+                            continue;
+                        }
+                        // A class member may be an opaque array here; ask clang's spelling.
+                        const bool array = targetField != nullptr && (targetField->ConstArraySize > 0
+                            || !targetField->Rare.get().ConstInnerDimensions.empty());
+                        std::string enumSpelling;
+                        const bool unscopedEnum = targetField != nullptr
+                            && compiler->CxxImportedEnumElementSpelling(
+                                targetField->TypeName, enumSpelling);
+                        bool scalar = targetField != nullptr && !array
+                            && (targetField->Pointer || targetField->IsFunctionPointer || unscopedEnum
+                                || LLVMBackend::IsPrimitiveTypeName(
+                                    compiler->ResolveTypeAlias(targetField->TypeName)));
+                        // A scoped enum takes only a literal here (`= 0`); its own values go as written.
+                        if (!scalar && !array && !braced && targetField != nullptr
+                            && compiler->IsCxxEnumField(*targetField))
+                        {
+                            auto* primary = SolePrimaryExpression(element->assignmentExpression(0));
+                            scalar = primary != nullptr && primary->Constant() != nullptr;
+                        }
+                        // A scalar array takes CFlat's element conversions; pointer braces stay.
+                        const bool scalarArray = array
+                            && compiler->CxxSpellingIsNonClassArray(targetSpelling)
+                            && (!braced || (element->initializerList() != nullptr
+                                && (baseMember || !targetField->Pointer)));
+                        bool lateStore = scalarArray || (targetBitfield != nullptr && !braced)
+                            || (baseMember && targetField != nullptr
+                                && compiler->CxxFieldStoresBitwise(*targetField, targetSpelling));
+                        // The base object is fresh, so a const member of it still takes its first value.
+                        if (ownerSlot == nullptr
+                            || (!baseMember && targetField != nullptr && targetField->IsConstObject()))
+                            lateStore = false;
+                        // A call the wrapper runs keeps its place in evaluation order.
+                        const bool passValue = !baseMember && scalar && !braced
+                            && deferrableBraceLeaves.count(element) == 0
+                            && scalarCallLeafTypes.count(element) == 0
+                            && scalarCallConstructionLeaves.count(element) == 0;
+                        if (baseMember && !lateStore)
+                        {
+                            // Clang cannot name it, and omitting it would run its default initializer.
+                            LogErrorContext(element, std::format("C++ brace initializer cannot "
+                                "designate '{}', a base class member, in this position", fieldName));
+                            valid = false;
+                            break;
+                        }
+                        auto data = compiler->dataStructures.find(ownerTypeName);
+                        auto* parentList = dynamic_cast<CFlatParser::InitializerListContext*>(
+                            element->parent);
+                        if ((lateStore || (passValue && targetField != nullptr))
+                            && data != compiler->dataStructures.end() && parentList != nullptr)
+                        {
+                            auto* scratch = compiler->CreateAlloca(data->second.StructType);
+                            const auto& layout = compiler->module->getDataLayout();
+                            compiler->builder->CreateMemSet(scratch, compiler->builder->getInt8(0),
+                                layout.getTypeAllocSize(data->second.StructType), scratch->getAlign());
+                            EmitFieldInitializer(scratch, ownerTypeName, parentList, true, &fieldName);
+                            compiler->RetargetBraceSlotBorrows(scratch, ownerSlot);
+                            if (lateStore && targetBitfield != nullptr)
+                                lateBitfieldStore(data->second, *targetBitfield, ownerSlot, scratch);
+                            else if (lateStore)
+                            {
+                                llvm::Value* dest = braceFieldSlot(ownerSlot, ownerTypeName, fieldName);
+                                llvm::Value* source = braceFieldSlot(scratch, ownerTypeName, fieldName);
+                                const std::string memberType = compiler->ResolveTypeAlias(
+                                    targetField->TypeName);
+                                if (braced && !array && !targetField->Pointer
+                                    && compiler->dataStructures.count(memberType) != 0)
+                                    lateBracedStore(lateBracedStore, memberType, dest, source,
+                                        element->initializerList());
+                                else
+                                    lateFieldStores.push_back(
+                                        { dest, source, compiler->GetType(*targetField) });
+                            }
+                            if (!lateStore)
+                            {
+                                llvm::Type* fieldType = compiler->GetType(*targetField);
+                                LLVMBackend::NamedVariable converted;
+                                converted.TypeAndValue = *targetField;
+                                converted.TypeAndValue.VariableName.clear();
+                                converted.Primary = compiler->builder->CreateLoad(
+                                    fieldType, braceFieldSlot(scratch, ownerTypeName, fieldName));
+                                converted.BaseType = fieldType;
+                                converted.IsRvalue = true;
+                                out += "__cflat_arg_" + std::to_string(braceElements.size()) + "__";
+                                PrepareCxxBraceElement(converted, converted.Primary, false, false,
+                                    targetSpelling, braceElementTargetTypes);
+                                braceElements.push_back(std::move(converted));
+                                braceElementParameterIndices.push_back(elementParameterIndex);
+                            }
+                            else if (baseMember)
+                            {
+                                out.resize(elementStart);
+                                emitted = emittedBefore;
+                            }
+                            else
+                            {
+                                // Value-initialize so no default member initializer runs first.
+                                out.resize(out.size() - 3);
+                                out += "{}";
+                            }
+                            ProcessPlusPlus();
+                            continue;
+                        }
+                    }
                     if (element->initializerList() != nullptr)
                     {
                         if (targetField != nullptr && targetBaseType.empty()
                             && isCxxReferenceAggregateArray(*targetField))
                             appendCxxArray(element->initializerList()->fieldInit(), 0,
                                 *targetField, out);
+                        else if (targetField != nullptr && targetBaseType.empty()
+                            && designatedAggregateRows(*targetField, element->initializerList()->fieldInit()))
+                        {
+                            // Each row of a C++ aggregate array is its own brace list.
+                            llvm::Value* arraySlot = element->Identifier() == nullptr ? nullptr
+                                : braceFieldSlot(ownerSlot, ownerTypeName, targetField->VariableName);
+                            auto* arrayType = arraySlot == nullptr ? nullptr
+                                : llvm::dyn_cast_or_null<llvm::ArrayType>(compiler->GetType(*targetField));
+                            const size_t rank = 1 + targetField->Rare.get().ConstInnerDimensions.size();
+                            auto emitRows = [&](auto&& self,
+                                const std::vector<CFlatParser::FieldInitContext*>& rows, size_t depth,
+                                llvm::Value* levelSlot, llvm::ArrayType* levelType,
+                                const std::string& path) -> void {
+                                out += "{";
+                                for (size_t row = 0; row < rows.size(); ++row)
+                                {
+                                    if (row != 0) out += ", ";
+                                    llvm::Value* rowSlot = nullptr;
+                                    llvm::ArrayType* rowType = nullptr;
+                                    const std::string rowPath = std::format("{}[{}]", path, row);
+                                    if (levelType != nullptr && row < levelType->getNumElements())
+                                    {
+                                        rowSlot = compiler->builder->CreateConstInBoundsGEP2_64(
+                                            levelType, levelSlot, 0, row);
+                                        rowType = llvm::dyn_cast<llvm::ArrayType>(
+                                            levelType->getElementType());
+                                        compiler->NoteBraceNestedSlot(rowSlot, ownerSlot, rowPath);
+                                    }
+                                    const auto inner = rowFields(rows[row]);
+                                    if (depth + 1 < rank)
+                                    {
+                                        self(self, inner, depth + 1, rowSlot, rowType, rowPath);
+                                        continue;
+                                    }
+                                    out += "{";
+                                    pendingOwnerSlot = rowSlot;
+                                    appendFields(inner, out, false, targetField->TypeName,
+                                        elementParameterIndex);
+                                    out += "}";
+                                }
+                                out += "}";
+                            };
+                            emitRows(emitRows, element->initializerList()->fieldInit(), 0, arraySlot,
+                                arrayType, targetField->VariableName);
+                        }
                         else
                         {
                             out += "{";
                             const std::string nestedType = !targetBaseType.empty()
                                 ? targetBaseType : targetField != nullptr
                                     ? targetField->TypeName : std::string();
+                            if (element->Identifier() != nullptr && targetField != nullptr
+                                && targetField->ConstArraySize <= 0)
+                            {
+                                pendingOwnerSlot = braceFieldSlot(
+                                    ownerSlot, ownerTypeName, targetField->VariableName);
+                                compiler->NoteBraceNestedSlot(
+                                    pendingOwnerSlot, ownerSlot, targetField->VariableName);
+                            }
                             appendFields(element->initializerList()->fieldInit(), out, false,
                                 nestedType, elementParameterIndex);
                             out += "}";
@@ -11337,6 +11808,7 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                             if (scalarBraceCall) braceCallTargetType = scalarCall->second;
                             const bool captureBraceCall = !constRefTernary
                                 && armBraceDeferral(element) && callPostfix != nullptr
+                                && !HasOwnNullConditionalLink(callPostfix)
                                 && !braceCallTargetType.empty()
                                 && (scalarBraceCall
                                     || compiler->IsForeignNontrivialCxxClass(braceCallTargetType));
@@ -11652,6 +12124,18 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                     constructorError = std::format(
                         "C++ class '{}' has no constructor accepting this brace list",
                         compiler->DisplayCxxClassName(typeName));
+                if (diagnosticList != nullptr && slotValue != nullptr
+                    && compiler->builder->GetInsertBlock() != nullptr)
+                {
+                    // Every diagnostic is fatal: this returns only when the field pass is silent.
+                    llvm::SaveAndRestore<bool> diagnosing(diagnosingDesignatedCxxList_, true);
+                    compiler->RestoreMovedState(*movedBeforeElements);
+                    compiler->DiscardOwnedTempsSince(*tempsBeforeElements);
+                    for (const std::string& name : diagnosticDesignators)
+                        EmitFieldInitializer(slotValue, typeName, diagnosticList, false, &name);
+                    if (diagnosticDesignators.empty())
+                        EmitFieldInitializer(slotValue, typeName, diagnosticList, false);
+                }
                 LogErrorContext(errorContext, constructorError);
                 return true;
             }
@@ -11774,6 +12258,26 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
             compiler->SetCurrentDebugLocation(errorContext->getStart()->getLine());
             compiler->CreateOverloadedFunctionCall(wrapperName, wrapperArguments);
             boundTempUnwind.Release();
+            for (const auto& store : lateFieldStores)
+            {
+                const auto& layout = compiler->module->getDataLayout();
+                const llvm::Align align = layout.getABITypeAlign(store.Type);
+                if (store.BitWindow != 0)
+                {
+                    auto* wordType = compiler->GetBitfieldWordType(store.Type);
+                    auto* kept = compiler->builder->CreateAnd(
+                        compiler->LoadBitfieldWord(store.Dest, store.Type),
+                        cflat_llvm::GetIntTruncated(wordType, ~store.BitWindow));
+                    auto* bits = compiler->builder->CreateAnd(
+                        compiler->LoadBitfieldWord(store.Source, store.Type),
+                        cflat_llvm::GetIntTruncated(wordType, store.BitWindow));
+                    compiler->StoreBitfieldWord(store.Dest, store.Type,
+                        compiler->builder->CreateOr(kept, bits));
+                    continue;
+                }
+                compiler->builder->CreateMemCpy(store.Dest, align, store.Source, align,
+                    layout.getTypeAllocSize(store.Type));
+            }
             return true;
         }
 
@@ -13354,15 +13858,49 @@ bool MainListener::AdoptRegisterOwnedCallTemp(LLVMBackend* compiler, const LLVMB
                                               llvm::Value* dest, const std::string& typeName)
 {
         if (source.TypeAndValue.Pointer || source.Storage == nullptr
-            || source.Storage == dest || !compiler->IsRegisterReturnTemp(source.Storage)
+            || source.Storage == dest
+            || !(compiler->IsRegisterReturnTemp(source.Storage)
+                || compiler->IsNullConditionalCallTemp(source.Storage))
             || !compiler->IsImportedOwningCxxClass(typeName)
             || compiler->ResolveTypeAlias(source.TypeAndValue.TypeName)
                 != compiler->ResolveTypeAlias(typeName))
             return false;
+        compiler->NoteAdoptedNullConditionalSlot(source.Storage, dest);
         source.Storage->replaceAllUsesWith(dest);
         compiler->UnregisterOwnedStructTemp(source.Storage);
         compiler->pendingCxxSretDest_ = nullptr;
         compiler->pendingCxxSretTypeName_.clear();
+        compiler->lastCxxRetTemp_ = nullptr;
+        compiler->lastCxxRetValue_ = nullptr;
+        return true;
+}
+
+// A `?.` result still in its call's temp is built in the fresh slot `dest` instead: rename the temp.
+bool MainListener::AdoptNullConditionalCallTemp(LLVMBackend* compiler, const LLVMBackend::NamedVariable& source,
+                                                llvm::Value* dest, const std::string& typeName)
+{
+        if (dest == nullptr || source.Storage == dest || source.TypeAndValue.Pointer || source.IsExplicitMove
+            || !compiler->IsNullConditionalCallTemp(source.Storage)
+            || compiler->ResolveTypeAlias(source.TypeAndValue.TypeName)
+                != compiler->ResolveTypeAlias(typeName))
+            return false;
+        // A constant element address is computed late: it must precede the writes into the temp.
+        auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(dest);
+        if (gep != nullptr && gep->hasAllConstantIndices())
+            if (auto* base = llvm::dyn_cast<llvm::AllocaInst>(gep->getPointerOperand());
+                base != nullptr && base->getParent() == &base->getFunction()->getEntryBlock())
+                gep->moveAfter(base);
+        // The CFG is still open here, so no DominatorTree.
+        std::optional<llvm::DominatorTree> unused;
+        if (auto* inst = llvm::dyn_cast<llvm::Instruction>(dest))
+            for (auto* user : source.Storage->users())
+                if (auto* use = llvm::dyn_cast<llvm::Instruction>(user);
+                    use != nullptr && (use->getParent() == inst->getParent() ? !inst->comesBefore(use)
+                        : !compiler->OwnedTempDominatesHere(inst->getParent(), use->getParent(), unused)))
+                    return false;
+        compiler->NoteAdoptedNullConditionalSlot(source.Storage, dest);
+        source.Storage->replaceAllUsesWith(dest);
+        compiler->UnregisterOwnedStructTemp(source.Storage);
         compiler->lastCxxRetTemp_ = nullptr;
         compiler->lastCxxRetValue_ = nullptr;
         return true;
@@ -13667,8 +14205,11 @@ bool MainListener::TryDeclareForeignCxxLocal(CFlatParser::InitDeclaratorContext*
             }
             return constructionElement;
         };
+        // Designators into an imported aggregate that must be built in place take the wrapper too.
         if (hasKeyedInitializers || (hasCxxFieldDesignators
-            && !hasCxxReferenceMember && !designatedInPlace()))
+            && !hasCxxReferenceMember && !designatedInPlace()
+            && (!compiler->CxxAggregateBracesBuildInPlace(typeName)
+                || CxxDesignationNeedsFieldPath(typeName, declarationBraceFields, direct))))
             return false;
         // Depending on the initializer alternative selected by ANTLR, `default` may be exposed
         // as the rule token or as a single assignment-expression child.

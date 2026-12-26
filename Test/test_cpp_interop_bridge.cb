@@ -95,6 +95,8 @@ import cpp "library/cpp_interop_poly.cpp";
 import cpp "library/cpp_interop_virtbrace.h";
 import cpp "library/cpp_interop_override_abi.h";
 import cpp "library/cpp_interop_override_trivial_abi.h";
+import cpp "library/cpp_interop_ctor_byvalue.h";
+import cpp "library/cpp_interop_ncdbl.h";
 import cpp "library/cpp_interop_discard_move.h";
 import cpp "library/cpp_ovrmove.hpp";
 // The CFlat-defined [cpp] structs below derive from C++ class-template specializations, and
@@ -317,6 +319,7 @@ import cpp "library/cpp_interop_lastuse.h";
 import cpp "library/cpp_interop_arrayelem.h";
 import cpp "library/cpp_prvarg_template.hpp";
 import cpp "library/cpp_braceprv.hpp";
+import cpp "library/cpp_desigbrace.hpp";
 import cpp "library/cpp_cachekey_box.hpp";
 import cpp "library/cpp_cachekey_leaf_dbl.hpp";
 import cpp "library/cpp_cachekey_macro_bind.hpp" define "CKEYM_LIMIT=41";
@@ -4948,6 +4951,380 @@ void triR3ThrowCopy()
     int v = cppot.tri_bomb_take(t, cppot.tri_empty_counts(), t);
 }
 
+// CPPCTORARG r1: a [cpp] struct constructor with a by-value C++ class parameter takes the caller's object by
+// address (no copy), and the C++ constructor owns its destruction, as clang does for the same hand-written
+// class. Counts are pinned to a clang++ -std=c++20 mirror of these shapes (cppcb.enc, see the header).
+struct CtorR1One : cppcb.Vb { int k = 0; CtorR1One(cppcb.Ord u) { k = u.get(); } };
+struct CtorR1Amp : cppcb.Vb { int k = 0; CtorR1Amp(cppcb.Amp u) { k = u.get(); } };
+struct CtorR1Fix : cppcb.Vb { int k = 0; CtorR1Fix(cppcb.Fix u) { k = u.get(); } };
+struct CtorR1Two : cppcb.Vb { int k = 0; CtorR1Two(cppcb.Ord a, cppcb.Ord b) { k = a.get() * 10 + b.get(); } };
+struct CtorR1IntArg : cppcb.Vb { int k = 0; CtorR1IntArg(cppcb.Ord a, int x) { k = a.get() + x; } };
+struct CtorR1ArgInt : cppcb.Vb { int k = 0; CtorR1ArgInt(int x, cppcb.Ord a) { k = a.get() + x; } };
+struct CtorR1Default : cppcb.Vb { int k = 0; CtorR1Default(cppcb.Ord a, int x = 7) { k = a.get() + x; } };
+struct CtorR1Field : cppcb.Vb { cppcb.Ord f; int k = 0; CtorR1Field(cppcb.Ord u) { f = move u; k = f.get(); } };
+struct CtorR1Dtor : cppcb.Vb { int k = 0; CtorR1Dtor(cppcb.Ord u) { k = u.get(); } ~CtorR1Dtor() { cppcb.bump(); } };
+struct CtorR1Throw : cppcb.Vb { int k = 0; CtorR1Throw(cppcb.Ord u) { k = u.get(); cppcb.throwing(); } };
+struct CtorR1Tri : cppcb.Vb { int k = 0; CtorR1Tri(cppcb.Tri u) { k = u.get(); } };
+struct CtorR1Uni : cppcb.Vb { int k = 0; CtorR1Uni(cppcb.Uni u) { k = u.get(); } };
+struct CtorR1Hold : cppcb.Vb { CtorR1One inner = CtorR1One(cppcb.ordMake(3)); int z = 0; };
+struct CtorR1Ptr : cppcb.Vb { int k = 0; CtorR1Ptr(cppcb.Ord* u) { k = u->get(); } };
+void ctorR1ThrowBody() { CtorR1Throw d = CtorR1Throw(cppcb.ordMake(3)); }
+void ctorR1ThrowLater() { CtorR1Two d = CtorR1Two(cppcb.ordMake(3), cppcb.Ord(99)); }
+// NCDBL r1: the later argument throws after the `?.` Ord argument was built.
+int ncd_throw_fn()
+{
+    return ncdbl.take_then_throw(ncdbl.mkptr(1)?.m(3), ncdbl.throw_if_neg(-1));
+}
+
+// Block DESIGBRACE. Designated braces into an imported aggregate that owns a class build one object
+// per field, in place, as clang's `T{.f = ...}`. Each leg returns -1 on a value mismatch, else
+// the encoded counts (c*1000 + cp*100 + mv*10 + d) that clang++ -std=c++20 gives for the same shape.
+// Fixture: Test/library/cpp_desigbrace.hpp.
+struct COCD { dbr.FCD i; int z = 4; };
+struct DesigFdefCd { dbr.FCD s = {.t = dbr.mk_CD(), .k = 3}; int q = 1; };
+dbr.FCD desigRetCd() { return {.t = dbr.mk_CD(), .k = 3}; }
+int desig_flat_cd()
+{
+    dbr.drain();
+    { dbr.FCD s = {.t = dbr.mk_CD(), .k = 3}; if (s.t.v != 7 || s.k != 3) return -1; }
+    return dbr.drain();
+}
+int desig_nest2_cd_lval()
+{
+    dbr.drain();
+    { dbr.CntDC src = dbr.mk_CD(); dbr.OCD s = {.i = {.t = src, .k = 3}, .z = 4};
+      if (s.i.t.v != 7 || s.i.k != 3 || s.z != 4) return -1; }
+    return dbr.drain();
+}
+int desig_nest3_cd()
+{
+    dbr.drain();
+    { dbr.PCD s = {.i = {.i = {.t = dbr.mk_CD(), .k = 3}, .z = 4}, .w = 5};
+      if (s.i.i.t.v != 7 || s.i.i.k != 3 || s.w != 5) return -1; }
+    return dbr.drain();
+}
+int desig_cfl2_cd_move()
+{
+    dbr.drain();
+    { dbr.CntDC src = dbr.mk_CD(); COCD s = {.i = {.t = move src, .k = 3}, .z = 4};
+      if (s.i.t.v != 7 || s.i.k != 3 || s.z != 4) return -1; }
+    return dbr.drain();
+}
+int desig_arr_cd()
+{
+    dbr.drain();
+    { dbr.ACD s = {.a = {{.t = dbr.mk_CD(), .k = 3}, {.t = dbr.mk_CD(), .k = 4}}, .z = 6};
+      if (s.a[0].t.v != 7 || s.a[1].k != 4 || s.z != 6) return -1; }
+    return dbr.drain();
+}
+int desig_new_cd()
+{
+    dbr.drain();
+    { dbr.FCD* p = new dbr.FCD{.t = dbr.CntDC(7), .k = 3};
+      if (p->t.v != 7 || p->k != 3) return -1; delete p; }
+    return dbr.drain();
+}
+int desig_ret_cd()
+{
+    dbr.drain();
+    { dbr.FCD s = desigRetCd(); if (s.t.v != 7 || s.k != 3) return -1; }
+    return dbr.drain();
+}
+int desig_fdef_cd()
+{
+    dbr.drain();
+    { DesigFdefCd d; if (d.s.t.v != 7 || d.s.k != 3 || d.q != 1) return -1; }
+    return dbr.drain();
+}
+int desig_flat_cn_omitk()
+{
+    dbr.drain();
+    { dbr.FCN s = {.t = dbr.CntND(7)}; if (s.t.v != 7 || s.k != 9) return -1; }
+    return dbr.drain();
+}
+int desig_cfl2_cd_brace()
+{
+    dbr.drain();
+    { COCD s = {.i = {.t = {7}, .k = 3}, .z = 4}; if (s.i.t.v != 7 || s.i.k != 3 || s.z != 4) return -1; }
+    return dbr.drain();
+}
+int desig_nest2_cn_brace()
+{
+    dbr.drain();
+    { dbr.OCN s = {.i = {.t = {7}, .k = 3}, .z = 4}; if (s.i.t.v != 7 || s.i.k != 3 || s.z != 4) return -1; }
+    return dbr.drain();
+}
+int desig_flat_tv()
+{
+    dbr.drain();
+    { dbr.FTV s = {.t = dbr.mk_TV(), .k = 3}; if (s.t.v != 7 || s.k != 3) return -1; }
+    return dbr.drain();
+}
+int desig_flat_ls_string()
+{
+    dbr.drain();
+    { dbr.FLS s = {.t = dbr.mk_LS(), .k = 3}; if ((int)s.t.size() != 49 || s.k != 3) return -1; }
+    return dbr.drain();
+}
+struct DesigKeep { dbr.FCD f; int z = 3; DesigKeep() { this.f.t.v = 4; } };
+struct DesigHold { dbr.FCD f; int z = 3; };
+struct DesigDefK { dbr.FCD f = {.k = 8}; int z = 3; };
+struct DesigDefT { dbr.FCD f = {.t = dbr.CntDC(7)}; int z = 3; };
+struct DesigCtor { int x = 0; DesigCtor() { this.x = 11; } };
+struct DesigBeside { DesigCtor c; dbr.FCD f; };
+struct DesigVirt { dbr.FCN f; int z = 3; };
+int desig_ctor_built_override()
+{
+    dbr.drain();
+    { DesigKeep h = {.f = {.k = 5}}; if (h.f.t.v != 4 || h.f.k != 5 || h.z != 3) return -1; }
+    return dbr.drain();
+}
+int desig_cfl_new_omitted()
+{
+    dbr.drain();
+    { DesigHold* h = new DesigHold{.f = {.k = 5}}; if (h->f.t.v != 0 || h->f.k != 5) return -1; delete h; }
+    return dbr.drain();
+}
+int desig_fdef_omit_class()
+{
+    dbr.drain();
+    { DesigDefK d; if (d.f.t.v != 0 || d.f.k != 8 || d.z != 3) return -1; }
+    return dbr.drain();
+}
+int desig_fdef_omit_scalar()
+{
+    dbr.drain();
+    { DesigDefT d; if (d.f.t.v != 7 || d.f.k != 9 || d.z != 3) return -1; }
+    return dbr.drain();
+}
+int desig_beside_ctor_field()
+{
+    dbr.drain();
+    { DesigBeside h = {.f = {.t = dbr.mk_CD()}}; if (h.c.x != 11 || h.f.t.v != 7 || h.f.k != 9) return -1; }
+    return dbr.drain();
+}
+int desig_virtual_no_default()
+{
+    dbr.drain();
+    { dbr.VBase* b = dbr.mk_vder();
+      dbr.FCN g = {.t = b->n(), .k = 1}; DesigVirt h = {.f = {.t = b->n(), .k = 2}};
+      if (g.t.v != 4 || g.k != 1 || h.f.t.v != 4 || h.f.k != 2) return -1; }
+    return dbr.drain();
+}
+// A plain aggregate keeps CFlat's own store conversions (a literal into a char array).
+int desig_plain_char_array()
+{
+    dbr.Plain p = {.name = "abc", .k = 2};
+    return (int)p.name[1] * 10 + p.k;
+}
+struct DesigMix { dbr.Mix m; int z = 3; };
+struct DesigMixDef { dbr.Mix m = {.n = "cd", .k = default, .f = (int q) => { return q * 4; }}; };
+int desig_char_array_beside_class()
+{
+    dbr.drain();
+    { dbr.Mix a = {.n = "abc", .t = dbr.CntDC(3)};
+      DesigMix h = {.m = {.n = "abc", .t = dbr.CntDC(4)}};
+      if ((int)a.n[1] != 98 || (int)a.n[3] != 0 || a.t.v != 3 || (int)h.m.n[2] != 99 || h.m.t.v != 4) return -1; }
+    return dbr.drain();
+}
+int desig_default_beside_class()
+{
+    dbr.drain();
+    { dbr.CntDC l = dbr.CntDC(6);
+      dbr.Mix a = {.k = default, .t = l};
+      if (a.k != 0 || a.t.v != 6) return -1; }
+    return dbr.drain();
+}
+int desig_lambda_beside_class()
+{
+    dbr.drain();
+    { dbr.Mix a = {.f = (int q) => { return q + 1; }};
+      if (a.f(4) != 5 || a.k != 5) return -1; }
+    return dbr.drain();
+}
+int desig_string_beside_class()
+{
+    dbr.drain();
+    { string s = "ab" + "cd";
+      dbr.Mix a = {.s = s, .t = dbr.CntDC(3)};
+      if (a.s[3] != 'd' || a.t.v != 3) return -1; }
+    return dbr.drain();
+}
+int desig_late_store_sites()
+{
+    dbr.drain();
+    { dbr.Mix* p = new dbr.Mix{.n = "xy", .k = default};
+      DesigMixDef d;
+      int bad = (int)p.n[1] != 121 || p.k != 0 || (int)d.m.n[1] != 100 || d.m.k != 0 || d.m.f(2) != 8;
+      delete p;
+      if (bad != 0) return -1; }
+    return dbr.drain();
+}
+int desig_base_union_enum_beside_class()
+{
+    dbr.drain();
+    { dbr.MixD a = {.a = 7, .t = dbr.CntDC(1)};
+      dbr.MixU u = {.u = {.i = 9}, .h = 1};
+      if (a.a != 7 || a.k != 2 || a.t.v != 1 || u.u.i != 9 || (int)u.h != 1) return -1; }
+    return dbr.drain();
+}
+int desig_unnamed_type_member()
+{
+    dbr.drain();
+    { dbr.Unn a = {.in1 = {.t = dbr.CntDC(3), .k = 7}, .a = {{.k = 1}, {.k = 2}}};
+      if (a.in1.t.v != 3 || a.in1.k != 7 || a.a[1].k != 2 || a.z != 1) return -1; }
+    return dbr.drain();
+}
+int desig_rows_any_rank()
+{
+    dbr.drain();
+    { dbr.Rows a = {.g = {{{.k = 1}, {.k = 2}}, {{.k = 3}, {.t = dbr.CntDC(9)}}},
+                    .h = {{{{.k = 7}, {.k = 8}}}}};
+      if (a.g[1][0].k != 3 || a.g[1][1].t.v != 9 || a.g[1][1].k != 5 || a.h[0][0][1].k != 8) return -1; }
+    return dbr.drain();
+}
+int desig_base_plain_members()
+{
+    dbr.drain();
+    { dbr.PodB p; p.a = 6;
+      dbr.DerB a = {.pd = {.a = 4}, .ar = {1, 2, 6}, .fl = {1, 2}, .t = dbr.CntDC(3)};
+      dbr.DerB b = {.pd = p};
+      if (a.pd.a != 4 || a.pd.b != 2 || a.ar[2] != 6 || (int)a.fl[1] != 2 || a.t.v != 3) return -1;
+      if (b.pd.a != 6 || b.pd.b != 2 || b.ar[0] != 0) return -2;
+      dbr.MixD* m = new dbr.MixD{.a = 7, .t = dbr.CntDC(1)};
+      int bad = m.a != 7 || m.k != 2 || m.t.v != 1;
+      delete m;
+      if (bad != 0) return -3; }
+    return dbr.drain();
+}
+struct DesigUHold { dbr.DerU d; int z = 1; };
+struct DesigThrowHold { dbr.DerU d; dbr.CntDC t; int z = 1; };
+struct DesigUDefault { dbr.DerU d = {.name = dbr.mkLong(), .t = dbr.CntDC(2)}; int z = 1; };
+int desig_base_const_member()
+{
+    dbr.drain();
+    { dbr.DerK a = {.kk = 8, .t = dbr.CntDC(1)};
+      dbr.DerK b = {.kp = {.b = 5}, .kk = default};
+      if (a.kk != 8 || a.kp.a != 1 || a.t.v != 1 || b.kk != 0 || b.kp.b != 5) return -1; }
+    return dbr.drain();
+}
+int desig_empty_row()
+{
+    dbr.drain();
+    { dbr.Rows a = {.g = {{{}, {.k = 3}}, {}}, .z = 2};
+      if (a.g[0][0].k != 5 || a.g[0][1].k != 3 || a.g[1][1].k != 5 || a.z != 2) return -1; }
+    return dbr.drain();
+}
+// A temporary into a class member of a base is moved in once, wherever the object is built.
+int desig_base_class_temporary()
+{
+    dbr.drain();
+    { dbr.DerU a = {.up = std.make_unique<int>(4), .name = dbr.mkLong(), .t = dbr.CntDC(1)};
+      DesigUHold h = {.d = {.name = dbr.mkLong(), .t = dbr.CntDC(1)}};
+      DesigUDefault f = default;
+      DesigUHold n = {.d = {.up = std.make_unique<int>(6)}};
+      if (*a.up != 4 || (int)a.name.size() != 50 || a.k != 2) return -1;
+      if ((int)h.d.name.size() != 50 || h.d.k != 2 || h.d.t.v != 1) return -2;
+      if ((int)f.d.name.size() != 50 || f.d.k != 2 || f.d.t.v != 2) return -3;
+      if (*n.d.up != 6 || (int)n.d.name.size() != 2 || n.d.k != 2) return -4; }
+    // Every object built is destroyed once, on whichever path it was built.
+    int live = dbr.c + dbr.cp + dbr.mv - dbr.d;
+    dbr.drain();
+    return live;
+}
+// The object built for the named base member is destroyed when a later value throws.
+int desig_throw_beside()
+{
+    DesigThrowHold h = {.d = {.name = dbr.mkLong()}, .t = dbr.CntDC(ncdbl.throw_if_neg(-1))};
+    return 0;
+}
+int desig_throw_inside()
+{
+    DesigUHold h = {.d = {.name = dbr.mkLong(), .t = dbr.CntDC(ncdbl.throw_if_neg(-1))}};
+    return 0;
+}
+// A std member nothing has used yet is destroyed too when the brace beside it throws.
+int desig_throw_std_member()
+{
+    dbr.DerV a = {.sp = dbr.mkShared(), .in1 = {.a = ncdbl.throw_if_neg(-1)}};
+    return 0;
+}
+int desig_std_member_unwound()
+{
+    dbr.drain();
+    int r = ncdbl.guard(desig_throw_std_member);
+    int live = dbr.c + dbr.cp + dbr.mv - dbr.d;
+    dbr.drain();
+    return r * 100 + live;
+}
+// A nested brace beside a member CFlat cannot bind compiles while nothing names the member.
+int desig_unbindable_member()
+{
+    dbr.drain();
+    { dbr.FnKeep a = {.in1 = {.a = 4}, .k = 3};
+      if (a.in1.a != 4 || a.in1.k != 2 || a.k != 3) return -1; }
+    int live = dbr.c + dbr.cp + dbr.mv - dbr.d;
+    dbr.drain();
+    return live;
+}
+// Rows replaced in an object already built are destroyed once when a later row throws.
+struct DesigRowHold { dbr.DerL d; int z = 1; };
+int desig_throw_row()
+{
+    DesigRowHold h = {.d = {.name = dbr.mkLong(), .r = {{.t = dbr.CntDC(1)}, {.t = dbr.CntDC(ncdbl.throw_if_neg(-1))}}}};
+    return 0;
+}
+int desig_row_unwound()
+{
+    dbr.drain();
+    int r = ncdbl.guard(desig_throw_row);
+    int live = dbr.c + dbr.cp + dbr.mv - dbr.d;
+    dbr.drain();
+    return r * 100 + live;
+}
+// `T{}` is refused for an explicit member constructor; the class still has a default constructor.
+struct DesigEHold { dbr.DerE d; int z = 1; };
+int desig_explicit_member_seed()
+{
+    DesigEHold h = {.d = {.name = dbr.mkLong(), .k = 3}};
+    return (int)h.d.name.size() * 100 + h.d.e.v * 10 + h.d.k;
+}
+int desig_base_member_unwound()
+{
+    dbr.drain();
+    int r = ncdbl.guard(desig_throw_beside) * 10 + ncdbl.guard(desig_throw_inside);
+    int built = dbr.c + dbr.cp + dbr.mv;
+    int live = built - dbr.d;
+    dbr.drain();
+    return built >= 2 && live == 0 ? r : 100 + live;
+}
+int desig_base_class_member()
+{
+    dbr.drain();
+    { std.string s = "nm";
+      dbr.DerS a = {.name = s, .a = 7, .t = dbr.CntDC(1)};
+      if (a.name.size() != 2 || a.a != 7 || a.k != 2 || a.t.v != 1) return -1; }
+    dbr.drain();
+    return 0;
+}
+int desig_non_aggregate_member()
+{
+    dbr.drain();
+    { dbr.HasNonAgg a = {.na = {.a = 4}, .t = dbr.CntDC(3)};
+      if (a.na.a != 4 || a.na.b != 2 || a.t.v != 3) return -1; }
+    dbr.drain();
+    return 0;
+}
+int desig_cflat_conversions()
+{
+    dbr.drain();
+    int i = 5;
+    { dbr.Conv a = {.a = i, .b = i, .f = &i, .u = {i, 1}, .sc = 0, .scs = {0, 0}, .hs = {1, 0},
+                    .t = dbr.CntDC(2)};
+      if ((int)a.a != 5 || (int)a.b != 5 || !a.f || (int)a.u[0] != 5 || (int)a.u[1] != 1) return -1;
+      if ((int)a.sc != 0 || (int)a.scs[1] != 0 || (int)a.hs[0] != 1 || a.t.v != 2) return -2; }
+    return dbr.drain();
+}
 extern int main(int argc, char** argv)
 {
     // Win64 keeps the existing SEH trampoline and does not emit the C++ guard, so the
@@ -10462,5 +10839,222 @@ extern int main(int argc, char** argv)
     }
     if (bridge_passed - triR2StartPassed != bridge_checks - triR2StartChecks)
         return 2131;
+    // ---- CPPCTORARG r1: by-value C++ class parameters of [cpp] struct constructors (2132) ----------
+    int cpR1StartChecks = bridge_checks;
+    int cpR1StartPassed = bridge_passed;
+    {
+        int v = 0;
+        cppcb.reset();
+        { CtorR1One d = CtorR1One(cppcb.ordMake(3)); v = d.k; }
+        bridge_check("CPPCTORARG r1 one temporary", cppcb.enc(v), 10003);
+        cppcb.reset(); v = 0;
+        { CtorR1Amp d = CtorR1Amp(cppcb.Amp(5)); v = d.k; }
+        bridge_check("CPPCTORARG overloaded address-of", cppcb.enc(v), 10005);
+        cppcb.reset(); v = 0;
+        { CtorR1Fix d = CtorR1Fix(cppcb.Fix(6)); v = d.k; }
+        bridge_check("CPPCTORARG no copy constructor", cppcb.enc(v), 6);
+        cppcb.reset(); v = 0;
+        { cppcb.Ord c = cppcb.ordMake(3); CtorR1One d = CtorR1One(c); v = d.k; }
+        bridge_check("CPPCTORARG r1 one named copies", cppcb.enc(v), 1020003);
+        cppcb.reset(); v = 0;
+        { cppcb.Ord c = cppcb.ordMake(3); CtorR1One d = CtorR1One(move c); v = d.k; }
+        bridge_check("CPPCTORARG r1 one moved", cppcb.enc(v), 120003);
+        cppcb.reset(); v = 0;
+        { CtorR1One* p = new CtorR1One(cppcb.ordMake(3)); v = p->k; delete p; }
+        bridge_check("CPPCTORARG r1 one new delete", cppcb.enc(v), 10003);
+        cppcb.reset(); v = 0;
+        { CtorR1Two d = CtorR1Two(cppcb.ordMake(3), cppcb.ordMake(4)); v = d.k; }
+        bridge_check("CPPCTORARG r1 two class", cppcb.enc(v), 20034);
+        cppcb.reset(); v = 0;
+        { CtorR1IntArg d = CtorR1IntArg(cppcb.ordMake(3), 4); v = d.k; }
+        bridge_check("CPPCTORARG r1 class then int", cppcb.enc(v), 10007);
+        cppcb.reset(); v = 0;
+        { CtorR1ArgInt d = CtorR1ArgInt(4, cppcb.ordMake(3)); v = d.k; }
+        bridge_check("CPPCTORARG r1 int then class", cppcb.enc(v), 10007);
+        cppcb.reset(); v = 0;
+        { CtorR1Default d = CtorR1Default(cppcb.ordMake(3)); v = d.k; }
+        bridge_check("CPPCTORARG r1 default argument", cppcb.enc(v), 10010);
+        cppcb.reset(); v = 0;
+        { CtorR1Field d = CtorR1Field(cppcb.ordMake(3)); v = d.k; }
+        bridge_check("CPPCTORARG r1 moved into field", cppcb.enc(v), 120003);
+        cppcb.reset(); v = 0;
+        { CtorR1Hold h; v = h.inner.k; }
+        bridge_check("CPPCTORARG r1 field of another struct", cppcb.enc(v), 10003);
+        cppcb.reset(); v = 0;
+        { CtorR1Dtor d = CtorR1Dtor(cppcb.ordMake(3)); v = d.k; }
+        bridge_check("CPPCTORARG r1 own destructor", cppcb.enc(v), 10103);
+        cppcb.reset(); v = 0;
+        { cppcb.Ord c = cppcb.ordMake(3); CtorR1Ptr d = CtorR1Ptr(&c); v = d.k; }
+        bridge_check("CPPCTORARG r1 pointer parameter guard", cppcb.enc(v), 10003);
+        cppcb.reset(); v = 0;
+        { CtorR1Tri d = CtorR1Tri(cppcb.Tri(3)); v = d.k; }
+        bridge_check("CPPCTORARG r1 trivial_abi temporary", cppcb.enc(v), 10003);
+        cppcb.reset(); v = 0;
+        { cppcb.Tri t = cppcb.Tri(3); CtorR1Tri d = CtorR1Tri(t); v = d.k; }
+        bridge_check("CPPCTORARG r1 trivial_abi named", cppcb.enc(v), 1020003);
+        cppcb.reset(); v = 0;
+        { CtorR1Uni d = CtorR1Uni(cppcb.Uni(3)); v = d.k; }
+        bridge_check("CPPCTORARG r1 move-only temporary", cppcb.enc(v), 10003);
+        cppcb.reset(); v = 0;
+        { cppcb.Uni c = cppcb.Uni(3); CtorR1Uni d = CtorR1Uni(move c); v = d.k; }
+        bridge_check("CPPCTORARG r1 move-only moved", cppcb.enc(v), 120003);
+        cppcb.reset();
+        v = cppcb.guard(ctorR1ThrowBody);
+        bridge_check("CPPCTORARG r1 body throws", cppcb.enc(v), 10001);
+        cppcb.reset();
+        v = cppcb.guard(ctorR1ThrowLater);
+        bridge_check("CPPCTORARG r1 later argument throws", cppcb.enc(v), 10001);
+    }
+    if (bridge_passed - cpR1StartPassed != bridge_checks - cpR1StartChecks)
+        return 2132;
+    // ---- NCDBL r1: a `?.` call returning an ordinary C++ class has one owner (2133) -----------------
+    // clang++ -std=c++20 on the same statements. The brace and new legs assert value and live only:
+    // clang elides a move and a destructor there, CFlat does not yet (see the NCDBL report).
+    int ncdStartChecks = bridge_checks;
+    int ncdStartPassed = bridge_passed;
+    {
+        ncdbl.Mk* ncdQ = ncdbl.mkptr(1);
+        ncdbl.Mk* ncdNull = ncdbl.mkptr(0);
+        int ncdC = argc > 0 ? 1 : 0;
+        int ncdV = 0;
+        ncdbl.reset();
+        { ncdbl.Ord a = ncdbl.mkptr(1)?.m(3); ncdbl.Ord b = a; }
+        bridge_check("NCDBL r1 bound call copy dtors", ncdbl.counts(), 1020);
+        ncdbl.reset();
+        { auto a = ncdbl.mkptr(1)?.m(3); ncdbl.Ord b = a; }
+        bridge_check("NCDBL r1 auto bound call copy dtors", ncdbl.counts(), 1020);
+        ncdbl.reset();
+        { ncdbl.Ord a = ncdQ?.m(3).plus(1); }
+        bridge_check("NCDBL r1 chained method dtors", ncdbl.counts(), 20);
+        bridge_check("NCDBL r1 chained method value", ncdQ?.m(3).plus(1).val(), 5);
+        ncdbl.reset();
+        ncdV = ncdbl.take_val(ncdbl.mkptr(1)?.m(3));
+        bridge_check("NCDBL r1 by-value argument dtors", ncdbl.counts(), 10);
+        bridge_check("NCDBL r1 by-value argument value", ncdV, 4);
+        ncdbl.reset();
+        ncdV = ncdbl.take_ref(ncdQ?.m(3));
+        bridge_check("NCDBL r1 const ref argument dtors", ncdbl.counts(), 10);
+        bridge_check("NCDBL r1 const ref argument value", ncdV, 4);
+        ncdbl.reset();
+        ncdV = ncdbl.take_two(ncdQ?.m(3), ncdQ?.m(4));
+        bridge_check("NCDBL r1 two arguments dtors", ncdbl.counts(), 20);
+        bridge_check("NCDBL r1 two arguments value", ncdV, 45);
+        ncdbl.reset();
+        { ncdbl.Ord* np = new ncdbl.Ord(ncdbl.mkptr(1)?.m(3)); ncdV = np->val(); delete np; }
+        bridge_check("NCDBL r1 new argument live", ncdbl.counts() % 10, 0);
+        bridge_check("NCDBL r1 new argument value", ncdV, 4);
+        ncdbl.reset();
+        { ncdbl.Holder h = {ncdQ?.m(3), 1}; ncdV = h.c.val(); }
+        bridge_check("NCDBL r1 brace element live", ncdbl.counts() % 10, 0);
+        bridge_check("NCDBL r1 brace element value", ncdV, 4);
+        ncdbl.reset();
+        { ncdbl.Ord a = ncdC > 0 ? ncdQ?.m(3) : ncdbl.Ord(4); ncdV = a.val(); }
+        bridge_check("NCDBL r1 ternary arm dtors", ncdbl.counts(), 10);
+        bridge_check("NCDBL r1 ternary arm value", ncdV, 4);
+        ncdbl.reset();
+        { _ = ncdQ?.m(4); }
+        bridge_check("NCDBL r1 discarded dtors", ncdbl.counts(), 10);
+        ncdbl.reset();
+        ncdV = ncdbl.take_val(ncdNull?.m(3));
+        bridge_check("NCDBL r1 null by-value argument dtors", ncdbl.counts(), 0);
+        bridge_check("NCDBL r1 null by-value argument value", ncdV, -1);
+        ncdbl.reset();
+        { _ = ncdNull?.m(4); }
+        bridge_check("NCDBL r1 null discarded dtors", ncdbl.counts(), 0);
+        ncdbl.reset();
+        int ncdT = ncdbl.guard(ncd_throw_fn);
+        bridge_check("NCDBL r1 later argument throws caught", ncdT, -1);
+        bridge_check("NCDBL r1 later argument throws dtors", ncdbl.counts(), 10);
+        // ---- r2: the result is never relocated (self-pointer classes), values as clang++ ----
+        bridge_check("NCDBL r2 self-pointer const ref", ncdbl.slf_ref(ncdQ?.s(3)), 4);
+        bridge_check("NCDBL r2 self-pointer by value", ncdbl.slf_val(ncdQ?.s(3)), 4);
+        { auto a = ncdQ?.s(3); ncdV = a.val(); }
+        bridge_check("NCDBL r2 self-pointer auto bound", ncdV, 4);
+        { ncdbl.Slf a = ncdbl.mkptr(1)?.s(3); ncdV = a.val(); }
+        bridge_check("NCDBL r2 self-pointer call receiver", ncdV, 4);
+        bridge_check("NCDBL r2 self-pointer ternary arm",
+            ncdbl.slf_ref(ncdC > 0 ? ncdQ?.s(3) : ncdbl.slf(4)), 4);
+        { ncdbl.AggS h = {ncdQ?.s(3), 1}; ncdV = h.c.val(); }
+        bridge_check("NCDBL r2 self-pointer brace element", ncdV, 4);
+        bridge_check("NCDBL r2 self-pointer balance", ncdbl.Slf.live, 0);
+        bridge_check("NCDBL r2 list const ref", ncdbl.list_sum(ncdQ?.li(3)), 8);
+        bridge_check("NCDBL r2 list by value", ncdbl.list_val(ncdQ?.li(3)), 8);
+        bridge_check("NCDBL r2 function const ref", ncdbl.fn_ref(ncdQ?.fn(3)), 4);
+        bridge_check("NCDBL r2 function by value", ncdbl.fn_val(ncdQ?.fn(3)), 4);
+        // A `?.` inside an argument leaves the outer call of a brace element built in place.
+        { ncdbl.AggI h = {ncdbl.imm(ncdQ?.k(2)), 1}; ncdV = h.c.val(); }
+        bridge_check("NCDBL r2 brace element with a nested link", ncdV, 3);
+        // A null `?.` arm of `?:` builds nothing, so nothing is destroyed.
+        ncdbl.reset();
+        ncdV = ncdbl.take_val(ncdC > 0 ? ncdNull?.m(3) : ncdbl.mkptr(1)?.m(4));
+        bridge_check("NCDBL r2 ternary null arm dtors", ncdbl.counts(), 0);
+        bridge_check("NCDBL r2 ternary null arm value", ncdV, -1);
+        ncdbl.reset();
+        ncdV = 0;
+        for (int i = 0; i < 4; i++)
+        {
+            ncdbl.Mk* ncdP = i % 2 == 0 ? ncdNull : ncdQ;
+            ncdV += ncdbl.take_ref(i < 3 ? ncdP?.m(3) : ncdbl.mkptr(1)?.m(4));
+        }
+        bridge_check("NCDBL r2 ternary null arm loop value", ncdV, 7);
+        bridge_check("NCDBL r2 ternary null arm loop dtors", ncdbl.counts(), 20);
+        ncdbl.reset();
+        ncdV = ncdbl.take_ref(ncdC > 0 ? ncdNull?.m(3) : ncdNull?.m(4));
+        bridge_check("NCDBL r2 ternary both arms null dtors", ncdbl.counts(), 0);
+        ncdbl.reset();
+        ncdV = ncdbl.take_ref(ncdC > 0 ? ncdQ?.m(3) : ncdQ?.m(4));
+        bridge_check("NCDBL r2 ternary both arms built dtors", ncdbl.counts(), 10);
+        {
+            ncdbl.Slf[2] ncdArr = {ncdbl.mkptr(1)?.s(3), ncdbl.mkptr(1)?.s(4)};
+            ncdV = ncdArr[0].val() * 10 + ncdArr[1].val();
+        }
+        bridge_check("NCDBL r2 self-pointer array elements", ncdV, 45);
+        bridge_check("NCDBL r2 no-destructor self-pointer by value", ncdbl.plain_val(ncdQ?.pl(3)), 4);
+        { auto a = ncdQ?.pl(3); ncdV = a.val(); }
+        bridge_check("NCDBL r2 no-destructor self-pointer auto bound", ncdV, 4);
+    }
+    if (bridge_passed - ncdStartPassed != bridge_checks - ncdStartChecks)
+        return 2133;
+        bridge_check("DESIGBRACE flat C++ aggregate result field", desig_flat_cd(), 1001);
+        bridge_check("DESIGBRACE nested 2 lvalue copy into inner class field", desig_nest2_cd_lval(), 1102);
+        bridge_check("DESIGBRACE nested 3 result field", desig_nest3_cd(), 1001);
+        bridge_check("DESIGBRACE CFlat struct holding C++ aggregate, move field", desig_cfl2_cd_move(), 1012);
+        bridge_check("DESIGBRACE array of C++ aggregates in place", desig_arr_cd(), 2002);
+        bridge_check("DESIGBRACE new of C++ aggregate", desig_new_cd(), 1001);
+        bridge_check("DESIGBRACE return of C++ aggregate", desig_ret_cd(), 1001);
+        bridge_check("DESIGBRACE CFlat field default of C++ aggregate", desig_fdef_cd(), 1001);
+        bridge_check("DESIGBRACE omitted field with default, no default constructor", desig_flat_cn_omitk(), 1001);
+        bridge_check("DESIGBRACE CFlat struct holding C++ aggregate, braced field", desig_cfl2_cd_brace(), 1001);
+        bridge_check("DESIGBRACE nested 2 braced field, no default constructor", desig_nest2_cn_brace(), 1001);
+        bridge_check("DESIGBRACE trivial_abi class field", desig_flat_tv(), 1001);
+        bridge_check("DESIGBRACE std::string field, long value", desig_flat_ls_string(), 0);
+        bridge_check("DESIGBRACE override of a constructor-built field", desig_ctor_built_override(), 1001);
+        bridge_check("DESIGBRACE new CFlat struct, class field omitted", desig_cfl_new_omitted(), 1001);
+        bridge_check("DESIGBRACE field default omitting the class", desig_fdef_omit_class(), 1001);
+        bridge_check("DESIGBRACE field default omitting a scalar", desig_fdef_omit_scalar(), 1001);
+        bridge_check("DESIGBRACE field beside a constructor-bearing struct", desig_beside_ctor_field(), 1001);
+        bridge_check("DESIGBRACE virtual call into no-default class", desig_virtual_no_default(), 2002);
+        bridge_check("DESIGBRACE plain aggregate char array from literal", desig_plain_char_array(), 982);
+        bridge_check("DESIGBRACE char array beside a class", desig_char_array_beside_class(), 2002);
+        bridge_check("DESIGBRACE default beside a class", desig_default_beside_class(), 1102);
+        bridge_check("DESIGBRACE lambda beside a class", desig_lambda_beside_class(), 1001);
+        bridge_check("DESIGBRACE CFlat string beside a class", desig_string_beside_class(), 1001);
+        bridge_check("DESIGBRACE late stores into new and a field default", desig_late_store_sites(), 2002);
+        bridge_check("DESIGBRACE base member, union and enum beside a class", desig_base_union_enum_beside_class(), 2002);
+        bridge_check("DESIGBRACE unnamed-type member designators", desig_unnamed_type_member(), 3003);
+        bridge_check("DESIGBRACE designated rows of 2 and 3 dimensions", desig_rows_any_rank(), 6006);
+        bridge_check("DESIGBRACE plain members declared in a base", desig_base_plain_members(), 3003);
+        bridge_check("DESIGBRACE class member declared in a base", desig_base_class_member(), 0);
+        bridge_check("DESIGBRACE const members declared in a base", desig_base_const_member(), 2002);
+        bridge_check("DESIGBRACE empty rows beside a designated row", desig_empty_row(), 6006);
+        bridge_check("DESIGBRACE temporary into a base class member", desig_base_class_temporary(), 0);
+        bridge_check("DESIGBRACE base object unwound by a later throw", desig_base_member_unwound(), -11);
+        bridge_check("DESIGBRACE std member unwound by a nested brace's throw", desig_std_member_unwound(), -100);
+        bridge_check("DESIGBRACE nested brace beside an unbindable std::function", desig_unbindable_member(), 0);
+        bridge_check("DESIGBRACE replaced rows unwound once", desig_row_unwound(), -100);
+        bridge_check("DESIGBRACE seed of a class with an explicit member constructor", desig_explicit_member_seed(), 5003);
+        bridge_check("DESIGBRACE designator into a non-aggregate member", desig_non_aggregate_member(), 0);
+        bridge_check("DESIGBRACE values CFlat converts before the wrapper", desig_cflat_conversions(), 1001);
+    if (bridge_passed != bridge_checks) return 2001;
     return 0;
 }

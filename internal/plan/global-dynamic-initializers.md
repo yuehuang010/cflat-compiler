@@ -11,8 +11,9 @@ Phase 2 LANDED (box 23 GLOBCXX, fac74be99, 2026-12-22): by-value globals of an i
 A reference member binds a global object, or a number / pointer that gets static storage; a brace list that would bind it to a
 temporary is refused (clang decides it for an omitted member with a default). Still refused: arrays whose elements need a constructor
 at run time, `std.initializer_list`, and `thread_local` class globals with an initializer. Known gaps, older than the phase: an
-anonymous struct / union member ahead of a reference member reads 0; `RH b = {a.r, 1};` and `RH g = {*p, 1};` are refused; reading a
-class through a `const std::string&` / `const std.function&` member (`o.s.c_str()`) crashes the compiler, for locals too.
+anonymous struct / union member ahead of a reference member reads 0; `RH b = {a.r, 1};` and `RH g = {*p, 1};` are refused; a
+`std::function` reference member whose signature has a reference parameter, a pointer to const, a function pointer or another
+`std::function` is refused at its read (REFMEM, 8b417300c): the closure type cannot name that C++ class.
 Phase 3 not started.
 Ruled 2026-12-05 (maintainer accepted the rule-issues pick). Issues:
 `internal/issue/p3/cpp-capturing-closure-to-std-function.md` (file-scope `std.function`),

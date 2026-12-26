@@ -1,0 +1,50 @@
+// Designated braces into an imported C++ aggregate that owns a class: refusals name the element.
+import cpp "cpp_desigbrace.hpp";
+
+struct DesigErrHold { dbr.FCN f; int z = 3; };
+struct DesigErrBase { dbr.DerN d; int z = 3; };
+
+extern int main()
+{
+    i64 wide = 3;
+    // clang only warns on a repeated designator.
+    expect_error("Duplicate field initializer for 'k'") {
+        dbr.FCD a = {.k = 1, .k = 2};
+    }
+    // The omitted class has no default constructor: flat, and inside a CFlat struct.
+    expect_error("C++ brace constructor call 'dbr.FCN' does not match") {
+        dbr.FCN a = {.k = 3};
+    }
+    expect_error("C++ brace constructor call 'dbr.FCN' does not match") {
+        DesigErrHold h = {.f = {.k = 3}};
+    }
+    // The moved element is not reported as used twice: the narrowing element is.
+    expect_error("narrows to the C++ field's 'int'") {
+        dbr.CntDC src = dbr.mk_CD();
+        dbr.FCD a = {.t = move src, .k = wide};
+    }
+    expect_error("narrows to the C++ field's 'int'") {
+        DesigErrHold h = {.f = {.t = dbr.mk_CN(), .k = wide}};
+    }
+    expect_error("has no field named 'nope'") {
+        dbr.FCD a = {.nope = 1};
+    }
+    // A string literal into a class member keeps CFlat's own text.
+    expect_error("cannot initialize C++ class 'dbr.CntDC'") {
+        dbr.FCD a = {.k = 1,
+                     .t = "abc"};
+    }
+    // Where no field pass exists, the base member is refused in CFlat's words.
+    expect_error("cannot designate 'name', a base class member") {
+        std.string s = "nm";
+        dbr.DerS* p = new dbr.DerS{.name = s, .t = dbr.CntDC(1)};
+    }
+    // The base member is stored into a built object, and this class has no default constructor.
+    expect_error("cannot name an inherited or non-aggregate member in this initializer: 'dbr.DerN'") {
+        DesigErrBase h = {.d = {.name = dbr.mkLong(), .t = dbr.CntND(3)}};
+    }
+    // An empty row beside a designated one keeps the row count's own message.
+    expect_error("too many initializers at dimension 1: expected at most 2, got 3") {
+        dbr.Rows a = {.g = {{{.k = 1}, {}}, {}, {}}};
+    }
+}

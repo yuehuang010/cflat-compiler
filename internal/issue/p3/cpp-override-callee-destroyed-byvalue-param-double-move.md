@@ -23,12 +23,9 @@ a `?:` / `?.` / call result is handed to the callee right before the call, also 
   thunk that carries the environment), and a named function whose signature the C++ header registered as a callback.
 - OPEN, exceptions only: a throwing function value that returns such a class destroys it once too often (as before CLOABI; not
   re-measured after TRITEMP).
-- OPEN (found 2026-12-22, any class with a destructor): a `[cpp] struct` constructor with a by-value class parameter. The generated
-  C++ constructor passes a copy to `__cflat_ctor_*`, whose body never destroys it; with an ordinary class the body reads a dead object:
-  ```cflat
-  [cpp] struct D : tt.Vb { int k = 0; D(tt.T u) { k = u.get(); } };   // tt.Vb: any polymorphic C++ base
-  D d = D(tt.mk(3)); int v = d.k;   // clang 3; trivial_abi T: 3 but one T leaks; ordinary T: garbage
-  ```
+- FIXED (box 23 CPPCTORARG, b575b6fd4): a `[cpp] struct` constructor with a by-value class parameter read a dead object (ordinary
+  class) or leaked it (`trivial_abi`). The generated C++ constructor hands over the parameter's own address. Legs: "CtorR1" in
+  Test/test_cpp_interop_bridge.cb. Still open: `_ = move u` on such a parameter destroys it twice, `: rv.Base(move u)` is refused.
 - Quality: for a callee-destroyed but trivially destructible class (every POD class on MS ABI),
   `CloneOverrideBodyKeepingParams` clones an identical body. Reusing the original would avoid the
   duplicate.

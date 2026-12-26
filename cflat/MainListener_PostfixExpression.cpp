@@ -6700,6 +6700,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             std::move(mappedFieldType);
                                     }
                                 }
+                                // A C++ reference member stored as an opaque blob binds its referent here.
+                                Compiler(ctx)->RebindCxxRefMemberField(structVar.TypeAndValue.TypeName,
+                                    primaryIdentifier, static_cast<LLVMBackend::TypeAndValue&>(storedFieldType));
                                 const auto& fieldType = storedFieldType;
 
                                 // Lock-set check: if this field is guarded, verify the lock is held.
@@ -13337,6 +13340,12 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     auto returnType = Compiler(ctx)->lastCallReturnType;
                                     returnType.IsMove = true;
                                     Compiler(ctx)->RegisterOwnedReturnTemp(result, functionName, returnType);
+                                    // Mirror the direct call: an owned string return is also freed at
+                                    // end of expression (the release ledger alone never frees it).
+                                    if (returnType.TypeName == "string" && !returnType.Pointer
+                                        && result->getType() == llvm::StructType::getTypeByName(
+                                            *Compiler(ctx)->context, "string"))
+                                        Compiler(ctx)->RegisterOwnedStringTemp(result);
                                 }
                                 else if (result != nullptr && aliasStringTempMayOwn)
                                 {
@@ -13345,6 +13354,20 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     Compiler(ctx)->RegisterOwnedReturnTemp(
                                         result, functionName, returnType, /*checkDiscard*/ false);
                                     Compiler(ctx)->RegisterOwnedStringTemp(result);
+                                }
+                                // A non-alias string return is freed at end of expression, as for a direct
+                                // call; a borrowed view has its owned bit clear, so the flush skips it.
+                                else if (result != nullptr && !funcPtrTV.FuncPtrReturnAlias
+                                    && !Compiler(ctx)->lastCallReturnType.IsAlias
+                                    && !Compiler(ctx)->lastCallReturnType.Pointer
+                                    && Compiler(ctx)->lastCallReturnType.TypeName == "string"
+                                    && result->getType() == llvm::StructType::getTypeByName(
+                                        *Compiler(ctx)->context, "string"))
+                                {
+                                    Compiler(ctx)->RegisterOwnedStringTemp(result);
+                                    if (auto* produced = llvm::dyn_cast<llvm::Instruction>(result))
+                                        produced->setMetadata(kFnValueStringResult,
+                                            llvm::MDNode::get(*Compiler(ctx)->context, {}));
                                 }
                                 // A by-value owning-value struct return owns through a funcptr as through a
                                 // direct call (no `move` on the type), so ledger it; `alias` returns stay out.
@@ -20428,19 +20451,33 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         llvm::Value* liveFieldStorage = namedVar.Storage;
                         const bool nullableAggregateField = finalType->isStructTy()
                             && liveFieldStorage != nullptr && liveFieldStorage->getType()->isPointerTy();
-                        // A register-returned FINAL result owns its call temp; only that temp is replaced,
-                        // by the join's slot (entry alloca, so the owner can be hoisted to the branch).
-                        llvm::Value* resultTemp = nullptr;
+                        // A FINAL class result keeps its call temp's owner. Register-returned: its bits
+                        // move to nc.result. Hidden pointer: the temp IS the slot, owning or not.
+                        llvm::AllocaInst* resultTemp = nullptr;
                         if (auto* load = llvm::dyn_cast<llvm::LoadInst>(namedVar.Primary);
-                            load != nullptr && ncTempMark.has_value() && !namedVar.TypeAndValue.Pointer
-                            && compiler->IsRegisterReturnTemp(load->getPointerOperand())
-                            && compiler->IsOwnedStructTempSince(*ncTempMark, load->getPointerOperand()))
-                            resultTemp = load->getPointerOperand();
-                        auto* resultAlloca = resultTemp != nullptr
-                            ? compiler->AllocaAtEntry(finalType, nullptr, "nc.result")
-                            : compiler->CreateAlloca(finalType);
-                        compiler->CreateAssignment(namedVar.Primary, resultAlloca);
-                        if (resultTemp != nullptr)
+                            load != nullptr && ncTempMark.has_value() && !namedVar.TypeAndValue.Pointer)
+                        {
+                            const std::string& className = namedVar.TypeAndValue.TypeName;
+                            // Without a destructor the copy constructor may still keep a self pointer.
+                            const bool classTemp = compiler->IsRegisterReturnTemp(load->getPointerOperand())
+                                || compiler->IsImportedOwningCxxClass(className)
+                                || (compiler->IsForeignNontrivialCxxClass(className)
+                                    && !compiler->IsCppStructName(className));
+                            if (classTemp
+                                && compiler->IsOwnedStructTempSince(*ncTempMark, load->getPointerOperand()))
+                                resultTemp = llvm::dyn_cast<llvm::AllocaInst>(load->getPointerOperand());
+                        }
+                        const bool registerResult =
+                            resultTemp != nullptr && compiler->IsRegisterReturnTemp(resultTemp);
+                        // A self-pointer class must never be relocated, so no copy of a hidden-pointer result.
+                        const bool inPlaceResult = resultTemp != nullptr && !registerResult
+                            && resultTemp->getParent() == &resultTemp->getFunction()->getEntryBlock();
+                        auto* resultAlloca = inPlaceResult ? resultTemp
+                            : registerResult ? compiler->AllocaAtEntry(finalType, nullptr, "nc.result")
+                                             : compiler->CreateAlloca(finalType);
+                        if (!inPlaceResult)
+                            compiler->CreateAssignment(namedVar.Primary, resultAlloca);
+                        if (registerResult)
                         {
                             compiler->UnregisterOwnedStructTemp(resultTemp);
                             compiler->RegisterOwnedStructTemp(resultAlloca, namedVar.TypeAndValue.TypeName);
@@ -20451,11 +20488,25 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             compiler->FlushOwnedTempsSince(*ncTempMark,
                                 discardedReturn ? nullptr : namedVar.Primary,
                                 discardedReturn ? nullptr : ncHoistBlock);
+                        // Cleared on the null path only, for a `?:` that adopts the slot.
+                        llvm::AllocaInst* builtFlag = nullptr;
+                        if (resultTemp != nullptr && !discardedReturn && ncHoistBlock != nullptr)
+                            if (auto* branch = cflat_llvm::GetTerminatorOrNull(ncHoistBlock))
+                            {
+                                auto* builder = compiler->builder.get();
+                                builtFlag = compiler->AllocaAtEntry(builder->getInt1Ty(), nullptr, "nc.built");
+                                llvm::IRBuilderBase::InsertPointGuard guard(*builder);
+                                builder->SetInsertPoint(branch);
+                                builder->CreateStore(builder->getInt1(true), builtFlag);
+                                compiler->SetNullConditionalBuiltFlag(resultAlloca, builtFlag);
+                            }
                         auto* accessPred = compiler->builder->GetInsertBlock();
                         compiler->CreateJump(resumeBlock);
 
                         compiler->SwitchToBlock(ncChainNullBlock);
                         compiler->CreateAssignment(llvm::Constant::getNullValue(finalType), resultAlloca);
+                        if (builtFlag != nullptr)
+                            compiler->builder->CreateStore(compiler->builder->getInt1(false), builtFlag);
                         auto* nullPred = compiler->builder->GetInsertBlock();
                         compiler->CreateJump(resumeBlock);
 
@@ -20486,10 +20537,17 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         if (resultTemp != nullptr && !discardedReturn)
                         {
                             // The join is a call result like its access arm: a binding adopts the slot.
-                            compiler->MarkRegisterReturnTemp(resultAlloca);
+                            // Only register-returned slots may be stored as bits by a consumer.
+                            if (registerResult)
+                                compiler->MarkRegisterReturnTemp(resultAlloca);
+                            else if (inPlaceResult)
+                                compiler->MarkNullConditionalCallTemp(resultAlloca);
                             namedVar.Storage = resultAlloca;
                             namedVar.IsRvalue = true;
                             namedVar.IsCxxPrvalueTemp = true;
+                            // The join's own slot is the call result now (the access arm's temp does not dominate).
+                            compiler->lastCxxRetTemp_ = resultAlloca;
+                            compiler->lastCxxRetValue_ = result;
                         }
                     }
                     else
@@ -23153,13 +23211,15 @@ std::string MainListener::LLVMTypeToTypeName(llvm::Type* ty, const std::string& 
 enum class TupleLiteralTargetUse { Other, CallArgument, Declaration, Assignment, Return };
 
 static TupleLiteralTargetUse ClassifyTupleLiteralTargetUse(
-    CFlatParser::TupleExpressionContext* ctx)
+    CFlatParser::TupleExpressionContext* ctx, const antlr4::tree::ParseTree* containerElement,
+    bool* inConditionalArm = nullptr)
 {
         antlr4::tree::ParseTree* node = ctx;
         while (node != nullptr && node->parent != nullptr)
         {
             auto* parent = node->parent;
-            if (RuleAs<CFlatParser::ArgumentNamedExpressionContext>(parent) != nullptr)
+            if (node == containerElement
+                || RuleAs<CFlatParser::ArgumentNamedExpressionContext>(parent) != nullptr)
                 return TupleLiteralTargetUse::CallArgument;
             if (RuleAs<CFlatParser::InitializerContext>(parent) != nullptr)
                 return TupleLiteralTargetUse::Declaration;
@@ -23180,7 +23240,8 @@ static TupleLiteralTargetUse ClassifyTupleLiteralTargetUse(
                 auto* enclosingTuple = RuleAs<CFlatParser::TupleExpressionContext>(entry->parent);
                 if (enclosingTuple != nullptr)
                 {
-                    const auto enclosingUse = ClassifyTupleLiteralTargetUse(enclosingTuple);
+                    const auto enclosingUse = ClassifyTupleLiteralTargetUse(
+                        enclosingTuple, containerElement, inConditionalArm);
                     if (enclosingUse == TupleLiteralTargetUse::CallArgument
                         || enclosingUse == TupleLiteralTargetUse::Return)
                         return enclosingUse;
@@ -23192,6 +23253,7 @@ static TupleLiteralTargetUse ClassifyTupleLiteralTargetUse(
                 && (node == conditional->expression()
                     || node == conditional->conditionalExpression()))
             {
+                if (inConditionalArm != nullptr) *inConditionalArm = true;
                 node = parent;
                 continue;
             }
@@ -23214,7 +23276,8 @@ static TupleLiteralTargetUse ClassifyTupleLiteralTargetUse(
 LLVMBackend::NamedVariable MainListener::ParseTupleExpression(CFlatParser::TupleExpressionContext* ctx) {
         auto* compiler = Compiler(ctx);
         auto entries = ctx->tupleConstructEntry();
-        const auto tupleTargetUse = ClassifyTupleLiteralTargetUse(ctx);
+        bool inConditionalArm = false;
+        const auto tupleTargetUse = ClassifyTupleLiteralTargetUse(ctx, containerBraceElement_, &inConditionalArm);
         antlr4::tree::ParseTree* tupleRoot = ctx;
         for (auto* parent = ctx->parent; parent != nullptr; parent = parent->parent)
             if (RuleAs<CFlatParser::TupleExpressionContext>(parent) != nullptr)
@@ -23924,7 +23987,11 @@ LLVMBackend::NamedVariable MainListener::ParseTupleExpression(CFlatParser::Tuple
                     || tupleTargetUse == TupleLiteralTargetUse::Declaration
                     || tupleTargetUse == TupleLiteralTargetUse::Assignment)
                 && (compiler->IsPendingOwnedStringTemp(elemValues[i])
-                    || tupleLiteralElements[i].IsExplicitMove))
+                    || tupleLiteralElements[i].IsExplicitMove
+                    // An owned call result (runtime flag) passed in a literal has no other owner. An arm's
+                    // temporaries end with the arm, before the joined value is used.
+                    || (tupleTargetUse == TupleLiteralTargetUse::CallArgument && !inConditionalArm
+                        && compiler->IsProducedStringCallResult(elemValues[i]))))
             {
                 compiler->UnregisterOwnedStringTemp(elemValues[i]);
                 if (tupleTargetUse == TupleLiteralTargetUse::CallArgument)

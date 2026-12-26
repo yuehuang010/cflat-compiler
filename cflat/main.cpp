@@ -15,6 +15,7 @@
 #include <vector>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <cstring>
 #include <algorithm>
 #include <cctype>
@@ -130,13 +131,16 @@ static std::optional<IsolatedPolicy> ConfigureIsolatedMode(LLVMBackend& compiler
     return compiler.GetIsolatedPolicy();
 }
 
-// Cheap text hint (not a parse): does this source have an `import` line naming a C/C++ header?
+// Cheap text hint (not a parse): does this source, or a .cb it imports by path, name a C/C++ header?
 // Only used to decide whether to start the macOS SDK lookup early; a miss just leaves the lookup
 // synchronous, so a wrong answer costs time, never correctness.
-static bool SourceImportsHeader(const std::string& path)
+static bool SourceImportsHeader(const std::filesystem::path& path, const std::vector<std::string>& importDirs,
+                                std::unordered_set<std::string>& seen)
 {
+    if (seen.size() >= 64 || !seen.insert(path.lexically_normal().string()).second) return false;
     std::ifstream in(path, std::ios::binary);
     if (!in) return false;
+    std::vector<std::filesystem::path> imported;
     std::string line;
     for (size_t n = 0; n < 4096 && std::getline(in, line); ++n)
     {
@@ -145,6 +149,16 @@ static bool SourceImportsHeader(const std::string& path)
         static const char* const kExt[] = { ".h\"", ".hpp\"", ".hh\"", ".hxx\"" };
         for (const char* ext : kExt)
             if (line.find(ext, at) != std::string::npos) return true;
+        const size_t end = line.find(".cb\"", at);
+        const size_t open = end == std::string::npos ? end : line.rfind('"', end);
+        if (open != std::string::npos && open > at) imported.push_back(line.substr(open + 1, end + 3 - open - 1));
+    }
+    // Core files resolve next to the compiler, not here, so they add no reads.
+    for (const auto& name : imported)
+    {
+        if (SourceImportsHeader(path.parent_path() / name, importDirs, seen)) return true;
+        for (const std::string& dir : importDirs)
+            if (SourceImportsHeader(std::filesystem::path(dir) / name, importDirs, seen)) return true;
     }
     return false;
 }
@@ -743,9 +757,10 @@ int main(int argc, char* argv[])
 
         return -1;
     };
+    std::unordered_set<std::string> scannedForHeaders;
     for (size_t i = 0; i < args.positionalCount(); ++i)
         if (std::filesystem::path(*args.getPositional(i)).extension() == ".cb"
-            && SourceImportsHeader(*args.getPositional(i)))
+            && SourceImportsHeader(*args.getPositional(i), args.getMultiOption("import-dir"), scannedForHeaders))
         {
             PrefetchMacSdkPath();
             break;

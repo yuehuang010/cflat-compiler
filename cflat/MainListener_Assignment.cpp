@@ -705,6 +705,8 @@ void MainListener::PrepareTupleLiteralStringsForAdoption(
                 {
                     const bool ownedTemp = elementIsOwnedTemp(element)
                         || compiler->IsPendingOwnedStringTemp(element.Primary);
+                    // No storage and no owner (a call result, a temporary's field): a view, copied below.
+                    const bool view = compiler->IsUnownedStringView(element);
                     if (compiler->IsPendingOwnedStringTemp(element.Primary))
                         compiler->UnregisterOwnedStringTemp(element.Primary);
                     auto entries = tupleCtx != nullptr ? tupleCtx->tupleConstructEntry()
@@ -712,19 +714,22 @@ void MainListener::PrepareTupleLiteralStringsForAdoption(
                     const bool conditionalJoin = i < entries.size()
                         && SoleTernaryExpression(entries[i]->assignmentExpression()) != nullptr;
                     // A string ?: join already owns its selected value; other named borrows copy.
-                    // A place reached through a loaded pointer (this / pointer field) or a global is a borrow.
+                    // A place reached through a pointer (this, a field, an `alias` result) or a global is a borrow.
                     llvm::Value* storageRoot = element.Storage;
                     while (auto* chainGep = llvm::dyn_cast_or_null<llvm::GEPOperator>(storageRoot))
                         storageRoot = chainGep->getPointerOperand();
                     const bool throughPointer = storageRoot != nullptr
-                        && (llvm::isa<llvm::LoadInst>(storageRoot)
+                        && (llvm::isa<llvm::LoadInst>(storageRoot) || llvm::isa<llvm::CallBase>(storageRoot)
                             || llvm::isa<llvm::GlobalVariable>(storageRoot));
                     const bool namedBorrow = element.Storage != nullptr
                         && (!element.CallerName.empty() || !element.FieldName.empty() || throughPointer);
-                    if (!ownedTemp && !namedBorrow && !conditionalJoin)
+                    const bool copiedView = view && !conditionalJoin;
+                    if (!ownedTemp && !namedBorrow && !conditionalJoin && !copiedView)
                         allSafe = false;
-                    if (!ownedTemp && !conditionalJoin && namedBorrow)
+                    if (copiedView || (!ownedTemp && !conditionalJoin && namedBorrow))
                     {
+                        if (copiedView && compiler->IsProducedStringCallResult(element.Primary))
+                            compiler->RegisterOwnedStringTemp(element.Primary);
                         auto* current = compiler->builder->CreateLoad(stringType, slot);
                         auto* copied = compiler->EmitOwnedStringDeepCopy(current);
                         if (copied != current)
@@ -753,7 +758,9 @@ void MainListener::PrepareTupleLiteralStringsForAdoption(
                         changed = true;
                     }
                 }
-                else
+                // A closure slot is always the stage's own: ParseTupleExpression clones a named closure
+                // and takes over a temporary one.
+                else if (tupleType->getElementType(static_cast<unsigned>(i)) != compiler->GetClosureFatPtrType())
                 {
                     const bool namedOwning = !elementIsOwnedTemp(element)
                         && (compiler->IsOwningValueType(element.TypeAndValue.TypeName)
@@ -10729,8 +10736,15 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
             // expression would leave the lvalue dangling (UAF / double free). Intermediate
             // concat temporaries stay queued and are still freed. Only for plain '='; a
             // compound '+=' RHS is a true intermediate that must be freed.
+            // A store that copies the text instead of taking it re-queues the temporary (below).
+            llvm::Value* pendingStringRhs = operatorText == "=" && right != nullptr
+                && compiler->IsPendingOwnedStringTemp(right) ? right : nullptr;
             if (operatorText == "=" && right != nullptr)
                 compiler->UnregisterOwnedStringTemp(right);
+            auto requeueCopiedString = [&](llvm::Value* stored) {
+                if (pendingStringRhs != nullptr && stored != pendingStringRhs)
+                    compiler->RegisterOwnedStringTemp(pendingStringRhs);
+            };
 
             // Ownership of an owned heap string returned by the RHS (e.g. copy() /
             // operator+) transfers to the assigned-to string local: mark it owning so
@@ -13080,6 +13094,7 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                 right = compiler->EmitOwnedStringDeepCopy(right);
                 rightStringImplicitCopied = true;
             }
+            if (rightStringImplicitCopied) requeueCopiedString(right);
             if (operatorText == "=" && right != nullptr && right->getType()->isStructTy()
                 && assignedExpr != nullptr && IsDefaultOnlyExpression(assignedExpr, false)
                 && !destIsStructField && namedVar.FieldName.empty()
@@ -13319,7 +13334,10 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                 // An lvalue source keeps its own buffer, so the element needs an independent one.
                 // A `move` or an owned temp / call result (no Storage) already hands us the buffer.
                 if (rightNV.Storage != nullptr && !rightNV.TypeAndValue.IsMove)
+                {
                     right = compiler->EmitOwnedStringDeepCopy(right);
+                    requeueCopiedString(right);
+                }
                 if (auto* dtor = compiler->GetOrCreateFullDestructor("string"))
                     compiler->builder->CreateCall(dtor->getFunctionType(), dtor, { destination });
                 compiler->builder->CreateStore(right, destination);
@@ -13381,8 +13399,11 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                     toStore = ClassifyOwningAssignSource(
                         right, namedVar.TypeAndValue.TypeName, rightNV.TypeAndValue.IsMove, ctx, kind);
                     if (kind == AssignSourceKind::Copy)
+                    {
+                        if (!rightStringImplicitCopied) requeueCopiedString(toStore);
                         DestroyConditionalTupleStageAfterCopy(ctx, right,
                             namedVar.TypeAndValue.TypeName);
+                    }
                     if (kind == AssignSourceKind::Move
                         && RejectConsumeOfBorrowedByValueParamField(compiler, rightNV, ctx))
                         return finishStore(right);
@@ -14188,7 +14209,10 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                 llvm::Value* toStore = ClassifyOwningAssignSource(
                     right, slotElemType, rightNV.TypeAndValue.IsMove, ctx, slotKind);
                 if (slotKind == AssignSourceKind::Copy)
+                {
+                    if (!rightStringImplicitCopied) requeueCopiedString(toStore);
                     DestroyConditionalTupleStageAfterCopy(ctx, right, slotElemType);
+                }
                 if (slotKind == AssignSourceKind::Move
                     && RejectConsumeOfBorrowedByValueParamField(compiler, rightNV, ctx))
                     return finishStore(right);

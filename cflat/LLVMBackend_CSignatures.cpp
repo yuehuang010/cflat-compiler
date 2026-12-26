@@ -1112,6 +1112,17 @@ std::string LLVMBackend::CInteropTargetTriple() const
         return platformValue == 32 ? "i686-pc-linux-gnu" : "x86_64-pc-linux-gnu";
     }
 
+/*
+ * Mirrors the -isysroot BuildClangDriverArgs adds for a macOS header parse. A harvest entry
+ * records its dependency and record paths as the SDK spelled them, so one parsed under another
+ * SDK (or another spelling of the same one) must not be served: the key names the sysroot.
+ */
+std::string LLVMBackend::HeaderSysroot() const
+{
+        if (!targetMacOS_ || targetWindows_) return {};
+        return MacSdkPathCached();
+    }
+
 std::vector<std::string> LLVMBackend::BuildClangDriverArgs(const std::string& headerDir,
                                                const std::vector<std::string>& extraDefines,
                                                bool errorRecovery, bool asCxx) const
@@ -3270,6 +3281,7 @@ void LLVMBackend::MapRawRecords(const cflat_cinterop::ExtractResult& raw, std::v
             rec.assignRefusedMask = r.assignRefusedMask;
             rec.copyCtorRefusedMask = r.copyCtorRefusedMask;
             rec.isAggregate = r.isAggregate;
+            rec.isSyntheticAggregate = r.isSyntheticAggregate;
             rec.members = r.members;
             rec.ctorTemplates = r.ctorTemplates;
             rec.staticVars = r.staticVars;

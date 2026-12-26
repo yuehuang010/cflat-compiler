@@ -11353,6 +11353,8 @@ int CppQualifiedConstValueArgs()
 
 extern int main()
 {
+    int refmemReadCode = RefMemReadLegs();
+    if (refmemReadCode != 0) return refmemReadCode;
     int globcxxCode = GlobCxxLegs();
     if (globcxxCode != 0) return globcxxCode;
     int wideidCode = CxxWideIdLegs();
@@ -50450,4 +50452,64 @@ int GlobCxxLegs()
     if (gx2Direct.r != 42 || gx2Direct.z != 1) return 9920;
     if (gx2Arr.items[0].r != 42 || gx2Arr.items[0].z != 1) return 9921;
     return GlobCxx3Legs();
+}
+// A C++ reference or pointer member whose referent class is first read through it.
+import cpp "library/cpp_refmem_read.hpp";
+int RefMemReadLegs()
+{
+    refmemread.Cs o = {refmemread.gStr, 2};
+    if (o.s.size() != 3) return 931001;
+    if (refmemread.strLen(o.s) != 3) return 931002;
+    std.string t = o.s;
+    if (t.size() != 3) return 931003;
+    refmemread.Cs r = refmemread.mkCs();
+    if (r.s.size() != 3 || r.k != 2) return 931004;
+    refmemread.Cv v = {refmemread.gVec, 1};
+    if (v.v.size() != 3 || v.v[1] != 2) return 931005;
+    refmemread.Cf f = refmemread.mkCf();
+    if (f.f(4) != 7) return 931006;
+    std.string local = "hi";
+    refmemread.Ms m = {local, 1};
+    m.s += "!";
+    if (local.size() != 3) return 931007;
+    std.string local2 = "hi";
+    refmemread.Cp p = {&local2, 1};
+    if ((*p.p).size() != 2) return 931008;
+    if (o.s.size() != 3) return 931009;
+    int acc = 0;
+    for (auto e in o.s) acc += e;
+    if (acc != 294) return 931010;
+    // A std::function read through a reference member is passed on like a by-value field (clang: valid).
+    refmemread.Cf fo = refmemread.mkCf();
+    refmemread.Ctk tk = {3};
+    if (tk.take(fo.f) != 10) return 931011;
+    refmemread.Wrap wr = refmemread.Wrap(fo.f);
+    if (wr.f(4) != 7) return 931012;
+    auto ah = fo.f;
+    if (refmemread.valFn(ah) != 7) return 931013;
+    std.function<int(int)> sh = fo.f;
+    if (refmemread.valFn(sh) != 7) return 931014;
+    if (refmemread.valFn(fo.f) != 7) return 931015;
+    std.function<int(int)> rr = refmemread.retFn(fo);
+    if (rr(4) != 7) return 931016;
+    if (refmemread.tmplFn(fo.f) != 7) return 931017;
+    if (refmemread.cref(fo.f) != 7) return 931018;
+    refmemread.Pf pf = {&refmemread.gFh.f, 3};
+    if (refmemread.valFn(*pf.p) != 7) return 931019;
+    refmemread.Cf* pc = &fo;
+    if (refmemread.valFn(pc->f) != 7) return 931020;
+    refmemread.Osl sl = refmemread.mkOsl();
+    if (sl.p->s() * 100 + sl.r.s() * 10 + sl.w->s() != 221) return 931021;
+    sl.w->put(8);
+    if (sl.p->n != 8 || sl.r.n != 8) return 931022;
+    expect_error("cannot call non-const member 'put'") { sl.p->put(1); }
+    refmemread.Rta ta = refmemread.mkRta();
+    if (ta.v.size() != 1 || *ta.v[0] != 5) return 931023;
+    int six = 6;
+    if (ta.f(&six) != 6) return 931024;
+    refmemread.Rsig sig = refmemread.mkRsig();
+    std.string text = "abcd";
+    expect_error("cannot bind C++ field 'f' of 'refmemread.Rsig'") { int n = sig.f(text); }
+    expect_error("cannot bind C++ field 'v' of 'refmemread.Rsig'") { int n = sig.v[0](text); }
+    return 0;
 }

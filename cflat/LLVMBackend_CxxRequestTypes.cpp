@@ -2248,6 +2248,39 @@ static bool SplitCxxClassValueSpelling(const std::string& spelling, std::string&
         return !element.empty();
 }
 
+bool LLVMBackend::CxxSpellingIsNonClassArray(const std::string& spelling)
+{
+        std::string element;
+        std::vector<uint64_t> dims;
+        // A declarator spelling is a class value only when it is not an array of pointers.
+        if (!SplitCxxClassValueSpelling(spelling, element, dims))
+            return spelling.find("*[") != std::string::npos;
+        TypeAndValue mapped;
+        return !dims.empty() && MapCTypeToTypeAndValue(CxxMemberValueSpelling(element), mapped, true)
+            && (mapped.Pointer || IsPrimitiveTypeName(ResolveTypeAlias(mapped.TypeName))
+                || IsCxxEnumField(mapped));
+}
+
+bool LLVMBackend::IsCxxEnumField(const TypeAndValue& field)
+{
+        std::string enumSpelling;
+        return field.IsScopedEnum || enumBackingTypes.count(field.TypeName) != 0
+            || !ResolveEnumTypeName(field.TypeName).empty()
+            || CxxImportedEnumElementSpelling(field.TypeName, enumSpelling);
+}
+
+bool LLVMBackend::CxxFieldStoresBitwise(const TypeAndValue& field, const std::string& spelling)
+{
+        if (field.Pointer || field.ElemPointer || field.IsFunctionPointer || field.IsArrayView)
+            return true;
+        const bool array = field.ConstArraySize > 0;
+        if (array && CxxSpellingIsNonClassArray(spelling)) return true;
+        const std::string type = ResolveTypeAlias(field.TypeName);
+        if (IsCxxRecord(type)) return !IsForeignNontrivialCxxClass(type);
+        // An array of no record is an opaque class blob unless clang spelled a non-class array.
+        return !array && (IsPrimitiveTypeName(type) || IsCxxEnumField(field));
+}
+
 LLVMBackend::StructData LLVMBackend::CxxRecordWithFieldClasses(const std::string& typeName)
 {
         StructData record = GetDataStructure(typeName);
@@ -7058,6 +7091,18 @@ bool LLVMBackend::RequestCxxForeignType(const std::string& cflatName, const std:
                 if (!bindRequestClass(classSpelling))
                     return fail(std::format("'{}' has no bindable C++ class type '{}'",
                                             cxxSpelling, classSpelling));
+                // The stored CFlat type name is the writer's (its history may have named the
+                // class differently); re-resolve the spelling here, as a live request does.
+                cflat_cinterop::RawGlobalVar classVar;
+                classVar.ctype = classSpelling;
+                classVar.isCxxClassObject = true;
+                classVar.isConst = g.isConst;   // the spelling is unqualified
+                CGlobalEntry resolved;
+                if (!MapRawGlobal(classVar, resolved, /*cxxBoundary*/ true)
+                    || !resolved.bindRefusal.empty())
+                    return fail(std::format("'{}' has no bindable C++ class type '{}'",
+                                            cxxSpelling, classSpelling));
+                g.type = resolved.type;
             }
             if (!bitcode.empty() && symbolSink_ == nullptr) AdoptCxxCompanionBitcode(bitcode);
             g.name = cflatName;

@@ -3972,8 +3972,24 @@ void MainListener::FinishTernaryArm(LLVMBackend* compiler, llvm::Value*& value,
         // A moved arm: the moved-out buffer has no other owner, so the join takes it as is.
         // A copy here orphaned the source buffer (HeapAudit leak); the join registers the phi.
         auto* stringTy = llvm::StructType::getTypeByName(*compiler->context, "string");
-        if (movedString && stringTy != nullptr && value != nullptr && value->getType() == stringTy)
+        const bool stringArm = stringTy != nullptr && value != nullptr && value->getType() == stringTy;
+        if (braceCharPtrJoin_ && stringArm && inCallArgument_)
+        {
+            // The callee reads the text before the full expression ends, so the join is queued: a
+            // temp or moved arm keeps its owned bit, borrowed text clears it and is not copied.
+            if (movedString || compiler->IsPendingOwnedStringTemp(value)
+                || compiler->IsProducedTempValue(value))
+                compiler->UnregisterOwnedStringTemp(value);
+            else
+                value = compiler->ClearStringOwnedBit(value);
             deepCopied = true;
+        }
+        else if (movedString && stringArm)
+            deepCopied = true;
+        else if (braceCharPtrJoin_ && stringArm)
+            // STRARM: the field reads this arm's data pointer; borrowed text is not copied. A temp
+            // arm leaves the flush list unfreed, as `{ .s = ms() }` leaves its buffer.
+            compiler->UnregisterOwnedStringTemp(value);
         else
             value = AdoptTernaryStringArm(compiler, value, deepCopied);
         // A bare `new` arm in a call argument is ledgered too, so the join's conditional slot
@@ -4912,6 +4928,29 @@ bool MainListener::JoinMoveLeafConst(CFlatParser::ConditionalExpressionContext* 
 // The `?:` an arm is, looking through parentheses: `a ? X : (b ? Y : Z)` nests a claim on the
 // declaration slot, which a plain operand (not a `?:`) must pass on rather than consume.
 
+// True when `ctx` is the value of the brace `const char*` field at braceCharPtrRhs_: reached upward
+// only through `?:` arms, parentheses and single-child wrappers. A call argument or any other
+// operand stops the climb, so it keeps the owned join.
+bool MainListener::IsBraceCharPtrValueChain(CFlatParser::ConditionalExpressionContext* ctx) const
+{
+        if (braceCharPtrRhs_ == nullptr || ctx == nullptr) return false;
+        antlr4::tree::ParseTree* from = ctx;
+        for (antlr4::tree::ParseTree* p = ctx->parent; p != nullptr; from = p, p = p->parent)
+        {
+            if (p == braceCharPtrRhs_) return true;
+            if (auto* up = RuleAs<CFlatParser::ConditionalExpressionContext>(p); up != nullptr)
+            {
+                if (up->logicalOrExpression() == from) return false;   // a condition is not an arm
+                continue;
+            }
+            auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(p);
+            if (primary != nullptr && primary->expression() == from && primary->children.size() == 3)
+                continue;
+            if (p->children.size() != 1) return false;
+        }
+        return false;
+}
+
 LLVMBackend::TypedValue MainListener::ParseTernaryBranches(
         CFlatParser::ConditionalExpressionContext* ctx,
         const LLVMBackend::TypedValue& condTv,
@@ -4920,6 +4959,8 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranches(
         const LLVMBackend::TypeAndValue& outerExpected, llvm::Value* cxxTernaryDeclDest,
         const std::string& cxxTernaryDeclType, bool collapseLvalueArms,
         bool collapseLvalueSink) {
+        // STRARM: a brace `const char*` field reads the data pointers of this join's string arms.
+        llvm::SaveAndRestore<bool> braceJoinScope(braceCharPtrJoin_, IsBraceCharPtrValueChain(ctx));
         // Each arm's owning-call state is snapshotted inside the body, before the other arm runs.
         int ownedCallArms = 0;
         // Tuple-literal arms take the declared tuple as their element destination, as a plain
@@ -5891,6 +5932,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                 || temp != compiler->lastCxxRetTemp_ || destType == nullptr
                 || temp->getAllocatedType() != destType || armValue->getType() != destType)
                 return false;
+            compiler->NoteAdoptedNullConditionalSlot(temp, dest);
             compiler->UnregisterOwnedStructTemp(temp);
             temp->replaceAllUsesWith(dest);
             compiler->lastCxxRetTemp_ = nullptr;
@@ -6057,6 +6099,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
         // The block holding the branch dominates both arms AND the resume block - the one place
         // an arm's owning struct temp can be zeroed so it can outlive the arm (FinishTernaryArm).
         auto* branchBlock = trueBlock->getSinglePredecessor();
+        const size_t ncFlagMark = compiler->adoptedNullConditionalFlags_.size();
 
         llvm::Value* trueValue  = nullptr;
         llvm::Value* falseValue = nullptr;
@@ -7233,6 +7276,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                         objectType, nullptr, "cxx.ternary.arg");
                     for (llvm::AllocaInst* slot : producerSlots)
                     {
+                        compiler->NoteAdoptedNullConditionalSlot(slot, resultSlot);
                         slot->replaceAllUsesWith(resultSlot);
                         compiler->UnregisterOwnedStructTemp(slot);
                     }
@@ -7241,7 +7285,11 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                     compiler->builder->SetInsertPoint(falseEnd);
                     compiler->CreateJump(resumeBlock);
                     compiler->SwitchToBlock(resumeBlock);
-                    compiler->RegisterOwnedStructTemp(resultSlot, trueName);
+                    // A `?.` arm may build nothing, so its live flag follows the slot into the join.
+                    auto* joinedLive = compiler->TakeNullConditionalJoinFlag(ncFlagMark, branchBlock, resultSlot);
+                    if (joinedLive != nullptr)
+                        compiler->MarkNullConditionalCallTemp(resultSlot);
+                    compiler->RegisterOwnedStructTemp(resultSlot, trueName, joinedLive);
                     auto* result = compiler->CreateLoad(objectType, resultSlot);
                     result->setName("cxx.ternary.arg.value");
                     compiler->lastCxxRetTemp_ = resultSlot;
@@ -7833,7 +7881,11 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             }
             auto* joined = compiler->CreateLoad(resultObject, resultSlot);
             joined->setName("cxx.ternary.arg.value");
-            compiler->RegisterOwnedStructTemp(resultSlot, resultName);
+            auto* joinedLive = llvm::isa<llvm::AllocaInst>(resultSlot)
+                ? compiler->TakeNullConditionalJoinFlag(ncFlagMark, branchBlock,
+                      llvm::cast<llvm::AllocaInst>(resultSlot))
+                : nullptr;
+            compiler->RegisterOwnedStructTemp(resultSlot, resultName, joinedLive);
             compiler->lastCxxRetTemp_ = resultSlot;
             compiler->lastCxxRetValue_ = joined;
             cxxCallArgumentValue = LLVMBackend::TypedValue{ joined, false };
@@ -7897,7 +7949,10 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             {
                 auto* joined = compiler->CreateLoad(cxxTernaryDeclLlvmType(), cxxTernaryDeclDest);
                 joined->setName("cxx.ternary.arg.value");
-                compiler->RegisterOwnedStructTemp(cxxTernaryDeclDest, cxxTernaryDeclType);
+                auto* declSlot = llvm::dyn_cast<llvm::AllocaInst>(cxxTernaryDeclDest);
+                compiler->RegisterOwnedStructTemp(cxxTernaryDeclDest, cxxTernaryDeclType,
+                    declSlot != nullptr
+                        ? compiler->TakeNullConditionalJoinFlag(ncFlagMark, branchBlock, declSlot) : nullptr);
                 compiler->lastCxxRetTemp_ = cxxTernaryDeclDest;
                 compiler->lastCxxRetValue_ = joined;
                 LLVMBackend::TypedValue result{ joined, false };
@@ -9029,9 +9084,14 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             // A moved arm's buffer has no other owner (its source is zeroed): the join takes it.
             if (trueExplicitMove) trueOwnedString = true;
             if (falseExplicitMove) falseOwnedString = true;
-            if (!trueOwnedString)  { atTrue();  trueValue  = AdoptTernaryStringArm(compiler, trueValue,  trueOwnedString); }
-            if (!falseOwnedString) { atFalse(); falseValue = AdoptTernaryStringArm(compiler, falseValue, falseOwnedString); }
-            ownedString = trueOwnedString && falseOwnedString;
+            if (!braceCharPtrJoin_)
+            {
+                if (!trueOwnedString)  { atTrue();  trueValue  = AdoptTernaryStringArm(compiler, trueValue,  trueOwnedString); }
+                if (!falseOwnedString) { atFalse(); falseValue = AdoptTernaryStringArm(compiler, falseValue, falseOwnedString); }
+            }
+            // In a call argument the arms carry their own owned bit (FinishTernaryArm).
+            ownedString = (trueOwnedString && falseOwnedString)
+                || (braceCharPtrJoin_ && inCallArgument_);
         }
         std::unique_ptr<TernaryArrayJoinState> rawJoinData;
         rawJoinData = PrepareTernaryArrayJoinState(

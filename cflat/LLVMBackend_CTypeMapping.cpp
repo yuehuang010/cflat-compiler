@@ -1043,7 +1043,10 @@ bool LLVMBackend::CompileCFileElf(const std::string& cSourcePath, const std::str
         if (!programAlias.empty())
             argStrs.push_back("-Dmain=__imported_main_" + programAlias);
 
-        const uint64_t commandKey = CObjectCommandKey(argStrs, cSourcePath);
+        // A C compile takes its SDK from the environment, not from argStrs: the key names it.
+        std::vector<std::string> keyArgs = argStrs;
+        if (targetMacOS_ && !cxxMode) keyArgs.push_back("-isysroot=" + HeaderSysroot());
+        const uint64_t commandKey = CObjectCommandKey(keyArgs, cSourcePath);
         if (TryReuseCObject(commandKey, objPath))
         {
             cObjectFiles_.push_back(objPath);

@@ -191,18 +191,23 @@ void LLVMBackend::createFunctionBlock(llvm::Function* fn, const std::string& fri
             // destruction remains on the ABI-selected side: caller on Itanium, callee on MS ABI.
             if (abiSlot != nullptr && abiSlot->kind == AbiSlot::ByVal
                 && (IsForeignNontrivialCxxClass(itr_nameArg->TypeName)
-                    || HasForeignNontrivialCxxField(itr_nameArg->TypeName)))
+                    || HasForeignNontrivialCxxField(itr_nameArg->TypeName)
+                    || (definingCppStructCtorThunk_ && CxxCtorParamPassedByAddress(*itr_nameArg))))
             {
+                // A [cpp] struct constructor thunk's C++ parameter is the caller's object, and the C++
+                // constructor that passes its address destroys it (clang), so the body never does.
+                const bool borrowedCtorParam = definingCppStructCtorThunk_;
                 NamedVariable namedVar{
                     .TypeAndValue = *itr_nameArg,
                     .BaseType = abiSlot->structTy,
                     .Primary = nullptr,
                     .Storage = incomingArg,
-                    .IsOwningStruct = (ownsCFlatExternParams
+                    .IsOwningStruct = !borrowedCtorParam
+                        && ((ownsCFlatExternParams
                         && CFlatExternOwnsByValueParam(*itr_nameArg))
                         || (!IsForeignNontrivialCxxClass(itr_nameArg->TypeName)
                         && HasForeignNontrivialCxxField(itr_nameArg->TypeName))
-                        || IsCxxParamDestroyedInCallee(itr_nameArg->TypeName),
+                        || IsCxxParamDestroyedInCallee(itr_nameArg->TypeName)),
                 };
                 RegisterFunctionArgument(itr_nameArg->VariableName, namedVar);
             }

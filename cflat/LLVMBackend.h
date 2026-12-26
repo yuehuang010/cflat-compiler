@@ -6630,6 +6630,7 @@ private:
         uint8_t assignRefusedMask = 0;   // cflat_cinterop::CxxAssignRefused bits
         uint16_t copyCtorRefusedMask = 0;   // cflat_cinterop::CxxCopyCtorRefused bits
         bool isAggregate = false;
+        bool isSyntheticAggregate = false;    // see RawRecord::isSyntheticAggregate
         std::vector<cflat_cinterop::RawCxxCtorTemplate> ctorTemplates;
         SharedField<std::vector<cflat_cinterop::RawCxxMember>> members;
         std::vector<cflat_cinterop::RawCxxStaticVar> staticVars;
@@ -7516,6 +7517,12 @@ private:
     bool IsProducedTempValue(llvm::Value* value) const;
     // A call result, direct or reloaded from the slot of an ABI-lowered call (`function<string()>`).
     bool IsProducedStringCallResult(llvm::Value* value) const;
+    // A string value with no storage and no known owner: a call result, or a field read off a temporary.
+    bool IsUnownedStringView(const NamedVariable& value) const;
+    // A `move` tuple parameter frees its strings: copy each view inside the literal passed to it.
+    llvm::Value* OwnTupleLiteralStringViews(const NamedVariable& literal, llvm::Value* value);
+    void OwnMoveTupleArguments(const std::vector<TypeAndValue>& params, const std::vector<NamedVariable>& args,
+                               std::vector<llvm::Value*>& operands);
     // True when a by-value C++ class argument already is a prvalue temp of this full expression
     // (owned, of the parameter's struct type): C++17 elision binds it, no copy or move.
     bool IsOwnedCxxPrvalueArgument(const NamedVariable& arg, llvm::Type* structTy) const;
@@ -8341,6 +8348,15 @@ private:
     void RegisterOwnedStructTemp(llvm::Value* alloca, const std::string& typeName);
     // Same, destroyed only when the i1 at `liveFlag` is set (a conditionally constructed temp).
     void RegisterOwnedStructTemp(llvm::Value* alloca, const std::string& typeName, llvm::Value* liveFlag);
+    // `?.` result slot -> the i1 its null path clears. A `?:` adopting the slot takes the flag over.
+    std::unordered_map<const llvm::Value*, llvm::AllocaInst*> nullConditionalBuiltFlags_;
+    // (destination, flag) of each adopted slot: only a `?:` result takes a flag, not one of its fields.
+    std::vector<std::pair<const llvm::Value*, llvm::AllocaInst*>> adoptedNullConditionalFlags_;
+    void SetNullConditionalBuiltFlag(llvm::AllocaInst* slot, llvm::AllocaInst* flag);
+    void NoteAdoptedNullConditionalSlot(llvm::Value* slot, const llvm::Value* dest);
+    // The flags `joinSlot` adopted since `mark`, as one live flag; nullptr when there are none.
+    llvm::AllocaInst* TakeNullConditionalJoinFlag(size_t mark, llvm::BasicBlock* branchBlock,
+                                                  llvm::AllocaInst* joinSlot);
     void RegisterOwnedCxxParamTempAt(llvm::Value* alloca, const std::string& typeName, size_t index,
                                      llvm::Value* liveFlag = nullptr);
     void DestroyMovedCxxArgSourceTemp(llvm::Value* source, llvm::Value* destination);
@@ -10431,6 +10447,8 @@ private:
     // Triple of the target this compile has chosen; the extraction parse and the companion
     // module must both agree with it.
     std::string CInteropTargetTriple() const;
+    // The -isysroot a macOS header parse uses ({} elsewhere); part of the harvest cache key.
+    std::string HeaderSysroot() const;
 
     std::vector<std::string> BuildClangDriverArgs(const std::string& headerDir,
                                                const std::vector<std::string>& extraDefines,
@@ -13526,6 +13544,11 @@ public:
     // reference to the `<stable>_nd` entry, whose body does not destroy it (the C++ caller does).
     bool CxxOverrideParamUsesNonDestroyingEntry(const TypeAndValue& param) const;
     bool CxxOverrideHasNonDestroyingEntry(const std::vector<TypeAndValue>& params) const;
+    // A by-value C++ class parameter of a generated [cpp] struct constructor: the C++ thunk takes its
+    // address, so the caller's object is handed over without a copy and is destroyed once by its owner.
+    bool CxxCtorParamPassedByAddress(const TypeAndValue& param) const;
+    // True only while EmitCppStructConstructorThunk creates its thunk (a user function may share the name).
+    bool definingCppStructCtorThunk_ = false;
     bool IsCxxRecord(const std::string& typeName) const { return cxxRecords_.count(typeName) != 0; }
     bool IsCRecord(const std::string& typeName) const { return cRecords_.count(typeName) != 0; }
     bool IsCxxImportedTypeAlias(const std::string& name) const
@@ -14159,12 +14182,33 @@ public:
     }
     // clang's isAggregate: `T(args)` / `new T(args)` initialize it by parenthesized aggregate
     // init (P0960), lowered through the same constructor wrapper as a user constructor.
+    // Field-by-field stores cannot build this aggregate (non-trivial member or no default
+    // constructor); plain aggregates keep the field path and its CFlat conversions.
+    bool CxxAggregateBracesBuildInPlace(const std::string& typeName) const
+    {
+        if (!IsForeignCxxAggregateClass(typeName)) return false;
+        if (HasForeignNontrivialCxxField(typeName)) return true;
+        const CxxClassInfo* info = GetCxxClassInfo(typeName);
+        return info != nullptr && info->hasDeletedDefaultCtor;
+    }
     bool IsForeignCxxAggregateClass(const std::string& typeName) const
     {
         if (pendingCxxRecordProjections_.count(typeName) != 0)
             const_cast<LLVMBackend*>(this)->EnsureCxxRecordProjected(typeName, false);
         auto record = cxxRecordEntries_.find(typeName);
         return record != cxxRecordEntries_.end() && record->second.isAggregate;
+    }
+    // True when a nested brace of `typeName` may name its members: aggregate, union, unnamed struct.
+    bool CxxRecordTakesDesignators(const std::string& typeName) const
+    {
+        const std::string name = ResolveTypeAlias(typeName);
+        if (IsForeignCxxAggregateClass(name)) return true;
+        auto record = cxxRecordEntries_.find(name);
+        if (record != cxxRecordEntries_.end()
+            && (record->second.isUnion || record->second.isSyntheticAggregate))
+            return true;
+        auto data = dataStructures.find(name);
+        return data != dataStructures.end() && data->second.IsUnion;
     }
     // C++ permits a scalar argument to initialize a class temporary for a reference or
     // by-value parameter. The call resolver uses this predicate; the lowering side materializes
@@ -14779,6 +14823,16 @@ public:
     {
         slot->setMetadata("cflat.cxx.register.temp", llvm::MDNode::get(slot->getContext(), {}));
     }
+    // The hidden-pointer twin: a `?.` result still in its call's own temp, which a consumer may adopt.
+    bool IsNullConditionalCallTemp(llvm::Value* value) const
+    {
+        auto* slot = llvm::dyn_cast_or_null<llvm::AllocaInst>(value);
+        return slot != nullptr && slot->getMetadata("cflat.cxx.nc.temp") != nullptr;
+    }
+    void MarkNullConditionalCallTemp(llvm::AllocaInst* slot)
+    {
+        slot->setMetadata("cflat.cxx.nc.temp", llvm::MDNode::get(slot->getContext(), {}));
+    }
     // A by-value class the callee destroys, passed in registers: the call needs an object of its own.
     bool IsCxxRegisterCalleeOwnedSlot(const FunctionSymbol& callee, size_t i) const;
     // Passes those objects (built in `addrs`) by value and ends the caller's ownership, right before the call.
@@ -14924,8 +14978,17 @@ public:
                                  const std::set<std::string>* lazyNestedOnly = nullptr);
     // A by-value std specialization field kept as opaque bytes: request its class at first member
     // access and return the field typed as that class (owner layout unchanged).
+    // `quiet`: the program does not name the member, so a class CFlat cannot bind is no error.
     bool BindLazyCxxStdField(llvm::StructType* owner, const TypeAndValue& stored,
-                             TypeAndValue& bound);
+                             TypeAndValue& bound, bool quiet = false);
+    // Request the referent class of a C++ reference member at its first read through it.
+    bool BindCxxRefMemberReferent(const std::string& ownerName, const std::string& fieldName,
+                                  TypeAndValue& bound);
+    // Pointer depth, pointee const and pointee volatile of a record field, from its C spelling.
+    void MarkPointerFieldTarget(const std::string& ctype, TypeAndValue& tv, bool isCxx);
+    // Re-type a blob-stored C++ reference field as its reference once the referent is bound.
+    bool RebindCxxRefMemberField(const std::string& ownerName, const std::string& fieldName,
+                                 TypeAndValue& stored);
     // True when every class-template specialization in the member's signature is already
     // registered or requested, so a retry can bind it without issuing a new C++ type request.
     bool CxxRefusedMemberSignatureKnown(const CRecordEntry& record, const std::string& memberName) const;
@@ -16193,6 +16256,7 @@ public:
     void NoteBraceSlotBorrow(const llvm::Value* destination, const std::string& path);
     void NoteBraceNestedSlot(const llvm::Value* child, const llvm::Value* parent,
         const std::string& path);
+    void RetargetBraceSlotBorrows(const llvm::Value* from, const llvm::Value* to);
     void ApplyBraceSlotBorrows(const std::string& name);
     void ClearBraceSlotBorrows();
     // Record/retire provenance that a char pointer or string borrows a current-frame buffer.
@@ -16743,6 +16807,11 @@ public:
     // GetDataStructure for a brace list: by-value class fields still held as opaque storage are
     // typed as their classes, requested on demand. The registered entry is not changed.
     StructData CxxRecordWithFieldClasses(const std::string& typeName);
+    // True for a C++ field spelled as an array of scalars, pointers or enums.
+    bool CxxSpellingIsNonClassArray(const std::string& spelling);
+    // True for a member CFlat may store bitwise over a built object: non-class or trivially copyable.
+    bool CxxFieldStoresBitwise(const TypeAndValue& field, const std::string& spelling);
+    bool IsCxxEnumField(const TypeAndValue& field);
 
     // GetDataStructure(x).StructType without copying the whole entry (same lookup, same
     // C++ record projection); nullptr when no entry is registered.
@@ -18280,7 +18349,8 @@ public:
     // 444: constructor-template default-argument and constraint-kind metadata (KTBRACE).
     // 445: request markers are named "<owner hash>-<disk key>.rq" so a prune opens only its owner's files.
     // 446: in-scope header paths resolve SDK symlinks before comparing Clang source locations.
-    static constexpr int kCHeaderCacheVersion = 448;
+    // 449: header harvest keys name the macOS sysroot; entries parsed under another SDK missed.
+    static constexpr int kCHeaderCacheVersion = 449;
     static std::string CompilerBuildStamp();
     static std::string EffectiveBuildStamp();
     // THE switch for "the compiler build is part of cache entry validity": header/request
@@ -18311,7 +18381,8 @@ public:
                                         const std::string& cppStandard = "c++20",
                                         const std::string& targetCpu = {},
                                         const std::string& targetFeatures = {},
-                                        bool debugInfo = false);
+                                        bool debugInfo = false,
+                                        const std::string& sysroot = {});
 
     // Read-only adapter exposing the nlohmann subset the *FromJson converters use, backed by a
     // simdjson DOM element. Keeps converter bodies unchanged while parsing with simdjson.

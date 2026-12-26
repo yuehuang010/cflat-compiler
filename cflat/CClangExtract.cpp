@@ -5610,6 +5610,8 @@ namespace cflat_cinterop
                                     && anonCxx->hasTrivialMoveAssignment();
                                 nested.hasTrivialDtor = !anonCxx->hasNonTrivialDestructor();
                             }
+                            if (const auto* cxx = llvm::dyn_cast<CXXRecordDecl>(anon))
+                                nested.isSyntheticAggregate = st.req.cxxMode && cxx->isAggregate();
                             // A synthetic anonymous member is never independently in-scope; it is
                             // pulled into the kept set only when its enclosing record is (via the
                             // "struct <tag>__anon<N>" field reference the closure walk follows).
@@ -5707,6 +5709,8 @@ namespace cflat_cinterop
                         nested.isUnion = isUnion;
                         nested.isCxx = st.req.cxxMode;
                         nested.inScope = false;
+                        if (const auto* cxx = llvm::dyn_cast<CXXRecordDecl>(nrd))
+                            nested.isSyntheticAggregate = st.req.cxxMode && cxx->isAggregate();
                         std::string nf; int nl = 1, nc = 0;
                         if (LocOfRaw(nrd, nf, nl, nc))
                         {

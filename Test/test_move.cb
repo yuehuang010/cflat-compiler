@@ -9226,6 +9226,96 @@ struct FldTmpF
     string viaFn = fn();
     string[2] arr = {fldTmpMake(1).s, fldTmpMake(1).get()};
 };
+// TUPSTR: a string element of a tuple literal owns its value; nothing dangles or leaks.
+tuple<int, string> tupStrRet() { return (1, fldTmpMake(1).s); }
+int tupStrUse(tuple<int, string> t) { return t.item_1.length(); }
+struct TupStrKeep { tuple<int, string> t; };
+void tupStrSink(move tuple<int, string> t, TupStrKeep* k) { k->t = move t; }
+struct TupStrBox<T> { T v; alias T peek() { return v; } };
+struct TupStrCtor { tuple<int, string> t; TupStrCtor(move tuple<int, string> x) { this.t = move x; } };
+interface ITupStrSink { int take(move tuple<int, string> t); };
+class TupStrImpl : ITupStrSink { tuple<int, string> t; int take(move tuple<int, string> x) { t = move x; return t.item_1.length(); } };
+// The default ends in an owned call; `return s;` after it still lends the field.
+struct TupStrGet { string s = "getter-" + "text"; string get() { return s; } };
+TupStrGet tupStrGetMake() { TupStrGet g = default; return g; }
+int tupStrLen(string s) { return s.length(); }
+int testTupleLiteralStrings()
+{
+    int passed = 0;
+    i64 baseline = (i64)HeapAudit.reportLeaks();
+    int chars = 0;
+    {
+        tuple<int, string> field = (1, fldTmpMake(1).s);
+        tuple<int, string> view = (1, fldTmpMake(1).get());
+        tuple<int, string> set = (0, "a" + "b");
+        set = (2, fldTmpMake(2).s);
+        tuple<int, string> ret = tupStrRet();
+        (int n, string bound) = (1, fldCallHeap());
+        chars = field.item_1.length() + view.item_1.length() + set.item_1.length()
+            + ret.item_1.length() + bound.length() + tupStrUse((1, fldCallHeap()));
+    }
+    passed += Test("tupstr values", chars, 48);
+    int braces = 0;
+    {
+        string name = "na" + "me";
+        list<tuple<int, string>> l = { (1, name), (2, fldCallHeap()), (3, fldTmpMake(1).s), (4, fldTmpMake(1).get()) };
+        dictionary<int, tuple<int, string>> d = { 1: (1, name), 2: (2, fldCallHeap()) };
+        array<tuple<int, string>> a = { (1, name), (2, fldTmpMake(1).s) };
+        for (int i = 0; i < 4; i++) braces += l[i].item_1.length();
+        braces += d.get(1).item_1.length() + d.get(2).item_1.length();
+        braces += a.get(0).item_1.length() + a.get(1).item_1.length() + name.length();
+    }
+    passed += Test("tupstr container braces", braces, 56);
+    int other = 0;
+    {
+        TupStrBox<string> box = default;
+        box.v = fldCallHeap();
+        TupStrBox<string>* bp = &box;
+        (int n, _) = (1, fldCallHeap());
+        (int m, tuple<int, string> inner) = (1, (2, fldCallHeap()));
+        (int k, string maybe) = (1, bp?.v);
+        tuple<int, string> lent = (1, box.peek());
+        TupStrKeep keep = default;
+        tupStrSink((1, fldTmpMake(1).get()), &keep);
+        other = inner.item_1.length() + maybe.length() + lent.item_1.length()
+            + keep.t.item_1.length() + box.v.length();
+    }
+    passed += Test("tupstr destructured, lent and sunk", other, 40);
+    int sinks = 0;
+    {
+        string name = "na" + "me";
+        unique int* p = new int(3);
+        list<tuple<int, unique int*>> owners = { (1, move p) };
+        sinks = *owners[0].item_1;
+        bool first = true;
+        list<tuple<int, string>> picked = default;
+        picked.add(first ? (1, name) : (2, "other"));
+        sinks += picked[0].item_1.length();
+        TupStrCtor* made = new TupStrCtor((1, fldCallHeap()));
+        TupStrCtor* view = new TupStrCtor((1, fldTmpMake(1).get()));
+        sinks += made->t.item_1.length() + view->t.item_1.length();
+        delete made;
+        delete view;
+        TupStrImpl impl = default;
+        ITupStrSink sink = impl;
+        sinks += sink.take((1, fldTmpMake(1).get()));
+    }
+    passed += Test("tupstr move-only, joined, new and interface", sinks, 31);
+    int entries = 0;
+    {
+        int four = 4;
+        Lambda<int()> cl = () => { return four; };
+        list<string> words = { "wo" + "rd", "ab" + "cde" };
+        (Lambda<int()> f, list<string> ws, string s) = (cl, words, fldCallHeap());
+        ws[0] = "x" + "yz";
+        entries = f() + cl() + ws[0].length() + ws[1].length() + words[0].length() + s.length();
+    }
+    passed += Test("tupstr closure beside owners in a destructure", entries, 28);
+    passed += Test("return of a field after an owned default", tupStrLen(tupStrGetMake().get()), 11);
+    passed += Test("tupstr no leaks", (i64)HeapAudit.reportLeaks() - baseline, 0);
+    return passed;
+}
+
 int testFldCallResultLeaks()
 {
     int passed = 0;
@@ -21745,6 +21835,8 @@ extern int main()
 {
     int passed = 0;
     int total  = 0;
+    total += 14;
+    passed += testStrarmBracePointerReads();
     total += 1;
     passed += testR2OwnedSinks();
     total += 1;
@@ -23182,6 +23274,10 @@ extern int main()
     total += 19;
     passed += testFldCallResultLeaks();
     total += 3;
+    passed += testTupleLiteralStrings();
+    total += 7;
+    total += 35;
+    passed += testStrarmClosureResultAndBracePointer();
     printf("\n%d / %d tests passed.\n", passed, total);
     return passed == total ? 0 : 1;
 }
@@ -35480,5 +35576,269 @@ int testOwnhuntMoveCoalesceDeclaration()
     }
     passed += Test("param_field_local_copy_count", pfCopies, 1);
     passed += Test("param_field_local_resources_balanced", pfMade, pfGone);
+    return passed;
+}
+
+/*
+ * STRARM: a call through a `function<string()>` (thin pointer) returns an owned string, as a direct
+ * call does, so each use frees its buffer once (leg value = length*10 + live allocations gained).
+ * A `const char*` brace field from a `?:` of string arms reads the chosen variable's own text.
+ */
+struct StrarmPtr { const char* s; int k = 1; };
+struct StrarmName { string name; };
+struct StrarmWrap { StrarmPtr inner; };
+struct StrarmFn { function<string()> f; };
+struct StrarmLam { Lambda<string()> f; };
+
+int strarmLen(string s) { return s.length(); }
+string strarmReturnCall(function<string()> f) { return f(); }
+int strarmGenArg<F>(F f) { return strarmLen(f()); }
+int strarmGenTern<F>(F f) { bool c = true; string t = c ? f() : "x"; return strarmLen(t); }
+int strarmGenDiscard<F>(F f) { f(); return 0; }
+// Same-size allocation after a brace field read: a freed buffer is reused, so a dangling read shows.
+int strarmChurn() { string z1 = "zzzz-" + "zzzz"; string z2 = "yyyy-" + "yyyy"; string z3 = "xxxx-" + "xxxx"; return z1.length() + z2.length() + z3.length(); }
+
+struct StrarmArgPtr { const char* s = nullptr; };
+int strarmPtrLen(StrarmArgPtr p) { string t = p.s; return t.length(); }
+StrarmArgPtr strarmPtrSame(StrarmArgPtr p) { return p; }
+string strarmMakeText() { return "mmmm-" + "nnnn"; }
+
+int testStrarmClosureResultAndBracePointer()
+{
+    int passed = 0;
+    HeapAudit.enable();
+    bool c = true;
+    bool d = false;
+    string s = "aaaa-" + "bbbb";
+    string u = "cccc-" + "dddd";
+    string a = "q";
+
+    {
+        function<string()> r = () => "aaaa-" + "bbbb";
+        int before = (int)HeapAudit.reportLeaks();
+        int got = 0;
+        { string t = c ? r() : "x"; got = strarmLen(t); }
+        passed += Test("strarm_fn_tern_init", got * 10 + (int)HeapAudit.reportLeaks() - before, 90);
+        before = (int)HeapAudit.reportLeaks(); got = 0;
+        { got = strarmLen(r()); }
+        passed += Test("strarm_fn_arg", got * 10 + (int)HeapAudit.reportLeaks() - before, 90);
+        before = (int)HeapAudit.reportLeaks(); got = 0;
+        { got = strarmLen(c ? r() : r()); }
+        passed += Test("strarm_fn_tern_both", got * 10 + (int)HeapAudit.reportLeaks() - before, 90);
+        before = (int)HeapAudit.reportLeaks(); got = 0;
+        { got = strarmLen(c ? r() : a); }
+        passed += Test("strarm_fn_tern_var", got * 10 + (int)HeapAudit.reportLeaks() - before, 90);
+        before = (int)HeapAudit.reportLeaks(); got = 0;
+        { r(); }
+        passed += Test("strarm_fn_discard", got * 10 + (int)HeapAudit.reportLeaks() - before, 0);
+        before = (int)HeapAudit.reportLeaks(); got = 0;
+        { if (r() == "aaaa-bbbb") got = 1; }
+        passed += Test("strarm_fn_condition", got * 10 + (int)HeapAudit.reportLeaks() - before, 10);
+        before = (int)HeapAudit.reportLeaks(); got = 0;
+        { got = r().length(); }
+        passed += Test("strarm_fn_receiver", got * 10 + (int)HeapAudit.reportLeaks() - before, 90);
+        before = (int)HeapAudit.reportLeaks(); got = 0;
+        { int n = 0; while (n < 2 && r() == "aaaa-bbbb") { n++; } got = n; }
+        passed += Test("strarm_fn_loop_condition", got * 10 + (int)HeapAudit.reportLeaks() - before, 20);
+        before = (int)HeapAudit.reportLeaks(); got = 0;
+        { got = strarmLen(r() + "!"); }
+        passed += Test("strarm_fn_operand", got * 10 + (int)HeapAudit.reportLeaks() - before, 100);
+        before = (int)HeapAudit.reportLeaks(); got = 0;
+        { StrarmName q = default; q.name = r(); got = strarmLen(q.name); }
+        passed += Test("strarm_fn_field_store", got * 10 + (int)HeapAudit.reportLeaks() - before, 90);
+        before = (int)HeapAudit.reportLeaks(); got = 0;
+        { list<string> L = default; L.add(r()); got = strarmLen(L.get(0)); }
+        passed += Test("strarm_fn_list_add", got * 10 + (int)HeapAudit.reportLeaks() - before, 90);
+        // A closure that hands back its argument returns a view: the list keeps its own copy.
+        before = (int)HeapAudit.reportLeaks(); got = 0;
+        {
+            Lambda<string(string)> echo = (string t) => { return t; };
+            string v = "ec" + "ho";
+            list<string> L = default;
+            L.add(echo(v));
+            StrarmName q = {.name = echo(v)};
+            v = "changed-" + "text";
+            got = L.get(0) == "echo" && q.name == "echo" ? 4 : 0;
+        }
+        passed += Test("strarm_fn_view_kept", got * 10 + (int)HeapAudit.reportLeaks() - before, 40);
+        before = (int)HeapAudit.reportLeaks(); got = 0;
+        { Lambda<string()> outer = () => { return r(); }; string t = outer(); got = strarmLen(t); }
+        passed += Test("strarm_fn_returned_by_closure", got * 10 + (int)HeapAudit.reportLeaks() - before, 90);
+        before = (int)HeapAudit.reportLeaks(); got = 0;
+        { Lambda<int()> g = () => strarmLen(r()); got = g(); }
+        passed += Test("strarm_fn_lambda_body", got * 10 + (int)HeapAudit.reportLeaks() - before, 90);
+        before = (int)HeapAudit.reportLeaks(); got = 0;
+        { got = strarmLen(strarmReturnCall(r)); }
+        passed += Test("strarm_fn_return_site", got * 10 + (int)HeapAudit.reportLeaks() - before, 90);
+        before = (int)HeapAudit.reportLeaks(); got = 0;
+        { got = strarmGenArg(r); }
+        passed += Test("strarm_fn_generic_arg", got * 10 + (int)HeapAudit.reportLeaks() - before, 90);
+        before = (int)HeapAudit.reportLeaks(); got = 0;
+        { got = strarmGenTern(r); }
+        passed += Test("strarm_fn_generic_tern", got * 10 + (int)HeapAudit.reportLeaks() - before, 90);
+        before = (int)HeapAudit.reportLeaks(); got = 0;
+        { strarmGenDiscard(r); got = 1; }
+        passed += Test("strarm_fn_generic_discard", got * 10 + (int)HeapAudit.reportLeaks() - before, 10);
+    }
+    {
+        Lambda<string()> r = () => "aaaa-" + "bbbb";
+        int before = (int)HeapAudit.reportLeaks();
+        int got = 0;
+        { string t = c ? r() : "x"; got = strarmLen(t); }
+        passed += Test("strarm_lam_tern_init", got * 10 + (int)HeapAudit.reportLeaks() - before, 90);
+        before = (int)HeapAudit.reportLeaks(); got = 0;
+        { got = strarmLen(r()); }
+        passed += Test("strarm_lam_arg", got * 10 + (int)HeapAudit.reportLeaks() - before, 90);
+        before = (int)HeapAudit.reportLeaks(); got = 0;
+        { r(); }
+        passed += Test("strarm_lam_discard", got * 10 + (int)HeapAudit.reportLeaks() - before, 0);
+    }
+    {
+        StrarmFn h = default;
+        h.f = () => "aaaa-" + "bbbb";
+        int before = (int)HeapAudit.reportLeaks();
+        int got = 0;
+        { string t = c ? h.f() : "x"; got = strarmLen(t); }
+        passed += Test("strarm_field_tern_init", got * 10 + (int)HeapAudit.reportLeaks() - before, 90);
+        before = (int)HeapAudit.reportLeaks(); got = 0;
+        { got = strarmLen(h.f()); }
+        passed += Test("strarm_field_arg", got * 10 + (int)HeapAudit.reportLeaks() - before, 90);
+        before = (int)HeapAudit.reportLeaks(); got = 0;
+        { h.f(); }
+        passed += Test("strarm_field_discard", got * 10 + (int)HeapAudit.reportLeaks() - before, 0);
+    }
+    {
+        function<string()>[1] fs = default;
+        fs[0] = () => "aaaa-" + "bbbb";
+        int before = (int)HeapAudit.reportLeaks();
+        int got = 0;
+        { got = strarmLen(c ? fs[0]() : a); }
+        passed += Test("strarm_array_tern_var", got * 10 + (int)HeapAudit.reportLeaks() - before, 90);
+        before = (int)HeapAudit.reportLeaks(); got = 0;
+        { fs[0](); }
+        passed += Test("strarm_array_discard", got * 10 + (int)HeapAudit.reportLeaks() - before, 0);
+    }
+    {
+        function<move string()> mv = () => "aaaa-" + "bbbb";
+        int before = (int)HeapAudit.reportLeaks();
+        int got = 0;
+        { got = strarmLen(mv()); }
+        passed += Test("strarm_move_return_arg", got * 10 + (int)HeapAudit.reportLeaks() - before, 90);
+    }
+    {
+        function<string(string)> pm = (string p) => p;
+        string ap = "aaaa-" + "bbbb";
+        int before = (int)HeapAudit.reportLeaks();
+        int got = 0;
+        { got = strarmLen(c ? pm(ap) : a); }
+        passed += Test("strarm_param_return_view", got * 10 + (int)HeapAudit.reportLeaks() - before, 90);
+    }
+    {
+        // A string temporary in a `const char*` brace field of a call argument dies after the call.
+        int before = (int)HeapAudit.reportLeaks();
+        int got = 0;
+        { got = strarmPtrLen({ .s = s + "!" }); }
+        passed += Test("strarm_brace_arg_concat", got * 10 + (int)HeapAudit.reportLeaks() - before, 100);
+        before = (int)HeapAudit.reportLeaks(); got = 0;
+        { got = strarmPtrLen({ .s = c ? s + "!" : u }); }
+        passed += Test("strarm_brace_arg_tern_temp", got * 10 + (int)HeapAudit.reportLeaks() - before, 100);
+        before = (int)HeapAudit.reportLeaks(); got = 0;
+        { got = strarmPtrLen({ .s = d ? s + "!" : u }) + u.length(); }
+        passed += Test("strarm_brace_arg_tern_borrow", got * 10 + (int)HeapAudit.reportLeaks() - before, 180);
+        before = (int)HeapAudit.reportLeaks(); got = 0;
+        { string m = "mmmm-" + "nnnn"; got = strarmPtrLen({ .s = c ? move m : u }); }
+        passed += Test("strarm_brace_arg_tern_move", got * 10 + (int)HeapAudit.reportLeaks() - before, 90);
+    }
+    {
+        // A store through an index or a pointer copies the text; the call's own buffer is freed.
+        function<string()> r = () => "aaaa-" + "bbbb";
+        int before = (int)HeapAudit.reportLeaks();
+        int got = 0;
+        { list<string> l = default; l.add("x" + s); l[0] = r(); got = l[0].length(); }
+        passed += Test("strarm_fn_index_store", got * 10 + (int)HeapAudit.reportLeaks() - before, 90);
+        before = (int)HeapAudit.reportLeaks(); got = 0;
+        { string q = "x" + s; string* p = &q; *p = r(); got = q.length(); }
+        passed += Test("strarm_fn_deref_store", got * 10 + (int)HeapAudit.reportLeaks() - before, 90);
+        before = (int)HeapAudit.reportLeaks(); got = 0;
+        { string q = "x" + s; string* p = &q; *p = c ? s + "!" : u; got = q.length(); }
+        passed += Test("strarm_tern_deref_store", got * 10 + (int)HeapAudit.reportLeaks() - before, 100);
+    }
+
+    return passed;
+}
+
+/* Run first in main: a freed buffer must really be released (no HeapAudit hook yet). */
+int testStrarmBracePointerReads()
+{
+    int passed = 0;
+    bool c = true;
+    bool d = false;
+    string s = "aaaa-" + "bbbb";
+    string u = "cccc-" + "dddd";
+    StrarmName pn = default;
+    pn.name = "eeee-ffff";
+
+    /* Brace `const char*` fields from a `?:` of strings: the field reads the chosen text. */
+    {
+        StrarmPtr p = { .s = c ? s : u };
+        strarmChurn();
+        passed += Test("strarm_brace_desig_vv_value", p.s, "aaaa-bbbb");
+        passed += Test("strarm_brace_desig_vv_other_live", u, "cccc-dddd");
+    }
+    {
+        StrarmPtr p = { .s = c ? s : "lit" };
+        strarmChurn();
+        passed += Test("strarm_brace_desig_vl", p.s, "aaaa-bbbb");
+    }
+    {
+        StrarmPtr p = { .s = c ? "l1" : "l2" };
+        passed += Test("strarm_brace_desig_ll", p.s, "l1");
+    }
+    {
+        StrarmPtr p = { .s = c ? pn.name : u };
+        strarmChurn();
+        passed += Test("strarm_brace_desig_field", p.s, "eeee-ffff");
+    }
+    {
+        StrarmPtr p = { .s = c ? (d ? s : u) : s };
+        strarmChurn();
+        passed += Test("strarm_brace_desig_nested_tern", p.s, "cccc-dddd");
+    }
+    {
+        StrarmWrap w = { .inner = { .s = c ? s : u } };
+        strarmChurn();
+        passed += Test("strarm_brace_nested_vv", w.inner.s, "aaaa-bbbb");
+    }
+    {
+        StrarmPtr* q = new StrarmPtr{ .s = c ? s : u };
+        strarmChurn();
+        passed += Test("strarm_brace_new_vv", q->s, "aaaa-bbbb");
+        delete q;
+    }
+    {
+        StrarmPtr p = { .s = s };
+        passed += Test("strarm_brace_plain_guard", p.s, "aaaa-bbbb");
+    }
+    {
+        function<string()> r = () => "aaaa-" + "bbbb";
+        StrarmPtr p = { .s = c ? r() : u };
+        strarmChurn();
+        passed += Test("strarm_brace_call_arm_value", p.s, "aaaa-bbbb");
+        passed += Test("strarm_brace_call_arm_other_live", u, "cccc-dddd");
+    }
+    {
+        // The callee hands the struct back, so a call's text must outlive the argument list.
+        StrarmArgPtr p = strarmPtrSame({ .s = strarmMakeText() });
+        strarmChurn();
+        passed += Test("strarm_brace_arg_kept_call", p.s, "mmmm-nnnn");
+        function<string()> r = () => "aaaa-" + "bbbb";
+        StrarmArgPtr q = strarmPtrSame({ .s = r() });
+        strarmChurn();
+        passed += Test("strarm_brace_arg_kept_fn", q.s, "aaaa-bbbb");
+        Lambda<string()> l = () => "llll-" + "kkkk";
+        StrarmArgPtr k = strarmPtrSame({ .s = l() });
+        strarmChurn();
+        passed += Test("strarm_brace_arg_kept_lam", k.s, "llll-kkkk");
+    }
     return passed;
 }

@@ -2370,6 +2370,195 @@ int TestBraceValueCflat()
     return passed;
 }
 
+// CTORARR: a brace value over an array field that a constructor (or a field default) built replaces
+// every live element, listed or not, destroying each one exactly once. The resource legs count
+// destructors of CaDt objects against constructions (a zero-valued object is never counted); the
+// string legs pin values only, since a heap leak shows under --heap-audit, not here.
+int caCreated = 0;
+int caDestroyed = 0;
+int caDup = 0;
+int[16] caSeen = default;
+struct CaDt
+{
+    int v = 0;
+    ~CaDt()
+    {
+        if (v != 0)
+        {
+            caDestroyed = caDestroyed + 1;
+            if (caSeen[v] != 0) caDup = caDup + 1;
+            caSeen[v] = 1;
+        }
+    }
+};
+CaDt caMk(int k)
+{
+    caCreated = caCreated + 1;
+    CaDt t = default;
+    t.v = k;
+    return t;
+}
+string caStr(int k)
+{
+    if (k == 5) return "five-long-text";
+    if (k == 6) return "six";
+    return "other-text-here";
+}
+void caReset()
+{
+    caCreated = 0;
+    caDestroyed = 0;
+    caDup = 0;
+    for (int i = 0; i < 16; i++) caSeen[i] = 0;
+}
+struct CaDtTwo { CaDt[2] r; CaDtTwo() { this.r[0] = caMk(1); this.r[1] = caMk(2); } };
+struct CaDtOne { CaDt[2] r; CaDtOne() { this.r[0] = caMk(1); } };
+struct CaDtGrid { CaDt[2][2] r; CaDtGrid() { this.r[0][0] = caMk(1); this.r[0][1] = caMk(2); this.r[1][0] = caMk(3); this.r[1][1] = caMk(4); } };
+struct CaDtFd { CaDt[2] r = { caMk(3), caMk(4) }; CaDtFd() { this.r[0] = caMk(1); } };
+struct CaDtNest { CaDtTwo c; };
+// Elements with a written constructor: a single `CaCt(k)` builds in the live slot it replaces.
+int caLive = 0;
+struct CaCt { int v = 0; CaCt() { caLive = caLive + 1; } CaCt(int k) { v = k; caLive = caLive + 1; } ~CaCt() { caLive = caLive - 1; } };
+CaCt caCtMk(int k) { CaCt t = CaCt(k); return t; }
+struct CaCtTwo { CaCt[2] r; CaCtTwo() { this.r[0] = CaCt(7); this.r[1] = CaCt(8); } };
+struct CaCtGrid { CaCt[2][2] r; CaCtGrid() { } };
+CaCt* caOld = nullptr;
+struct CaCtSeen { CaCt[2] r; CaCtSeen() { this.r[0] = CaCt(7); this.r[1] = CaCt(8); caOld = &this.r[0]; } };
+int caFreed = 0;
+struct CaOwn { long v = 0; CaOwn(int k) { v = k; } CaOwn() { } ~CaOwn() { caFreed = caFreed + 1; } };
+struct CaLongs { long a = 77; long b = 78; };
+struct CaOwnTwo { CaOwn[2] r; };
+union CaU { CaLongs z = default; CaOwn[2] r; CaOwnTwo n; };
+struct CaStrTwo { string[2] r; CaStrTwo() { this.r[0] = caStr(1); this.r[1] = caStr(2); } };
+
+int TestCtorArrayBraceReplace()
+{
+    int passed = 0;
+    {
+        caLive = 0;
+        {
+            CaCtTwo x = { .r = { CaCt(1), CaCt(2) } };
+            passed += Test("ctorarr constructed elements replaced", x.r[0].v * 10 + x.r[1].v, 12);
+            passed += Test("ctorarr constructed elements live", caLive, 2);
+        }
+        passed += Test("ctorarr constructed elements destroyed", caLive, 0);
+        {
+            CaCtTwo x = { .r = { caCtMk(3), CaCt(4) } };
+            passed += Test("ctorarr mixed elements replaced", x.r[0].v * 10 + x.r[1].v, 34);
+            passed += Test("ctorarr mixed elements live", caLive, 2);
+        }
+        passed += Test("ctorarr mixed elements destroyed", caLive, 0);
+        {
+            CaCtTwo x = { .r = { CaCt(5) } };
+            passed += Test("ctorarr short constructed list keeps the tail", x.r[0].v * 10 + x.r[1].v, 58);
+            passed += Test("ctorarr short constructed list live", caLive, 2);
+        }
+        passed += Test("ctorarr short constructed list destroyed", caLive, 0);
+        {
+            CaCtGrid x = { .r = { { CaCt(1), CaCt(2) }, { CaCt(3), CaCt(4) } } };
+            passed += Test("ctorarr constructed grid live", caLive, 4);
+        }
+        passed += Test("ctorarr constructed grid destroyed", caLive, 0);
+        {
+            // A new value may read the element it replaces.
+            CaCtSeen x = { .r = { CaCt(caOld[0].v + 10), CaCt(caOld[1].v + 20) } };
+            passed += Test("ctorarr argument reads the old element", x.r[0].v * 100 + x.r[1].v, 1728);
+            passed += Test("ctorarr argument reads the old element live", caLive, 2);
+        }
+        {
+            // The bytes under a union's array member are not elements: nothing is destroyed.
+            caFreed = 0;
+            CaU u = { .r = { CaOwn(1), CaOwn(2) } };
+            passed += Test("ctorarr union array member", (int)(u.r[0].v * 10 + u.r[1].v) + caFreed * 100, 12);
+            CaU w = { .n = { .r = { CaOwn(3), CaOwn(4) } } };
+            passed += Test("ctorarr array of a struct inside a union", (int)(w.n.r[0].v * 10 + w.n.r[1].v) + caFreed * 100, 34);
+        }
+    }
+    {
+        caReset();
+        int v0 = 0;
+        int v1 = 0;
+        {
+            CaDtTwo x = { .r = { caMk(5), caMk(6) } };
+            v0 = x.r[0].v;
+            v1 = x.r[1].v;
+        }
+        passed += Test("ctorarr dt two values", v0 * 10 + v1, 56);
+        passed += Test("ctorarr dt two created", caCreated, 4);
+        passed += Test("ctorarr dt two destroyed once", caDestroyed, caCreated);
+        passed += Test("ctorarr dt two no double destroy", caDup, 0);
+    }
+    {
+        caReset();
+        int v1 = -1;
+        {
+            CaDtOne x = { .r = { caMk(5) } };
+            v1 = x.r[1].v;
+        }
+        passed += Test("ctorarr dt short list tail is zero", v1, 0);
+        passed += Test("ctorarr dt short list destroyed once", caDestroyed, caCreated);
+        passed += Test("ctorarr dt short list no double destroy", caDup, 0);
+    }
+    {
+        caReset();
+        {
+            CaDtTwo x = { .r = {} };
+        }
+        passed += Test("ctorarr dt empty brace destroyed once", caDestroyed, caCreated);
+        passed += Test("ctorarr dt empty brace no double destroy", caDup, 0);
+    }
+    {
+        caReset();
+        {
+            CaDtFd x = { .r = { caMk(5), caMk(6) } };
+        }
+        passed += Test("ctorarr dt field default and ctor destroyed once", caDestroyed, caCreated);
+        passed += Test("ctorarr dt field default and ctor no double destroy", caDup, 0);
+    }
+    {
+        caReset();
+        int g = 0;
+        {
+            CaDtGrid x = { .r = { { caMk(5), caMk(6) }, { caMk(7), caMk(8) } } };
+            g = x.r[0][1].v * 100 + x.r[1][0].v;
+        }
+        passed += Test("ctorarr dt grid values", g, 607);
+        passed += Test("ctorarr dt grid destroyed once", caDestroyed, caCreated);
+        passed += Test("ctorarr dt grid no double destroy", caDup, 0);
+    }
+    {
+        caReset();
+        {
+            CaDtNest o = { .c = { .r = { caMk(5), caMk(6) } } };
+        }
+        passed += Test("ctorarr dt nested destroyed once", caDestroyed, caCreated);
+        passed += Test("ctorarr dt nested no double destroy", caDup, 0);
+    }
+    {
+        int l0 = 0;
+        int l1 = 0;
+        {
+            CaStrTwo x = { .r = { caStr(5), caStr(6) } };
+            l0 = x.r[0].length();
+            l1 = x.r[1].length();
+        }
+        passed += Test("ctorarr string two first length", l0, 14);
+        passed += Test("ctorarr string two second length", l1, 3);
+    }
+    {
+        int l0 = -1;
+        int l1 = -1;
+        {
+            CaStrTwo x = { .r = { caStr(5) } };
+            l0 = x.r[0].length();
+            l1 = x.r[1].length();
+        }
+        passed += Test("ctorarr string short list named length", l0, 14);
+        passed += Test("ctorarr string short list tail length", l1, 0);
+    }
+    return passed;
+}
+
 extern int main()
 {
     int passed = 0;
@@ -3600,6 +3789,8 @@ extern int main()
     passed += TestOvbraceOverloadSecondArgument();
     total += 51;
     passed += TestBraceValueCflat();
+    total += 35;
+    passed += TestCtorArrayBraceReplace();
     total += 13;
     if (passed == total)
     {

@@ -1608,6 +1608,8 @@ LLVMBackend::NamedVariable MainListener::ParseNewExpression(CFlatParser::NewExpr
                     argVar.BaseType = argVal->getType();
                     argVar.Primary = argVal;
                     argVar.IsTupleLiteral = argNV.IsTupleLiteral;
+                    // A `move` parameter empties the literal's stage, which still owns its temporaries.
+                    if (argNV.IsTupleLiteral) argVar.Storage = argNV.Storage;
                     if (argNV.RareFields.engaged() || argVar.RareFields.engaged())
                         argVar.RareFields.mut().TupleLiteralElements = argNV.RareFields.get().TupleLiteralElements;
                     argVar.TypeAndValue.VariableName = namedArg->Identifier() != nullptr

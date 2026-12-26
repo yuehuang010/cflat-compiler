@@ -72,7 +72,7 @@
 #include "LLVMBackend_CInteropShared.h"
 
 bool LLVMBackend::BindLazyCxxStdField(llvm::StructType* owner, const TypeAndValue& stored,
-                                      TypeAndValue& bound)
+                                      TypeAndValue& bound, bool quiet)
 {
         if (owner == nullptr || stored.ConstArraySize == 0 || stored.Pointer
             || stored.VariableName.empty() || !stored.Rare.get().ConstInnerDimensions.empty()
@@ -116,7 +116,7 @@ bool LLVMBackend::BindLazyCxxStdField(llvm::StructType* owner, const TypeAndValu
             auto ownerIt = cxxTypeOwnerGroup_.find(ownerName);
             if (ownerIt == cxxTypeOwnerGroup_.end())
             {
-                LogErrorMessage("cannot bind C++ field '{}' of '{}' with type '{}': "
+                if (!quiet) LogErrorMessage("cannot bind C++ field '{}' of '{}' with type '{}': "
                                 "no owning header request group",
                                 { field->name, DisplayCxxClassName(ownerName), spelling });
                 return false;
@@ -124,7 +124,7 @@ bool LLVMBackend::BindLazyCxxStdField(llvm::StructType* owner, const TypeAndValu
             CxxRequestGroup group = MakeCxxClassRequestGroup(ownerIt->second, ownerName);
             if (group.headers.empty())
             {
-                LogErrorMessage("cannot bind C++ field '{}' of '{}' with type '{}': "
+                if (!quiet) LogErrorMessage("cannot bind C++ field '{}' of '{}' with type '{}': "
                                 "no header is available to request the specialization",
                                 { field->name, DisplayCxxClassName(ownerName), spelling });
                 return false;
@@ -134,7 +134,7 @@ bool LLVMBackend::BindLazyCxxStdField(llvm::StructType* owner, const TypeAndValu
             className = StdFunctionSpecializationForSpelling(spelling, &requestError);
             if (className.empty())
             {
-                LogErrorMessage("cannot bind C++ field '{}' of '{}' with type '{}': {}",
+                if (!quiet) LogErrorMessage("cannot bind C++ field '{}' of '{}' with type '{}': {}",
                                 { field->name, DisplayCxxClassName(ownerName), spelling,
                                   requestError.empty() ? "unrecognized std::function signature"
                                                        : requestError });
@@ -176,7 +176,7 @@ bool LLVMBackend::BindLazyCxxStdField(llvm::StructType* owner, const TypeAndValu
             || mapped.ConstArraySize != 0 || cxxRecords_.count(mapped.TypeName) == 0)
         {
             if (!isStdFunction) return false;
-            LogErrorMessage("cannot bind C++ field '{}' of '{}' with type '{}': "
+            if (!quiet) LogErrorMessage("cannot bind C++ field '{}' of '{}' with type '{}': "
                             "the requested CFlat specialization is unavailable",
                             { field->name, DisplayCxxClassName(ownerName), spelling });
             return false;
@@ -185,7 +185,7 @@ bool LLVMBackend::BindLazyCxxStdField(llvm::StructType* owner, const TypeAndValu
         if (classTy == nullptr || !classTy->isSized())
         {
             if (!isStdFunction) return false;
-            LogErrorMessage("cannot bind C++ field '{}' of '{}' with type '{}': "
+            if (!quiet) LogErrorMessage("cannot bind C++ field '{}' of '{}' with type '{}': "
                             "the requested CFlat specialization has no usable layout",
                             { field->name, DisplayCxxClassName(ownerName), spelling });
             return false;
@@ -196,7 +196,7 @@ bool LLVMBackend::BindLazyCxxStdField(llvm::StructType* owner, const TypeAndValu
         if (size != field->sizeBytes || align > field->alignBytes)
         {
             if (!isStdFunction) return false;
-            LogErrorMessage("C++ field '{}' of '{}' has type '{}' whose CFlat layout "
+            if (!quiet) LogErrorMessage("C++ field '{}' of '{}' has type '{}' whose CFlat layout "
                             "({} bytes, align {}) differs from C++ ({} bytes, align {}); "
                             "it stays opaque storage",
                             { field->name, DisplayCxxClassName(ownerName), spelling,
@@ -208,6 +208,167 @@ bool LLVMBackend::BindLazyCxxStdField(llvm::StructType* owner, const TypeAndValu
         bound.VariableName = stored.VariableName;
         if (stored.Rare.engaged() || bound.Rare.engaged())
             bound.Rare.mut().GuardedBy = stored.Rare.get().GuardedBy;
+        return true;
+}
+
+void LLVMBackend::MarkPointerFieldTarget(const std::string& ctype, TypeAndValue& tv, bool isCxx)
+{
+        // Keep a pointer field's known one-level shape when taking its address.
+        if (tv.Pointer && !tv.ElemPointer && !tv.IsFunctionPointer && !tv.IsCxxRef())
+            tv.PointerDepth = 1;
+        if (!isCxx) return;
+        // `const char* p`: the pointee stays const for C++ overload choice; a class-typed
+        // const field makes its object read-only to the C++ receiver checks.
+        if (tv.Pointer && !tv.IsFunctionPointer)
+            tv.ConstMask |= CxxSpellingPointeeConstMask(ctype, tv.ValuePointerDepth());
+        if (CxxSpellingHasVolatileTarget(ctype))
+            tv.IsCxxPointeeVolatile = true;
+}
+
+// True when a std::function anywhere in the spelling has a signature our closure type cannot name:
+// it spells a reference parameter as a pointer and drops a pointee's const, so the request would
+// name another C++ class.
+static bool StdFunctionSignatureLosesSpelling(const std::string& spelling)
+{
+        for (size_t at = spelling.find("function<"); at != std::string::npos;
+             at = spelling.find("function<", at + 1))
+        {
+            if (at > 0 && (std::isalnum((unsigned char)spelling[at - 1]) || spelling[at - 1] == '_')) continue;
+            bool reference = false, pointer = false;
+            size_t end = at + 8;
+            for (int depth = 0; end < spelling.size(); ++end)
+            {
+                if (spelling[end] == '<') ++depth;
+                else if (spelling[end] == '>' && --depth == 0) break;
+                else if (spelling[end] == '&') reference = true;
+                else if (spelling[end] == '*') pointer = true;
+            }
+            const size_t constAt = spelling.find("const", at);
+            if (reference || (pointer && constAt != std::string::npos && constAt < end)) return true;
+        }
+        return false;
+}
+
+// A C++ reference member whose referent class was unbound at registration is an opaque
+// blob (its spelling did not map). On first read, request the referent and re-type the field as
+// the reference it is, so the slot loads its pointer like a bound reference member.
+bool LLVMBackend::RebindCxxRefMemberField(const std::string& ownerName, const std::string& fieldName,
+                                          TypeAndValue& stored)
+{
+        // Two shapes for an unmapped referent: an opaque blob, or a plain `void *` slot.
+        const bool blobSlot = stored.ConstArraySize != 0 && !stored.Pointer
+            && (stored.TypeName == "u8" || stored.TypeName == "u16" || stored.TypeName == "u32"
+                || stored.TypeName == "u64");
+        const bool voidSlot = stored.Pointer && stored.TypeName == "void";
+        if (!blobSlot && !voidSlot) return false;
+        std::string ctype;
+        bool isReference = false;
+        if (!CxxRecordFieldTypeSpelling(ownerName, fieldName, ctype, &isReference)) return false;
+        // A plain pointer member (`T *`) whose pointee was unmapped is a `void *` slot: bind the pointee alike.
+        if (!isReference && (!voidSlot || ctype.empty() || ctype.back() != '*')) return false;
+        TypeAndValue bound;
+        if (!BindCxxRefMemberReferent(ownerName, fieldName, bound))
+        {
+            // An untyped slot is unusable for a std::function reference, so its read is refused here.
+            const std::string referent = CxxMemberValueSpelling(ctype);
+            if (isReference && (IsTopLevelStdFunctionSpelling(referent)
+                                || StdFunctionSignatureLosesSpelling(referent)))
+                LogErrorMessage("cannot bind C++ field '{}' of '{}' with type '{}': "
+                                "the requested CFlat specialization is unavailable",
+                                { fieldName, DisplayCxxClassName(ownerName), referent });
+            return false;
+        }
+        TypeAndValue mapped;
+        if (!isReference)
+        {
+            if (!MapCTypeToTypeAndValue(ctype, mapped, /*cxxBoundary*/ true) || !mapped.Pointer
+                || mapped.IsAlias)
+                return false;
+        }
+        else if (IsTopLevelStdFunctionSpelling(CxxMemberValueSpelling(ctype)))
+        {
+            // A std::function referent is its class (like the by-value field), not a closure value.
+            mapped = bound;
+            mapped.Pointer = true;
+            mapped.IsAlias = true;
+            mapped.MarkCxxRef();
+            mapped.SetCxxConstRef(CxxParamIsConstLvalueReference(ctype));
+        }
+        else
+        {
+            if (!MapCTypeToTypeAndValue(ctype, mapped, /*cxxBoundary*/ true)) return false;
+            MarkCxxReferenceField(ctype, mapped, true);
+        }
+        if (isReference && (!mapped.IsAlias || !mapped.Pointer)) return false;
+        mapped.VariableName = stored.VariableName;
+        mapped.IsCxxMutableField = stored.IsCxxMutableField;
+        if (stored.Rare.engaged() || mapped.Rare.engaged())
+            mapped.Rare.mut().GuardedBy = stored.Rare.get().GuardedBy;
+        MarkPointerFieldTarget(ctype, mapped, true);
+        if (!isReference)
+        {
+            mapped.CxxTopLevelConst = stored.CxxTopLevelConst;
+            mapped.CxxTopLevelVolatile = stored.CxxTopLevelVolatile;
+        }
+        stored = std::move(mapped);
+        return true;
+}
+
+// Request the referent class of a C++ reference (or pointer) member at its first read.
+// Refuses (false) quietly; the caller keeps the field unbound and the access reports its error.
+bool LLVMBackend::BindCxxRefMemberReferent(const std::string& ownerName,
+                                           const std::string& fieldName, TypeAndValue& bound)
+{
+        std::string ctype;
+        if (!CxxRecordFieldTypeSpelling(ownerName, fieldName, ctype)) return false;
+        const std::string spelling = CxxMemberValueSpelling(ctype);
+        // Only the referent itself must be a plain class; `*` or `&` inside its template arguments is fine.
+        bool plainClass = !CxxSpellingHasTopLevelParen(spelling);
+        for (size_t i = 0, depth = 0; i < spelling.size() && plainClass; ++i)
+        {
+            if (spelling[i] == '<') ++depth;
+            else if (spelling[i] == '>' && depth > 0) --depth;
+            else if (depth == 0 && (spelling[i] == '*' || spelling[i] == '&' || spelling[i] == '['))
+                plainClass = false;
+        }
+        if (spelling.empty() || spelling == "void" || !plainClass
+            || spelling.find("__cflat_user::") != std::string::npos
+            || spelling.find("type-parameter-") != std::string::npos)
+            return false;
+        if (StdFunctionSignatureLosesSpelling(spelling)) return false;
+        auto ownerIt = cxxTypeOwnerGroup_.find(ownerName);
+        if (ownerIt == cxxTypeOwnerGroup_.end()) return false;
+        CxxRequestGroup group = MakeCxxClassRequestGroup(ownerIt->second, ownerName);
+        if (group.headers.empty()) return false;
+        // A std::function referent is requested as its class specialization, as BindLazyCxxStdField does.
+        if (IsTopLevelStdFunctionSpelling(spelling))
+        {
+            CxxRequestGroupScope groupScope(*this, &group);
+            std::string requestError;
+            const std::string className = StdFunctionSpecializationForSpelling(spelling, &requestError);
+            if (className.empty() || cxxRecords_.count(className) == 0) return false;
+            auto* classTy = GetType(TypeAndValue{ .TypeName = className });
+            if (classTy == nullptr || !classTy->isSized()) return false;
+            bound = TypeAndValue{ .TypeName = className };
+            return true;
+        }
+        const std::string identity = CanonicalCxxForeignIdentity(CxxFieldIdentitySpelling(spelling));
+        if (identity.empty()) return false;
+        if (cxxForeignRequests_.count(identity) == 0 || cxxForeignDefinitions_.count(identity) == 0)
+        {
+            CxxRequestGroupScope groupScope(*this, &group);
+            std::string error;
+            if (!RequestCxxForeignType(identity, spelling, error, /*needDefinitions*/ true,
+                                       /*explicitInstantiation*/ true))
+                return false;
+        }
+        TypeAndValue mapped;
+        if (!MapCTypeToTypeAndValue(spelling, mapped, /*cxxBoundary*/ true)) return false;
+        if (mapped.Pointer || mapped.ConstArraySize != 0 || cxxRecords_.count(mapped.TypeName) == 0)
+            return false;
+        auto* classTy = GetType(mapped);
+        if (classTy == nullptr || !classTy->isSized()) return false;
+        bound = mapped;
         return true;
 }
 
@@ -4687,14 +4848,7 @@ void LLVMBackend::RegisterCRecords(std::vector<CRecordEntry>& records, const std
                 }
                 tv.IsCxxMutableField = f.isMutable;
                 MarkCxxReferenceField(f.ctype, tv, r.isCxx);
-                // Keep a pointer field's known one-level shape when taking its address.
-                if (tv.Pointer && !tv.ElemPointer
-                    && !tv.IsFunctionPointer && !tv.IsCxxRef())
-                    tv.PointerDepth = 1;
-                // `const char* p`: the pointee stays const for C++ overload choice; a class-typed
-                // const field makes its object read-only to the C++ receiver checks.
-                if (r.isCxx && tv.Pointer && !tv.IsFunctionPointer)
-                    tv.ConstMask |= CxxSpellingPointeeConstMask(f.ctype, tv.ValuePointerDepth());
+                MarkPointerFieldTarget(f.ctype, tv, r.isCxx);
                 if (r.isCxx)
                     MarkCxxDeclaredConstField(tv, f.isConst && !f.isMutable);
                 // A C field keeps its exact spelled pointee const (`const char* p`, a `PCSTR`, `int
@@ -4707,8 +4861,6 @@ void LLVMBackend::RegisterCRecords(std::vector<CRecordEntry>& records, const std
                             ? LLVMBackend::TypeAndValue::ConstBitAt(depth) : 0u);
                     if (mask != 0) tv.ConstMask = mask;
                 }
-                if (r.isCxx && CxxSpellingHasVolatileTarget(f.ctype))
-                    tv.IsCxxPointeeVolatile = true;
                 const bool incompleteArray = f.ctype.find("[]") != std::string::npos;
                 const bool zeroLengthArray = f.ctype.find("[0]") != std::string::npos;
                 if (!arrDims.empty())
@@ -9721,6 +9873,17 @@ bool LLVMBackend::CxxOverrideParamUsesNonDestroyingEntry(const TypeAndValue& par
         && !CxxClassOverrideParamIsBorrowed(param.TypeName);
 }
 
+bool LLVMBackend::CxxCtorParamPassedByAddress(const TypeAndValue& param) const
+{
+    // A class the C++ ABI passes by address, or a trivial one the forwarding could not copy.
+    if (param.Pointer || param.PointerDepth != 0 || param.IsArrayView || param.IsAlias
+        || param.IsRvalueRef || param.IsInterface || param.IsCxxRefToPointer)
+        return false;
+    const CxxClassInfo* info = GetCxxClassInfo(param.TypeName);
+    return IsForeignNontrivialCxxClass(param.TypeName) || HasForeignNontrivialCxxField(param.TypeName)
+        || (info != nullptr && (info->hasDeletedCopyCtor || !info->hasCopyCtor));
+}
+
 bool LLVMBackend::CxxOverrideHasNonDestroyingEntry(const std::vector<TypeAndValue>& params) const
 {
     return std::any_of(params.begin(), params.end(),
@@ -11683,14 +11846,14 @@ bool LLVMBackend::CompileCHeaderGroup(const std::vector<std::string>& headerPath
             realPaths, cIncludeDirs_, cDefines_, extraDefines,
             targetWindows_, CInteropTargetTriple(), cppMode, cxxDefinitionsEmitted,
             cppStandard_, ProgramTargetCPUFeatures().first,
-            ProgramTargetCPUFeatures().second, cDebugInfo_);
+            ProgramTargetCPUFeatures().second, cDebugInfo_, HeaderSysroot());
         // The demand companion keys on the entry a compile stores, which an LSP reads too.
         const uint64_t demandEntryKey = cppMode && !cxxDefinitionsEmitted
             ? CHeaderDiskCacheKey(realPaths, cIncludeDirs_, cDefines_, extraDefines,
                                   targetWindows_, CInteropTargetTriple(), cppMode,
                                   /*cxxDefinitionsEmitted*/ true, cppStandard_,
                                   ProgramTargetCPUFeatures().first,
-                                  ProgramTargetCPUFeatures().second, cDebugInfo_)
+                                  ProgramTargetCPUFeatures().second, cDebugInfo_, HeaderSysroot())
             : refusalGroupKey;
 
         std::vector<CSigEntry> hitSigs;
@@ -11895,7 +12058,7 @@ bool LLVMBackend::CompileCHeaderGroup(const std::vector<std::string>& headerPath
                                   targetWindows_, CInteropTargetTriple(), cppMode,
                                   /*cxxDefinitionsEmitted*/ true, cppStandard_,
                                   ProgramTargetCPUFeatures().first,
-                                  ProgramTargetCPUFeatures().second, cDebugInfo_)
+                                  ProgramTargetCPUFeatures().second, cDebugInfo_, HeaderSysroot())
             : diskKey;
         if (!mtEc && !cHeaderCacheDir.empty())
         {

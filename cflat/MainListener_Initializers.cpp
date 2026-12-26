@@ -19,6 +19,26 @@ static std::string CxxNarrowingFieldSpelling(const LLVMBackend::TypeAndValue& fi
     }
 }
 
+// Destroys the elements of a constructed fixed-array field before a brace value overwrites them, as
+// the scalar field path does. A closure element's brace copy is shallow: destroying the replaced
+// element would free an env the new value may share, so closures keep the plain overwrite.
+void MainListener::DestroyReplacedFixedArrayElements(LLVMBackend* compiler, llvm::Value* destination,
+                                                     const LLVMBackend::TypeAndValue& field)
+{
+    if (field.Pointer || field.ElemPointer || field.IsAlias || field.IsArrayView
+        || field.TypeName == "__closure_fat_ptr" || !compiler->HasNonTrivialDestructor(field.TypeName))
+        return;
+    auto* dtor = compiler->GetOrCreateFullDestructor(field.TypeName);
+    if (dtor == nullptr) return;
+    llvm::Type* elementType = nullptr;
+    const uint64_t count = compiler->PeelFixedArrayType(compiler->GetType(field), elementType);
+    compiler->EmitFixedArrayElementWalk(*compiler->builder, destination, elementType, count,
+        [&](llvm::Value* element)
+        {
+            compiler->EmitReplacementDestructor(dtor, element, field.TypeName);
+        });
+}
+
 bool MainListener::EmitBitfieldScalarInit(
     const LLVMBackend::StructData& data,
     llvm::Value* object,
@@ -1185,6 +1205,12 @@ bool MainListener::EmitForeignCxxValueIntoSlot(
             compiler->FlushOwnedTempsSince(ownedTempMark, nullptr, nullptr);
             return true;
         }
+        if (intoFreshSlot && !replaceExistingAfterConversion && sameClass && sourceNV.IsRvalue
+            && AdoptNullConditionalCallTemp(compiler, sourceNV, destination, destType.TypeName))
+        {
+            compiler->FlushOwnedTempsSince(ownedTempMark, nullptr, nullptr);
+            return true;
+        }
         llvm::Value* registerSource = nullptr;
         if (outermostTemp && compiler->IsRegisterReturnTemp(retTemp))
             registerSource = retTemp;
@@ -2336,8 +2362,9 @@ bool MainListener::EmitOneFieldInit(
             auto* gep = compiler->CreateCxxFieldGEP(sd, structPtr, (unsigned)fieldIdx, fieldName + "_init");
             // The aggregate seed already constructed this field. Release that value before the
             // named override replaces it, matching the ordinary assignment drop-old path.
+            const bool dropSeed = !destinationIsFresh && !IsUnionBraceSlot(structPtr);
             const bool deferDropUntilConverted = deferForeignReplacementDrop
-                && !destinationIsFresh && isForeignCxxField
+                && dropSeed && isForeignCxxField
                 && rightNV.TypeAndValue.TypeName != fieldType.TypeName
                 && !val->getType()->isStructTy();
             if (movePrvalueSubobject)
@@ -2350,18 +2377,18 @@ bool MainListener::EmitOneFieldInit(
                                             gep, fieldType.TypeName);
                 return true;
             }
-            if (!destinationIsFresh && fieldType.IsUnique
+            if (dropSeed && fieldType.IsUnique
                 && fieldType.Pointer)
                 compiler->EmitUniqueFieldDelete(
                     *compiler->builder, gep,
                     compiler->GetFullDestructorForDelete(fieldType.TypeName), val);
-            else if (!destinationIsFresh && fieldType.IsFatInterfaceValue()
+            else if (dropSeed && fieldType.IsFatInterfaceValue()
                 && fieldType.IsUnique)
             {
                 auto* oldFat = compiler->builder->CreateLoad(compiler->GetFatPtrType(), gep);
                 compiler->DeleteInterfaceValue(oldFat, fieldType.TypeName, nullptr);
             }
-            else if (!destinationIsFresh && !deferDropUntilConverted && !fieldType.Pointer
+            else if (dropSeed && !deferDropUntilConverted && !fieldType.Pointer
                      && (fieldType.TypeName == "string"
                          || compiler->IsOwningValueType(fieldType.TypeName))
                      && (val->getType()->isStructTy()
@@ -2593,6 +2620,15 @@ bool MainListener::EmitOneFieldInit(
         // twice (flush + field destructor).
         if (fieldType.TypeName == "string" && !fieldType.Pointer && val->getType()->isStructTy())
             compiler->UnregisterOwnedStringTemp(val);
+        // A `const char*` field never owns the buffer. A callee reads a concat or `?:` temp before the
+        // flush; anywhere else, or for a function value's result, leak it: the struct may outlive it.
+        else if (fieldType.Pointer && fieldType.TypeName == "char" && val->getType()->isStructTy())
+        {
+            auto* produced = llvm::dyn_cast<llvm::Instruction>(val);
+            if (!inCallArgument_ || (produced != nullptr
+                    && produced->getMetadata(kFnValueStringResult) != nullptr))
+                compiler->UnregisterOwnedStringTemp(val);
+        }
         // A `move`d owning-string source: null its `_ptr` so the moved-from source's suppressed
         // destructor stays a no-op and the one buffer is owned solely by this field.
         TransferMoveStringOwnershipOnStore(rightNV, errCtx);
@@ -2977,6 +3013,16 @@ llvm::Value* MainListener::ParseFieldDefaultInitializer(
             llvm::Value* slot = intoSlot;
             if (slot == nullptr && classType != nullptr)
                 slot = compiler->AllocaAtEntry(classType, nullptr, "field.cxx.value.init");
+            if (slot != nullptr && classType != nullptr && sameCxxObject && nv.IsRvalue
+                && AdoptNullConditionalCallTemp(compiler, nv, slot, field.TypeName))
+            {
+                if (intoSlot != nullptr)
+                {
+                    if (constructedInPlace != nullptr) *constructedInPlace = true;
+                    return nullptr;
+                }
+                return compiler->builder->CreateLoad(classType, slot);
+            }
             // A register-returned prvalue moves its bits into the field (trivial_abi): its temp gives up ownership.
             if (slot != nullptr && classType != nullptr && sameCxxObject && nv.Storage != nullptr
                 && !nv.IsExplicitMove && compiler->IsRegisterReturnTemp(nv.Storage))
@@ -3273,10 +3319,9 @@ void MainListener::EmitBraceElementIntoFixedSlot(
         else
             compiler->builder->CreateStore(llvm::Constant::getNullValue(elemStructTy), elemPtr);
 
+        // The element is built: a value of its own list that throws must destroy it.
         if (list != nullptr && !list->fieldInit().empty())
-        {
-            EmitFieldInitializer(elemPtr, elemTypeName, list);
-        }
+            EmitConstructedFieldOverrides(elemPtr, elemTypeName, list);
     }
 
 /*
@@ -3318,6 +3363,36 @@ bool MainListener::EmitCxxEmptyBraceConstruct(
         compiler->SetCurrentDebugLocation(braceContext->getStart()->getLine());
         compiler->CreateOverloadedFunctionCall(wrapperName, wrapperArguments);
         return true;
+}
+
+// Builds `T{}` at `slot` so named base members can then be stored; a class without `{}` is refused in CFlat's words.
+bool MainListener::EmitCxxDesignationSeed(
+        llvm::Value* slot,
+        const std::string& typeName,
+        antlr4::ParserRuleContext* braceContext) {
+        auto* compiler = Compiler(braceContext);
+        std::vector<LLVMBackend::NamedVariable> elements;
+        std::string wrapperName;
+        std::string constructorError;
+        if (!compiler->RequestCxxDirectBraceConstructor(
+                typeName, elements, "{}", true, wrapperName, constructorError))
+        {
+            // `T{}` also fails on a member whose default constructor is explicit; `T()` still builds it.
+            compiler->TryBindCxxImplicitDefaultCtor(typeName, constructorError);
+            auto* slotType = compiler->GetDataStructureType(typeName);
+            if (slotType != nullptr && compiler->FindCxxDefaultCtor(typeName) != nullptr)
+            {
+                compiler->SetCurrentDebugLocation(braceContext->getStart()->getLine());
+                compiler->builder->CreateStore(llvm::Constant::getNullValue(slotType), slot);
+                return compiler->EmitCxxArrayDefaultConstruction(typeName, slot, slotType,
+                    compiler->builder->getInt64(1), constructorError);
+            }
+            LogErrorContext(braceContext, std::format(
+                "cannot name an inherited or non-aggregate member in this initializer: '{}' has no default constructor to build it with first",
+                compiler->DisplayCxxClassName(typeName)));
+            return false;
+        }
+        return EmitCxxEmptyBraceConstruct(slot, typeName, braceContext, true);
 }
 
 bool MainListener::IsCxxEmptyBraceArrayInit(
@@ -3397,11 +3472,14 @@ llvm::Value* MainListener::ParseFieldDefaultBraceValue(
             return compiler->builder->CreateLoad(
                 fieldType, slot, structName + "_" + field.VariableName + "_braceinit");
         }
+        // A designated default builds the C++ aggregate in place too, not field by field.
         if (list != nullptr && !list->fieldInit().empty()
             && !field.Pointer && !field.ElemPointer && !field.IsAlias && !field.IsArrayView
             && field.ConstArraySize == 0 && field.Rare.get().ConstInnerDimensions.empty()
             && compiler->IsForeignCxxAggregateClass(field.TypeName)
-            && HasForeignCxxAggregateReferenceMember(field.TypeName, braceContext))
+            && ((IsDesignatedList(list) && compiler->CxxAggregateBracesBuildInPlace(field.TypeName)
+                    && !CxxDesignationNeedsFieldPath(field.TypeName, list->fieldInit(), braceContext))
+                || HasForeignCxxAggregateReferenceMember(field.TypeName, braceContext)))
         {
             auto* fieldType = compiler->GetDataStructureType(field.TypeName);
             if (fieldType == nullptr) return nullptr;
@@ -3425,6 +3503,29 @@ llvm::Value* MainListener::ParseFieldDefaultBraceValue(
                 return nullptr;
             }
             return compiler->builder->CreateLoad(
+                fieldType, slot, structName + "_" + field.VariableName + "_braceinit");
+        }
+        // A designated member of a base: build `T{}`, then store the named values, as a declaration does.
+        if (list != nullptr && !field.Pointer && !field.ElemPointer && !field.IsAlias && !field.IsArrayView
+            && field.ConstArraySize == 0 && field.Rare.get().ConstInnerDimensions.empty()
+            && CxxDesignatedFieldPathNeedsSeed(field.TypeName, list, braceContext))
+        {
+            auto* fieldType = compiler->GetDataStructureType(field.TypeName);
+            if (fieldType == nullptr) return nullptr;
+            const bool constructInPlace = inPlaceDest != nullptr
+                && compiler->pendingCxxSretDest_ == inPlaceDest
+                && compiler->pendingCxxSretTypeName_ == field.TypeName;
+            llvm::Value* slot = constructInPlace ? inPlaceDest : compiler->CreateAlloca(fieldType);
+            if (constructInPlace)
+            {
+                compiler->pendingCxxSretDest_ = nullptr;
+                compiler->pendingCxxSretTypeName_.clear();
+                compiler->pendingCxxSretReturn_ = false;
+                compiler->pendingCxxSretForFixedArray_ = false;
+            }
+            if (!EmitCxxDesignationSeed(slot, field.TypeName, braceContext)) return nullptr;
+            EmitConstructedFieldOverrides(slot, field.TypeName, list, false, nullptr);
+            return constructInPlace ? nullptr : compiler->builder->CreateLoad(
                 fieldType, slot, structName + "_" + field.VariableName + "_braceinit");
         }
         const std::string displayStructName = SpellType(*compiler,
@@ -4073,6 +4174,9 @@ bool MainListener::BuildTupleClassElementInPlace(llvm::Value* stage, const std::
             compiler->lastCxxRetTemp_ = nullptr;
             compiler->lastCxxRetValue_ = nullptr;
         }
+        else if (rvalueSameClass && AdoptNullConditionalCallTemp(compiler, rightNV, slot, typeName))
+        {
+        }
         else if (rvalueSameClass && compiler->IsRegisterReturnTemp(rightNV.Storage))
         {
             // A register-returned prvalue: its bits move into the field and its temp gives up ownership.
@@ -4100,6 +4204,13 @@ bool MainListener::BuildTupleClassElementInPlace(llvm::Value* stage, const std::
         compiler->NoteUnwindPartial(LLVMBackend::UnwindPartialEntry::Kind::Slot, slot, typeName);
         elementRecords.push_back(rightNV);
         return true;
+}
+
+bool MainListener::IsDesignatedList(CFlatParser::InitializerListContext* list)
+{
+    const auto fields = list->fieldInit();
+    return std::any_of(fields.begin(), fields.end(),
+        [](auto* field) { return field->Identifier() != nullptr; });
 }
 
 void MainListener::EmitFieldInitializer(
@@ -4133,10 +4244,15 @@ void MainListener::EmitFieldInitializer(
                     auto objectIt = compiler->dataStructures.find(*completedObjectType);
                     if (objectIt == compiler->dataStructures.end() || objectIt->second.IsUnion)
                         return;
-                    const auto& objectData = objectIt->second;
+                    // By value: binding a std member below can request its class and touch the table.
+                    const LLVMBackend::StructData objectData = objectIt->second;
                     for (unsigned i = 0; i < objectData.StructFields.size(); ++i)
                     {
-                        const auto& field = objectData.StructFields[i];
+                        auto field = objectData.StructFields[i];
+                        // An unbound std member is opaque bytes; one CFlat cannot name stays so (leaks on a throw).
+                        if (LLVMBackend::TypeAndValue bound;
+                            compiler->BindLazyCxxStdField(objectData.StructType, field, bound, /*quiet*/ true))
+                            static_cast<LLVMBackend::TypeAndValue&>(field) = bound;
                         if (replacedField != nullptr && field.VariableName == *replacedField)
                             continue;
                         if (field.IsAlias || field.Pointer || field.ElemPointer
@@ -4184,7 +4300,29 @@ void MainListener::EmitFieldInitializer(
                 spellTypeName(typeName)));
             return;
         }
-        const auto& sd = it->second;
+        // A std class member of an imported record is opaque bytes until first use; bind the designated
+        // ones to their class, so the value is constructed there and not copied as bytes.
+        std::optional<LLVMBackend::StructData> boundRecord;
+        if (compiler->IsCxxRecord(typeName) && !it->second.IsUnion)
+            for (auto* fi : ctx->fieldInit())
+            {
+                if (fi->Identifier() == nullptr
+                    || (onlyField != nullptr && fi->Identifier()->getText() != *onlyField)) continue;
+                const LLVMBackend::StructData current = compiler->GetDataStructure(typeName);
+                for (size_t i = 0; i < current.StructFields.size(); ++i)
+                {
+                    LLVMBackend::TypeAndValue bound;
+                    if (current.StructFields[i].VariableName != fi->Identifier()->getText()
+                        || !compiler->BindLazyCxxStdField(
+                            current.StructType, current.StructFields[i], bound)) continue;
+                    if (!boundRecord.has_value()) boundRecord = current;
+                    static_cast<LLVMBackend::TypeAndValue&>(boundRecord->StructFields[i]) = bound;
+                }
+            }
+        it = compiler->dataStructures.find(typeName);
+        const auto& sd = boundRecord.has_value() ? *boundRecord : it->second;
+        const bool insideUnion = sd.IsUnion || IsUnionBraceSlot(structPtr);
+        UnionBraceSlotScope unionFields(unionBraceSlots_);
 
         std::unordered_set<std::string> promotedFieldInitializers;
         for (auto* fi : ctx->fieldInit())
@@ -4205,6 +4343,7 @@ void MainListener::EmitFieldInitializer(
                 : compiler->CreateCxxFieldGEP(sd, structPtr, anonymousIndex,
                     anonymousField.VariableName + "_designated_init");
             promotedFieldInitializers.insert(fieldName);
+            if (insideUnion) unionBraceSlots_.push_back(nestedDestination);
             EmitFieldInitializer(nestedDestination, anonymousField.TypeName, ctx,
                 destinationIsFresh, &fieldName, deferForeignReplacementDrop);
         }
@@ -4325,6 +4464,9 @@ void MainListener::EmitFieldInitializer(
                     }
                     else
                     {
+                        // `{}` over a constructed array: the default-init below overwrites the live elements.
+                        if (!destinationIsFresh && !insideUnion)
+                            DestroyReplacedFixedArrayElements(compiler, emptyDestination, emptyField);
                         GlobalScopeGuard emptyFieldScope(global_scope);
                         EmitFixedArrayDefaultInit(emptyDestination, emptyField, fi);
                         llvm::Type* elemTy = nullptr;
@@ -4393,6 +4535,7 @@ void MainListener::EmitFieldInitializer(
                     ? structPtr
                     : compiler->CreateCxxFieldGEP(sd, structPtr,
                         (unsigned)nestedFieldIndex, fieldName + "_nested_init");
+                if (insideUnion) unionBraceSlots_.push_back(nestedDestination);
                 if (nestedField.ConstArraySize > 0)
                 {
                     const bool foreignCxxArray = !nestedField.Pointer && !nestedField.ElemPointer
@@ -4428,12 +4571,15 @@ void MainListener::EmitFieldInitializer(
                         // A fresh aggregate skipped the field's declaration initializer, so its
                         // array elements are not constructed yet. Reassignment still has to
                         // destroy the existing elements before the positional values replace them.
+                        // Until the last row is built, a throw must not destroy the replaced rows again.
+                        if (!destinationIsFresh) suspendCompletedObject(&fieldName);
                         if (destinationIsFresh || EmitForeignCxxFixedArrayIntoSlot(
                                 nestedField, nestedDestination, nullptr,
                                 "into a fixed-array field", fi))
                             EmitPositionalFixedArrayIntoSlot(
                                 std::format("{}.{}", typeName, fieldName),
                                 nestedField, nested, nestedDestination);
+                        resumeCompletedObject();
                         continue;
                     }
                     llvm::Value* nestedSlot = nullptr;
@@ -4446,6 +4592,9 @@ void MainListener::EmitFieldInitializer(
                                 nestedField, nestedDestination, nestedSlot,
                                 "into a fixed-array field", fi))
                         {
+                            // The whole-array store below overwrites every live element, listed or not.
+                            if (!destinationIsFresh && !foreignCxxArray && !insideUnion)
+                                DestroyReplacedFixedArrayElements(compiler, nestedDestination, nestedField);
                             LLVMBackend::NativeBraceScope braceScope(*compiler);
                             compiler->CreateAssignment(nestedValue, nestedDestination, false,
                                 compiler->GetType(nestedField));
@@ -4454,10 +4603,17 @@ void MainListener::EmitFieldInitializer(
                     continue;
                 }
 
+                // An unbuilt C++ aggregate field takes designators through the clang wrapper, in place.
+                const bool freshDesignated = destinationIsFresh && !diagnosingDesignatedCxxList_
+                    && nestedField.ConstArraySize == 0
+                    && nestedField.Rare.get().ConstInnerDimensions.empty() && IsDesignatedList(nested)
+                    && compiler->CxxAggregateBracesBuildInPlace(nestedField.TypeName)
+                    && !CxxDesignationNeedsFieldPath(nestedField.TypeName, nested->fieldInit(), fi);
                 if (!nestedField.Pointer && !nestedField.ElemPointer
                     && !nestedField.IsAlias && !nestedField.IsArrayView
                     && compiler->IsForeignCxxAggregateClass(nestedField.TypeName)
-                    && HasForeignCxxAggregateReferenceMember(nestedField.TypeName, fi))
+                    && (freshDesignated
+                        || HasForeignCxxAggregateReferenceMember(nestedField.TypeName, fi)))
                 {
                     suspendCompletedObject(nullptr, &fieldName, nestedDestination);
                     TryEmitForeignCxxAggregateBraceInit(
@@ -4488,6 +4644,20 @@ void MainListener::EmitFieldInitializer(
                         && explicitNoArgConstructors_.count(nestedField.TypeName) == 0;
                     suspendCompletedObject(nullptr, &fieldName, nestedDestination);
                     compiler->NoteBraceNestedSlot(nestedDestination, structPtr, fieldName);
+                    // A fresh slot holds no object yet: the field path replaces members of a built one.
+                    if (destinationIsFresh && !diagnosingDesignatedCxxList_
+                        && CxxDesignatedFieldPathNeedsSeed(nestedField.TypeName, nested, fi))
+                    {
+                        if (!EmitCxxDesignationSeed(nestedDestination, nestedField.TypeName, fi))
+                        {
+                            resumeCompletedObject();
+                            continue;
+                        }
+                        // Built from here on: a later value that throws must destroy it.
+                        if (compiler->HasNonTrivialDestructor(nestedField.TypeName))
+                            compiler->NoteUnwindPartial(LLVMBackend::UnwindPartialEntry::Kind::Slot,
+                                                        nestedDestination, nestedField.TypeName);
+                    }
                     const bool builtFresh = nestedFresh && EmitFreshBraceInitializeAggregate(
                         nestedDestination, nestedField.TypeName, nested, true);
                     if (builtFresh)
@@ -4653,6 +4823,14 @@ void MainListener::EmitFieldInitializer(
                 ? compiler->CreateCxxFieldGEP(sd, structPtr, initFieldIndex, fieldName + "_move_init")
                 : nullptr;
             LLVMBackend::NamedVariable rightNV;
+            // STRARM: a `const char*` field's `?:` string arms join as data pointers (see
+            // IsBraceCharPtrValueChain). Any other field clears the scope for its own RHS.
+            const bool charPtrField = initField != nullptr && initField->Pointer
+                && initField->ConstArraySize == 0 && !initField->IsArrayView
+                && compiler->ResolveTypeAlias(initField->TypeName) == "char"
+                && fi->assignmentExpression().size() == 1;
+            llvm::SaveAndRestore<CFlatParser::AssignmentExpressionContext*> charPtrRhsScope(
+                braceCharPtrRhs_, charPtrField ? fi->assignmentExpression(0) : nullptr);
             if (loweredMoveField)
             {
                 LoweredBraceMoveScope deferMove(*this, fieldMoveExpr, initField->TypeName, loweredMoveSlot);
@@ -4936,6 +5114,32 @@ void MainListener::EmitPositionalFixedArrayInit(
         EmitPositionalFixedArrayIntoSlot(name, tv, initList, arrAlloc);
     }
 
+// A constructor call built over a live element: its arguments may read the old one, so the old value
+// is set aside right before the call and destroyed after it.
+void MainListener::DestroyElementBuiltOver(LLVMBackend* compiler, llvm::Value* elemPtr,
+                                           llvm::Type* elemTy, const std::string& typeName) {
+        auto* dtor = compiler->GetOrCreateFullDestructor(typeName);
+        if (dtor == nullptr) return;
+        auto* function = compiler->builder->GetInsertBlock()->getParent();
+        for (auto* user : elemPtr->users())
+        {
+            auto* call = llvm::dyn_cast<llvm::CallBase>(user);
+            if (call == nullptr || call->getFunction() != function || call->arg_size() == 0
+                || call->getArgOperand(0) != elemPtr)
+                continue;
+            llvm::AllocaInst* old = nullptr;
+            {
+                llvm::IRBuilderBase::InsertPointGuard guard(*compiler->builder);
+                compiler->builder->SetInsertPoint(call);
+                old = compiler->AllocaAtEntry(elemTy, nullptr, "replaced.element");
+                compiler->builder->CreateStore(
+                    compiler->builder->CreateLoad(elemTy, elemPtr, "replaced.value"), old);
+            }
+            compiler->builder->CreateCall(dtor->getFunctionType(), dtor, { old });
+            return;
+        }
+    }
+
 void MainListener::EmitPositionalFixedArrayIntoSlot(
         const std::string& name,
         const LLVMBackend::TypeAndValue& tv,
@@ -4969,6 +5173,10 @@ void MainListener::EmitPositionalFixedArrayIntoSlot(
 
         auto* arrTy = llvm::cast<llvm::ArrayType>(compiler->GetType(tv));
         auto* elemTy = arrTy->getElementType();
+        // Inside a union the slot's bytes may belong to another member: destruction is explicit there.
+        const bool insideUnion = IsUnionBraceSlot(arrAlloc);
+        const bool dropLiveElements = updateExistingElements && !insideUnion;
+        UnionBraceSlotScope unionElements(unionBraceSlots_);
         const bool cxxReferenceAggregateElements = elemStructTy != nullptr
             && compiler->IsForeignCxxAggregateClass(tv.TypeName)
             && HasForeignCxxAggregateReferenceMember(tv.TypeName, initList);
@@ -5442,7 +5650,7 @@ void MainListener::EmitPositionalFixedArrayIntoSlot(
                 }
                 auto* first = group.front();
                 builtElemPtr = updateExistingElements ? nullptr : elemPtr;
-                if (updateExistingElements)
+                if (dropLiveElements)
                     if (auto* dtor = compiler->GetOrCreateFullDestructor(tv.TypeName))
                         compiler->EmitReplacementDestructor(dtor, elemPtr, tv.TypeName);
                 if (group.size() == 1 && first->LeftBrace() != nullptr
@@ -5538,6 +5746,7 @@ void MainListener::EmitPositionalFixedArrayIntoSlot(
                 {
                     if (auto* elementList = fi->initializerList())
                     {
+                        if (insideUnion) unionBraceSlots_.push_back(braceElemPtr);
                         LLVMBackend::UnwindPartialScope elementOverride(*compiler);
                         EmitFieldInitializer(braceElemPtr, tv.TypeName, elementList, false,
                                              nullptr, /*deferForeignReplacementDrop*/ true);
@@ -5660,11 +5869,16 @@ void MainListener::EmitPositionalFixedArrayIntoSlot(
                 compiler->pendingCxxSretTypeName_.clear();
                 compiler->pendingCxxSretForFixedArray_ = false;
             }
-            if (cxxSretConsumed) continue;
+            if (cxxSretConsumed)
+            {
+                if (dropLiveElements && !cxxElement)
+                    DestroyElementBuiltOver(compiler, elemPtr, elemTy, tv.TypeName);
+                continue;
+            }
             if (loweredCxxElement && moveExpr != nullptr && nv.TypeAndValue.IsMove
                 && nv.Storage != nullptr && nv.Storage != elemPtr)
             {
-                if (updateExistingElements)
+                if (dropLiveElements)
                     if (auto* dtor = compiler->GetOrCreateFullDestructor(tv.TypeName))
                         compiler->EmitReplacementDestructor(dtor, elemPtr, tv.TypeName);
                 const std::string movedName = compiler->FindVariableNameByStorage(nv.Storage);
@@ -5677,7 +5891,7 @@ void MainListener::EmitPositionalFixedArrayIntoSlot(
             }
             if (loweredCxxElement && moveExpr != nullptr && nv.Storage == nullptr)
             {
-                if (updateExistingElements)
+                if (dropLiveElements)
                     if (auto* dtor = compiler->GetOrCreateFullDestructor(tv.TypeName))
                         compiler->builder->CreateCall(dtor->getFunctionType(), dtor, { elemPtr });
                 auto sourceNV = nv;
@@ -5769,7 +5983,7 @@ void MainListener::EmitPositionalFixedArrayIntoSlot(
                 "an array element", fi);
             // Update mode: the element is live (the aggregate's constructor built it), so destroy
             // it before the store, as the braced override does. val is already an owned value.
-            if (updateExistingElements)
+            if (dropLiveElements)
                 if (auto* dtor = compiler->GetOrCreateFullDestructor(tv.TypeName))
                     compiler->builder->CreateCall(dtor->getFunctionType(), dtor, { elemPtr });
             {
@@ -7830,7 +8044,11 @@ bool MainListener::TryEmitContainerInitializer(
         auto parseElement = [&](CFlatParser::AssignmentExpressionContext* ax,
                                 const std::string& elemType,
                                 LLVMBackend::NamedVariable& outNV) -> bool {
+            // The element is an add()/set() argument: a copied tuple literal follows the call rules.
+            const auto* savedElement = std::exchange(containerBraceElement_,
+                compiler->IsCopyableType(elemType) ? ax : nullptr);
             outNV = ParseAssignmentExpressionNamed(ax);
+            containerBraceElement_ = savedElement;
             llvm::Value* val = LoadNamedVariable(outNV);
             if (!val)
                 return false;

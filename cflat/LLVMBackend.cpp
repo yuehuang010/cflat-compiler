@@ -701,6 +701,16 @@ void LLVMBackend::RecordDependency(const std::string& path)
         dependencyFiles_.push_back(std::move(text));
 }
 
+// The SDK this environment selects for C/C++ headers: another one makes another output from the same inputs.
+// Only $SDKROOT is read, so the up-to-date check never spawns xcrun.
+static std::string EnvironmentSdkRoot()
+{
+#if defined(__APPLE__)
+    if (const char* env = std::getenv("SDKROOT")) return env;
+#endif
+    return {};
+}
+
 bool LLVMBackend::IsOutputUpToDate(const std::string& outputPath,
                                    const std::vector<std::string>& normalizedArgs)
 {
@@ -738,6 +748,9 @@ bool LLVMBackend::IsOutputUpToDate(const std::string& outputPath,
         // A CFLAT_CACHE_BUILD_STAMP token (a gate's commit id) keys the output like every cache entry.
         if (manifest.at("compiler").value("stamp", std::string{})
                 != EffectiveBuildStamp())
+            return false;
+
+        if (manifest.at("compiler").value("sdkroot", std::string{}) != EnvironmentSdkRoot())
             return false;
 
         int64_t outputMtime = 0, outputSize = 0;
@@ -780,7 +793,7 @@ bool LLVMBackend::WriteDependencyManifest(const std::string& outputPath,
     manifest["format_version"] = 1;
     manifest["compiler"] = { {"path", compiler.string()},
                               {"mtime", compilerMtime}, {"size", compilerSize},
-                              {"stamp", EffectiveBuildStamp()} };
+                              {"stamp", EffectiveBuildStamp()}, {"sdkroot", EnvironmentSdkRoot()} };
     manifest["output"] = { {"path", output.string()}, {"mtime", outputMtime} };
     manifest["args"] = normalizedArgs;
     manifest["inputs"] = nlohmann::json::array();
@@ -6505,6 +6518,8 @@ void LLVMBackend::ResetForReanalysis()
     pendingCxxBraceCallCaptureLaterQuiet_.clear();
     cxxBraceCallCaptures_.clear();
     lastCxxRetTemp_ = nullptr;
+    nullConditionalBuiltFlags_.clear();
+    adoptedNullConditionalFlags_.clear();
     lastCxxRetValue_ = nullptr;
     lastLoweredRetTemp_ = nullptr;
     lastLoweredRetValue_ = nullptr;

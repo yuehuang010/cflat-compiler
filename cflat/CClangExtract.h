@@ -704,6 +704,8 @@ namespace cflat_cinterop
         // CxxCopyCtorRefused bits (same-class copy-init, non-member context); trivially copyable only.
         uint16_t copyCtorRefusedMask = 0;
         bool isAggregate = false;
+        // clang's isAggregate for a synthesized anonymous / unnamed-type member record.
+        bool isSyntheticAggregate = false;
         std::vector<RawCxxCtorTemplate> ctorTemplates;
         std::vector<RawCxxMember> members;
         std::vector<RawCxxStaticVar> staticVars;

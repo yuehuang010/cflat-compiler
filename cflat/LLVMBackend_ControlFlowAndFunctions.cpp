@@ -4204,6 +4204,25 @@ llvm::Function* LLVMBackend::CreateFunctionDefinition(const std::string& functio
         if (external)
         {
             recipe = ComputeAbiRecipe(abiRet, arguments);
+            // A [cpp] struct constructor thunk's by-value C++ class parameter arrives by address (the
+            // C++ side passes its own object); the CFlat body borrows it like any C++ class parameter.
+            if (definingCppStructCtorThunk_)
+            {
+                if (recipe.paramSlots.size() < arguments.size()) recipe.paramSlots.resize(arguments.size());
+                for (size_t i = 0; i < arguments.size(); ++i)
+                {
+                    if (!CxxCtorParamPassedByAddress(arguments[i])) continue;
+                    auto* classTy = llvm::dyn_cast_or_null<llvm::StructType>(GetType(arguments[i]));
+                    if (classTy == nullptr || !classTy->isSized()) continue;
+                    AbiSlot slot;
+                    slot.kind = AbiSlot::ByVal;
+                    slot.structTy = classTy;
+                    slot.align = module->getDataLayout().getABITypeAlign(classTy).value();
+                    slot.indirectByVal = false;
+                    recipe.paramSlots[i] = slot;
+                    recipe.hasLowering = true;
+                }
+            }
             if (!abiRet.Pointer && !abiRet.IsAlias
                 && ReturnsViaCxxSret(abiRet.TypeName))
             {

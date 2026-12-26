@@ -9534,6 +9534,13 @@ LLVM_ATTRIBUTE_NOINLINE bool LLVMBackend::CxxLvalueReferenceDropsObjectCv(
         }
         const std::string spelling = CxxReferenceParameterSpelling(candidate, index);
         if (!CxxReferenceCvIsKnown(candidate, index, spelling)) return false;
+        // A class parameter with a plain by-value spelling (`std::function<int(int)> f`) is IsAlias
+        // in CFlat's bridge, but a const object copies into it: only a declared `T&` drops const.
+        std::string declared = spelling;
+        while (!declared.empty() && declared.back() == ' ') declared.pop_back();
+        const bool lvalueRef = !declared.empty() && declared.back() == '&'
+            && (declared.size() < 2 || declared[declared.size() - 2] != '&');
+        if (!lvalueRef) return false;
         const int targetCv = CxxSpellingCv(spelling) | (param.CxxConstRef() ? 1 : 0)
             | (param.IsCxxPointeeVolatile ? 2 : 0);
         return (CxxReceiverCv(arg) & 1) != 0 && (targetCv & 1) == 0;
@@ -16735,6 +16742,7 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                                      "argument that cannot be forwarded", diagnosticFunctionName));
                 return nullptr;
             }
+        OwnMoveTupleArguments(*transferParams, matched, argList);
         ApplyMoveParamTransfer(functionName, *transferParams, slotWrapper ? slotBefore : matched,
                                true, candidate.IsMethod, true, candidate.IsCxx);
         if (!candidate.IsCxx)
@@ -20154,6 +20162,12 @@ void LLVMBackend::NoteBraceNestedSlot(const llvm::Value* child, const llvm::Valu
 {
         if (child != nullptr && parent != nullptr && child != parent && !path.empty())
             braceSlotParents_[child] = { parent, path };
+    }
+
+void LLVMBackend::RetargetBraceSlotBorrows(const llvm::Value* from, const llvm::Value* to)
+{
+        for (auto& [destination, leaf] : braceSlotBorrows_)
+            if (destination == from && to != nullptr) destination = to;
     }
 
 void LLVMBackend::ApplyBraceSlotBorrows(const std::string& name)

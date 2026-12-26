@@ -4531,6 +4531,14 @@ private:
     llvm::Value* cxxTernaryCallResult_ = nullptr;
     LLVMBackend::TypeAndValue cxxTernaryCallResultType_;
     bool cxxTernaryCallConsumed_ = false;
+    // The value of a brace-init `const char*` field (set around its RHS parse). String arms of a
+    // `?:` in that value join as borrowed data pointers, not owned copies (STRARM).
+    CFlatParser::AssignmentExpressionContext* braceCharPtrRhs_ = nullptr;
+    // Marks the string a call through a function value returned (see EmitOneFieldInit).
+    static constexpr const char* kFnValueStringResult = "cflat.fnvalue.string";
+    bool IsBraceCharPtrValueChain(CFlatParser::ConditionalExpressionContext* ctx) const;
+    // Set while a `?:` that IS that value is joined: its string arms are not copied.
+    bool braceCharPtrJoin_ = false;
     CFlatParser::ConditionalExpressionContext* newCxxTernaryElisionCandidate_ = nullptr;
     llvm::Value* newCxxTernaryElisionDest_ = nullptr;
     std::string newCxxTernaryElisionType_;
@@ -5755,6 +5763,9 @@ public:
     static bool IsDiscardAssignedValue(antlr4::tree::ParseTree* node);
     // The one class every leaf of a discarded all-`move` conditional moves, when it has C++ members.
     std::string DiscardedMoveLeafClass(antlr4::tree::ParseTree* node, std::string& operandText);
+    // A `?.` result still in its own call temp becomes `dest`.
+    static bool AdoptNullConditionalCallTemp(LLVMBackend* compiler, const LLVMBackend::NamedVariable& source,
+                                             llvm::Value* dest, const std::string& typeName);
     // A register-returned owning C++ class call temp (the last call's) becomes `dest`: `dest` owns it.
     static bool AdoptRegisterOwnedCallTemp(LLVMBackend* compiler, const LLVMBackend::NamedVariable& source,
                                            llvm::Value* dest, const std::string& typeName);
@@ -5827,6 +5838,21 @@ public:
         bool rejectFrameBoundReferences = false,
         CFlatParser::FieldInitContext* preParsedElement = nullptr,
         const LLVMBackend::NamedVariable* preParsedValue = nullptr);
+    // The designated list the field-by-field pass can word when clang refuses it; else null.
+    CFlatParser::InitializerListContext* DesignatedCxxDiagnosticList(const std::string& typeName,
+        const std::vector<CFlatParser::FieldInitContext*>& fields,
+        antlr4::ParserRuleContext* errorContext,
+        std::vector<std::string>& onlyDesignators);
+    // True when a designated initializer of `typeName` must take the field-by-field path.
+    bool CxxDesignationNeedsFieldPath(const std::string& typeName,
+        const std::vector<CFlatParser::FieldInitContext*>& fields,
+        antlr4::ParserRuleContext* errorContext);
+    bool CxxDesignatedFieldPathNeedsSeed(
+        const std::string& typeName,
+        CFlatParser::InitializerListContext* list,
+        antlr4::ParserRuleContext* errorContext);
+    bool diagnosingDesignatedCxxList_ = false;
+    static bool IsDesignatedList(CFlatParser::InitializerListContext* list);
     bool TryEmitForeignCxxAggregateBraceInitFields(const std::string& typeName,
         const std::vector<CFlatParser::FieldInitContext*>& fields,
         antlr4::ParserRuleContext* errorContext,
@@ -8218,6 +8244,22 @@ public:
         const LLVMBackend::NamedVariable& source,
         llvm::Value* val,
         antlr4::ParserRuleContext* errCtx);
+    static void DestroyElementBuiltOver(LLVMBackend* compiler, llvm::Value* elemPtr,
+                                        llvm::Type* elemTy, const std::string& typeName);
+    // Brace destinations that lie inside a union object, for the enclosing initializer's lifetime.
+    std::vector<llvm::Value*> unionBraceSlots_;
+    bool IsUnionBraceSlot(llvm::Value* slot) const
+    {
+        return std::find(unionBraceSlots_.begin(), unionBraceSlots_.end(), slot) != unionBraceSlots_.end();
+    }
+    struct UnionBraceSlotScope {
+        std::vector<llvm::Value*>& slots;
+        size_t mark;
+        explicit UnionBraceSlotScope(std::vector<llvm::Value*>& s) : slots(s), mark(s.size()) {}
+        ~UnionBraceSlotScope() { slots.resize(mark); }
+    };
+    static void DestroyReplacedFixedArrayElements(LLVMBackend* compiler, llvm::Value* destination,
+                                                  const LLVMBackend::TypeAndValue& field);
     bool EmitBitfieldScalarInit(
         const LLVMBackend::StructData& data,
         llvm::Value* object,
@@ -8389,6 +8431,8 @@ public:
     bool FieldHasEmptyCxxBraceInitializer(
         const LLVMBackend::DeclTypeAndValue& field);
     // Value-initializes a C++ class at slot from `{}` (default ctor, else empty initializer_list).
+    bool EmitCxxDesignationSeed(llvm::Value* slot, const std::string& typeName,
+        antlr4::ParserRuleContext* braceContext);
     bool EmitCxxEmptyBraceConstruct(llvm::Value* slot, const std::string& typeName,
         antlr4::ParserRuleContext* braceContext, bool copyListInit);
     // A C++-class fixed array (no inner dimensions) whose list is non-empty and holds only `{}`
@@ -9237,6 +9281,8 @@ public:
     std::string LLVMTypeToTypeName(llvm::Type* ty, const std::string& structHint = "");
 
     // Build a tuple<T1,T2,...> value from a parenthesized expression list: (e1, e2, ...)
+    // The element expression of a list/array/dictionary brace being parsed (an add()/set() argument).
+    const antlr4::tree::ParseTree* containerBraceElement_ = nullptr;
     LLVMBackend::NamedVariable ParseTupleExpression(CFlatParser::TupleExpressionContext* ctx);
     // Builds C++ class element `index` of a typed tuple literal into its stage field like a named
     // brace-init field (in-place prvalue or `?:`, move or copy otherwise); false after an error.
