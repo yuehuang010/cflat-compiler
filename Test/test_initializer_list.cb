@@ -271,12 +271,9 @@ expect_error("is not a struct, so there are no fields to initialize")
 {
     void nbeScalarElementBrace() { int[2] bad = { {1}, 2 }; printf("%d", bad[0]); }
 }
-// Reject cell: a global element needs a runtime field-initializer, exactly as the scalar
-// global brace spelling does.
-expect_error("at global scope")
-{
-    NbeP[2] nbeGlobalBrace = { {a=1}, {a=2} };
-}
+// GLOBFOLD: a global element list with named fields folds (the scalar brace spelling does too);
+// its values are checked with the other global array legs below.
+NbeP[2] nbeGlobalBrace = { {a=1}, {a=2} };
 // T136: an empty `= {}` on a global struct array default-constructs every element (field defaults),
 // as a local `= {}` and an omitted global do; the zero constant is only the storage.
 NbeP[2] nbeGlobalEmpty = {};
@@ -3407,6 +3404,9 @@ extern int main()
     total++; passed += Test("frozen: pointer element stays null", (i64)fadP[0], (i64)0);
     total++; passed += Test("fixed-array '= default' at global scope folds element defaults (T158)",
                             fadGlobal[0].k + fadGlobal[1].k, 14);
+    total++; passed += Test("global named-field array list folds element defaults (GLOBFOLD)",
+                            nbeGlobalBrace[0].a * 1000 + nbeGlobalBrace[0].b * 100
+                            + nbeGlobalBrace[1].a * 10 + nbeGlobalBrace[1].b, 1828);
     // A fixed-array FIELD with NO initializer is a separate residue from the brace-list one
     // fixed above (fixed-array-field-skips-element-default-construction); this leg pins that
     // neither the local-declarator fix nor the field-brace fix moved that cell.

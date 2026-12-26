@@ -1,0 +1,10 @@
+// $cursor line=7 col=39
+// $expect completion includes="count"
+struct Outer {
+    struct Inner {
+        static int count = 4;
+        int k = 0;
+        int get() { return count; }
+    };
+};
+extern int main() { return Outer.Inner.k; }

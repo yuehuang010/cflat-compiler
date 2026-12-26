@@ -65,4 +65,24 @@ expect_error("use of moved variable 'x'") {
     }
 }
 
+// SINKOWN A3/A4: a 'move' return refuses a borrowed address, a global array decaying to a pointer,
+// and a closure whose 'move T*' result is a borrowed '&gv'.
+int sinkownGv = 3;
+int[3] sinkownGa = {1, 2, 3};
+
+expect_error("function declares 'move' return type but returned expression is not owned") {
+    move int* sinkownGlobalArrayReturn()
+    {
+        return sinkownGa;
+    }
+}
+
+expect_error("function declares 'move' return type but returned expression is not owned") {
+    int sinkownLambdaBorrowedReturn()
+    {
+        Lambda<move int*()> g = () => { return &sinkownGv; };
+        return 0;
+    }
+}
+
 extern int main() { return 0; }

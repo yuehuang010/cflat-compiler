@@ -125,3 +125,15 @@ int TTern4ERefusals(bool j, bool k)
     }
     return r;
 }
+
+// `T? p ?? X` for a move-only T is `p != nullptr ? *p : X`: a temporary X beside the borrowed *p is
+// refused at the same join.
+struct CoalErrBox { unique int* n = default; };
+
+expect_error("'?:' arms differ in ownership: 'CoalErrBox()' is an owning value") {
+    int coalesceMoveOnlyTemp(CoalErrBox? p)
+    {
+        CoalErrBox r = p ?? CoalErrBox();
+        return 0;
+    }
+}

@@ -5,6 +5,8 @@ import "unique.cb";
 import "stack.cb";
 import "queue.cb";
 import "dictionary.cb";
+import "hashset.cb";
+import "tuple.cb";
 import "diagnostic/heap_audit.cb";
 import "test_helper.cb";
 import "library/c_variadic_aggregate.c";
@@ -858,6 +860,126 @@ int testTempStringFieldStores()
     return passed;
 }
 
+string coalesceStrRet(string? q)
+{
+    return q ?? "lit";
+}
+
+T coalesceGenericOr<T>(T? q, T x)
+{
+    return q ?? x;
+}
+
+class CoalNode { int v = 0; CoalNode(int a) { v = a; } };
+struct CoalBox { unique CoalNode* n = default; int k = 1; };
+struct CoalText { string s = "d"; int k = 3; };
+
+string coalMs(int n) { return "value-long-enough-for-the-heap-" + n.toString(); }
+CoalText coalText(int n) { CoalText r; r.s = coalMs(n); r.k = n; return r; }
+
+// T? p ?? X is `p != nullptr ? *p : X`: a move-only T moves the chosen lvalue, temporaries are freed.
+int testCoalesceValueOwnership()
+{
+    int passed = 0;
+    HeapAudit.enable();
+    i64 baseline = (i64)HeapAudit.reportLeaks();
+    {
+        CoalBox x; x.n = new CoalNode(3);
+        CoalBox* p = &x;
+        CoalBox e; e.n = new CoalNode(4);
+        CoalBox r = p ?? e;
+        passed += Test("coalesce_moveonly_lhs", r.n->v, 3);
+        passed += Test("coalesce_moveonly_source_emptied", x.n == nullptr ? 1 : 0, 1);
+    }
+    {
+        CoalBox x; x.n = new CoalNode(5);
+        CoalBox* p = &x;
+        CoalBox e; e.n = new CoalNode(6);
+        CoalBox r = p ?? move e;
+        passed += Test("coalesce_moveonly_move_rhs", r.n->v, 5);
+    }
+    {
+        string x = coalMs(1);
+        string* p = &x;
+        string* z = nullptr;
+        passed += Test("coalesce_temp_method_lhs", (int)(p ?? coalMs(2)).length(), 32);
+        passed += Test("coalesce_temp_method_rhs", (int)(z ?? coalMs(2)).length(), 32);
+        int total = 0;
+        for (int i = 0; i < 3; i++) total += (int)(z ?? coalMs(i)).length();
+        passed += Test("coalesce_temp_method_loop", total, 96);
+    }
+    {
+        CoalText x = coalText(5);
+        CoalText* p = &x;
+        CoalText* z = nullptr;
+        list<CoalText> l = default;
+        l.add(p ?? coalText(7));
+        l.add(z ?? coalText(8));
+        CoalText r = z ?? p ?? coalText(9);
+        passed += Test("coalesce_copyable_temp_rhs", l[0].k * 100 + l[1].k * 10 + r.k, 585);
+    }
+    passed += Test("coalesce_value_no_leaks", (i64)HeapAudit.reportLeaks() - baseline, (i64)0);
+    return passed;
+}
+
+class CoalOwner {
+    unique CoalText* t = default;
+    CoalOwner() { t = new CoalText(); t.k = 5; t.s = coalMs(5); }
+};
+unique CoalOwner* coalOwner() { return new CoalOwner(); }
+unique CoalText* coalUnique(int k) { unique CoalText* r = new CoalText(); r.k = k; r.s = coalMs(k); return r; }
+CoalText coalReturn(CoalText* p, CoalText o) { return p ?? o; }
+
+// `default` is T's value, two lvalues name the objects, and a `unique T*` left side is read through.
+int testCoalesceValueForms()
+{
+    int passed = 0;
+    i64 baseline = (i64)HeapAudit.reportLeaks();
+    {
+        string x = coalMs(1);
+        string* p = &x;
+        string* z = nullptr;
+        string a = p ?? default;
+        string b = z ?? default;
+        passed += Test("coalesce_default_value", (int)a.length() * 100 + (int)b.length(), 3200);
+    }
+    {
+        CoalText x = coalText(1);
+        CoalText y = coalText(2);
+        CoalText* p = &x;
+        CoalText* z = nullptr;
+        (p ?? y).k = 10;
+        alias CoalText r = z ?? y;
+        r.k = 20;
+        passed += Test("coalesce_lvalue_writes", x.k * 100 + y.k, 1020);
+        passed += Test("coalesce_lvalue_address", &(p ?? y) == p ? 1 : 0, 1);
+        CoalText c = coalReturn(z, y);
+        CoalText d = z ?? default;
+        passed += Test("coalesce_return_and_default", c.k * 100 + d.k, 2003);
+    }
+    {
+        CoalText y = coalText(2);
+        unique CoalText* u = new CoalText();
+        u.k = 9;
+        unique CoalText* n = default;
+        CoalText a = u ?? y;
+        CoalText b = n ?? y;
+        CoalText c = coalOwner().t ?? y;
+        CoalText d = coalUnique(4) ?? y;   // the returned owner is freed with the statement
+        passed += Test("coalesce_unique_left", a.k * 1000 + b.k * 100 + c.k * 10 + d.k, 9254);
+    }
+    {
+        // Each operand of a chain is lowered once; this did not finish when the cost doubled per `??`.
+        string x = coalMs(1);
+        string* z = nullptr;
+        string r = z ?? z ?? z ?? z ?? z ?? z ?? z ?? z ?? z ?? z ?? z ?? z ?? z ?? z ?? z ?? z
+            ?? z ?? z ?? z ?? z ?? z ?? z ?? z ?? z ?? z ?? z ?? z ?? z ?? z ?? z ?? x;
+        passed += Test("coalesce_long_chain", (int)r.length(), 32);
+    }
+    passed += Test("coalesce_forms_no_leaks", (i64)HeapAudit.reportLeaks() - baseline, (i64)0);
+    return passed;
+}
+
 int testTernaryAliasStickyFieldStore()
 {
     int passed = 0;
@@ -886,6 +1008,22 @@ int testTernaryAliasStickyFieldStore()
     string? maybeNull = nullptr;
     coalesceArm.value = maybeNull ?? "fallback";
     passed += Test("nullcoalesce_alias_sticky_literal_arm", coalesceArm.value, "fallback");
+
+    // T? p ?? X with X a T value: result is an owned copy of *p (value join).
+    string csSrc = "value-long-enough-for-the-heap-1";
+    string? csP = &csSrc;
+    string? csNull = nullptr;
+    string csInit = csP ?? "lit";
+    passed += Test("coalesce_value_init", csInit, "value-long-enough-for-the-heap-1");
+    string csAssign = "x";
+    csAssign = csP ?? "lit";
+    passed += Test("coalesce_value_assign", csAssign, "value-long-enough-for-the-heap-1");
+    string csCat = "a" + (csP ?? "lit");
+    passed += Test("coalesce_value_concat", csCat, "avalue-long-enough-for-the-heap-1");
+    passed += Test("coalesce_value_return", coalesceStrRet(csP), "value-long-enough-for-the-heap-1");
+    passed += Test("coalesce_null_return_literal", coalesceStrRet(csNull), "lit");
+    passed += Test("coalesce_value_chain", (csNull ?? csP ?? "lit"), "value-long-enough-for-the-heap-1");
+    passed += Test("coalesce_value_generic", coalesceGenericOr<string>(csP, "lit"), "value-long-enough-for-the-heap-1");
 
     passed += Test("ternary_alias_sticky_aliases_still_readable", a1.data() + "|" + a2.data() + "|" + a3.data(), "left|left|left");
     return passed;
@@ -7813,6 +7951,18 @@ int testBucketAExpressionOwnership()
     int ifaceGot = (identityBool(false) ? makeBucketIface(1) : makeBucketIface(2)).area();
     passed += Test("bucket_ternary_interface_receiver_value", ifaceGot, 9);
     passed += Test("bucket_ternary_interface_receiver_freed_once", dtorCount, 1);
+
+    // `(c ? mk() : mk())->m()` on owning pointers: each arm owns a temp and the joined slot is
+    // the receiver. Both picks must free the object once, after the call (two owners freed it twice).
+    dtorCount = 0;
+    int ternaryPtrPickA = (identityBool(false) ? t505MakeUniqueResource(21) : t505MakeUniqueResource(22))->idOf();
+    passed += Test("bucket_ternary_ptr_receiver_pick_b_value", ternaryPtrPickA, 22);
+    passed += Test("bucket_ternary_ptr_receiver_pick_b_freed_once", dtorCount, 1);
+
+    dtorCount = 0;
+    int ternaryPtrPickB = (identityBool(true) ? t505MakeUniqueResource(23) : t505MakeUniqueResource(24))->idOf();
+    passed += Test("bucket_ternary_ptr_receiver_pick_a_value", ternaryPtrPickB, 23);
+    passed += Test("bucket_ternary_ptr_receiver_pick_a_freed_once", dtorCount, 1);
 
     dtorCount = 0;
     {
@@ -21838,6 +21988,22 @@ extern int main()
     total += 14;
     passed += testStrarmBracePointerReads();
     total += 1;
+    total += 9;
+    passed += testMovstrConsumeAndViews();
+    total += 9;
+    passed += testMovstrNestedAndOverloads();
+    total += 7;
+    passed += testMovstrForeignAndPartViews();
+    total += 4;
+    passed += testMovstrForeignViewStores();
+    total += 16;
+    passed += testMovstrViewStores();
+    total += 15;
+    passed += testMovstrViewReceivers();
+    total += 15;
+    passed += testMovstrNewPlaceArguments();
+    total += 4;
+    passed += testMoveVariadicReturns();
     passed += testR2OwnedSinks();
     total += 1;
     passed += testR3CastMallocSink();
@@ -22062,7 +22228,7 @@ extern int main()
 
 
     passed += testTernaryAliasStickyFieldStore();
-    total += 4;
+    total += 11;
 
     // Test 5: move T* return - caller receives ownership, pointer freed at scope exit
     dtorCount = 0;
@@ -22348,7 +22514,7 @@ extern int main()
     total += 121;
 
     passed += testBucketAExpressionOwnership();
-    total += 109;
+    total += 113;
 
     passed += testMoveViewGlobalStorage();
     total += 7;
@@ -23278,6 +23444,23 @@ extern int main()
     total += 7;
     total += 35;
     passed += testStrarmClosureResultAndBracePointer();
+    total += 9;
+    passed += testSinkownReleasedTemporaries();
+    total += 8;
+    passed += testSinkownNullConditionalTemporaries();
+    total += 13;
+    passed += testBorsinkAcceptSet();
+    total += 13;
+    passed += testBorsinkUnprovenAccept();
+    total += 22;
+    passed += testBorsinkDroppedOwnerAccept();
+    total += 35;
+    passed += testTernargJoinSinks();
+    // Last: it enables HeapAudit, which stays on.
+    passed += testCoalesceValueOwnership();
+    total += 8;
+    passed += testCoalesceValueForms();
+    total += 7;
     printf("\n%d / %d tests passed.\n", passed, total);
     return passed == total ? 0 : 1;
 }
@@ -35840,5 +36023,1036 @@ int testStrarmBracePointerReads()
         strarmChurn();
         passed += Test("strarm_brace_arg_kept_lam", k.s, "llll-kkkk");
     }
+    return passed;
+}
+
+// SINKOWN r1 A1/A5: a unique call result sunk into a 'move' parameter is freed once, and a
+// global owner is consumed only by 'return move' (the bare form is refused).
+int sinkownMade = 0;
+int sinkownFreed = 0;
+int sinkownSeen = 0;
+struct SinkownN
+{
+    int v = 0;
+    SinkownN(int value) { v = value; sinkownMade = sinkownMade + 1; }
+    ~SinkownN() { sinkownFreed = sinkownFreed + 1; }
+};
+struct SinkownHolder { unique<SinkownN> u; unique<SinkownN> take() { return move u; } };
+unique<SinkownN> sinkownMake(int v) { unique<SinkownN> u = new SinkownN(v); return u; }
+void sinkownSink(move SinkownN* p) { sinkownSeen = p->v; delete p; }
+int sinkownPeek(SinkownN* p) { return p->v; }
+unique SinkownN* sinkownGlobal = nullptr;
+unique SinkownN* sinkownTakeGlobal() { return move sinkownGlobal; }
+
+int testSinkownReleasedTemporaries()
+{
+    int passed = 0;
+    sinkownMade = 0;
+    sinkownFreed = 0;
+    sinkownSink(sinkownMake(7));
+    passed += Test("sinkown_free_call_temp_value", sinkownSeen, 7);
+    passed += Test("sinkown_free_call_temp_freed_once", sinkownFreed, sinkownMade);
+    sinkownMade = 0;
+    sinkownFreed = 0;
+    SinkownHolder h;
+    h.u = new SinkownN(5);
+    sinkownSink(h.take());
+    passed += Test("sinkown_free_method_temp_value", sinkownSeen, 5);
+    passed += Test("sinkown_free_method_temp_freed_once", sinkownFreed, sinkownMade);
+    sinkownMade = 0;
+    sinkownFreed = 0;
+    passed += Test("sinkown_borrow_call_temp_value", sinkownPeek(sinkownMake(9)), 9);
+    passed += Test("sinkown_borrow_call_temp_freed_once", sinkownFreed, sinkownMade);
+    sinkownMade = 0;
+    sinkownFreed = 0;
+    sinkownGlobal = new SinkownN(4);
+    {
+        unique SinkownN* p = sinkownTakeGlobal();
+        passed += Test("sinkown_return_move_global_value", p->v, 4);
+    }
+    passed += Test("sinkown_return_move_global_nulled", sinkownGlobal == nullptr ? 1 : 0, 1);
+    passed += Test("sinkown_return_move_global_freed_once", sinkownFreed, sinkownMade);
+    return passed;
+}
+
+// SINKOWN r3: a '?.' call result is a produced unique value, so the 'move' sink releases it.
+struct SinkownMaker
+{
+    SinkownMaker* next = nullptr;
+    unique<SinkownN> make(int v) { return sinkownMake(v); }
+};
+void sinkownSinkMaybe(move SinkownN* p)
+{
+    if (p == nullptr) { sinkownSeen = -1; return; }
+    sinkownSeen = p->v;
+    delete p;
+}
+int sinkownSinkTwo(move SinkownN* a, move SinkownN* b)
+{
+    int sum = a->v * 10 + b->v;
+    delete a;
+    delete b;
+    return sum;
+}
+
+int testSinkownNullConditionalTemporaries()
+{
+    int passed = 0;
+    sinkownMade = 0;
+    sinkownFreed = 0;
+    SinkownMaker inner;
+    SinkownMaker outer;
+    outer.next = &inner;
+    SinkownMaker* p = &outer;
+    SinkownMaker* none = nullptr;
+    sinkownSinkMaybe(p?.make(5));
+    passed += Test("sinkown_nullcond_temp_value", sinkownSeen, 5);
+    sinkownSinkMaybe((p?.next?.make(6)));
+    passed += Test("sinkown_nullcond_chain_value", sinkownSeen, 6);
+    passed += Test("sinkown_nullcond_two_sinks_value", sinkownSinkTwo(p?.make(1), p?.make(2)), 12);
+    sinkownSinkMaybe(none?.make(7));
+    passed += Test("sinkown_nullcond_null_receiver_value", sinkownSeen, -1);
+    for (int i = 0; i < 3; i++) sinkownSinkMaybe(p?.make(i));
+    passed += Test("sinkown_nullcond_loop_value", sinkownSeen, 2);
+    sinkownSinkMaybe(unique<SinkownN>(new SinkownN(8)));
+    passed += Test("sinkown_ctor_temp_value", sinkownSeen, 8);
+    passed += Test("sinkown_nullcond_made", sinkownMade, 8);
+    passed += Test("sinkown_nullcond_freed_once", sinkownFreed, sinkownMade);
+    return passed;
+}
+
+// new Ms(v) consumes a local like the declaration form; a view of a temp receiver owns its text.
+struct MvNewS { string s = default; MvNewS(move string v) { s = move v; } };
+struct MvNewTup { (int, string) s = default; MvNewTup(move (int, string) v) { s = move v; } };
+struct MvBs { string t = default; string self() { return t; } string echo(string q) { return q; } };
+struct MvBx { string t = default; MvBx self2() { MvBx r; r.t = t; return r; } string self() { return t; } };
+MvBs mvMkB(int n) { MvBs r; r.t = "bb" + "cc"; return r; }
+MvBx mvMkBx(int n) { MvBx r; r.t = "dd" + "ee"; return r; }
+unique MvNewS* mvNewFromLocal() { string va = "ab" + "cd"; return new MvNewS(va); }
+unique MvNewTup* mvNewTupFromLocal() { (int, string) tv = (7, "ef" + "gh"); return new MvNewTup(tv); }
+int mvOne(int x) { return x; }
+int testMovstrConsumeAndViews()
+{
+    int passed = 0;
+    unique MvNewS* na = mvNewFromLocal();
+    strarmChurn();
+    passed += Test("movstr_new_ctor_consumes_local", na->s.data(), "abcd");
+    unique MvNewTup* nt = mvNewTupFromLocal();
+    strarmChurn();
+    (int tk, string tz) = nt->s;
+    passed += Test("movstr_new_tuple_ctor_consumes_local", tz.data(), "efgh");
+    string bx = mvMkB(3).self();
+    strarmChurn();
+    passed += Test("movstr_temp_receiver_view_assign", bx.data(), "bbcc");
+    string bc = mvMkBx(3).self2().self();
+    strarmChurn();
+    passed += Test("movstr_temp_receiver_view_chain", bc.data(), "ddee");
+    string be = mvMkB(3).echo("ff" + "gg");
+    strarmChurn();
+    passed += Test("movstr_temp_receiver_param_view", be.data(), "ffgg");
+    string cv = "cc" + "dd";
+    {
+        bool cond = mvOne(1) == 1;
+        (int cx, string cy) = cond ? (1, cv) : (2, cv);
+        passed += Test("movstr_ternary_tuple_true_arm", cy.data(), "ccdd");
+    }
+    strarmChurn();
+    passed += Test("movstr_ternary_tuple_true_source_kept", cv.data(), "ccdd");
+    {
+        bool cond2 = mvOne(0) == 1;
+        (int dx, string dy) = cond2 ? (1, cv) : (2, cv);
+        passed += Test("movstr_ternary_tuple_false_arm", dy.data(), "ccdd");
+    }
+    strarmChurn();
+    passed += Test("movstr_ternary_tuple_false_source_kept", cv.data(), "ccdd");
+    return passed;
+}
+
+// MOVSTR r2: a checksum over the characters (not the length), so a freed or reused buffer reads differently.
+int mvSum(string s)
+{
+    int h = 0;
+    const char* c = s.data();
+    for (int i = 0; i < (int)s.length(); i++) { h += c[i]; }
+    return h % 100000;
+}
+
+struct MvO3 { string s = default; MvO3(move string a) { s = move a; } MvO3(int n) { s = "n" + "n"; } MvO3(int a, int b) { s = "ab" + "ab"; } };
+struct MvOD { string s = default; MvOD(move string a, int k = 0) { s = move a; } };
+struct MvG<T> { T s = default; MvG(move T a) { s = move a; } };
+namespace MvNsA { struct MvNms { string s = default; MvNms(move string a) { s = move a; } MvNms(int n) { s = "nn" + "nn"; } }; }
+struct MvIn { string s = default; string v() { return s; } };
+struct MvIn2 { MvIn x; };
+struct MvOu { MvIn i; string vv() { return i.s; } MvIn inn() { return i; } };
+struct MvDeep { MvIn2 d; string vv() { return d.x.s; } };
+struct MvArr { MvIn a[2]; string vv() { return a[1].s; } };
+
+unique MvO3* mvO3New() { string v = "abcdefghijklmnopqrstuvwxyz0123456789" + "x"; return new MvO3(v); }
+unique MvOD* mvODNew() { string v = "abcdefghijklmnopqrstuvwxyz0123456789" + "x"; return new MvOD(v); }
+unique MvG<string>* mvGNew() { string v = "abcdefghijklmnopqrstuvwxyz0123456789" + "x"; return new MvG<string>(v); }
+unique MvNsA.MvNms* mvNsNew() { string v = "abcdefghijklmnopqrstuvwxyz0123456789" + "x"; return new MvNsA.MvNms(v); }
+MvOu mvMkOu(int n) { MvOu r; r.i.s = "pq" + "rs" + "tu"; return r; }
+MvDeep mvMkDeep(int n) { MvDeep r; r.d.x.s = "pq" + "rs" + "tu"; return r; }
+MvArr mvMkArr(int n) { MvArr r; r.a[0].s = "zz" + "zz"; r.a[1].s = "pq" + "rs" + "tu"; return r; }
+
+int testMovstrNestedAndOverloads()
+{
+    int passed = 0;
+    string want = "abcdefghijklmnopqrstuvwxyz0123456789x";
+    unique MvO3* p3 = mvO3New();
+    strarmChurn();
+    passed += Test("movstr_ctor_three_overloads_move", mvSum(p3->s), mvSum(want));
+    unique MvOD* pd = mvODNew();
+    strarmChurn();
+    passed += Test("movstr_ctor_default_arg_move", mvSum(pd->s), mvSum(want));
+    unique MvG<string>* pg = mvGNew();
+    strarmChurn();
+    passed += Test("movstr_ctor_generic_move", mvSum(pg->s), mvSum(want));
+    unique MvNsA.MvNms* pn = mvNsNew();
+    strarmChurn();
+    passed += Test("movstr_ctor_namespace_move", mvSum(pn->s), mvSum(want));
+    string wantNest = "pqrstu";
+    string q1 = mvMkOu(1).vv();
+    strarmChurn();
+    passed += Test("movstr_nested_field_method", mvSum(q1), mvSum(wantNest));
+    string q2 = mvMkOu(1).i.v();
+    strarmChurn();
+    passed += Test("movstr_nested_field_of_temp", mvSum(q2), mvSum(wantNest));
+    string q3 = mvMkDeep(1).vv();
+    strarmChurn();
+    passed += Test("movstr_nested_three_levels", mvSum(q3), mvSum(wantNest));
+    string q4 = mvMkArr(1).vv();
+    strarmChurn();
+    passed += Test("movstr_nested_struct_array", mvSum(q4), mvSum(wantNest));
+    string q10 = mvMkOu(1).inn().v();
+    strarmChurn();
+    passed += Test("movstr_nested_chained_field", mvSum(q10), mvSum(wantNest));
+    return passed;
+}
+
+// A temp's method may hand back text the temp does not own, or only part of its own buffer.
+struct MvFor
+{
+    string own = default;
+    string* p = nullptr;
+    string via() { return *p; }
+    string lit() { return "literal-text"; }
+    string arg(string a) { return a; }
+    string pre() { string r = default; r._ptr = own._ptr; r._len = 5; return r; }
+    string mid() { string r = default; r._ptr = own._ptr + 3; r._len = 6; return r; }
+};
+MvFor mvMkFor(string* q) { MvFor r; r.own = "abcdefghijklmnopqrstuvwxyz" + "x"; r.p = q; return r; }
+const char* mvForPtr(string* q) { return mvMkFor(q).via().data(); }
+int mvPtrSum(const char* c) { int h = 0; for (int i = 0; c[i] != 0; i++) { h += c[i]; } return h % 100000; }
+
+int testMovstrForeignAndPartViews()
+{
+    int passed = 0;
+    string v = "abcdefghijklmnopqrstuvwxyz0123456789" + "x";
+    // The pointer is into `v`, which lives on: a copy made for the call would be freed here.
+    const char* a = mvMkFor(&v).via().data();
+    strarmChurn();
+    passed += Test("movstr_foreign_view_pointer_kept", mvPtrSum(a), mvSum(v));
+    const char* b = mvMkFor(&v).lit().data();
+    strarmChurn();
+    passed += Test("movstr_literal_view_pointer_kept", mvPtrSum(b), mvSum("literal-text"));
+    const char* c = mvMkFor(&v).arg(v).data();
+    strarmChurn();
+    passed += Test("movstr_argument_view_pointer_kept", mvPtrSum(c), mvSum(v));
+    const char* d = mvForPtr(&v);
+    strarmChurn();
+    passed += Test("movstr_foreign_view_pointer_returned", mvPtrSum(d), mvSum(v));
+    string e = mvMkFor(&v).pre();
+    strarmChurn();
+    passed += Test("movstr_prefix_view_text", mvSum(e), mvSum("abcde"));
+    passed += Test("movstr_prefix_view_length", (int)e.length(), 5);
+    string f = mvMkFor(&v).mid();
+    strarmChurn();
+    passed += Test("movstr_inner_view_text", mvSum(f), mvSum("defghi"));
+    return passed;
+}
+
+// MOVSTR r4: a view from a method of a temporary is copied where it is stored, with the temp untouched.
+struct Mv2In { string s = default; string v() { return s; } };
+struct Mv2P
+{
+    string own = default;
+    string* p = nullptr;
+    Mv2In nn = default;
+    Mv2In[2] arr = default;
+    unique Mv2In* up = nullptr;
+    string self() { return own; }
+    string via() { return *p; }
+    Mv2In* ptr() { return up; }
+};
+Mv2P mv2Mk(string* q)
+{
+    Mv2P r;
+    r.own = "abcdefghijklmnopqrstuvwxyz" + "-own";
+    r.nn.s = "abcdefghijklmnopqrstuvwxyz" + "-nn";
+    r.arr[1].s = "abcdefghijklmnopqrstuvwxyz" + "-arr";
+    r.up = new Mv2In();
+    r.up->s = "abcdefghijklmnopqrstuvwxyz" + "-up";
+    r.p = q;
+    return r;
+}
+string mv2Heap() { return "abcdefghijklmnopqrstuvwxyz" + "-heap"; }
+string mv2Same(string s) { return s; }
+string mv2Ret() { string v = "src" + "text"; return mv2Mk(&v).self(); }
+struct Mv2W { string f = default; void set(string* q) { f = mv2Mk(q).self(); } };
+string mv2Global = default;
+int mv2Seen = 0;
+struct Mv2D { string t = default; string self() { return t; } ~Mv2D() { mv2Seen = mvSum(t); } };
+Mv2D mv2MkD() { Mv2D r; r.t = "abcdefghijklmnopqrstuvwxyz" + "-dtor"; return r; }
+
+int testMovstrForeignViewStores()
+{
+    int passed = 0;
+    string v = "abcdefghijklmnopqrstuvwxyz0123456789" + "x";
+    int want = mvSum(v);
+    (int, string) t = (1, mv2Mk(&v).via());
+    (int da, string db) = (2, mv2Mk(&v).via());
+    (int, string) ta = (0, "z" + "z");
+    ta = (3, mv2Mk(&v).via());
+    string[2] a = { mv2Mk(&v).via(), "z" + "z" };
+    v = "changed" + "source";
+    strarmChurn();
+    (int ti, string tb) = t;
+    (int ai, string ab) = ta;
+    passed += Test("movstr_foreign_view_tuple", mvSum(tb), want);
+    passed += Test("movstr_foreign_view_destructure", mvSum(db), want);
+    passed += Test("movstr_foreign_view_tuple_assign", mvSum(ab), want);
+    passed += Test("movstr_foreign_view_array", mvSum(a[0]), want);
+    return passed;
+}
+
+int testMovstrViewStores()
+{
+    int passed = 0;
+    string v = "src" + "text";
+    int want = mvSum("abcdefghijklmnopqrstuvwxyz-own");
+    string decl = mv2Mk(&v).self();
+    auto au = mv2Mk(&v).self();
+    string asg = "q" + "q";
+    asg = mv2Mk(&v).self();
+    Mv2W w;
+    w.f = mv2Mk(&v).self();
+    unique Mv2W* pw = new Mv2W();
+    pw->f = mv2Mk(&v).self();
+    Mv2W mw;
+    mw.set(&v);
+    string[2] el = default;
+    el[1] = mv2Mk(&v).self();
+    mv2Global = mv2Mk(&v).self();
+    static string st = default;
+    st = mv2Mk(&v).self();
+    string dr = "q" + "q";
+    string* pdr = &dr;
+    *pdr = mv2Mk(&v).self();
+    string ret = mv2Ret();
+    Lambda<string()> lf = () => { return mv2Mk(&v).self(); };
+    string lam = lf();
+    Lambda<string()> le = () => mv2Mk(&v).self();
+    string lex = le();
+    string par = (mv2Mk(&v).self());
+    string c1 = "q" + "q";
+    string c2 = "p" + "p";
+    c1 = c2 = mv2Mk(&v).self();
+    string cap = "q" + "q";
+    Lambda<int()> fc = () => { cap = mv2Mk(&v).self(); strarmChurn(); return mvSum(cap); };
+    int capSum = fc();
+    strarmChurn();
+    passed += Test("movstr_store_decl", mvSum(decl), want);
+    passed += Test("movstr_store_auto", mvSum(au), want);
+    passed += Test("movstr_store_assign", mvSum(asg), want);
+    passed += Test("movstr_store_field", mvSum(w.f), want);
+    passed += Test("movstr_store_pointer_field", mvSum(pw->f), want);
+    passed += Test("movstr_store_this_field", mvSum(mw.f), want);
+    passed += Test("movstr_store_element", mvSum(el[1]), want);
+    passed += Test("movstr_store_global", mvSum(mv2Global), want);
+    passed += Test("movstr_store_static", mvSum(st), want);
+    passed += Test("movstr_store_deref", mvSum(dr), want);
+    passed += Test("movstr_store_return", mvSum(ret), want);
+    passed += Test("movstr_store_lambda_return", mvSum(lam), want);
+    passed += Test("movstr_store_lambda_expression", mvSum(lex), want);
+    passed += Test("movstr_store_paren", mvSum(par), want);
+    passed += Test("movstr_store_chain_assign", mvSum(c1) + mvSum(c2), want + want);
+    passed += Test("movstr_store_in_lambda", capSum, want);
+    return passed;
+}
+
+int testMovstrViewReceivers()
+{
+    int passed = 0;
+    string v = "src" + "text";
+    string ae = mv2Mk(&v).arr[1].v();
+    string pc = mv2Mk(&v).ptr().v();
+    string up = mv2Mk(&v).up->v();
+    string pr = (mv2Mk(&v)).self();
+    string pf = (mv2Mk(&v).nn).v();
+    int c = mvOne(1);
+    string tr = (c > 0 ? mv2Mk(&v) : mv2Mk(&v)).self();
+    string ch = mv2Same(mv2Mk(&v).self());
+    string uf = mv2Mk(&v).self().mv2Same();
+    string hr = mv2Heap().mv2Same();
+    string cr = ("abcdefghijklmnopqrstuvwxyz" + "-cat").mv2Same();
+    string d = mv2MkD().self();
+    string mvd = move mv2Mk(&v).self();
+    string mva = default;
+    mva = move mv2Mk(&v).self();
+    strarmChurn();
+    passed += Test("movstr_receiver_explicit_move_decl", mvSum(mvd), mvSum("abcdefghijklmnopqrstuvwxyz-own"));
+    passed += Test("movstr_receiver_explicit_move_assign", mvSum(mva), mvSum("abcdefghijklmnopqrstuvwxyz-own"));
+    passed += Test("movstr_receiver_array_element", mvSum(ae), mvSum("abcdefghijklmnopqrstuvwxyz-arr"));
+    passed += Test("movstr_receiver_pointer_chain", mvSum(pc), mvSum("abcdefghijklmnopqrstuvwxyz-up"));
+    passed += Test("movstr_receiver_unique_field", mvSum(up), mvSum("abcdefghijklmnopqrstuvwxyz-up"));
+    passed += Test("movstr_receiver_parenthesized", mvSum(pr), mvSum("abcdefghijklmnopqrstuvwxyz-own"));
+    passed += Test("movstr_receiver_paren_field", mvSum(pf), mvSum("abcdefghijklmnopqrstuvwxyz-nn"));
+    passed += Test("movstr_receiver_ternary", mvSum(tr), mvSum("abcdefghijklmnopqrstuvwxyz-own"));
+    passed += Test("movstr_receiver_string_chain", mvSum(uf), mvSum("abcdefghijklmnopqrstuvwxyz-own"));
+    passed += Test("movstr_receiver_heap_string", mvSum(hr), mvSum("abcdefghijklmnopqrstuvwxyz-heap"));
+    passed += Test("movstr_receiver_concat", mvSum(cr), mvSum("abcdefghijklmnopqrstuvwxyz-cat"));
+    // The temp's destructor still reads the whole text, stored or only read.
+    passed += Test("movstr_temp_dtor_stored_value", mvSum(d), mvSum("abcdefghijklmnopqrstuvwxyz-dtor"));
+    passed += Test("movstr_temp_dtor_stored_sees_text", mv2Seen, mvSum("abcdefghijklmnopqrstuvwxyz-dtor"));
+    mv2Seen = 0;
+    int read = mvSum(mv2MkD().self());
+    passed += Test("movstr_temp_dtor_read_value", read, mvSum("abcdefghijklmnopqrstuvwxyz-dtor"));
+    passed += Test("movstr_temp_dtor_read_sees_text", mv2Seen, mvSum("abcdefghijklmnopqrstuvwxyz-dtor"));
+    return passed;
+}
+
+// `new T(place)` with a move parameter empties that place only, as `T x = T(place);` does.
+struct Mv2I { string s = default; };
+struct Mv2R { unique Mv2I* p = nullptr; Mv2R(move Mv2I* a) { p = a; } };
+struct Mv2N { Mv2I* i = nullptr; int k = 5; };
+struct Mv2O { string v = default; string t = default; };
+
+Mv2In mv2MkIn() { Mv2In r; r.s = "abcdefghijklmnopqrstuvwxyz" + "-in"; return r; }
+unique Mv2In* mv2MkOwn() { unique Mv2In* r = new Mv2In(); r->s = "abcdefghijklmnopqrstuvwxyz" + "-in"; return move r; }
+struct Mv2Kw { string s = default; int k = 0; Mv2Kw(move string a, int k) { s = move a; this->k = k; } };
+
+int testMovstrNewPlaceArguments()
+{
+    int passed = 0;
+    Mv2N n;
+    n.i = new Mv2I();
+    n.i->s = "abc" + "def";
+    unique Mv2R* r = new Mv2R(n.i);
+    passed += Test("movstr_new_pointer_field_value", mvSum(r->p->s), mvSum("abcdef"));
+    passed += Test("movstr_new_pointer_field_root_usable", n.k, 5);
+    passed += Test("movstr_new_pointer_field_emptied", n.i == nullptr ? 1 : 0, 1);
+    Mv2I*[2] l = default;
+    l[0] = new Mv2I();
+    l[1] = new Mv2I();
+    l[0]->s = "gh" + "i";
+    l[1]->s = "jk" + "l";
+    unique Mv2R* r0 = new Mv2R(l[0]);
+    unique Mv2R* r1 = new Mv2R(l[1]);
+    passed += Test("movstr_new_pointer_element_first", mvSum(r0->p->s), mvSum("ghi"));
+    passed += Test("movstr_new_pointer_element_second", mvSum(r1->p->s), mvSum("jkl"));
+    string[2] ls = { "abc", "defg" };
+    unique MvNewS* m0 = new MvNewS(ls[0]);
+    unique MvNewS* m1 = new MvNewS(ls[1]);
+    passed += Test("movstr_new_literal_elements", mvSum(m0->s) + mvSum(m1->s), mvSum("abc") + mvSum("defg"));
+    Mv2O o;
+    o.v = "mno" + "pqr";
+    o.t = "st" + "u";
+    unique MvNewS* m2 = new MvNewS(o.v);
+    strarmChurn();
+    passed += Test("movstr_new_field_value", mvSum(m2->s), mvSum("mnopqr"));
+    passed += Test("movstr_new_field_sibling", mvSum(o.t), mvSum("stu"));
+    passed += Test("movstr_new_field_emptied", (int)o.v.length(), 0);
+    // A field of a temporary, a named argument, and a view through an owning pointer result.
+    unique MvNewS* tf = new MvNewS(mv2MkIn().s);
+    Mv2In named;
+    named.s = "ab" + "cd";
+    unique Mv2Kw* kw = new Mv2Kw(k: 3, a: named.s);
+    string own = mv2MkOwn()->v();
+    string oas = default;
+    oas = mv2MkOwn()->v();
+    strarmChurn();
+    passed += Test("movstr_new_temp_field_value", mvSum(tf->s), mvSum("abcdefghijklmnopqrstuvwxyz-in"));
+    passed += Test("movstr_new_named_arg_value", mvSum(kw->s), mvSum("abcd"));
+    passed += Test("movstr_new_named_arg_other", kw->k, 3);
+    passed += Test("movstr_new_named_arg_emptied", (int)named.s.length(), 0);
+    passed += Test("movstr_owning_pointer_view_decl", mvSum(own), mvSum("abcdefghijklmnopqrstuvwxyz-in"));
+    passed += Test("movstr_owning_pointer_view_assign", mvSum(oas), mvSum("abcdefghijklmnopqrstuvwxyz-in"));
+    return passed;
+}
+
+// A variadic function whose return is a raw pointer, a move pointer, a struct or unique: the hidden
+// return slot must sit before the '...' tail, or the first variadic value is stored through as a pointer.
+class Mv3N
+{
+    int v = 0;
+    Mv3N(int a) { v = a; }
+};
+
+struct Mv3S { int v = 0; };
+
+move Mv3N* mv3p(int n, ...) { return new Mv3N(n); }
+int mv3i(int n, ...) { return n + 1; }
+Mv3S mv3s(int n, ...) { Mv3S s = default; s.v = n; return s; }
+unique Mv3N* mv3u(int n, ...) { return new Mv3N(n); }
+
+int testMoveVariadicReturns()
+{
+    int passed = 0;
+    Mv3N* p = mv3p(4, 1, 2);
+    passed += Test("move variadic N* return", p->v, 4);
+    delete p;
+    passed += Test("variadic int return with tail", mv3i(4, 1, 2), 5);
+    Mv3S s = mv3s(6, 1, 2);
+    passed += Test("variadic struct return with tail", s.v, 6);
+    unique Mv3N* u = mv3u(8, 1, 2);
+    passed += Test("variadic unique N* return with tail", u->v, 8);
+    return passed;
+}
+
+/*
+ * BORSINK accept set: owning moves, re-owned raw locals and moves out of a unique slot stay legal
+ * where the borrow cannot be proven (err_move_borrow_into_sink.cb holds the refusals).
+ */
+struct BorsinkN { int v = 0; BorsinkN(int a) { v = a; } };
+struct BorsinkH { unique<BorsinkN> u; BorsinkN* raw = nullptr; BorsinkN* ref() { return u.get(); } };
+int borsinkTake(move BorsinkN* p) { int r = p != nullptr ? p->v : -1; delete p; return r; }
+move BorsinkN* borsinkMake(int v) { return new BorsinkN(v); }
+
+int testBorsinkAcceptSet()
+{
+    int passed = 0;
+    int sel = 1;
+    {
+        BorsinkH h;
+        h.u = new BorsinkN(3);
+        passed += Test("borsink_move_unique_field", borsinkTake(move h.u), 3);
+    }
+    {
+        BorsinkH h;
+        h.u = new BorsinkN(3);
+        passed += Test("borsink_implicit_unique_field", borsinkTake(h.u), 3);
+    }
+    {
+        BorsinkH h;
+        passed += Test("borsink_coalesce_unique_field_empty", borsinkTake(h.u ?? new BorsinkN(5)), 5);
+    }
+    passed += Test("borsink_move_return", borsinkTake(borsinkMake(4)), 4);
+    {
+        BorsinkH h;
+        h.u = new BorsinkN(3);
+        BorsinkN* q = h.ref();
+        q = nullptr;
+        passed += Test("borsink_ref_then_null", borsinkTake(q), -1);
+    }
+    {
+        BorsinkH h;
+        h.u = new BorsinkN(3);
+        BorsinkN* q = h.ref();
+        for (int i = 0; i < 1; i++) { q = new BorsinkN(9); }
+        passed += Test("borsink_ref_loop_reowned", borsinkTake(q), 9);
+    }
+    {
+        BorsinkH h;
+        h.u = new BorsinkN(3);
+        BorsinkN* q = h.ref();
+        if (sel == 1) { q = new BorsinkN(4); } else { q = nullptr; }
+        passed += Test("borsink_ref_branch_reowned", borsinkTake(q), 4);
+    }
+    {
+        BorsinkH h;
+        h.u = new BorsinkN(3);
+        BorsinkN* q = h.u.get();
+        q = new BorsinkN(7);
+        passed += Test("borsink_get_reowned", borsinkTake(q), 7);
+    }
+    passed += Test("borsink_ternary_owned_arms", borsinkTake(sel == 1 ? new BorsinkN(1) : borsinkMake(2)), 1);
+    {
+        unique<BorsinkN> u = new BorsinkN(3);
+        passed += Test("borsink_release_argument", borsinkTake(u.release()), 3);
+    }
+    {
+        BorsinkH h;
+        h.u = new BorsinkN(3);
+        BorsinkH* p = &h;
+        passed += Test("borsink_nullchain_release_coalesce", borsinkTake(p?.u.release() ?? new BorsinkN(5)), 3);
+    }
+    {
+        BorsinkH h;
+        h.raw = new BorsinkN(4);
+        passed += Test("borsink_raw_field_argument", borsinkTake(h.raw), 4);
+    }
+    {
+        BorsinkN* q = borsinkMake(3);
+        BorsinkN* r = move q;
+        passed += Test("borsink_moved_owner_local", borsinkTake(r), 3);
+    }
+    return passed;
+}
+
+/*
+ * BORSINK: a raw getter is not a proven borrow, neither is a copy whose owner is gone, and `p?.w`
+ * hands over the field's owner while `p` keeps its value.
+ */
+int borsinkLive = 0;
+struct BorsinkC { int v = 0; BorsinkC(int a) { v = a; borsinkLive++; } ~BorsinkC() { borsinkLive--; } };
+struct BorsinkR
+{
+    unique<BorsinkC> u;
+    unique BorsinkC* w = default;
+    BorsinkC* raw = nullptr;
+    BorsinkC* rr() { return raw; }
+    BorsinkC* pop() { BorsinkC* r = raw; raw = nullptr; return r; }
+    BorsinkC* fresh(int v) { BorsinkC* r = new BorsinkC(v); return r; }
+    BorsinkC* detach() { return move w; }
+};
+int borsinkTakeC(move BorsinkC* p) { int r = p != nullptr ? p->v : -1; delete p; return r; }
+
+// A hand-over flag: the owner gives the pointer up by setting a scalar its destructor reads.
+BorsinkC* borsinkHanded = nullptr;
+struct BorsinkLend
+{
+    unique<BorsinkC> u;
+    bool lent = false;
+    BorsinkC* ref() { return u.get(); }
+    void lend() { lent = true; }
+    BorsinkC* give() { lent = true; return u.get(); }
+    ~BorsinkLend() { if (lent) { borsinkHanded = u.release(); } }
+};
+// The flag may be set where the borrowing function cannot see it: the destructor's type decides.
+int borsinkTakeLent(BorsinkLend* m) { BorsinkC* b = m->ref(); return borsinkTakeC(b); }
+BorsinkLend* borsinkMakeLend(int v)
+{
+    BorsinkLend* m = new BorsinkLend();
+    m->u = new BorsinkC(v);
+    m->lend();
+    return m;
+}
+struct BorsinkWeak
+{
+    unique<BorsinkC> u;
+    bool weak = false;
+    BorsinkWeak(bool w) { weak = w; }
+    BorsinkC* ref() { return u.get(); }
+    ~BorsinkWeak() { if (weak) { borsinkHanded = u.release(); } }
+};
+struct BorsinkFlags { bool lent = false; };
+struct BorsinkShared
+{
+    unique<BorsinkC> u;
+    BorsinkFlags* f = nullptr;
+    BorsinkC* ref() { return u.get(); }
+    ~BorsinkShared() { if (f->lent) { borsinkHanded = u.release(); } }
+};
+
+int testBorsinkUnprovenAccept()
+{
+    int passed = 0;
+    int sel = 1;
+    {
+        BorsinkR h;
+        h.raw = new BorsinkC(3);
+        BorsinkC* b = h.pop();
+        passed += Test("borsink_raw_popper_local", borsinkTakeC(b), 3);
+    }
+    {
+        BorsinkR h;
+        h.raw = new BorsinkC(3);
+        BorsinkC* b = h.rr();
+        passed += Test("borsink_raw_getter_local", borsinkTakeC(b), 3);
+    }
+    {
+        BorsinkR h;
+        passed += Test("borsink_raw_getter_join_arm", borsinkTakeC(sel == 2 ? h.rr() : new BorsinkC(5)), 5);
+    }
+    {
+        BorsinkR h;
+        BorsinkC* b = h.fresh(6);
+        passed += Test("borsink_factory_method_local", borsinkTakeC(b), 6);
+    }
+    {
+        BorsinkR h;
+        BorsinkC* b = new BorsinkC(1);
+        int sum = 0;
+        for (int i = 0; i < 3; i++) { sum += borsinkTakeC(b); b = new BorsinkC(i + 2); }
+        sum += borsinkTakeC(b);
+        passed += Test("borsink_loop_reowned_after_sink", sum, 10);
+    }
+    {
+        BorsinkR h;
+        unique<BorsinkC> u = new BorsinkC(4);
+        BorsinkC* b = u.get();
+        h.raw = u.release();
+        passed += Test("borsink_copy_after_release", borsinkTakeC(b), 4);
+    }
+    {
+        BorsinkR h;
+        h.w = new BorsinkC(7);
+        BorsinkR* p = &h;
+        passed += Test("borsink_nullchain_field_handover", borsinkTakeC(p?.w), 7);
+        passed += Test("borsink_nullchain_field_emptied", h.w == nullptr && p != nullptr ? 1 : 0, 1);
+    }
+    {
+        BorsinkR h;
+        h.u = new BorsinkC(8);
+        BorsinkR* p = &h;
+        passed += Test("borsink_nullchain_unique_struct_handover", borsinkTakeC(p?.u), 8);
+        passed += Test("borsink_nullchain_unique_struct_emptied", h.u.get() == nullptr ? 1 : 0, 1);
+    }
+    {
+        BorsinkR* p = nullptr;
+        passed += Test("borsink_nullchain_null_receiver", borsinkTakeC(p?.w), -1);
+    }
+    {
+        BorsinkR h;
+        h.w = new BorsinkC(9);
+        BorsinkC* b = h.detach();
+        passed += Test("borsink_detached_owner_local", borsinkTakeC(b), 9);
+    }
+    passed += Test("borsink_handover_balance", borsinkLive, 0);
+    return passed;
+}
+
+/*
+ * BORSINK: not a borrow any more when a join arm owns, or when a later argument, a pass-through body or
+ * a local's destructor dropped the owner before the sink got the pointer.
+ */
+int borsinkNow = 0;
+BorsinkC* borsinkParked = nullptr;
+struct BorsinkJ
+{
+    BorsinkC* raw = nullptr;
+    unique<BorsinkC> u;
+    BorsinkC* ref() { return u.get(); }
+    BorsinkC* any() { return raw != nullptr ? raw : u.get(); }
+};
+int borsinkDrop(BorsinkJ* h) { borsinkParked = h->u.release(); return 1; }
+struct BorsinkGuard { BorsinkJ* h = nullptr; ~BorsinkGuard() { borsinkDrop(h); } };
+BorsinkC* borsinkDetach(BorsinkJ* h) { BorsinkGuard g; g.h = h; return h->u.get(); }
+BorsinkC* borsinkSteal(BorsinkJ* h, BorsinkC* p) { borsinkDrop(h); return p; }
+int borsinkTakeLate(move BorsinkC* p, int extra) { int r = p->v + extra; delete p; return r; }
+BorsinkC* borsinkPassThrough(BorsinkC* p, int extra) { return p; }
+
+// The owner reached through a container element, an accessor, a ternary or an array slot.
+struct BorsinkPool { list<unique<BorsinkC>> l; ~BorsinkPool() { borsinkHanded = l[0].release(); } };
+struct BorsinkSlot { unique<BorsinkC> u; BorsinkC* ref() { return u.get(); } };
+struct BorsinkOuter
+{
+    BorsinkSlot inner;
+    BorsinkSlot* sub() { return &inner; }
+    ~BorsinkOuter() { borsinkHanded = inner.u.release(); }
+};
+// Another member's destructor releases the field through a back pointer.
+struct BorsinkBack { unique<BorsinkC>* o = nullptr; ~BorsinkBack() { if (o != nullptr) { borsinkHanded = o->release(); } } };
+struct BorsinkBacked { unique<BorsinkC> u; BorsinkBack k; BorsinkC* ref() { return u.get(); } };
+// The same member held in a list: the list's teardown runs that destructor.
+struct BorsinkListed { unique<BorsinkC> u; list<BorsinkBack> ks; BorsinkC* ref() { return u.get(); } };
+
+int testBorsinkDroppedOwnerAccept()
+{
+    int passed = 0;
+    {
+        BorsinkJ h;
+        h.raw = new BorsinkC(3);
+        BorsinkC* b = h.any();
+        passed += Test("borsink_getter_join_owned_arm", borsinkTakeC(b), 3);
+    }
+    {
+        BorsinkJ h;
+        h.u = new BorsinkC(7);
+        bool own = borsinkNow == 0;
+        BorsinkC* b = own ? new BorsinkC(5) : h.ref();
+        int got = 0;
+        if (own) got = borsinkTakeC(b);
+        passed += Test("borsink_local_join_owned_arm", got, 5);
+    }
+    {
+        BorsinkJ h;
+        h.u = new BorsinkC(7);
+        BorsinkC* b = h.ref();
+        passed += Test("borsink_later_argument_releases", borsinkTakeLate(b, borsinkDrop(&h)), 8);
+    }
+    {
+        BorsinkJ h;
+        h.u = new BorsinkC(7);
+        passed += Test("borsink_direct_get_later_releases", borsinkTakeLate(h.u.get(), borsinkDrop(&h)), 8);
+    }
+    {
+        BorsinkJ h;
+        h.u = new BorsinkC(6);
+        BorsinkC* b = borsinkSteal(&h, h.u.get());
+        passed += Test("borsink_passthrough_releases", borsinkTakeC(b), 6);
+    }
+    {
+        BorsinkJ h;
+        h.u = new BorsinkC(4);
+        BorsinkC* b = borsinkDetach(&h);
+        passed += Test("borsink_getter_destructor_releases", borsinkTakeC(b), 4);
+    }
+    {
+        BorsinkJ h;
+        h.u = new BorsinkC(2);
+        BorsinkC* b = borsinkPassThrough(h.u.get(), borsinkDrop(&h));
+        passed += Test("borsink_passthrough_argument_releases", borsinkTakeC(b), 2);
+    }
+    {
+        BorsinkLend m;
+        m.u = new BorsinkC(3);
+        BorsinkC* b = m.give();
+        passed += Test("borsink_handover_flag_in_getter", borsinkTakeC(b), 3);
+    }
+    {
+        BorsinkLend m;
+        m.u = new BorsinkC(5);
+        BorsinkC* b = m.ref();
+        m.lend();
+        passed += Test("borsink_handover_flag_by_method", borsinkTakeC(b), 5);
+    }
+    {
+        BorsinkLend m;
+        m.u = new BorsinkC(6);
+        BorsinkC* b = m.ref();
+        m.lent = true;
+        passed += Test("borsink_handover_flag_written", borsinkTakeC(b), 6);
+    }
+    {
+        BorsinkLend m;
+        m.u = new BorsinkC(9);
+        m.lend();
+        BorsinkC* b = m.ref();
+        passed += Test("borsink_handover_flag_before_borrow", borsinkTakeC(b), 9);
+    }
+    {
+        BorsinkLend m;
+        m.u = new BorsinkC(10);
+        m.lend();
+        passed += Test("borsink_handover_flag_set_by_caller", borsinkTakeLent(&m), 10);
+    }
+    {
+        BorsinkLend* m = borsinkMakeLend(11);
+        BorsinkC* b = m->ref();
+        passed += Test("borsink_handover_flag_set_by_factory", borsinkTakeC(b), 11);
+        delete m;
+    }
+    {
+        BorsinkWeak m = BorsinkWeak(true);
+        m.u = new BorsinkC(12);
+        BorsinkC* b = m.ref();
+        passed += Test("borsink_handover_flag_set_by_ctor", borsinkTakeC(b), 12);
+    }
+    {
+        BorsinkFlags f;
+        BorsinkShared m;
+        m.f = &f;
+        m.u = new BorsinkC(13);
+        BorsinkC* b = m.ref();
+        f.lent = true;
+        passed += Test("borsink_handover_flag_outside_owner", borsinkTakeC(b), 13);
+    }
+    {
+        BorsinkPool p;
+        p.l.add(new BorsinkC(14));
+        BorsinkC* b = p.l[0].get();
+        passed += Test("borsink_owner_behind_list_element", borsinkTakeC(b), 14);
+    }
+    {
+        BorsinkOuter w;
+        w.inner.u = new BorsinkC(15);
+        BorsinkC* b = w.sub().ref();
+        passed += Test("borsink_owner_behind_accessor", borsinkTakeC(b), 15);
+    }
+    {
+        BorsinkOuter w;
+        w.inner.u = new BorsinkC(16);
+        BorsinkSlot* s = borsinkNow == 0 ? &w.inner : nullptr;
+        BorsinkC* b = s.ref();
+        passed += Test("borsink_owner_behind_ternary", borsinkTakeC(b), 16);
+    }
+    {
+        BorsinkOuter w;
+        w.inner.u = new BorsinkC(17);
+        BorsinkSlot*[1] slots;
+        slots[0] = &w.inner;
+        BorsinkC* b = slots[0].ref();
+        passed += Test("borsink_owner_behind_array_slot", borsinkTakeC(b), 17);
+    }
+    {
+        BorsinkBacked m;
+        m.u = new BorsinkC(18);
+        m.k.o = &m.u;
+        BorsinkC* b = m.ref();
+        passed += Test("borsink_member_destructor_releases", borsinkTakeC(b), 18);
+    }
+    {
+        BorsinkListed m;
+        m.u = new BorsinkC(19);
+        BorsinkBack k;
+        k.o = &m.u;
+        m.ks.add(move k);
+        BorsinkC* b = m.ref();
+        passed += Test("borsink_listed_member_destructor_releases", borsinkTakeC(b), 19);
+    }
+    passed += Test("borsink_dropped_owner_balance", borsinkLive, 0);
+    return passed;
+}
+
+// TERNARG: a `?:` of two fresh owning values bound to a sink parameter (a container add/set/push,
+// a `unique<T>` or `move` parameter) is owned ONCE by the callee. The arm temps the parse registered
+// for a borrowed parameter must leave the ledger, or the caller destroys the joined value again.
+// Each leg reads the live count of TjC / TjM objects: a double destruction shows as -1, a lost
+// owner as +1. A moved-from source is zero-filled and its destructor still runs, so the destructors
+// skip v == 0 (the values built here are never 0).
+int tjLive = 0;
+int tjmLive = 0;
+struct TjC
+{
+    int v = 0;
+    TjC(int a) { v = a; tjLive++; }
+    ~TjC() { if (v != 0) tjLive--; }
+    int hash() { return v; }
+    bool operator==(TjC o) { return v == o.v; }
+};
+struct TjM
+{
+    int v = 0;
+    TjM(int a) { v = a; tjmLive++; }
+    TjM(move TjM o) { v = o.v; tjmLive++; }
+    ~TjM() { if (v != 0) tjmLive--; }
+};
+struct TjBox<T>
+{
+    list<T> items;
+    void put(T v) { items.add(v); }
+    void put(move T v) { items.add(move v); }
+};
+unique<TjC> tjMakeU(int k) { TjC* p = new TjC(k); return unique<TjC>(move p); }
+tuple<int, TjC> tjMakeTuple(int k) { return (k, TjC(k)); }
+void tjTakeU(unique<TjC> u) { }
+void tjTakeMove(move TjC s) { }
+void tjBorrow(TjC s) { }
+
+int ternargPick(string s) { return 1; }
+int ternargPick(string* s) { return 2; }
+
+int testTernargJoinSinks()
+{
+    int passed = 0;
+    {
+        // Two string* arms among overloads: resolution picks, the string store refusal stays out.
+        string one = "one";
+        string two = "two";
+        string* p = &one;
+        string* q = &two;
+        bool pick = passed == 0;
+        passed += Test("ternarg_string_pointer_overload", ternargPick(pick ? p : q), 2);
+        string* joined = pick ? p : q;
+        passed += Test("ternarg_string_pointer_join", joined == p, true);
+    }
+    int c = 1;
+    {
+        list<TjC> l;
+        l.add(c == 1 ? TjC(3) : TjC(4));
+        passed += Test("ternarg_list_add_value", l[0].v, 3);
+    }
+    passed += Test("ternarg_list_add_balance", tjLive, 0);
+    {
+        list<TjC> l;
+        l.add(TjC(1));
+        l.set(0, c == 1 ? TjC(3) : TjC(4));
+        passed += Test("ternarg_list_set_value", l[0].v, 3);
+    }
+    passed += Test("ternarg_list_set_balance", tjLive, 0);
+    {
+        list<TjC> l;
+        l.insert(0, c == 1 ? TjC(3) : TjC(4));
+        passed += Test("ternarg_list_insert_value", l[0].v, 3);
+    }
+    passed += Test("ternarg_list_insert_balance", tjLive, 0);
+    {
+        stack<TjC> st;
+        st.push(c == 1 ? TjC(3) : TjC(4));
+        TjC p = st.pop();
+        passed += Test("ternarg_stack_push_value", p.v, 3);
+    }
+    passed += Test("ternarg_stack_push_balance", tjLive, 0);
+    {
+        queue<TjC> q;
+        q.enqueue(c == 1 ? TjC(3) : TjC(4));
+        TjC p = q.dequeue();
+        passed += Test("ternarg_queue_enqueue_value", p.v, 3);
+    }
+    passed += Test("ternarg_queue_enqueue_balance", tjLive, 0);
+    {
+        dictionary<int, TjC> d;
+        d.set(1, c == 1 ? TjC(3) : TjC(4));
+        passed += Test("ternarg_dict_set_value", d[1].v, 3);
+    }
+    passed += Test("ternarg_dict_set_balance", tjLive, 0);
+    {
+        dictionary<int, TjC> d;
+        d.add(1, c == 1 ? TjC(3) : TjC(4));
+        passed += Test("ternarg_dict_add_value", d[1].v, 3);
+    }
+    passed += Test("ternarg_dict_add_balance", tjLive, 0);
+    {
+        hashset<TjC> hs;
+        hs.add(c == 1 ? TjC(3) : TjC(4));
+        passed += Test("ternarg_hashset_add_count", hs.count(), 1);
+    }
+    passed += Test("ternarg_hashset_add_balance", tjLive, 0);
+    {
+        array<TjC> a = {TjC(1), TjC(2)};
+        a.set(0, c == 1 ? TjC(3) : TjC(4));
+        passed += Test("ternarg_array_set_value", a[0].v, 3);
+    }
+    passed += Test("ternarg_array_set_balance", tjLive, 0);
+    {
+        TjBox<TjC> b;
+        b.put(c == 1 ? TjC(3) : TjC(4));
+        passed += Test("ternarg_generic_put_value", b.items[0].v, 3);
+    }
+    passed += Test("ternarg_generic_put_balance", tjLive, 0);
+    {
+        list<TjC> l;
+        l.add(c == 1 ? (c == 2 ? TjC(1) : TjC(2)) : TjC(3));
+        passed += Test("ternarg_nested_add_value", l[0].v, 2);
+    }
+    passed += Test("ternarg_nested_add_balance", tjLive, 0);
+    {
+        list<TjC> l;
+        l.add((c == 1 ? TjC(3) : TjC(4)));
+        passed += Test("ternarg_paren_add_value", l[0].v, 3);
+    }
+    passed += Test("ternarg_paren_add_balance", tjLive, 0);
+    {
+        list<TjC> l;
+        for (int i = 0; i < 2; i++) l.add(i == 0 ? TjC(3) : TjC(4));
+        passed += Test("ternarg_loop_add_value", l[1].v, 4);
+    }
+    passed += Test("ternarg_loop_add_balance", tjLive, 0);
+    {
+        tjTakeU(c == 1 ? tjMakeU(3) : tjMakeU(4));
+    }
+    passed += Test("ternarg_unique_param_balance", tjLive, 0);
+    {
+        tjTakeMove(c == 1 ? TjC(3) : TjC(4));
+    }
+    passed += Test("ternarg_move_param_balance", tjLive, 0);
+    {
+        tjBorrow(c == 1 ? TjC(3) : TjC(4));
+    }
+    passed += Test("ternarg_borrow_param_balance", tjLive, 0);
+    {
+        list<TjM> l;
+        l.add(c == 1 ? TjM(3) : TjM(4));
+        passed += Test("ternarg_move_ctor_add_value", l[0].v, 3);
+    }
+    passed += Test("ternarg_move_ctor_add_balance", tjmLive, 0);
+    {
+        list<tuple<int, TjC>> l;
+        l.add(c == 1 ? tjMakeTuple(3) : tjMakeTuple(4));
+        passed += Test("ternarg_tuple_add_count", l.count(), 1);
+    }
+    passed += Test("ternarg_tuple_add_balance", tjLive, 0);
     return passed;
 }

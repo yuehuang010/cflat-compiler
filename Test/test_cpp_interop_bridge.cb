@@ -98,11 +98,13 @@ import cpp "library/cpp_interop_override_trivial_abi.h";
 import cpp "library/cpp_interop_ctor_byvalue.h";
 import cpp "library/cpp_interop_ncdbl.h";
 import cpp "library/cpp_interop_discard_move.h";
+import cpp "library/cpp_interop_byvalstr.h";
 import cpp "library/cpp_ovrmove.hpp";
 // The CFlat-defined [cpp] structs below derive from C++ class-template specializations, and
 // the make_shared checks register them through std::shared_ptr.
 import cpp "library/cpp_interop_tpl.h";
 import cpp "library/cpp_retelide.h";
+import cpp "library/cpp_interop_statret.h";
 import cpp "library/cpp_interop_inline.h";
 import cpp "vector";
 import cpp "string";
@@ -4891,6 +4893,85 @@ retbrace.Pair retbrace_from_lambda(int n)
     Lambda<retbrace.Pair(int)> fn = (int x) => { return {x, 2}; };
     return fn(n);
 }
+// CXXLIST3: a sole call element into a by-value class parameter is built in the parameter (clang: no
+// copy, no move). Helpers: Test/library/cpp_retelide.h (retbrace.Val, ValHolder, NoMoveHolder, ...).
+retbrace.ValHolder rbh_plain() { return {retbrace.val_make(5)}; }
+retbrace.NoMoveHolder rbh_nomove() { return {retbrace.nomove_make(7)}; }
+struct RbhMake { retbrace.Val make(int n) { return retbrace.val_make(n); } };
+retbrace.ValHolder rbh_method() { RbhMake m = default; return {m.make(8)}; }
+struct RbhStatic { static retbrace.Val make(int n) { return retbrace.val_make(n); } };
+retbrace.ValHolder rbh_static() { return {RbhStatic.make(8)}; }
+retbrace.ValHolder rbh_body()
+{
+    Lambda<retbrace.ValHolder()> g = () => { return {retbrace.val_make(6)}; };
+    return g();
+}
+retbrace.ValHolder rbh_branch(int c)
+{
+    retbrace.Val keep = retbrace.val_make(4);
+    if (c != 0) return {retbrace.val_make(c)};
+    return {retbrace.val_make(9)};
+}
+retbrace.ValHolder rbh_loop(int n)
+{
+    retbrace.Val keep = retbrace.val_make(4);
+    int i = 0;
+    while (i < n) { i++; if (i == n) return {retbrace.val_make(i)}; }
+    return {retbrace.val_make(9)};
+}
+retbrace.ThrowValHolder rbh_throw(int n) { return {retbrace.val_make(n)}; }
+int rbh_throw_value(int n) { return rbh_throw(n).value; }
+retbrace.UniqueHolder rbh_unique() { return {retbrace.unique_make(7)}; }
+// The struct's own `mk` wins over the namespace function that returns the other class.
+namespace rbhns
+{
+    retbrace.Val mk(int n) { return retbrace.val_make(n); }
+    struct Own
+    {
+        int k = 1;
+        retbrace.FixedVal mk(int n) { return retbrace.fixed_make(n + 50); }
+        retbrace.FixedVal ret() { return {mk(3)}; }
+        int decl() { retbrace.FixedVal z = {mk(4)}; return z.value; }
+    };
+    struct OwnStatic
+    {
+        static retbrace.FixedVal mk(int n) { return retbrace.fixed_make(n + 60); }
+        retbrace.FixedVal ret() { return {mk(3)}; }
+    };
+    struct Free { int k = 1; retbrace.FixedVal ret() { return {mk(3)}; } };
+    struct OwnMixed
+    {
+        int k = 1;
+        retbrace.Val mk(int n) { return retbrace.val_make(n); }
+        static retbrace.FixedVal mk(double d) { return retbrace.fixed_make((int)d + 90); }
+        retbrace.FixedVal ret() { return {mk(3.0)}; }
+    };
+    struct OwnTemplate
+    {
+        int k = 1;
+        retbrace.FixedVal mk<T>(T n) { return retbrace.fixed_make((int)n + 100); }
+        retbrace.FixedVal ret() { return {mk(3)}; }
+    };
+    struct OwnGen<T>
+    {
+        T k = default;
+        retbrace.FixedVal mk(int n) { return retbrace.fixed_make(n + 70); }
+        retbrace.FixedVal ret() { return {mk(3)}; }
+    };
+}
+namespace rbhnsb
+{
+    retbrace.Val mk(int n) { return retbrace.val_make(n); }
+    [cpp] struct OwnBase : retbrace.FixedBase { retbrace.FixedVal ret() { return {mk(3)}; } };
+}
+int rbh_own_ret() { rbhns.Own o; return o.ret().value; }
+int rbh_own_decl() { rbhns.Own o; return o.decl(); }
+int rbh_own_static() { rbhns.OwnStatic o; return o.ret().value; }
+int rbh_own_generic() { rbhns.OwnGen<int> o; return o.ret().value; }
+int rbh_own_mixed() { rbhns.OwnMixed o; return o.ret().value; }
+int rbh_own_template() { rbhns.OwnTemplate o; return o.ret().value; }
+int rbh_own_base() { rbhnsb.OwnBase o; return o.ret().value; }
+int rbh_ns_free() { rbhns.Free o; return o.ret().value; }
 std.pair<i64, int> t177_pair_return() { return std.pair<int, int>(3, 4); }
 std.tuple<i64, int> t177_tuple_return() { return std.tuple<int, int>(3, 4); }
 std.complex<double> t177_complex_return() { return std.complex<float>(3.0f, 4.0f); }
@@ -5325,6 +5406,215 @@ int desig_cflat_conversions()
       if ((int)a.sc != 0 || (int)a.scs[1] != 0 || (int)a.hs[0] != 1 || a.t.v != 2) return -2; }
     return dbr.drain();
 }
+// IFACERECV: with C++ imported every call has an unwind pad. The pad frees a queued interface
+// receiver temp, and must not change what the call returned or whether the normal path frees it.
+int ifrLive = 0;
+int ifrBoxDead = 0;
+int ifrGlobal = 7;
+class IfrBox { int id = 5; ~IfrBox() { ifrBoxDead++; } };
+interface IfrIV { int v(); string s(); move IfrBox q(); move IfrIV nx(int a); IfrIV self(); int* p(); int boom(int x); };
+class IfrK : IfrIV
+{
+    string t = default;
+    int n = 0;
+    IfrK(int a) { n = a; t = "text-longer-than-inline-storage-" + "x"; ifrLive++; }
+    ~IfrK() { ifrLive--; n = -9; }
+    int v() { return n; }
+    string s() { return t; }
+    move IfrBox q() { IfrBox b; return b; }
+    move IfrIV nx(int a) { IfrK* k = new IfrK(n + a); return k as IfrIV; }
+    IfrIV self() { return this as IfrIV; }
+    int* p() { return &n; }
+    int boom(int x) { return n + ncdbl.throw_if_neg(x); }
+};
+move IfrIV ifrMk(int n) { IfrK* k = new IfrK(n); return k as IfrIV; }
+class IfrPair { int n = 0; IfrPair(int a, string b) { n = a * 100 + (int)b.length(); } };
+int ifrTwo(int a, int b) { return a * 10 + b; }
+void ifrChurn() { for (int i = 0; i < 40; i++) { string z = "ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ" + "Z"; } }
+int ifrText(string s) { return (s == "text-longer-than-inline-storage-x") ? 1 : 0; }
+
+// The receiver's pad on a later dispatch: that dispatch keeps its result type.
+int ifr_type_length() { IfrIV k = ifrMk(1); return ifrMk(3).v() + (int)k.s().length(); }
+int ifr_type_deref() { IfrIV k = ifrMk(1); return ifrMk(3).v() + *k.p(); }
+int ifr_type_two() { return ifrTwo(ifrMk(1).v(), ifrMk(2).nx(1).v()); }
+int ifr_type_deref_two() { return *ifrMk(1).p() + *ifrMk(2).p(); }
+int ifr_type_chain() { return ifrMk(1).nx(2).nx(3).v(); }
+int ifr_type_new() { IfrPair* r = new IfrPair(ifrMk(2).v(), ifrMk(3).s()); int n = r->n; delete r; return n; }
+int ifr_type_named_self() { IfrIV k = ifrMk(3); return k.self().v() * 10 + k.nx(1).v(); }
+
+// Owned results after a queued receiver are still destroyed.
+int ifr_box_dtor() { ifrBoxDead = 0; int z = 0; { IfrIV k = ifrMk(1); z = ifrMk(3).v() + k.q().id; } return z * 10 + ifrBoxDead; }
+int ifr_box_dtor_loop() { ifrBoxDead = 0; int z = 0; { IfrIV k = ifrMk(1); for (int i = 0; i < 3; i++) { z += ifrMk(1).v() + k.q().id; } } return z * 10 + ifrBoxDead; }
+int ifr_owned_reassign() { int z = 0; { IfrIV k = ifrMk(1); IfrIV b = k.nx(1); b = k.nx(ifrMk(2).v()); z = b.v(); } return z * 10 + ifrLive; }
+int ifr_owned_loop() { int z = 0; { IfrIV k = ifrMk(1); for (int i = 0; i < 3; i++) { IfrIV b = k.nx(ifrMk(i).v()); z += b.v(); } } return z * 10 + ifrLive; }
+
+// `return mk().s();` still destroys the receiver.
+string ifrRet() { return ifrMk(3).s(); }
+string ifrRetPlus() { return ifrMk(1).s() + "x"; }
+string ifrRetTern(int i) { return (i == 0 ? ifrMk(1) : ifrMk(2)).s(); }
+string ifrRetNc() { return ifrMk(1)?.s(); }
+string ifrRetLoop() { for (int i = 0; i < 3; i++) { if (i == 1) return ifrMk(i).s(); } return "none"; }
+int* ifrGlobalOf(int* ignored) { return &ifrGlobal; }
+int* ifrRetGlobal() { return ifrGlobalOf(ifrMk(3).p()); }
+int ifr_ret_plain() { int ok = 0; { string s = ifrRet(); ifrChurn(); ok = ifrText(s); } return ok * 10 + ifrLive; }
+int ifr_ret_concat() { int n = 0; { string s = ifrRetPlus(); ifrChurn(); n = (int)s.length(); } return n * 10 + ifrLive; }
+int ifr_ret_ternary() { int ok = 0; { string a = ifrRetTern(0); string b = ifrRetTern(1); ifrChurn(); ok = ifrText(a) + ifrText(b); } return ok * 10 + ifrLive; }
+int ifr_ret_nullsafe() { int ok = 0; { string s = ifrRetNc(); ifrChurn(); ok = ifrText(s); } return ok * 10 + ifrLive; }
+int ifr_ret_loop() { int ok = 0; { string s = ifrRetLoop(); ifrChurn(); ok = ifrText(s); } return ok * 10 + ifrLive; }
+int ifr_ret_lambda() { int ok = 0; { function<string()> fn = () => { return ifrMk(3).s(); }; string s = fn(); ifrChurn(); ok = ifrText(s); } return ok * 10 + ifrLive; }
+int ifr_ret_global() { int n = *ifrRetGlobal(); return n * 10 + ifrLive; }
+
+// A string read through a borrowed link of a temporary's chain is copied before the temporary dies.
+string ifrRetSelf() { return ifrMk(1).self().s(); }
+int ifr_self_decl() { int ok = 0; { string s = ifrMk(1).self().s(); ifrChurn(); ok = ifrText(s); } return ok * 10 + ifrLive; }
+int ifr_self_assign() { int ok = 0; { string s = default; s = ifrMk(1).self().self().s(); ifrChurn(); ok = ifrText(s); } return ok * 10 + ifrLive; }
+int ifr_self_return() { int ok = 0; { string s = ifrRetSelf(); ifrChurn(); ok = ifrText(s); } return ok * 10 + ifrLive; }
+
+// A throwing method frees its temporary receiver in the unwind.
+int ifrBoomFn() { return ifrMk(3).boom(-1); }
+int ifrBoomChainFn() { return ifrMk(3).nx(1).boom(-1); }
+int ifr_boom() { int r = ncdbl.guard(ifrBoomFn); return r * 10 - ifrLive; }
+int ifr_boom_chain() { int r = ncdbl.guard(ifrBoomChainFn); return r * 10 - ifrLive; }
+int ifr_boom_no_throw() { int r = ifrMk(3).boom(4); return r * 10 + ifrLive; }
+
+// The same through an extension method on the borrowed link.
+string ifrExt(IfrIV this) { return this.s(); }
+int ifr_self_ext() { int ok = 0; { string s = ifrMk(1).self().ifrExt(); ifrChurn(); ok = ifrText(s); } return ok * 10 + ifrLive; }
+
+// A pointer the throwing callee kept: the pad frees the queued receiver, not that pointer.
+int ifrKeptDead = 0;
+class IfrKept { int id = 7; ~IfrKept() { ifrKeptDead++; } };
+IfrKept* ifrKeptGlobal = nullptr;
+IfrKept* ifrNoKept() { return nullptr; }
+int ifrKeep(IfrKept* a) { ifrKeptGlobal = a; return ncdbl.throw_if_neg(-1); }
+int ifrKeepFn() { IfrKept* n = ifrNoKept(); return ifrMk(3).v() + ifrKeep(n ?? new IfrKept()); }
+int ifr_kept_by_thrower() { int r = ncdbl.guard(ifrKeepFn); int d = ifrKeptDead; delete ifrKeptGlobal; return r * 100 - d * 10 - ifrLive; }
+
+// FLDBYTES: a C++ class field default is built in the field's own slot. A self-referential member
+// (its address is its identity) is wrong if bit-copied from a temporary; fldbytes.live() counts objects.
+struct FbHold { fldbytes.Self s = default; int k = 1; FbHold() { k = 3; } };
+struct FbArr { fldbytes.Self[2] s = {1, 2}; };
+struct FbIn { fldbytes.Self s = default; };
+[cpp] struct FbCall { int k = 1; fldbytes.Self s = fldbytes.make(4); FbCall() { k = 3; } };
+[cpp] struct FbCtor { int k = 1; fldbytes.Self s = fldbytes.Self(3); FbCtor() { k = 3; } };
+[cpp] struct FbNest { int k = 1; FbIn i = {}; FbNest() { k = 3; } };
+struct FbLater { fldbytes.Self s = default; fldbytes.Self t = fldbytes.make_or_throw(-1); };
+int fb_default_field()
+{
+    int before = fldbytes.live();
+    int r = 0;
+    { FbHold h; r = h.s.ok() * 10 + h.k; }
+    return r * 100 + (fldbytes.live() - before);
+}
+int fb_call_field()
+{
+    int before = fldbytes.live();
+    int r = 0;
+    { FbCall c; r = c.s.ok() * 10 + c.k; }
+    return r * 100 + (fldbytes.live() - before);
+}
+int fb_ctor_field()
+{
+    int before = fldbytes.live();
+    int r = 0;
+    { FbCtor c; r = c.s.ok() * 10 + c.k; }
+    return r * 100 + (fldbytes.live() - before);
+}
+int fb_nested_field()
+{
+    int before = fldbytes.live();
+    int r = 0;
+    { FbNest n; r = n.i.s.ok() * 10 + n.k; }
+    return r * 100 + (fldbytes.live() - before);
+}
+int fb_array_field()
+{
+    int before = fldbytes.live();
+    int r = 0;
+    { FbArr a; r = a.s[0].ok() * 100 + a.s[1].ok(); }
+    return r * 100 + (fldbytes.live() - before);
+}
+int fb_later_body()
+{
+    FbLater h;
+    return 0;
+}
+// A later field's default throws: the earlier field's object is destroyed exactly once.
+int fb_later_throw()
+{
+    int before = fldbytes.live();
+    int r = dtororder.guard(fb_later_body);
+    return r * 100 + (fldbytes.live() - before);
+}
+// Explicit ctor: a brace-built array of class elements is unwound when a later field throws.
+struct FbArrLater { fldbytes.Self s = default; fldbytes.Self[2] a = {5, 6}; fldbytes.Self t = fldbytes.make_or_throw(-1); FbArrLater() { } };
+int fb_arr_later_body()
+{
+    FbArrLater h;
+    return 0;
+}
+int fb_arr_later_throw()
+{
+    int before = fldbytes.live();
+    int badBefore = fldbytes.badDtors();
+    int r = dtororder.guard(fb_arr_later_body);
+    return r * 100 + (fldbytes.live() - before) + (fldbytes.badDtors() - badBefore) * 1000;
+}
+// `new T[n]` of a CFlat struct holding a class field: each element is built in its slot.
+struct FbNewEl { fldbytes.Self s = default; int k = 1; FbNewEl() { k = 3; } };
+int fb_new_array()
+{
+    int before = fldbytes.live();
+    int r = 0;
+    FbNewEl[] a = new FbNewEl[3];
+    for (int i = 0; i < 3; i++) r += a[i].s.ok() * 10 + a[i].k;
+    delete a;
+    return r * 100 + (fldbytes.live() - before);
+}
+// A throw building element 2 destroys elements 0 and 1 and frees the block.
+int fb_new_thr_n = 0;
+int fb_new_thr_bump() { return fb_new_thr_n++; }
+struct FbNewThr { int idx = fb_new_thr_bump(); fldbytes.Self s = default; fldbytes.Self t = fldbytes.make_or_throw(idx == 2 ? -1 : 1); FbNewThr() { } };
+int fb_new_thr_body()
+{
+    FbNewThr[] a = new FbNewThr[4];
+    delete a;
+    return 0;
+}
+int fb_new_thr()
+{
+    int before = fldbytes.live();
+    int badBefore = fldbytes.badDtors();
+    fb_new_thr_n = 0;
+    int r = dtororder.guard(fb_new_thr_body);
+    return r * 100 + (fldbytes.live() - before) + (fldbytes.badDtors() - badBefore) * 1000;
+}
+// A `?:` field default builds the selected arm in the field slot (explicit, synthesized, [cpp]).
+bool fb_yes() { return true; }
+struct FbTern { fldbytes.Self s = fb_yes() ? fldbytes.Self(4) : fldbytes.Self(5); int k = 1; FbTern() { k = 3; } };
+struct FbTernSynth { fldbytes.Self s = fb_yes() ? fldbytes.Self(4) : fldbytes.Self(5); };
+[cpp] struct FbTernCpp { int k = 1; fldbytes.Self s = fb_yes() ? fldbytes.Self(4) : fldbytes.Self(5); FbTernCpp() { k = 3; } };
+int fb_tern_field()
+{
+    int before = fldbytes.live();
+    int r = 0;
+    { FbTern h; r = h.s.ok() * 10 + h.k; }
+    return r * 100 + (fldbytes.live() - before);
+}
+int fb_tern_synth()
+{
+    int before = fldbytes.live();
+    int r = 0;
+    { FbTernSynth h; r = h.s.ok(); }
+    return r * 100 + (fldbytes.live() - before);
+}
+int fb_tern_cpp()
+{
+    int before = fldbytes.live();
+    int r = 0;
+    { FbTernCpp c; r = c.s.ok() * 10 + c.k; }
+    return r * 100 + (fldbytes.live() - before);
+}
 extern int main(int argc, char** argv)
 {
     // Win64 keeps the existing SEH trampoline and does not emit the C++ guard, so the
@@ -5481,6 +5771,49 @@ extern int main(int argc, char** argv)
     { retbrace.Pair rb = retbrace_early(1); if (rb.value != 7) return 95712; }
     if (retbrace.Stats.ctor != 2 || retbrace.Stats.copy != 0
         || retbrace.Stats.move != 0 || retbrace.Stats.dtor != 2) return 95713;
+
+    // CXXLIST3 legs: sole call element into a by-value class parameter (clang++ -std=c++20 counts).
+    retbrace.Stats.reset();
+    { retbrace.ValHolder rh = rbh_plain(); if (rh.value != 5) return 95730; }
+    if (retbrace.Stats.ctor != 1 || retbrace.Stats.copy != 0
+        || retbrace.Stats.move != 0 || retbrace.Stats.dtor != 1) return 95731;
+    retbrace.Stats.reset();
+    { retbrace.NoMoveHolder rh = rbh_nomove(); if (rh.value != 7) return 95732; }
+    if (retbrace.Stats.ctor != 1 || retbrace.Stats.copy != 0
+        || retbrace.Stats.move != 0 || retbrace.Stats.dtor != 1) return 95733;
+    retbrace.Stats.reset();
+    { retbrace.ValHolder rh = rbh_method(); if (rh.value != 8) return 95734; }
+    if (retbrace.Stats.ctor != 1 || retbrace.Stats.copy != 0
+        || retbrace.Stats.move != 0 || retbrace.Stats.dtor != 1) return 95735;
+    retbrace.Stats.reset();
+    { retbrace.ValHolder rh = rbh_static(); if (rh.value != 8) return 95736; }
+    if (retbrace.Stats.ctor != 1 || retbrace.Stats.copy != 0
+        || retbrace.Stats.move != 0 || retbrace.Stats.dtor != 1) return 95737;
+    retbrace.Stats.reset();
+    { retbrace.ValHolder rh = rbh_body(); if (rh.value != 6) return 95738; }
+    if (retbrace.Stats.ctor != 1 || retbrace.Stats.copy != 0
+        || retbrace.Stats.move != 0 || retbrace.Stats.dtor != 1) return 95739;
+    retbrace.Stats.reset();
+    { retbrace.ValHolder rh = rbh_branch(1); if (rh.value != 1) return 95740; }
+    if (retbrace.Stats.ctor != 2 || retbrace.Stats.copy != 0
+        || retbrace.Stats.move != 0 || retbrace.Stats.dtor != 2) return 95741;
+    retbrace.Stats.reset();
+    { retbrace.ValHolder rh = rbh_loop(2); if (rh.value != 2) return 95742; }
+    if (retbrace.Stats.ctor != 2 || retbrace.Stats.copy != 0
+        || retbrace.Stats.move != 0 || retbrace.Stats.dtor != 2) return 95743;
+    retbrace.Stats.reset();
+    if (retelide.guarded(rbh_throw_value, -1) != -1) return 95744;
+    if (retbrace.Stats.ctor != 1 || retbrace.Stats.copy != 0
+        || retbrace.Stats.move != 0 || retbrace.Stats.dtor != 1) return 95745;
+    { retbrace.UniqueHolder rh = rbh_unique(); if (rh.value != 7) return 95746; }
+    if (rbh_own_ret() != 53) return 95747;
+    if (rbh_own_decl() != 54) return 95748;
+    if (rbh_own_static() != 63) return 95749;
+    if (rbh_ns_free() != 3) return 95750;
+    if (rbh_own_generic() != 73) return 95751;
+    if (rbh_own_mixed() != 93) return 95752;
+    if (rbh_own_template() != 103) return 95753;
+    if (rbh_own_base() != 83) return 95754;
     retbrace.Stats.reset();
     retelide.RS_Stats.reset();
     { retelide.RS rtlX = retelide_branch(1); }
@@ -7878,6 +8211,46 @@ extern int main(int argc, char** argv)
     bridge_check("bridge T164 native array field in a C++-order struct destroyed last-first", bridge_t164_nat_arr(), 1432);
     bridge_check("bridge T164 native array field in a [cpp] struct destroyed last-first", bridge_t164_cxx_nat_arr(), 321);
     bridge_check("bridge T164 throwing struct ctor unwinds members last-first", bridge_t164_thr_struct(), 211);
+    bridge_check("bridge r2 sink producers: nested, conditional, method, move", bridge_r2_sink_producers(), 368901);
+    bridge_check("bridge r2 sink producer throws: nothing freed twice or leaked", bridge_r2_sink_throw(), 11);
+    bridge_check("statret static local C++ class copies", bridge_statret_value(statretPlain), 7072);
+    bridge_check("statret parenthesized static local copies", bridge_statret_value(statretParen), 7072);
+    bridge_check("statret static local returned from a loop copies", bridge_statret_value(statretLoop), 7072);
+    bridge_check("statret static local in a block lambda copies", bridge_statret_value(statretLambda), 7072);
+    bridge_check("statret static local in a generic copies", bridge_statret_generic(), 1012);
+    bridge_check("statret return move of a static local moves", bridge_statret_moved(), 206999);
+    bridge_check("statret ordinary local is still built in place", bridge_statret_local(), 700);
+    bridge_check("statret static std string, vector, shared_ptr copy", bridge_statret_std(), 1123);
+    bridge_check("statret static struct with a C++ field copies", bridge_statret_box(statretBox), 1121);
+    bridge_check("statret parenthesized static struct copies", bridge_statret_box(statretBoxParen), 1121);
+    bridge_check("statret initialized static struct keeps its storage", bridge_statret_box(statretBoxInit), 1121);
+    bridge_check("statret static struct with a string field keeps its storage", bridge_statret_text(), 24);
+    bridge_check("statret string field of a C++-member static copies", bridge_statret_key(0), 3840);
+    bridge_check("statret string field of a C++-member static copies in parentheses", bridge_statret_key(1), 3840);
+    bridge_check("bridge IFACENULL: delete of a C++ container's raw pointer element", cxxRawPtrElementDelete(), 456);
+    bridge_check("bridge BYVALSTR leg 01: by-value struct with a written ctor/dtor and a C++ field", bvs_l01(), 321);
+    bridge_check("bridge BYVALSTR leg 02: by-value struct with a written ctor/dtor and a C++ field", bvs_l02(), 321);
+    bridge_check("bridge BYVALSTR leg 03: by-value struct with a written ctor/dtor and a C++ field", bvs_l03(), 351);
+    bridge_check("bridge BYVALSTR leg 04: by-value struct with a written ctor/dtor and a C++ field", bvs_l04(), 321);
+    bridge_check("bridge BYVALSTR leg 05: by-value struct with a written ctor/dtor and a C++ field", bvs_l05(), 341);
+    bridge_check("bridge BYVALSTR leg 06: by-value struct with a written ctor/dtor and a C++ field", bvs_l06(), 321);
+    bridge_check("bridge BYVALSTR leg 07: by-value struct with a written ctor/dtor and a C++ field", bvs_l07(), 321);
+    bridge_check("bridge BYVALSTR leg 08: by-value struct with a written ctor/dtor and a C++ field", bvs_l08(), 321);
+    bridge_check("bridge BYVALSTR leg 09: by-value struct with a written ctor/dtor and a C++ field", bvs_l09(), 321);
+    bridge_check("bridge BYVALSTR leg 10: by-value struct with a written ctor/dtor and a C++ field", bvs_l10(), 251);
+    bridge_check("bridge BYVALSTR leg 11: by-value struct with a written ctor/dtor and a C++ field", bvs_l11(), -19);
+    bridge_check("bridge BYVALSTR leg 12: by-value struct with a written ctor/dtor and a C++ field", bvs_l12(), -19);
+    bridge_check("bridge BYVALSTR leg 13: by-value struct with a written ctor/dtor and a C++ field", bvs_l13(), 341);
+    bridge_check("bridge BYVALSTR leg 14: by-value struct with a written ctor/dtor and a C++ field", bvs_l14(), 3621);
+    bridge_check("bridge BYVALSTR leg 15: by-value struct with a written ctor/dtor and a C++ field", bvs_l15(), 21);
+    bridge_check("bridge BYVALSTR leg 16: by-value struct with a written ctor/dtor and a C++ field", bvs_l16(), 31);
+    bridge_check("bridge BYVALSTR leg 17: by-value struct with a written ctor/dtor and a C++ field", bvs_l17(), 331);
+    bridge_check("bridge BYVALSTR leg 18: by-value struct with a written ctor/dtor and a C++ field", bvs_l18(), 321);
+    bridge_check("bridge BYVALSTR leg 19: by-value struct with a written ctor/dtor and a C++ field", bvs_l19(), 321);
+    bridge_check("bridge BYVALSTR leg 20: by-value struct with a written ctor/dtor and a C++ field", bvs_l20(), 321);
+    bridge_check("bridge BYVALSTR leg 21: by-value struct with a written ctor/dtor and a C++ field", bvs_l21(), 371);
+    bridge_check("bridge BYVALSTR leg 22: by-value struct with a written ctor/dtor and a C++ field", bvs_l22(), 321);
+    bridge_check("bridge BYVALSTR leg 23: by-value struct with a written ctor/dtor and a C++ field", bvs_l23(), 321);
     bridge_check("bridge T164 throwing array ctor unwinds elements last-first", bridge_t164_thr_arr(), 211);
     bridge_check("bridge T164 throwing array field ctor unwinds last-first", bridge_t164_thr_arr_field(), 211);
     bridge_check("bridge T164 throwing mixed struct unwinds last-first", bridge_t164_thr_mix(), 2511);
@@ -11055,6 +11428,317 @@ extern int main(int argc, char** argv)
         bridge_check("DESIGBRACE seed of a class with an explicit member constructor", desig_explicit_member_seed(), 5003);
         bridge_check("DESIGBRACE designator into a non-aggregate member", desig_non_aggregate_member(), 0);
         bridge_check("DESIGBRACE values CFlat converts before the wrapper", desig_cflat_conversions(), 1001);
+        bridge_check("IFACERECV a queued receiver, then a string method", ifr_type_length(), 36);
+        bridge_check("IFACERECV a queued receiver, then a pointer method", ifr_type_deref(), 4);
+        bridge_check("IFACERECV two temporary receivers as arguments", ifr_type_two(), 13);
+        bridge_check("IFACERECV two dereferenced temporary results", ifr_type_deref_two(), 3);
+        bridge_check("IFACERECV a chain of owned receivers", ifr_type_chain(), 6);
+        bridge_check("IFACERECV temporary receivers as constructor arguments", ifr_type_new(), 233);
+        bridge_check("IFACERECV a named receiver beside its own unwind pad", ifr_type_named_self(), 34);
+        bridge_check("IFACERECV an owned struct result is destroyed", ifr_box_dtor(), 81);
+        bridge_check("IFACERECV owned struct results in a loop are destroyed", ifr_box_dtor_loop(), 183);
+        bridge_check("IFACERECV an owned interface result reassigned", ifr_owned_reassign(), 30);
+        bridge_check("IFACERECV owned interface results in a loop", ifr_owned_loop(), 60);
+        bridge_check("IFACERECV return destroys the receiver", ifr_ret_plain(), 10);
+        bridge_check("IFACERECV return of a concatenation destroys the receiver", ifr_ret_concat(), 340);
+        bridge_check("IFACERECV return through a ternary destroys the receivers", ifr_ret_ternary(), 20);
+        bridge_check("IFACERECV return through ?. destroys the receiver", ifr_ret_nullsafe(), 10);
+        bridge_check("IFACERECV return inside a loop destroys the receiver", ifr_ret_loop(), 10);
+        bridge_check("IFACERECV lambda return destroys the receiver", ifr_ret_lambda(), 10);
+        bridge_check("IFACERECV return of a pointer not into the receiver", ifr_ret_global(), 70);
+        bridge_check("IFACERECV a string through a borrowed link is copied", ifr_self_decl(), 10);
+        bridge_check("IFACERECV a string through two borrowed links is copied on assignment", ifr_self_assign(), 10);
+        bridge_check("IFACERECV a string through a borrowed link is returned by copy", ifr_self_return(), 10);
+        bridge_check("IFACERECV a throwing method frees the receiver", ifr_boom(), -10);
+        bridge_check("IFACERECV a throwing chained method frees both receivers", ifr_boom_chain(), -10);
+        bridge_check("IFACERECV the same method without a throw", ifr_boom_no_throw(), 70);
+        bridge_check("IFACERECV a string through an extension method on a borrowed link is copied", ifr_self_ext(), 10);
+        bridge_check("IFACERECV a pointer kept by a throwing callee is not freed", ifr_kept_by_thrower(), -100);
+        bridge_check("FLDBYTES class field default built in its slot", fb_default_field(), 7300);
+        bridge_check("FLDBYTES [cpp] struct call-result field default", fb_call_field(), 4300);
+        bridge_check("FLDBYTES [cpp] struct constructor-call field default", fb_ctor_field(), 3300);
+        bridge_check("FLDBYTES brace array of class elements built in place", fb_array_field(), 10200);
+        bridge_check("FLDBYTES CFlat struct holding a class field, in a [cpp] struct", fb_nested_field(), 7300);
+        bridge_check("FLDBYTES later field default throws; earlier field destroyed once", fb_later_throw(), -100);
+        bridge_check("FLDBYTES brace array field unwound when a later field throws", fb_arr_later_throw(), -100);
+        bridge_check("FLDBYTES new T[3] of a class-holding struct built in place", fb_new_array(), 21900);
+        bridge_check("FLDBYTES new T[4] throwing at element 2 unwinds 0..1 and frees", fb_new_thr(), -100);
+        bridge_check("FLDBYTES ?: field default built in the explicit ctor slot", fb_tern_field(), 4300);
+        bridge_check("FLDBYTES ?: field default built in the synthesized ctor slot", fb_tern_synth(), 400);
+        bridge_check("FLDBYTES ?: field default built in a [cpp] struct slot", fb_tern_cpp(), 4300);
+        bridge_check("FLDBYTES r3 explicit ctor: member read ending a call chain", fb_counted(fb_read_digits, 0), 300);
+        bridge_check("FLDBYTES r3 explicit ctor: cast, operator, index and member built in the slot", fb_counted(fb_ops_digits, 0), 944600);
+        bridge_check("FLDBYTES r3 explicit ctor: class-holding struct field built, moved, never bit-copied", fb_counted(fb_holder_digits, 0), 267200);
+        bridge_check("FLDBYTES r3 synthesized ctor: member read ending a call chain", fb_counted(fb_read_digits, 1), 300);
+        bridge_check("FLDBYTES r3 synthesized ctor: cast, operator, index and member built in the slot", fb_counted(fb_ops_digits, 1), 944600);
+        bridge_check("FLDBYTES r3 synthesized ctor: class-holding struct field built, moved, never bit-copied", fb_counted(fb_holder_digits, 1), 267200);
+        bridge_check("FLDBYTES r3 [cpp] ctor: member read ending a call chain", fb_counted(fb_read_digits, 2), 300);
+        bridge_check("FLDBYTES r3 [cpp] ctor: cast, operator, index and member built in the slot", fb_counted(fb_ops_digits, 2), 944600);
+        bridge_check("FLDBYTES r3 [cpp] ctor: class-holding struct field built, moved, never bit-copied", fb_counted(fb_holder_digits, 2), 267200);
+        bridge_check("FLDBYTES r3 explicit ctor: brace array of class-holding structs built per element", fb_counted(fb_holder_array_digits, 0), 26200);
+        bridge_check("FLDBYTES r3 synthesized ctor: brace array of class-holding structs built per element", fb_counted(fb_holder_array_digits, 1), 26200);
+        bridge_check("FLDBYTES r3 [cpp] ctor: brace array of class-holding structs built per element", fb_counted(fb_holder_array_digits, 2), 26200);
+        bridge_check("FLDBYTES r3 local brace array of class-holding structs: call, copy, move", fb_counted(fb_holder_array_digits, 3), 22200);
+        bridge_check("FLDBYTES r3 explicit ctor: a ?: of text literals", fb_text_digits(0), 23);
+        bridge_check("FLDBYTES r3 synthesized ctor: a ?: of text literals", fb_text_digits(1), 23);
+        bridge_check("FLDBYTES r3 [cpp] ctor: a ?: of text literals", fb_text_digits(2), 23);
+        bridge_check("FLDBYTES r3 local declaration: a ?: of text literals", fb_text_digits(3), 23);
     if (bridge_passed != bridge_checks) return 2001;
     return 0;
 }
+
+// FLDBYTES r3: each shape in an explicit, synthesized and [cpp] ctor. A digit is -777 for a bit copy;
+// the last two digits are the live-count delta, thousands of 100000 a destructor on a moved byte image.
+struct FbRead { fldbytes.Self s = fldbytes.chain().mk(2).v; FbRead() { } };
+struct FbReadSynth { fldbytes.Self s = fldbytes.chain().mk(2).v; };
+[cpp] struct FbReadCpp { int k = 1; fldbytes.Self s = fldbytes.chain().mk(2).v; FbReadCpp() { } };
+struct FbOps { fldbytes.Self c = (fldbytes.Self)5; fldbytes.Self n = -fldbytes.Self(4); fldbytes.Self i = fldbytes.two(3)[1]; fldbytes.Self m = fldbytes.held(6).s; FbOps() { } };
+struct FbOpsSynth { fldbytes.Self c = (fldbytes.Self)5; fldbytes.Self n = -fldbytes.Self(4); fldbytes.Self i = fldbytes.two(3)[1]; fldbytes.Self m = fldbytes.held(6).s; };
+[cpp] struct FbOpsCpp { int k = 1; fldbytes.Self c = (fldbytes.Self)5; fldbytes.Self n = -fldbytes.Self(4); fldbytes.Self i = fldbytes.two(3)[1]; fldbytes.Self m = fldbytes.held(6).s; FbOpsCpp() { } };
+struct FbOwn { fldbytes.Self a = fldbytes.Self(2); int k = 5; };
+FbOwn fb_make_own() { FbOwn o; o.k = 6; return o; }
+struct FbHolder { FbOwn t = fb_yes() ? FbOwn() : FbOwn(); FbOwn c = fb_make_own(); FbOwn d = { .k = 7 }; FbOwn m = move c; FbHolder() { } };
+struct FbHolderSynth { FbOwn t = fb_yes() ? FbOwn() : FbOwn(); FbOwn c = fb_make_own(); FbOwn d = { .k = 7 }; FbOwn m = move c; };
+[cpp] struct FbHolderCpp { int n = 1; FbOwn t = fb_yes() ? FbOwn() : FbOwn(); FbOwn c = fb_make_own(); FbOwn d = { .k = 7 }; FbOwn m = move c; FbHolderCpp() { } };
+struct FbHolderArr { FbOwn[2] v = { fb_make_own(), FbOwn() }; FbHolderArr() { } };
+struct FbHolderArrSynth { FbOwn[2] v = { fb_make_own(), FbOwn() }; };
+[cpp] struct FbHolderArrCpp { int n = 1; FbOwn[2] v = { fb_make_own(), FbOwn() }; FbHolderArrCpp() { } };
+// A `?:` of text literals or numbers joins as a value, then converts; the local converts alike.
+bool fb_no() { return false; }
+struct FbText { std.string s = fb_yes() ? "ab" : "xyz"; std.string t = (fb_no() ? "ab" : "xyz"); FbText() { } };
+struct FbTextSynth { std.string s = fb_yes() ? "ab" : "xyz"; std.string t = (fb_no() ? "ab" : "xyz"); };
+[cpp] struct FbTextCpp { int k = 1; std.string s = fb_yes() ? "ab" : "xyz"; std.string t = (fb_no() ? "ab" : "xyz"); FbTextCpp() { } };
+int fb_text_digits(int which)
+{
+    if (which == 0) { FbText h; return (int)h.s.size() * 10 + (int)h.t.size(); }
+    if (which == 1) { FbTextSynth h = default; return (int)h.s.size() * 10 + (int)h.t.size(); }
+    if (which == 2) { FbTextCpp h; return (int)h.s.size() * 10 + (int)h.t.size(); }
+    std.string s = fb_yes() ? "ab" : "xyz";
+    std.string t = fb_no() ? "ab" : "xyz";
+    return (int)s.size() * 10 + (int)t.size();
+}
+int fb_holder_array_digits(int which)
+{
+    if (which == 0) { FbHolderArr h; return h.v[0].a.ok() * 100 + h.v[0].k * 10 + h.v[1].a.ok(); }
+    if (which == 1) { FbHolderArrSynth h = default; return h.v[0].a.ok() * 100 + h.v[0].k * 10 + h.v[1].a.ok(); }
+    if (which == 2) { FbHolderArrCpp h; return h.v[0].a.ok() * 100 + h.v[0].k * 10 + h.v[1].a.ok(); }
+    FbOwn z = fb_make_own();
+    FbOwn[3] v = { fb_make_own(), z, move z };
+    return v[0].a.ok() * 100 + v[1].a.ok() * 10 + v[2].a.ok();
+}
+int fb_read_digits(int which)
+{
+    if (which == 0) { FbRead h; return h.s.ok(); }
+    if (which == 1) { FbReadSynth h = default; return h.s.ok(); }
+    FbReadCpp h;
+    return h.s.ok();
+}
+int fb_ops_digits(int which)
+{
+    if (which == 0) { FbOps h; return h.c.ok() * 1000 + h.n.ok() * 100 + h.i.ok() * 10 + h.m.ok(); }
+    if (which == 1) { FbOpsSynth h = default; return h.c.ok() * 1000 + h.n.ok() * 100 + h.i.ok() * 10 + h.m.ok(); }
+    FbOpsCpp h;
+    return h.c.ok() * 1000 + h.n.ok() * 100 + h.i.ok() * 10 + h.m.ok();
+}
+int fb_holder_digits(int which)
+{
+    if (which == 0) { FbHolder h; return h.t.a.ok() * 1000 + h.m.k * 100 + h.d.k * 10 + h.m.a.ok(); }
+    if (which == 1) { FbHolderSynth h = default; return h.t.a.ok() * 1000 + h.m.k * 100 + h.d.k * 10 + h.m.a.ok(); }
+    FbHolderCpp h;
+    return h.t.a.ok() * 1000 + h.m.k * 100 + h.d.k * 10 + h.m.a.ok();
+}
+int fb_counted(function<int(int)> body, int which)
+{
+    int before = fldbytes.live();
+    int badBefore = fldbytes.badDtors();
+    int r = body(which);
+    return r * 100 + (fldbytes.live() - before) + (fldbytes.badDtors() - badBefore) * 100000000;
+}
+
+// SINKOWN r2 item 1: a unique call result sunk into a 'move' parameter in a file that imports C++, where
+// the producer call is an InvokeInst. Sum digits = sunk values; made == freed on every path.
+int r2SinkSum = 0;
+int r2SinkMade = 0;
+int r2SinkFreed = 0;
+struct R2SinkNode { int v = 0; R2SinkNode(int x) { v = x; r2SinkMade++; } ~R2SinkNode() { r2SinkFreed++; } };
+void r2SinkTake(move R2SinkNode* p) { r2SinkSum = r2SinkSum * 10 + p->v; delete p; }
+unique<R2SinkNode> r2SinkMk(int v) { unique<R2SinkNode> u = new R2SinkNode(v); return u; }
+move R2SinkNode* r2SinkMv(int v) { return new R2SinkNode(v); }
+int r2SinkId(int x) { return x; }
+struct R2SinkMaker { unique<R2SinkNode> make(int v) { unique<R2SinkNode> u = new R2SinkNode(v); return u; } };
+int r2SinkThrow() { dtororder.E e = default; return e.id; }
+unique<R2SinkNode> r2SinkMkThrow(int v) { unique<R2SinkNode> u = new R2SinkNode(v); u->v = v + r2SinkThrow(); return u; }
+int r2SinkRunThrow() { r2SinkTake(r2SinkMkThrow(3)); return 0; }
+
+int bridge_r2_sink_producers()
+{
+    r2SinkSum = 0; r2SinkMade = 0; r2SinkFreed = 0;
+    r2SinkTake(r2SinkMk(r2SinkId(3)));
+    int c = 1;
+    r2SinkTake(r2SinkMk(c == 1 ? 6 : 7));
+    R2SinkMaker maker;
+    r2SinkTake(maker.make(8));
+    r2SinkTake(r2SinkMv(9));
+    return r2SinkSum * 100 + (r2SinkMade == r2SinkFreed ? 1 : 0);
+}
+
+int bridge_r2_sink_throw()
+{
+    r2SinkSum = 0; r2SinkMade = 0; r2SinkFreed = 0;
+    dtororder.reset();
+    dtororder.throw_at_ordinal(1);
+    int r = dtororder.guard(r2SinkRunThrow);
+    return r2SinkSum * 100 + (r2SinkMade == r2SinkFreed ? 10 : 0) + (r == -1 ? 1 : 0);
+}
+
+// STATRET: `return s;` of a static local copies (clang), so the next call still sees the value.
+struct StatretBox { statret.Val c; int k = 0; };
+struct StatretText { std.string s; int k = 0; };
+statret.Val statretPlain() { static statret.Val g = statret.Val(7); return g; }
+statret.Val statretParen() { static statret.Val g = statret.Val(7); return (g); }
+statret.Val statretLoop() { static statret.Val g = statret.Val(7); for (int i = 0; i < 3; i++) { if (i == 1) return g; } return statret.Val(9); }
+statret.Val statretLambda() { Lambda<statret.Val()> f = () => { static statret.Val g = statret.Val(7); return g; }; return f(); }
+T statretStatic<T>() { static T g; return g; }
+statret.Val statretMoved() { static statret.Val g = statret.Val(7); return move g; }
+statret.Val statretLocal() { statret.Val g = statret.Val(7); return g; }
+std.string statretString() { static std.string g = std.string("a string long enough to allocate"); return g; }
+std.vector<int> statretVector() { static std.vector<int> g; g.push_back(1); return g; }
+std.shared_ptr<int> statretShared() { static std.shared_ptr<int> g = std.make_shared<int>(5); return g; }
+StatretBox statretBox() { static StatretBox g; g.k = g.k + 1; return g; }
+StatretBox statretBoxParen() { static StatretBox g; g.k = g.k + 1; return (g); }
+StatretBox statretBoxInit() { static StatretBox g = StatretBox(); g.k = g.k + 1; return g; }
+StatretText statretText() { static StatretText g; g.s += "ab"; return g; }
+int statretDirty(int n) { int[64] a; for (int i = 0; i < 64; i++) a[i] = n + i; return a[n]; }
+struct StatretKey { statret.Val c; string k = default; };
+string statretKeyGet(string x) { static StatretKey g; g.k = g.k + x; return g.k; }
+string statretKeyParen(string x) { static StatretKey g; g.k += x; return (g.k); }
+// The first result is read after the second call changed the field.
+int bridge_statret_key(int which)
+{
+    string x = "ab-long-enough-to-allocate-on-the-heap";
+    string a = which == 0 ? statretKeyGet(x) : statretKeyParen(x);
+    string b = which == 0 ? statretKeyGet("cd") : statretKeyParen("cd");
+    return (int)a.length() * 100 + (int)b.length();
+}
+
+// Two calls: first value * 1000 + second value * 10 + copies, or -1 on any move.
+int bridge_statret_value(function<statret.Val()> get)
+{
+    statret.reset();
+    statret.Val x = get();
+    statret.Val y = get();
+    return statret.moves != 0 ? -1 : x.v * 1000 + y.v * 10 + statret.copies;
+}
+int bridge_statret_moved()
+{
+    statret.reset();
+    statret.Val x = statretMoved();
+    statret.Val y = statretMoved();
+    return x.v * 1000 + y.v + statret.moves * 100000;
+}
+int bridge_statret_local()
+{
+    statret.reset();
+    statret.Val x = statretLocal();
+    return x.v * 100 + statret.copies * 10 + statret.moves;
+}
+int bridge_statret_generic()
+{
+    statret.reset();
+    statret.Val x = statretStatic<statret.Val>();
+    statret.Val y = statretStatic<statret.Val>();
+    return x.v * 1000 + y.v * 10 + statret.copies + statret.moves * 100000;
+}
+int bridge_statret_std()
+{
+    std.string a = statretString();
+    std.string b = statretString();
+    std.vector<int> c = statretVector();
+    std.vector<int> d = statretVector();
+    std.shared_ptr<int> e = statretShared();
+    std.shared_ptr<int> f = statretShared();
+    int size = (int)a.size();
+    return ((int)b.size() == size ? 1000 : 0) + (int)c.size() * 100 + (int)d.size() * 10 + (int)f.use_count();
+}
+int bridge_statret_box(function<StatretBox()> get)
+{
+    StatretBox x = get();
+    int ignored = statretDirty(3);
+    StatretBox y = get();
+    return x.k * 1000 + x.c.v * 100 + y.k * 10 + y.c.v;
+}
+int bridge_statret_text()
+{
+    StatretText x = statretText();
+    int ignored = statretDirty(3);
+    StatretText y = statretText();
+    return (int)x.s.size() * 10 + (int)y.s.size();
+}
+// BYVALSTR: a CFlat struct whose C++ class field is built by a WRITTEN constructor or destructor,
+// passed by value (named, temporary, call result, field, element, deref, forwarded, ternary,
+// later argument throws, callee throws, method, static, operator,
+// function<>, UFCS, [cpp] struct method). Master refused every leg with "Call parameter type does not
+// match function signature". Values are clang++.
+struct BvsW { cppbvs.S s = cppbvs.S(3); int k = 1; BvsW() { k = 2; } BvsW(int a) { k = a; } };
+struct BvsWD { cppbvs.S s = cppbvs.S(3); int k = 1; BvsWD() { k = 2; } ~BvsWD() { cppbvs.bonus += 10; } };
+struct BvsQ { std.string s = "a-long-enough-text-not-inline-at-all"; int k = 1; BvsQ() { k = 2; } };
+struct BvsQ3 { std.unique_ptr<int> p = default; int k = 1; BvsQ3() { k = 2; } };
+struct BvsO { BvsW w = default; int j = 2; };
+struct BvsM { int n = 1; int t(BvsW w) { return w.s.g() * 10 + w.k + n; } };
+struct BvsSM { static int t(BvsW w) { return w.s.g() * 10 + w.k; } };
+struct BvsOP { int operator+(BvsW o) { return o.s.g() * 10 + o.k; } };
+[cpp] struct BvsCM { int t(BvsW w) { return w.s.g() * 10 + w.k; } };
+int bvsTk(BvsW w) { return w.s.g() * 10 + w.k; }
+int bvsTkd(BvsWD w) { return w.s.g() * 10 + w.k; }
+BvsW bvsMk() { BvsW w; return w; }
+int bvsFw(BvsW w) { return bvsTk(w); }
+int bvsT2(BvsW a, BvsW b) { return a.k * 10 + b.k; }
+int bvsT3(BvsW w, int n) { return w.k + n; }
+int bvsRunT3() { BvsW v = BvsW(); return bvsT3(v, cppbvs.thrower(1)); }
+int bvsT4(BvsW w) { return cppbvs.thrower(1) + w.k; }
+int bvsRunT4() { BvsW v = BvsW(); return bvsT4(v); }
+int bvsTn(BvsO o) { return bvsTk(o.w) + o.j; }
+int bvsTq(BvsQ w) { return (int)w.s.size() * 10 + w.k; }
+int bvsTq3(BvsQ3 w) { return w.k; }
+int bvsDd(int n, BvsW w = BvsW()) { return w.k + n; }
+int bvsCall(function<int(BvsW)> f, BvsW w) { return f(w); }
+int bvsAddw(BvsW self, BvsW o) { return self.s.g() * 10 + self.k + o.k; }
+
+// A C++ container of raw pointers owns nothing: `delete v[i]` through its `T*&` is the idiom.
+int cxxRawPtrElementDelete()
+{
+    std.vector<int*> v;
+    v.insert(v.end(), new int(4));
+    v.insert(v.end(), new int(5));
+    v.insert(v.end(), new int(6));
+    int sum = *v[0] * 100 + *v[1] * 10 + *v[2];
+    for (int i = 0; i < 2; i++) delete v[i];
+    std.vector<int*>* pv = &v;
+    delete (*pv)[2];
+    v.clear();
+    return sum;
+}
+
+int bvs_l01() { int r = 0; { BvsW v = BvsW(); r = bvsTk(v); } return r * 10 + cppbvs.balanced(); }
+int bvs_l02() { int r = 0; { r = bvsTk(BvsW()); } return r * 10 + cppbvs.balanced(); }
+int bvs_l03() { int r = 0; { r = bvsTk(BvsW(5)); } return r * 10 + cppbvs.balanced(); }
+int bvs_l04() { int r = 0; { r = bvsTk(bvsMk()); } return r * 10 + cppbvs.balanced(); }
+int bvs_l05() { int r = 0; { BvsO o = default; r = bvsTk(o.w) + o.j; } return r * 10 + cppbvs.balanced(); }
+int bvs_l06() { int r = 0; { BvsW[2] arr = default; r = bvsTk(arr[1]); } return r * 10 + cppbvs.balanced(); }
+int bvs_l07() { int r = 0; { BvsW v = BvsW(); BvsW* p = &v; r = bvsTk(*p); } return r * 10 + cppbvs.balanced(); }
+int bvs_l08() { int r = 0; { BvsW v = BvsW(); r = bvsFw(v); } return r * 10 + cppbvs.balanced(); }
+int bvs_l09() { int r = 0; { BvsW v = BvsW(); BvsW w = BvsW(5); int c = 1; r = bvsTk(c == 1 ? v : w); } return r * 10 + cppbvs.balanced(); }
+int bvs_l10() { int r = 0; { BvsW v = BvsW(); r = bvsT2(v, BvsW(5)); } return r * 10 + cppbvs.balanced(); }
+int bvs_l11() { int r = cppbvs.guard(bvsRunT3); return r * 10 + cppbvs.balanced(); }
+int bvs_l12() { int r = cppbvs.guard(bvsRunT4); return r * 10 + cppbvs.balanced(); }
+int bvs_l13() { int r = 0; { BvsO o = default; r = bvsTn(o); } return r * 10 + cppbvs.balanced(); }
+int bvs_l14() { int r = 0; { BvsQ v = BvsQ(); r = bvsTq(v); } return r * 10 + cppbvs.balanced(); }
+int bvs_l15() { int r = 0; { BvsQ3 v = BvsQ3(); r = bvsTq3(move v); } return r * 10 + cppbvs.balanced(); }
+int bvs_l16() { int r = bvsDd(1); return r * 10 + cppbvs.balanced(); }
+int bvs_l17() { int r = 0; { BvsW v = BvsW(); BvsM m = default; r = m.t(v); } return r * 10 + cppbvs.balanced(); }
+int bvs_l18() { int r = 0; { BvsW v = BvsW(); r = BvsSM.t(v); } return r * 10 + cppbvs.balanced(); }
+int bvs_l19() { int r = 0; { BvsW v = BvsW(); BvsOP p = default; r = p + v; } return r * 10 + cppbvs.balanced(); }
+int bvs_l20() { int r = 0; { BvsW v = BvsW(); r = bvsCall(bvsTk, v); } return r * 10 + cppbvs.balanced(); }
+int bvs_l21() { int r = 0; { BvsW v = BvsW(); r = v.bvsAddw(BvsW(5)); } return r * 10 + cppbvs.balanced(); }
+int bvs_l22() { int r = 0; { BvsW v = BvsW(); BvsCM m = default; r = m.t(v); } return r * 10 + cppbvs.balanced(); }
+int bvs_l23() { int r = 0; { BvsWD v = BvsWD(); r = bvsTkd(v); } return r * 10 + (cppbvs.balanced() == 1 && cppbvs.bonus == 20 ? 1 : 0); }

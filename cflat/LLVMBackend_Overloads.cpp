@@ -15316,6 +15316,13 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                     dataPtr = tempAlloca;
                 }
                 argList.push_back(BuildInterfaceFatValue(vtable, dataPtr));
+                if (candParamItr->IsMove && !candidate.IsCxx)
+                {
+                    argList.back() = PrepareMoveInterfaceArg(diagnosticFunctionName, *candParamItr, arg,
+                        argList.back(), MethodStoresInCoreContainer(candidate));
+                    if (argList.back() == nullptr)
+                        return nullptr;
+                }
                 if (!candidate.IsCxx && dataPtr != nullptr && arg.Storage == nullptr
                     && !arg.TypeAndValue.Pointer && !candParamItr->IsMove && !candParamItr->IsAdopt
                     && !candParamItr->IsOwningSink && !OwningSinkConsumesConcrete(*candParamItr))
@@ -15326,6 +15333,11 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                 // Interface -> interface: pass fat struct by value, re-boxing on an upcast
                 llvm::Value* val = arg.Primary ? arg.Primary : LoadArgStorage(arg);
                 argList.push_back(ReboxInterfaceIfNeeded(val, arg.TypeAndValue.TypeName, candParamItr->TypeName));
+                if (candParamItr->IsMove && !candidate.IsCxx
+                    && !(functionName == "reset" && ResetsUniqueToOwnValue(candidate, argList.front(), arg))
+                    && PrepareMoveInterfaceArg(diagnosticFunctionName, *candParamItr, arg, val,
+                        MethodStoresInCoreContainer(candidate)) == nullptr)
+                    return nullptr;
                 if (!candidate.IsCxx && IsOwningInterfaceTempValue(arg.Primary))
                     ifaceBorrowTemps.emplace_back(argList.back(), arg, *candParamItr);
                 if (!candidate.IsCxx && InterfaceParamConsumesOwnership(*candParamItr)
@@ -15832,6 +15844,35 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                 llvm::Value* value = nullptr;
                 const bool aliasSlotParam = !inVariadicRange && !candidate.IsCxx
                     && ParamIsAliasReturnSlot(candidate.ReturnType, *candParamItr);
+                // An owning-struct RVALUE temp passed to a by-value BORROW param has no named
+                // owner and the callee will not free it; register it for end-of-full-expression
+                // destruction. A param that TAKES ownership is excluded (it frees the temp): a
+                // `move` param, or an inferred owning-value move-SINK - otherwise the sink slot
+                // AND this end-of-expr flush both free the temp -> double-free.
+                // A CONSUME-inferred sink of a copyable owner does NOT take ownership (its store
+                // is a copy), so an rvalue temp must still be registered for end-of-expr freeing.
+                // A variadic-range argument has no parameter (candParamItr may be the end).
+                bool paramTakesOwnership = false;
+                if (!inVariadicRange)
+                {
+                    const bool externByValueReturnParam = candidate.ReturnsAliasOfByValueParam
+                        && !candidate.ReturnsAlias
+                        && candParamItr->IsReturnInferredSink && !candParamItr->IsWriteInferredSink
+                        && !candParamItr->Pointer
+                        && !candParamItr->IsAlias && !candParamItr->IsMove
+                        && ResolveTypeAlias(candParamItr->TypeName)
+                            == ResolveTypeAlias(candidate.ReturnType.TypeName);
+                    const bool aliasReturnConsumes = (aliasSlotParam || externByValueReturnParam)
+                        && !IsCopyableType(candParamItr->TypeName);
+                    paramTakesOwnership = candParamItr->IsMove || aliasReturnConsumes
+                        || (!candParamItr->Pointer && IsCoreUniqueType(candParamItr->TypeName))
+                        || (OwningSinkConsumesConcrete(*candParamItr)
+                            && (candParamItr->TypeName == "string" || IsOwningValueType(candParamItr->TypeName)));
+                }
+                // `f(c ? mk(1) : mk(2))` into a sink: the callee frees the joined value, so the arm
+                // temps the parse registered leave the ledger (a plain prvalue never enters it).
+                if (paramTakesOwnership && !aliasSlotParam)
+                    AdoptTernaryArmTempsForSink(arg);
                 if (arg.Primary == nullptr)
                 {
                     value = LoadArgStorage(arg);
@@ -15917,26 +15958,6 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                     if (candidate.IsCxx && value != nullptr)
                         value = ConvertCxxOperatorFloatOperand(value, arg, *candParamItr);
 
-                    // An owning-struct RVALUE temp passed to a by-value BORROW param has no named
-                    // owner and the callee will not free it; register it for end-of-full-expression
-                    // destruction. A param that TAKES ownership is excluded (it frees the temp): a
-                    // `move` param, or an inferred owning-value move-SINK - otherwise the sink slot
-                    // AND this end-of-expr flush both free the temp -> double-free.
-                    // A CONSUME-inferred sink of a copyable owner does NOT take ownership (its store
-                    // is a copy), so an rvalue temp must still be registered for end-of-expr freeing.
-                    const bool externByValueReturnParam = candidate.ReturnsAliasOfByValueParam
-                        && !candidate.ReturnsAlias
-                        && candParamItr->IsReturnInferredSink && !candParamItr->IsWriteInferredSink
-                        && !candParamItr->Pointer
-                        && !candParamItr->IsAlias && !candParamItr->IsMove
-                        && ResolveTypeAlias(candParamItr->TypeName)
-                            == ResolveTypeAlias(candidate.ReturnType.TypeName);
-                    bool aliasReturnConsumes = (aliasSlotParam || externByValueReturnParam)
-                        && !IsCopyableType(candParamItr->TypeName);
-                    bool paramTakesOwnership = candParamItr->IsMove || aliasReturnConsumes
-                        || (!candParamItr->Pointer && IsCoreUniqueType(candParamItr->TypeName))
-                        || (OwningSinkConsumesConcrete(*candParamItr)
-                            && (candParamItr->TypeName == "string" || IsOwningValueType(candParamItr->TypeName)));
                     if (aliasSlotParam)
                     {
                         const bool phiArg = arg.Primary != nullptr && llvm::isa<llvm::PHINode>(arg.Primary);
@@ -16533,12 +16554,14 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                 if (ParameterCarriesRawArrayCount(candidate.Parameters[i]))
                     abiArgs.push_back(RawArrayCountArgument(matched[i]));
             }
-            while (normalIndex < argList.size()) abiArgs.push_back(argList[normalIndex++]);
+            // The return count is a fixed slot: it follows the declared parameters, ahead of a
+            // variadic tail (the callee declares it before '...').
             if (ReturnCarriesRawArrayCount(candidate.ReturnType))
             {
                 rawReturnCountSlot = CreateRawArrayReturnCountSlot();
                 abiArgs.push_back(rawReturnCountSlot);
             }
+            while (normalIndex < argList.size()) abiArgs.push_back(argList[normalIndex++]);
             argList = std::move(abiArgs);
         }
 
@@ -17353,7 +17376,10 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
         struct ConsumedTempsScope
         {
             LLVMBackend& b;
-            ~ConsumedTempsScope() { b.unwindCallConsumedTemps_.clear(); }
+            // Not empty when this call is emitted inside another call's pad (a queued free there):
+            // that pad still needs its own list for the temps it frees next.
+            std::vector<llvm::Value*> outer = std::move(b.unwindCallConsumedTemps_);
+            ~ConsumedTempsScope() { b.unwindCallConsumedTemps_ = std::move(outer); }
         } consumedTempsScope{ *this };
         unwindCallConsumedTemps_ = std::move(sinkConsumedTemps);
         // The call's landing pad frees only temps already on the ledger: register a direct C++
@@ -17581,6 +17607,7 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                                    candidate.ReturnType.PointerDepth > 1
                                        && !candidate.ReturnType.IsArrayView);
 
+        NoteMoveIfaceCall(result);
         // A moved produced-box local: the callee consumed the fat value, so the caller frees it
         // after the call unless the callee may keep it (then it stays owned by the callee's storage).
         if (auto* moveCall = llvm::dyn_cast_or_null<llvm::CallBase>(result))
@@ -17642,16 +17669,21 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
         // A bare interface element in the core list aliases the object; the caller's owning
         // handle must be retired so removeAt()+delete remains the one release path. Keep this
         // tied to the core list receiver - a user-defined `add` method is not an ownership API.
-        if (functionName == "add" && candidate.IsMethod && candidate.Parameters.size() >= 2
+        // A `move IV` binding keeps its value readable and only drops its runtime owner bit.
+        if ((functionName == "add" || functionName == "set" || functionName == "insert")
+            && candidate.IsMethod && candidate.Parameters.size() >= 2
             && candidate.Parameters[0].Pointer
             && MangledBase(candidate.Parameters[0].TypeName) == "list"
-            && candidate.Parameters[1].IsFatInterfaceValue())
+            && candidate.Parameters.back().IsFatInterfaceValue())
         {
             for (const auto& arg : matched)
             {
-                if (!arg.TypeAndValue.IsFatInterfaceValue()
-                    || !arg.OwnsInterfaceBox || arg.CallerName.empty() || !arg.FieldName.empty())
-                    continue;
+                if (!arg.TypeAndValue.IsFatInterfaceValue() || !arg.FieldName.empty()) continue;
+                // Never freed behind a container, local or not: a local list can leave by return.
+                DisarmDeclaredMoveInterfacesHolding(
+                    arg.Primary != nullptr ? arg.Primary : LoadArgStorage(arg), nullptr);
+                if (FindDeclaredMoveInterfaceBinding(InterfaceSourceSlot(arg)) != nullptr) continue;
+                if (functionName != "add" || arg.CallerName.empty() || !arg.OwnsInterfaceBox) continue;
                 SetVariableOwning(arg.CallerName, false);
                 SetVariableOwnsInterfaceBox(arg.CallerName, false);
             }
@@ -18465,6 +18497,40 @@ const LLVMBackend::DeclTypeAndValue* LLVMBackend::FindSharedStatic(
         return nullptr;
 }
 
+std::string LLVMBackend::LexicalSharedStaticOwner(const std::string& owner, const std::string& name) const
+{
+        // Strip the last '.' outside '<...>': "B<int>.I" -> "B<int>", "NS.O.I" -> "NS.O".
+        auto enclosing = [](const std::string& scope) -> std::string
+        {
+            int depth = 0;
+            for (size_t i = scope.size(); i-- > 0;)
+            {
+                if (scope[i] == '>') ++depth;
+                else if (scope[i] == '<') --depth;
+                else if (scope[i] == '.' && depth == 0) return scope.substr(0, i);
+            }
+            return {};
+        };
+        // A scope's other member of this name (method, field, nested type, ...) hides the outer
+        // statics: the walk ends there, and the member path resolves the name or refuses it.
+        auto hasOtherMember = [&](const std::string& scope) -> bool
+        {
+            if (auto names = aggregateValueMembers_.find(scope); names != aggregateValueMembers_.end()
+                && names->second.count(name) != 0)
+                return true;
+            if (auto data = dataStructures.find(scope); data != dataStructures.end())
+                for (const auto& field : data->second.StructFields)
+                    if (field.VariableName == name) return true;
+            return dataStructures.count(scope + "." + name) != 0;
+        };
+        for (std::string scope = owner; !scope.empty(); scope = enclosing(scope))
+        {
+            if (FindSharedStatic(scope, name) != nullptr) return scope;
+            if (hasOtherMember(scope)) return {};
+        }
+        return {};
+}
+
 bool LLVMBackend::HasImplicitThisField(const std::string& name)
 {
         return FindImplicitThisField(name, nullptr, nullptr) != nullptr;
@@ -18474,7 +18540,7 @@ bool LLVMBackend::HasMemberVariable(const std::string& name, const std::string& 
 {
         if (HasImplicitThisField(name)) return true;
         if (!hasSharedStatics_) return false;
-        return FindSharedStatic(lexicalOwner.empty() ? FrameMemberOwner() : lexicalOwner, name) != nullptr;
+        return !LexicalSharedStaticOwner(lexicalOwner.empty() ? FrameMemberOwner() : lexicalOwner, name).empty();
 }
 
 LLVMBackend::NamedVariable LLVMBackend::GetMemberVariable(const std::string& name)
@@ -18835,8 +18901,13 @@ llvm::Value* LLVMBackend::CreateCoreUniqueRawPointerCall(
 {
         bool foreignCxxPointerSink = calleeIsCxx && param.Pointer && !param.IsAlias
             && !param.IsRvalueRef && !param.IsCxxRefToPointer && !param.CxxConstRef();
-        bool consumesCoreUnique = arg.IsExplicitMove
-            && (IsMoveOrCoreUniqueValue(param) || foreignCxxPointerSink);
+        // A 'move' sink frees a unique temporary, so release it (A1). Produced = call, invoke or the
+        // ledgered '?.' merge of one; a '?.' field read is not produced.
+        const bool consumesUniqueTemporary = !calleeIsCxx && param.IsMove && arg.Storage == nullptr
+            && IsProducedTempValue(arg.Primary) && !arg.IsBorrowed && !arg.IsAliasBorrow
+            && !arg.TypeAndValue.IsAlias && !arg.FromOwningTempField;
+        bool consumesCoreUnique = (arg.IsExplicitMove
+            && (IsMoveOrCoreUniqueValue(param) || foreignCxxPointerSink)) || consumesUniqueTemporary;
         bool carriesTempUniqueField = JoinCarriesOwningTempUniqueField(arg.Primary)
             || (arg.FromOwningTempField && arg.OwningTempParent);
         if (consumesCoreUnique && !arg.CallerName.empty())
@@ -18879,6 +18950,9 @@ llvm::Value* LLVMBackend::CreateCoreUniqueRawPointerCall(
         // Keep the provenance link so a diagnostic can still name the source field.
         if (result != nullptr && arg.Primary != nullptr)
             coreUniqueGetterSource_[result] = arg.Primary;
+        // Tag the call itself (not a pointer ledger, which speculative parses can leave stale).
+        if (auto* resultCall = llvm::dyn_cast_or_null<llvm::CallBase>(result))
+            resultCall->setMetadata("cflat.core-unique.raw-read", llvm::MDNode::get(*context, {}));
         return result;
 }
 

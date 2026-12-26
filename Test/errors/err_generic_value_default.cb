@@ -56,6 +56,12 @@ expect_error("has the wrong kind; expected a compile-time value") {
     }
 }
 
+// A const whose initializer is not a compile-time value stays refused as a generic argument.
+struct GvalRefuse<int K> { int v = K; };
+expect_error("has the wrong kind; expected a compile-time value") {
+    int refuseConstLocal() { int n = 3; const int J = n; GvalRefuse<J> s = default; return s.v; }
+}
+
 extern int main()
 {
     return 0;

@@ -2,19 +2,6 @@
 // file-scope global whose initializer does not fold gets a dynamic initializer. The legs for those
 // shapes are in test_basic.cb (testDynamicGlobalInit). The shapes below stay refused.
 
-// An owning type: no implicit consume of a global, so the initializer stays refused.
-expect_error("global variable initializer must be a compile-time constant") {
-    unique int* dynMakeOwned() { return new int(7); }
-    unique int* dynOwnedG = dynMakeOwned();
-}
-
-// A struct with a destructor is out of phase 1 scope.
-expect_error("global variable initializer must be a compile-time constant") {
-    struct DynDtor { int v = default; ~DynDtor() { } };
-    DynDtor dynMakeDtor() { DynDtor d = default; d.v = 3; return d; }
-    DynDtor dynDtorG = dynMakeDtor();
-}
-
 // A DIRECT reference to a later-declared global is still refused.
 expect_error("Undefined variable dynLaterG.") {
     int dynEarlyG = dynLaterG;
@@ -122,3 +109,9 @@ globcxx.Foo dynTlFoo = default;
 expect_error("cannot initialize value of type 'globcxx.R' with a pointer of type 'globcxx.Foo*'") {
     thread_local globcxx.R dynTlR = &dynTlFoo;
 }
+
+// A struct field default whose `&&` operand is not constant gets the existing diagnostic, not a crash.
+int gfdNegX = 1;
+expect_error("could not be reduced to a compile-time constant");
+struct GfdNegP { bool b = gfdNegX == 1 && true; };
+GfdNegP gfdNegG = default;

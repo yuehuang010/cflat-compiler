@@ -436,10 +436,16 @@ if errorlevel 1 (
     goto DefinesDone
 )
 "%COMPILER%" "%SRC%\cli_defines_fixture.cb" -i "%LIB%" -D__MACOS__=0 --check %CFLAT_PLATFORM_FLAG% >>"%DEFINES_LOG%" 2>&1
-if errorlevel 1 (
-    echo PASS 0.00s >"%DEFINES_RESULT%"
-) else (
+if not errorlevel 1 (
     echo FAILED: -D redefined a builtin macro >"%DEFINES_RESULT%"
+    goto DefinesDone
+)
+"%COMPILER%" "%SRC%\cli_defines_fixture.cb" "%SRC%\no_such_extra_input.cpp" -i "%LIB%" -o "%OUT%\cli_defines_extra.exe" %CFLAT_PLATFORM_FLAG% >"%DEFINES_OFF_LOG%" 2>&1
+findstr /c:"is not a C source (.c)" "%DEFINES_OFF_LOG%" >nul
+if errorlevel 1 (
+    echo FAILED: an extra input that is not a .c file was ignored >"%DEFINES_RESULT%"
+) else (
+    echo PASS 0.00s >"%DEFINES_RESULT%"
 )
 :DefinesDone
 

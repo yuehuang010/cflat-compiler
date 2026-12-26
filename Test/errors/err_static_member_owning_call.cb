@@ -1,0 +1,7 @@
+// An owning static takes the globals ruling (GLOBOWN step D): a call initializer is accepted; an implicit
+// consume of a borrowed owner is still refused, as for a file-scope global.
+unique int* errStaticSrc = new int(1);
+expect_error("the source still owns it") {
+    struct ErrStaticOwn { static unique int* p = errStaticSrc; int x = 0; };
+}
+extern int main() { return 0; }

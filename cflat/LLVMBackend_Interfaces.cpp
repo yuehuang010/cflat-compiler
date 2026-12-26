@@ -2637,7 +2637,15 @@ llvm::Value* LLVMBackend::EmitFuncToFunctionLowering(llvm::Value* fatVal, const 
             return builder->CreateSelect(isFwd, envThin, nullThin, "tofn_abi");
         }
         auto* envNull  = builder->CreateICmpEQ(env, llvm::ConstantPointerNull::get(i8PtrTy), "env_isnull");
-        return builder->CreateSelect(envNull, codeThin, nullThin, "tofn");
+        llvm::Value* plain = builder->CreateSelect(envNull, codeThin, nullThin, "tofn");
+        // SINKOWN A2: a widened 'function<move T*()>' keeps its thin pointer in env (raw-count forwarder).
+        if (ReturnCarriesRawArrayCount(ret))
+            if (auto* fwd = GetOrCreateThinRawCountForwarder(ret, params))
+            {
+                auto* isFwd = builder->CreateICmpEQ(code, builder->CreateBitCast(fwd, i8PtrTy), "is_fwd_rc");
+                return builder->CreateSelect(isFwd, builder->CreateBitCast(env, thinTy, "env_thin"), plain, "tofn_rc");
+            }
+        return plain;
     }
 
 llvm::Value* LLVMBackend::CoerceToFuncPtrReturn(llvm::Value* val, const TypeAndValue& retTV,
@@ -2888,12 +2896,60 @@ llvm::Value* LLVMBackend::WidenThinToFat(llvm::Value* thinPtr, const TypeAndValu
             codeI8 = builder->CreateSelect(isNull, llvm::ConstantPointerNull::get(i8PtrTy), fwdI8, "thin_code_sel");
             envI8  = builder->CreateBitCast(thinPtr, i8PtrTy, "thin_env_i8");
         }
+        else if (ReturnCarriesRawArrayCount(ret))
+        {
+            // SINKOWN A2: the thin pointer's hidden return count is its LAST argument, where the fat
+            // convention passes env. Route through a forwarder; env carries the thin pointer.
+            auto* fwd = GetOrCreateThinRawCountForwarder(ret, params);
+            if (fwd == nullptr) return llvm::UndefValue::get(GetClosureFatPtrType());
+            auto* fwdI8 = builder->CreateBitCast(fwd, i8PtrTy, "thin_cnt_fwd_i8");
+            auto* isNull = builder->CreateICmpEQ(thinPtr,
+                llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(thinPtr->getType())),
+                "thin_is_null");
+            codeI8 = builder->CreateSelect(isNull, llvm::ConstantPointerNull::get(i8PtrTy), fwdI8, "thin_code_sel");
+            envI8  = builder->CreateBitCast(thinPtr, i8PtrTy, "thin_env_i8");
+        }
         auto* closureTy = GetClosureFatPtrType();
         llvm::Value* fat = llvm::UndefValue::get(closureTy);
         fat = builder->CreateInsertValue(fat, codeI8,  {0u});
         fat = builder->CreateInsertValue(fat, envI8, {1u});
         return fat;
     }
+
+// SINKOWN A2: fwd(params..., env, retCount) calls the thin pointer in env as thin(params..., retCount).
+// The "__cflat_thin_fwd_" prefix makes ClosureForwarderOf treat env as the thin pointer itself.
+llvm::Function* LLVMBackend::GetOrCreateThinRawCountForwarder(const TypeAndValue& ret,
+    const std::vector<TypeAndValue>& params)
+{
+        std::string key = "__cflat_thin_fwd_rc_" + CAbiSignatureKey(ret, params);
+        for (char& c : key)
+            if (!std::isalnum((unsigned char)c) && c != '_' && c != '$') c = '_';
+        auto* natural = GetFunctionType(ret, params, false, false);
+        const unsigned naturalCount = natural->getNumParams();
+        if (naturalCount == 0) return nullptr;
+        auto* i8PtrTy = cflat_llvm::PointerTo(builder->getInt8Ty());
+        std::vector<llvm::Type*> fwdParams(natural->param_begin(), natural->param_begin() + naturalCount - 1);
+        fwdParams.push_back(i8PtrTy);   // env: the thin pointer
+        fwdParams.push_back(natural->getParamType(naturalCount - 1));
+        auto* fwdTy = llvm::FunctionType::get(natural->getReturnType(), fwdParams, false);
+        if (llvm::Function* existing = module->getFunction(key))
+            return existing->getFunctionType() == fwdTy ? existing : nullptr;
+        auto* fwd = llvm::Function::Create(fwdTy, llvm::Function::InternalLinkage, key, *module);
+        auto savedIP = builder->saveIP();
+        auto* entry = llvm::BasicBlock::Create(*context, "entry", fwd);
+        builder->SetInsertPoint(entry);
+        std::vector<llvm::Value*> callArgs;
+        for (unsigned i = 0; i + 1 < naturalCount; ++i)
+            callArgs.push_back(fwd->getArg(i));
+        callArgs.push_back(fwd->getArg(naturalCount));
+        auto* target = builder->CreateBitCast(fwd->getArg(naturalCount - 1),
+            cflat_llvm::PointerTo(natural), "fwd_thin");
+        auto* call = builder->CreateCall(natural, target, callArgs);
+        if (natural->getReturnType()->isVoidTy()) builder->CreateRetVoid();
+        else builder->CreateRet(call);
+        builder->restoreIP(savedIP);
+        return fwd;
+}
 
 llvm::Value* LLVMBackend::WrapBareValueAsFatStruct(llvm::Function* original)
 {

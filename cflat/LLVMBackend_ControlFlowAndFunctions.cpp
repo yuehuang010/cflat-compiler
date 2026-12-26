@@ -663,8 +663,9 @@ bool LLVMBackend::IsCoreFileIoLinkageName(const std::string& linkageName)
 
 llvm::BasicBlock* LLVMBackend::CreateBasicBlock(const std::string& name, llvm::Function* fn)
 {
+        // A constant fold's blocks belong to its throwaway function, not to the function around it.
         if (fn == nullptr)
-            fn = currentFunction;
+            fn = InsideConstantFold() ? constantFoldFunction_ : currentFunction;
 
         return llvm::BasicBlock::Create(*context, name, fn);
     }
@@ -2092,6 +2093,9 @@ llvm::UncondBrInst* LLVMBackend::CreateBlockBreak(llvm::BasicBlock* resumeBlock,
         {
             // Bare-semicolon form: expect_error("msg"); - if the expected error never fired before this scope exits, report failure.
             // A deferred #8 owned by it decides it at module end instead.
+            // A sink in a loop in this scope is decided before the verdict, as in the braced form.
+            if (!expectedError.empty() && expectedErrorScopeDepth == stackNamedVariable.size())
+                ResolveProvenBorrowSinks(true);
             if (!expectedError.empty() && expectedErrorScopeDepth == stackNamedVariable.size()
                 && (expectedErrorScopeFunction_ == nullptr || expectedErrorScopeFunction_ == currentFunction)
                 && !DeferExpectationVerdict())
@@ -3312,9 +3316,18 @@ void LLVMBackend::FlushPendingFunctionDeclarations(bool force)
                     : GetFunctionType(d.ReturnType, d.Arguments, d.Varargs, d.External);
 
                 llvm::Function* provisional = module->getFunction(d.MangledName);
-                if (provisional == nullptr || wanted == nullptr
-                    || provisional->getFunctionType() == wanted)
+                if (provisional == nullptr || wanted == nullptr) continue;
+                if (provisional->getFunctionType() == wanted)
+                {
+                    // The LLVM type already matches, but the parked declaration handed its call
+                    // sites an empty recipe: a call emitted before this flush passes the struct by
+                    // value. Publish the recipe that describes this type for the calls after it.
+                    auto it = functionTable.find(d.FunctionName);
+                    if (it != functionTable.end())
+                        for (auto& sym : it->second)
+                            if (sym.UniqueName == d.MangledName) sym.Recipe = recipe;
                     continue;
+                }
                 // users() asserts while --check keeps the cached core module lazy; a proto this
                 // compile created has no use in a lazy core body, so it reads materialized uses.
                 if (!d.ProtoCreatedHere) MaterializeCoreIfLazy();

@@ -21,7 +21,8 @@ variable.
 
 `<input>` is the source file to compile. A `.cb` file is CFlat; a `.c` file is real C
 (compiled by clang-cl and linked in); a `.h`/`.hpp`/`.hh` file is a C header binding. Extra
-positionals are treated as additional `.c` inputs to link. See
+positionals are additional `.c` inputs to link; any other extra file is an error (bring CFlat,
+C++ and header files in with `import`, a library with `--c-lib`). See
 [`doc/C_INTEROP.md`](C_INTEROP.md) for the C interop rules.
 
 `@<file>` (before any `--`) is a response file: its whitespace-separated contents are spliced

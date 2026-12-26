@@ -14,18 +14,29 @@
 
 struct TypeManglingAccess
 {
-    static void RememberArity(const LLVMBackend& compiler, std::string_view mangled,
-                              size_t arity)
+    static bool IsBuiltinTypeToken(std::string_view base)
     {
-        std::string_view base = mangled.substr(0, mangled.find('$'));
-        if (base == "short" || base == "int" || base == "long"
+        return base == "short" || base == "int" || base == "long"
             || base == "i8" || base == "u8" || base == "i16" || base == "u16"
             || base == "i32" || base == "u32" || base == "i64" || base == "u64"
             || base == "i128" || base == "u128"
             || base == "c8" || base == "c16" || base == "c32" || base == "wchar"
             || base == "float" || base == "double" || base == "longdouble" || base == "bool"
-            || base == "char" || base == "string" || base == "void")
-            return;
+            || base == "char" || base == "string" || base == "void";
+    }
+
+    // A builtin or an already registered plain aggregate: it can never be a generic's base name.
+    static bool IsKnownNonGeneric(const LLVMBackend& compiler, std::string_view token)
+    {
+        return IsBuiltinTypeToken(token)
+            || compiler.dataStructures.find(std::string(token)) != compiler.dataStructures.end();
+    }
+
+    static void RememberArity(const LLVMBackend& compiler, std::string_view mangled,
+                              size_t arity)
+    {
+        std::string_view base = mangled.substr(0, mangled.find('$'));
+        if (IsBuiltinTypeToken(base)) return;
         compiler.gts.NoteMangledArityHint(std::string(mangled), arity);
     }
 
@@ -571,9 +582,10 @@ TypeParseCandidates ComputeMangledCandidates(const LLVMBackend& compiler,
     }
 
     // Before templates are registered, a producer can still name a generic.
-    // Preserve reversible parses until its arity becomes available.
+    // Preserve reversible parses until its arity becomes available. A known plain type is excluded:
+    // each one multiplies the candidates of every enclosing argument list.
     if (separator != std::string_view::npos && separator + 1 < text.size()
-        && text[separator + 1] != '.')
+        && text[separator + 1] != '.' && !TypeManglingAccess::IsKnownNonGeneric(compiler, token))
     {
         std::vector<TypeSpelling> args;
         ParseMangledArguments(compiler, text, separator + 1, 1,

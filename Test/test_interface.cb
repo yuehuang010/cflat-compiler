@@ -7553,11 +7553,689 @@ bool testClassTempAsInterfaceDestroyed()
     return result;
 }
 
+// A method receiver that is a temporary `move IRecv` lives to the end of its full expression,
+// and dies exactly once there. gRecvSeen is the dead count seen inside a call (0 = still alive).
+int gRecvDead = 0;
+int gRecvSeen = -1;
+int recvDeadSince() { int d = gRecvDead; gRecvDead = 0; return d; }
+int recvMark() { return gRecvDead; }
+int recvProbe(int x) { gRecvSeen = gRecvDead; return x; }
+struct RecvVal { int v = 0; };
+interface IRecv
+{
+    int a();
+    int* p();
+    IRecv self();
+    RecvVal q();
+};
+class RecvImpl : IRecv
+{
+    int n = 5;
+    ~RecvImpl() { gRecvDead++; }
+    int a() { return n; }
+    int* p() { return &n; }
+    IRecv self() { return this as IRecv; }
+    RecvVal q() { RecvVal r; r.v = n; return r; }
+};
+move IRecv recvMake(int n) { RecvImpl* r = new RecvImpl(); r->n = n; return r as IRecv; }
+int recvEarly() { return recvMake(12).a(); }
+move IRecv recvNone() { return nullptr; }
+
+// Round 2: a string result of a temporary interface receiver is stored after the receiver dies.
+// StrImpl owns its text in a field; strChurn() reuses the freed buffer, so a dangling view
+// reads back "ZZZ" and fails even without --asan.
+int gStrDead = 0;
+int strSel = 1;
+string gStrKeep = default;
+int strDeadSince() { int d = gStrDead; gStrDead = 0; return d; }
+void strChurn() { for (int i = 0; i < 40; i++) { string z = "ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ" + "Z"; } }
+interface IStr { string s(); move IStr nx(int n); };
+class StrImpl : IStr
+{
+    string t = default;
+    StrImpl() { t = "abcdefghijklmnopqrstuvwxyz" + "0123456789-" + "xyz"; }
+    ~StrImpl() { gStrDead++; }
+    string s() { return t; }
+    move IStr nx(int n) { StrImpl* r = new StrImpl(); return r as IStr; }
+};
+move IStr mkStr() { StrImpl* r = new StrImpl(); return r as IStr; }
+struct StrHolder { string f = default; };
+struct StrW { string f = default; StrW(string a) { f = a; } };
+string strRet() { return mkStr().s(); }
+string strTake(move string s) { strChurn(); return s; }
+
+bool testIfaceStrResultStoredCopies()
+{
+    bool result = true;
+    const char* want = "abcdefghijklmnopqrstuvwxyz0123456789-xyz";
+    strDeadSince();
+
+    string a = mkStr().s();
+    strChurn();
+    result &= Test("str_decl_value", a, want);
+    result &= Test("str_decl_dead", strDeadSince(), 1);
+
+    string b = default;
+    b = mkStr().s();
+    strChurn();
+    result &= Test("str_assign_local_value", b, want);
+    result &= Test("str_assign_local_dead", strDeadSince(), 1);
+
+    StrHolder h = default;
+    h.f = mkStr().s();
+    strChurn();
+    result &= Test("str_assign_field_value", h.f, want);
+    result &= Test("str_assign_field_dead", strDeadSince(), 1);
+
+    string[2] e = default;
+    e[1] = mkStr().s();
+    strChurn();
+    result &= Test("str_assign_elem_value", e[1], want);
+    result &= Test("str_assign_elem_dead", strDeadSince(), 1);
+
+    gStrKeep = mkStr().s();
+    strChurn();
+    result &= Test("str_assign_global_value", gStrKeep, want);
+    result &= Test("str_assign_global_dead", strDeadSince(), 1);
+
+    string r = strRet();
+    strChurn();
+    result &= Test("str_return_value", r, want);
+    result &= Test("str_return_dead", strDeadSince(), 1);
+
+    StrW* w = new StrW(mkStr().s());
+    strChurn();
+    result &= Test("str_new_ctor_value", w->f, want);
+    result &= Test("str_new_ctor_dead", strDeadSince(), 1);
+    delete w;
+
+    list<string> l;
+    l.add(mkStr().s());
+    strChurn();
+    result &= Test("str_list_add_value", l.get(0), want);
+    result &= Test("str_list_add_dead", strDeadSince(), 1);
+
+    StrHolder bh = { f = mkStr().s() };
+    strChurn();
+    result &= Test("str_brace_field_value", bh.f, want);
+    result &= Test("str_brace_field_dead", strDeadSince(), 1);
+
+    function<string()> fn = () => { return mkStr().s(); };
+    string c = fn();
+    strChurn();
+    result &= Test("str_lambda_ret_value", c, want);
+    result &= Test("str_lambda_ret_dead", strDeadSince(), 1);
+
+    string d = strTake(mkStr().s());
+    result &= Test("str_move_arg_value", d, want);
+    result &= Test("str_move_arg_dead", strDeadSince(), 1);
+
+    string f2 = mkStr().nx(1).s();
+    strChurn();
+    result &= Test("str_chain_value", f2, want);
+    result &= Test("str_chain_dead", strDeadSince(), 2);
+
+    string g2 = mkStr()?.s();
+    strChurn();
+    result &= Test("str_nullsafe_value", g2, want);
+    result &= Test("str_nullsafe_dead", strDeadSince(), 1);
+
+    string t2 = (strSel == 1 ? mkStr() : mkStr()).s();
+    strChurn();
+    result &= Test("str_ternary_value", t2, want);
+    result &= Test("str_ternary_dead", strDeadSince(), 1);
+
+    IStr k = mkStr();
+    string kv = k.s();
+    strChurn();
+    result &= Test("str_named_receiver_value", kv, want);
+    return result;
+}
+
+bool testIfaceRecvLivesToFullExpression()
+{
+    bool result = true;
+    int v = 0;
+    recvDeadSince();
+
+    v = recvProbe(recvMake(3).a());
+    result &= Test("recv_arg_value", v, 3);
+    result &= Test("recv_arg_alive_at_call", gRecvSeen, 0);
+    result &= Test("recv_arg_dead_after", recvDeadSince(), 1);
+
+    v = recvProbe(recvMake(8).a()) + recvProbe(recvMake(9).a());
+    result &= Test("recv_nested_args_value", v, 17);
+    result &= Test("recv_nested_args_alive_at_call", gRecvSeen, 0);
+    result &= Test("recv_nested_args_dead_after", recvDeadSince(), 2);
+
+    v = recvMake(4).self().a();
+    result &= Test("recv_self_chain_value", v, 4);
+    result &= Test("recv_self_chain_dead", recvDeadSince(), 1);
+
+    v = *recvMake(6).p();
+    result &= Test("recv_deref_borrow_value", v, 6);
+    result &= Test("recv_deref_borrow_dead", recvDeadSince(), 1);
+
+    v = recvMake(7).q().v;
+    result &= Test("recv_struct_result_value", v, 7);
+    result &= Test("recv_struct_result_dead", recvDeadSince(), 1);
+
+    bool rhsTaken = false || recvMake(10).a() == 10;
+    result &= Test("recv_or_rhs_taken_value", rhsTaken, true);
+    result &= Test("recv_or_rhs_taken_dead", recvDeadSince(), 1);
+
+    int c = 0;
+    bool rhsUntaken = c == 1 && recvMake(11).a() == 11;
+    result &= Test("recv_and_rhs_untaken_value", rhsUntaken, false);
+    result &= Test("recv_and_rhs_untaken_dead", recvDeadSince(), 0);
+
+    c = 1;
+    v = (c == 1 ? recvMake(13) : recvMake(14)).a();
+    result &= Test("recv_ternary_arm_value", v, 13);
+    result &= Test("recv_ternary_arm_dead", recvDeadSince(), 1);
+
+    int bodyMarks = 0;
+    for (int i = 0; i < 2 && recvMake(5).a() == 5; i++) { bodyMarks = bodyMarks * 10 + recvMark(); }
+    result &= Test("recv_for_cond_body_marks", bodyMarks, 12);
+    result &= Test("recv_for_cond_dead", recvDeadSince(), 2);
+
+    int sum = 0;
+    for (int i = 0; i < 3; i++) { sum = sum + recvMake(i).a(); }
+    result &= Test("recv_loop_body_value", sum, 3);
+    result &= Test("recv_loop_body_dead", recvDeadSince(), 3);
+
+    int last = 0;
+    for (int i = 0; i < 5; i++) { int x = recvMake(i + 1).a(); last = x; if (x == 2) { break; } }
+    result &= Test("recv_break_value", last, 2);
+    result &= Test("recv_break_dead", recvDeadSince(), 2);
+
+    v = recvEarly();
+    result &= Test("recv_early_return_value", v, 12);
+    result &= Test("recv_early_return_dead", recvDeadSince(), 1);
+
+    // `?.` on the temp: the chain's value is used after its arm, so the receiver outlives the arm.
+    v = recvProbe(recvMake(15)?.a());
+    result &= Test("recv_nc_arg_value", v, 15);
+    result &= Test("recv_nc_arg_alive_at_call", gRecvSeen, 0);
+    result &= Test("recv_nc_arg_dead_after", recvDeadSince(), 1);
+
+    v = recvProbe(recvNone()?.a());
+    result &= Test("recv_nc_null_value", v, 0);
+    result &= Test("recv_nc_null_dead", recvDeadSince(), 0);
+    return result;
+}
+
+// IFACEOWN: a `move IV` parameter owns its box and destroys it at every exit unless it was
+// consumed (kept, returned, deleted, moved on, or stored into a bare list). Live count must be 0.
+int gMvIfLive = 0;
+interface IMvIf { int v(); };
+class MvIfObj : IMvIf { int n = 0; MvIfObj(int a) { n = a; gMvIfLive = gMvIfLive + 1; } ~MvIfObj() { gMvIfLive = gMvIfLive - 1; } int v() { return n; } };
+move IMvIf mvIfMake(int a) { return new MvIfObj(a) as IMvIf; }
+IMvIf gMvIfKept;
+int mvIfTake(move IMvIf i) { return i.v(); }
+void mvIfKeep(move IMvIf i) { gMvIfKept = i; }
+move IMvIf mvIfPass(move IMvIf i) { return i; }
+int mvIfLocal(move IMvIf i) { move IMvIf loc = move i; return loc.v(); }
+void mvIfMaybe(move IMvIf i, bool c) { if (c) gMvIfKept = i; }
+int mvIfEarly(move IMvIf i, bool c) { if (c) return 5; gMvIfKept = i; return 6; }
+int mvIfGen<T>(move T i) { return 1; }
+class MvIfHolder { int take(move IMvIf i) { return i.v(); } };
+interface IMvIfTake { int take(move IMvIf i); };
+class MvIfTaker : IMvIfTake { int take(move IMvIf i) { return i.v(); } };
+
+bool testMoveIfaceParamOwned()
+{
+    bool result = true;
+    int v = 0;
+    // Each leg resets the live count, so a leak in one leg cannot mask or pad the next.
+    gMvIfLive = 0;
+    v = mvIfTake(mvIfMake(3));
+    result &= Test("mvif_param_temp_value", v, 3);
+    result &= Test("mvif_param_temp_live", gMvIfLive, 0);
+    gMvIfLive = 0;
+    { move IMvIf a = mvIfMake(4); v = mvIfTake(move a); }
+    result &= Test("mvif_param_moved_local_live", gMvIfLive, 0);
+    gMvIfLive = 0;
+    mvIfKeep(mvIfMake(5));
+    v = gMvIfKept.v();
+    delete gMvIfKept;
+    result &= Test("mvif_kept_value", v, 5);
+    result &= Test("mvif_kept_live", gMvIfLive, 0);
+    gMvIfLive = 0;
+    { move IMvIf p = mvIfPass(mvIfMake(6)); v = p.v(); }
+    result &= Test("mvif_return_value", v, 6);
+    result &= Test("mvif_return_live", gMvIfLive, 0);
+    gMvIfLive = 0;
+    v = mvIfLocal(mvIfMake(7));
+    result &= Test("mvif_local_move_value", v, 7);
+    result &= Test("mvif_local_move_live", gMvIfLive, 0);
+    gMvIfLive = 0;
+    mvIfMaybe(mvIfMake(8), false);
+    result &= Test("mvif_cond_untaken_live", gMvIfLive, 0);
+    gMvIfLive = 0;
+    v = mvIfEarly(mvIfMake(9), true);
+    result &= Test("mvif_early_return_value", v, 5);
+    result &= Test("mvif_early_return_live", gMvIfLive, 0);
+    gMvIfLive = 0;
+    v = mvIfGen(mvIfMake(10));
+    result &= Test("mvif_generic_live", gMvIfLive, 0);
+    gMvIfLive = 0;
+    MvIfHolder h = MvIfHolder();
+    v = h.take(mvIfMake(11));
+    result &= Test("mvif_method_live", gMvIfLive, 0);
+    gMvIfLive = 0;
+    MvIfTaker tk = MvIfTaker();
+    v = tk.take(mvIfMake(12));
+    result &= Test("mvif_iface_method_live", gMvIfLive, 0);
+    gMvIfLive = 0;
+    Lambda<int(move IMvIf)> f = (move IMvIf i) => i.v();
+    v = f(mvIfMake(13));
+    result &= Test("mvif_lambda_live", gMvIfLive, 0);
+    return result;
+}
+
+// IFACEOWN consume forms: each binding disarms only on the path that hands its box on.
+int gCnLive = 0;
+interface ICnBase { int w(); };
+interface ICn : ICnBase { int v(); };
+class CnObj : ICn { int n = 0; CnObj(int a) { n = a; gCnLive = gCnLive + 1; } ~CnObj() { gCnLive = gCnLive - 1; } int v() { return n; } int w() { return n; } };
+move ICn cnMake(int a) { return new CnObj(a) as ICn; }
+class CnBox { ICn f = default; };
+ICn gCnKept;
+ICn[2] gCnArr;
+ICnBase gCnBase;
+CnBox gCnBox;
+list<ICn> gCnList;
+channel<ICn> gCnChannel;
+void cnGlobal(move ICn i, bool c) { if (c) gCnKept = i; }
+void cnField(move ICn i, bool c) { if (c) gCnBox.f = i; }
+void cnElement(move ICn i, bool c) { if (c) gCnArr[1] = i; }
+void cnBrace(move ICn i, bool c) { if (c) { CnBox k = {f = i}; gCnBox.f = move k.f; } }
+void cnList(move ICn i, bool c) { if (c) gCnList.add(i); }
+void cnSend(move ICn i, bool c) { if (c) gCnChannel.send(i); }
+void cnCast(move ICn i, bool c) { if (c) gCnBase = i as ICnBase; }
+void cnCopyStore(move ICn i, bool c) { ICn view = i; if (c) gCnKept = view; }
+void cnLoop(move ICn i, bool c) { for (int q = 0; q < 3; q++) { if (c && q == 1) gCnKept = i; } }
+void cnSwitch(move ICn i, bool c) { switch (c ? 1 : 0) { case 1: gCnKept = i; break; default: break; } }
+int cnTakeBase(move ICnBase b) { return b.w(); }
+// A field or global handed to a `move IFace` parameter is cleared, so its owner does not free it again.
+class CnOwner { ICn f = default; ~CnOwner() { delete f; } void give() { cnSink(f); } };
+void cnSink(move ICn i) { }
+interface ICnSink { void sink(move ICn i); };
+class CnSinkImpl : ICnSink { void sink(move ICn i) { } };
+ICn gCnOwned;
+void cnSourceDirect() { CnOwner k; k.f = cnMake(30); cnSink(k.f); }
+void cnSourceMethod() { CnOwner k; k.f = cnMake(31); k.give(); }
+void cnSourceFunction() { CnOwner k; k.f = cnMake(32); function<void(move ICn)> fp = cnSink; fp(k.f); }
+void cnSourceSlot() { CnOwner k; k.f = cnMake(33); CnSinkImpl h; ICnSink t = &h as ICnSink; t.sink(k.f); }
+void cnSourceGlobal() { gCnOwned = cnMake(34); cnSink(gCnOwned); delete gCnOwned; }
+int cnForward(move ICn i, bool c) { if (c) return cnTakeBase(i as ICnBase); return 0; }
+ICn cnRetCopy(move ICn i, bool c) { ICn view = i; if (c) return view; return nullptr; }
+ICn cnRetTernary(move ICn i, bool c) { return c ? i : nullptr; }
+(ICn, int) cnRetTuple(move ICn i, bool c) { if (c) return (i, 1); ICn none = nullptr; return (none, 0); }
+int cnView(move ICn i) { ICn view = i; return view.v() + i.v(); }
+int cnLocalList(move ICn i) { list<ICn> bare; bare.add(i); return bare[0].v(); }
+int cnClosure(move ICn i) { Lambda<int()> f = () => i.v(); return f(); }
+int cnRebind(move ICn i) { i = cnMake(20); return i.v(); }
+int cnRebindAfterKeep(move ICn i) { gCnKept = i; i = cnMake(21); return i.v() + gCnKept.v(); }
+int cnRebindUnderView(move ICn i) { ICn view = i; i = cnMake(22); return i.v() + view.v(); }
+int cnOuterAdopt(move ICn i) { ICn out = nullptr; { move ICn inner = move i; out = inner; } return out.v(); }
+
+// The box leaves by a downcast, an earlier-emitted cleanup, a pass-through or a returned list.
+CnObj* gCnRaw;
+void cnDownStore(move ICn i) { gCnRaw = i as CnObj; }
+int cnLoopKeep(move ICn x) { for (int k = 0; k < 2; k++) { if (k == 1) return x.v(); gCnKept = x; } return 0; }
+ICn cnSame(ICn x) { return x; }
+int cnTakeValue(move ICn i) { return i.v(); }
+move list<ICn> cnListOut(move ICn i) { list<ICn> l; l.add(i); return l; }
+Lambda<int()> gCnLambda = default;
+void cnLambdaStore(move ICn i) { gCnLambda = () => i.v(); }
+interface ICnChain { ICnChain bump(); int v(); };
+class CnChain : ICnChain { int n = 0; CnChain() { gCnLive = gCnLive + 1; } ~CnChain() { gCnLive = gCnLive - 1; } ICnChain bump() { n++; return this as ICnChain; } int v() { return n; } };
+move ICnChain cnChainMake() { return new CnChain() as ICnChain; }
+int cnChainTake(move ICnChain c) { return c.v(); }
+int cnSelfSink(move ICn i) { return i.v(); }
+class CnSelf : ICn { CnSelf() { gCnLive = gCnLive + 1; } ~CnSelf() { gCnLive = gCnLive - 1; } int v() { return 31; } int w() { return 31; } int give() { return cnSelfSink(this as ICn); } };
+
+// A sink handed a box its caller does not own stops owning (field copy, then a binding's live copy).
+int cnLentField(move ICn i) { return i.v(); }
+int cnLentView(move ICn i) { return i.v(); }
+int cnCopyThenMove(move ICn o) { ICn view = o; int a = cnLentView(move o); return a + view.v(); }
+
+// One caller of each sink passes a box it does not own, so that sink never frees it.
+int cnStackField(move ICn i) { return i.v(); }
+int cnThroughValue(move ICn i) { return i.v(); }
+int cnSecondCopy(move ICn i) { return i.v(); }
+int cnSelfLocal(move ICn i) { return i.v(); }
+class CnMe : ICn { CnMe() { gCnLive = gCnLive + 1; } ~CnMe() { gCnLive = gCnLive - 1; } int v() { return 37; } int w() { return 37; } int give() { ICn me = this as ICn; return cnSelfLocal(me); } };
+int cnFromHeld(move ICn i) { return i.v(); }
+ICn gCnHeld = nullptr;
+move ICn cnTakeHeld() { return move gCnHeld; }
+
+bool testMoveIfaceUnprovenCallers()
+{
+    bool result = true;
+    int v = 0;
+    gCnLive = 0;
+    { CnObj s = CnObj(33); CnBox k; k.f = &s as ICn; v = cnStackField(k.f) + s.v(); }
+    result &= Test("mvun_stack_field_value", v, 66);
+    result &= Test("mvun_stack_field_live", gCnLive, 0);
+    gCnLive = 0;
+    { CnOwner k; k.f = cnMake(34); ICn t = k.f; function<int(move ICn)> fp = cnThroughValue; v = fp(t) + k.f.v(); }
+    result &= Test("mvun_function_value", v, 68);
+    result &= Test("mvun_function_live", gCnLive, 0);
+    gCnLive = 0;
+    { CnOwner k; k.f = cnMake(35); ICn a = k.f; ICn b = a; v = cnSecondCopy(b) + k.f.v(); }
+    result &= Test("mvun_second_copy_value", v, 70);
+    result &= Test("mvun_second_copy_live", gCnLive, 0);
+    gCnLive = 0;
+    { CnMe me = CnMe(); v = me.give() + me.v(); }
+    result &= Test("mvun_self_local_value", v, 74);
+    result &= Test("mvun_self_local_live", gCnLive, 0);
+    gCnLive = 0;
+    { CnObj s = CnObj(36); gCnHeld = &s as ICn; v = cnFromHeld(cnTakeHeld()) + s.v(); }
+    result &= Test("mvun_move_return_global_value", v, 72);
+    result &= Test("mvun_move_return_global_live", gCnLive, 0);
+    return result;
+}
+
+// The box has a second holder after the hand-on, so the sink never frees it.
+interface ICnKeeper { ICnKeeper self(); void att(); int v(); };
+ICnKeeper gCnKeeper = nullptr;
+class CnKeeper : ICnKeeper { CnKeeper() { gCnLive = gCnLive + 1; } ~CnKeeper() { gCnLive = gCnLive - 1; } ICnKeeper self() { return this as ICnKeeper; } void att() { gCnKeeper = this as ICnKeeper; } int v() { return 41; } };
+int cnEatKeeper(move ICnKeeper i) { return i.v(); }
+ICn gCnRegistered = nullptr;
+class CnRegistered : ICn { CnRegistered() { gCnLive = gCnLive + 1; gCnRegistered = this as ICn; } ~CnRegistered() { gCnLive = gCnLive - 1; } int v() { return 43; } int w() { return 43; } };
+int cnEatRegistered(move ICn i) { return i.v(); }
+int cnEatFirst(move ICn i) { return i.v(); }
+int cnTwoViews(move ICn a, ICn b) { int r = cnEatFirst(move a); return r + b.v(); }
+int cnEatCopied(move ICn i) { return i.v(); }
+
+bool testMoveIfaceHeldBoxes()
+{
+    bool result = true;
+    int v = 0;
+    gCnLive = 0;
+    { ICnKeeper s = new CnKeeper() as ICnKeeper; s.att(); v = cnEatKeeper(s) + gCnKeeper.v(); delete gCnKeeper; gCnKeeper = nullptr; }
+    result &= Test("mvheld_method_keeps_receiver_value", v, 82);
+    result &= Test("mvheld_method_keeps_receiver_live", gCnLive, 0);
+    gCnLive = 0;
+    { ICnKeeper s = new CnKeeper() as ICnKeeper; ICnKeeper w = s.self(); v = cnEatKeeper(s) + w.v(); delete w; }
+    result &= Test("mvheld_result_points_into_box_value", v, 82);
+    result &= Test("mvheld_result_points_into_box_live", gCnLive, 0);
+    gCnLive = 0;
+    { v = cnEatRegistered(new CnRegistered() as ICn) + gCnRegistered.v(); delete gCnRegistered; gCnRegistered = nullptr; }
+    result &= Test("mvheld_ctor_registers_value", v, 86);
+    result &= Test("mvheld_ctor_registers_live", gCnLive, 0);
+    gCnLive = 0;
+    { { move ICn m = new CnRegistered() as ICn; v = m.v(); } v += gCnRegistered.v(); delete gCnRegistered; gCnRegistered = nullptr; }
+    result &= Test("mvheld_ctor_registers_binding_value", v, 86);
+    result &= Test("mvheld_ctor_registers_binding_live", gCnLive, 0);
+    gCnLive = 0;
+    { ICn x = cnMake(44); v = cnTwoViews(x, x); }
+    result &= Test("mvheld_two_operands_value", v, 88);
+    result &= Test("mvheld_two_operands_live", gCnLive, 1);   // the callee leaves it: a leak
+    gCnLive = 0;
+    { CnObj s = CnObj(46); CnBox k; k.f = &s as ICn; v = cnEatCopied(k.f); ICn x = cnMake(47); ICn y = nullptr; y = x; v += cnEatCopied(y); }
+    result &= Test("mvheld_unowning_callee_value", v, 93);
+    result &= Test("mvheld_unowning_callee_live", gCnLive, 0);
+    return result;
+}
+
+bool testMoveIfaceEscapes()
+{
+    bool result = true;
+    int v = 0;
+    gCnLive = 0;
+    cnDownStore(cnMake(23));
+    result &= Test("mvce_downcast_value", gCnRaw.v(), 23);
+    delete gCnRaw; gCnRaw = nullptr;
+    result &= Test("mvce_downcast_live", gCnLive, 0);
+    gCnLive = 0;
+    result &= Test("mvce_loop_return", cnLoopKeep(cnMake(24)), 24);
+    result &= Test("mvce_loop_value", gCnKept.v(), 24);
+    delete gCnKept; gCnKept = nullptr;
+    result &= Test("mvce_loop_live", gCnLive, 0);
+    gCnLive = 0;
+    result &= Test("mvce_pass_value", cnTakeValue(cnSame(cnMake(25))), 25);
+    result &= Test("mvce_pass_live", gCnLive, 0);
+    gCnLive = 0;
+    { list<ICn> l = cnListOut(cnMake(26)); v = l[0].v(); ICn e = l[0]; delete e; }
+    result &= Test("mvce_list_value", v, 26);
+    result &= Test("mvce_list_live", gCnLive, 0);
+    gCnLive = 0;
+    cnLambdaStore(cnMake(27));
+    result &= Test("mvce_lambda_value", gCnLambda(), 27);
+    gCnLambda = default;
+    gCnLive = 0;
+    result &= Test("mvce_chain_value", cnChainTake(cnChainMake().bump().bump()), 2);
+    result &= Test("mvce_chain_live", gCnLive, 0);
+    gCnLive = 0;
+    { CnOwner k; k.f = cnMake(28); ICn t = k.f; v = cnLentField(t) + k.f.v(); }
+    result &= Test("mvce_lent_field_value", v, 56);
+    result &= Test("mvce_lent_field_live", gCnLive, 0);
+    gCnLive = 0;
+    result &= Test("mvce_lent_view_value", cnCopyThenMove(cnMake(29)), 58);
+    gCnLive = 0;
+    CnSelf* self = new CnSelf();
+    result &= Test("mvce_self_value", self.give(), 31);
+    delete self;
+    result &= Test("mvce_self_live", gCnLive, 0);
+    return result;
+}
+
+bool testMoveIfaceConsumeForms()
+{
+    bool result = true;
+    int v = 0;
+    gCnLive = 0;
+    cnGlobal(cnMake(1), false);
+    cnGlobal(cnMake(2), true);
+    result &= Test("mvcn_global_value", gCnKept.v(), 2);
+    delete gCnKept; gCnKept = nullptr;
+    result &= Test("mvcn_global_live", gCnLive, 0);
+    cnField(cnMake(1), false);
+    cnField(cnMake(3), true);
+    result &= Test("mvcn_field_value", gCnBox.f.v(), 3);
+    { ICn t = move gCnBox.f; delete t; }
+    result &= Test("mvcn_field_live", gCnLive, 0);
+    gCnLive = 0;
+    cnElement(cnMake(1), false);
+    cnElement(cnMake(4), true);
+    result &= Test("mvcn_element_value", gCnArr[1].v(), 4);
+    delete gCnArr[1]; gCnArr[1] = nullptr;
+    result &= Test("mvcn_element_live", gCnLive, 0);
+    gCnLive = 0;
+    cnBrace(cnMake(1), false);
+    cnBrace(cnMake(5), true);
+    result &= Test("mvcn_brace_value", gCnBox.f.v(), 5);
+    { ICn t = move gCnBox.f; delete t; }
+    result &= Test("mvcn_brace_live", gCnLive, 0);
+    gCnLive = 0;
+    cnList(cnMake(1), false);
+    cnList(cnMake(6), true);
+    result &= Test("mvcn_list_value", gCnList[0].v(), 6);
+    result &= Test("mvcn_list_live", gCnLive, 1);
+    gCnList.clear();
+    gCnLive = 0;
+    gCnChannel.init(4);
+    cnSend(cnMake(1), false);
+    cnSend(cnMake(7), true);
+    { ICn r = gCnChannel.receive(); v = r.v(); delete r; }
+    result &= Test("mvcn_send_value", v, 7);
+    result &= Test("mvcn_send_live", gCnLive, 0);
+    gCnLive = 0;
+    cnCast(cnMake(1), false);
+    cnCast(cnMake(8), true);
+    result &= Test("mvcn_cast_value", gCnBase.w(), 8);
+    delete gCnBase; gCnBase = nullptr;
+    result &= Test("mvcn_cast_live", gCnLive, 0);
+    gCnLive = 0;
+    cnCopyStore(cnMake(1), false);
+    cnCopyStore(cnMake(9), true);
+    result &= Test("mvcn_copy_store_value", gCnKept.v(), 9);
+    delete gCnKept; gCnKept = nullptr;
+    result &= Test("mvcn_copy_store_live", gCnLive, 0);
+    gCnLive = 0;
+    cnLoop(cnMake(1), false);
+    cnLoop(cnMake(10), true);
+    result &= Test("mvcn_loop_value", gCnKept.v(), 10);
+    delete gCnKept; gCnKept = nullptr;
+    result &= Test("mvcn_loop_live", gCnLive, 0);
+    gCnLive = 0;
+    cnSwitch(cnMake(1), false);
+    cnSwitch(cnMake(11), true);
+    result &= Test("mvcn_switch_value", gCnKept.v(), 11);
+    delete gCnKept; gCnKept = nullptr;
+    result &= Test("mvcn_switch_live", gCnLive, 0);
+    gCnLive = 0;
+    cnForward(cnMake(1), false);
+    result &= Test("mvcn_forward_value", cnForward(cnMake(12), true), 12);
+    result &= Test("mvcn_forward_live", gCnLive, 0);
+    gCnLive = 0;
+    cnRetCopy(cnMake(1), false);
+    { ICn r = cnRetCopy(cnMake(13), true); v = r.v(); delete r; }
+    result &= Test("mvcn_return_copy_value", v, 13);
+    result &= Test("mvcn_return_copy_live", gCnLive, 0);
+    gCnLive = 0;
+    cnRetTernary(cnMake(1), false);
+    { ICn r = cnRetTernary(cnMake(14), true); v = r.v(); delete r; }
+    result &= Test("mvcn_return_ternary_value", v, 14);
+    result &= Test("mvcn_return_ternary_live", gCnLive, 0);
+    gCnLive = 0;
+    cnRetTuple(cnMake(1), false);
+    { (ICn, int) t = cnRetTuple(cnMake(15), true); v = t.item_0.v(); ICn r = t.item_0; delete r; }
+    result &= Test("mvcn_return_tuple_value", v, 15);
+    result &= Test("mvcn_return_tuple_live", gCnLive, 0);
+    gCnLive = 0;
+    result &= Test("mvcn_view_value", cnView(cnMake(16)), 32);
+    result &= Test("mvcn_view_live", gCnLive, 0);
+    gCnLive = 0;
+    result &= Test("mvcn_local_list_value", cnLocalList(cnMake(17)), 17);
+    // A container never loses its element to the binding, local or not: leaks, as before.
+    result &= Test("mvcn_local_list_live", gCnLive, 1);
+    gCnLive = 0;
+    result &= Test("mvcn_closure_value", cnClosure(cnMake(18)), 18);
+    result &= Test("mvcn_closure_live", gCnLive, 0);
+    gCnLive = 0;
+    result &= Test("mvcn_rebind_value", cnRebind(cnMake(19)), 20);
+    result &= Test("mvcn_rebind_live", gCnLive, 0);
+    gCnLive = 0;
+    result &= Test("mvcn_rebind_kept_value", cnRebindAfterKeep(cnMake(19)), 40);
+    delete gCnKept; gCnKept = nullptr;
+    result &= Test("mvcn_rebind_kept_live", gCnLive, 0);
+    gCnLive = 0;
+    // The viewed box is not freed by the rebind, so it stays live (as with a `T*` view).
+    result &= Test("mvcn_rebind_view_value", cnRebindUnderView(cnMake(19)), 41);
+    result &= Test("mvcn_rebind_view_live", gCnLive, 1);
+    gCnLive = 0;
+    result &= Test("mvcn_outer_adopt_value", cnOuterAdopt(cnMake(23)), 23);
+    result &= Test("mvcn_outer_adopt_live", gCnLive, 0);
+    cnSourceDirect();
+    result &= Test("mvcn_source_field_live", gCnLive, 0);
+    cnSourceMethod();
+    result &= Test("mvcn_source_this_field_live", gCnLive, 0);
+    cnSourceFunction();
+    result &= Test("mvcn_source_function_live", gCnLive, 0);
+    cnSourceSlot();
+    result &= Test("mvcn_source_slot_live", gCnLive, 0);
+    cnSourceGlobal();
+    result &= Test("mvcn_source_global_live", gCnLive, 0);
+    return result;
+}
+
+// --- is / switch / delete on a NULL interface value (IFACENULL) ---
+// `is` on null is false and a type switch on null takes the default arm, as `as` gives null.
+
+IShape gNullShape = nullptr;
+alias IShape gNullShapeAlias() { return gNullShape; }
+IShape makeNullShape() { IShape r = nullptr; return r; }
+bool nullShapeIsCircle(IShape s) { return s is Circle; }
+bool nullShapeIsAs<T>(IShape s) { return s is T; }
+struct NullShapeHolder { IShape s = default; };
+
+int gIfaceFixedLive = 0;
+class IfaceFixedCounted : IShape
+{
+    IfaceFixedCounted() { gIfaceFixedLive++; }
+    ~IfaceFixedCounted() { gIfaceFixedLive--; }
+    int area() { return 1; }
+};
+
+struct NullJoinNode { int k = 0; };
+int nullJoinRead<T>(T x) { return x->k; }
+
+bool testIsOnNullInterface()
+{
+    bool result = true;
+
+    NullJoinNode node = default;
+    node.k = 7;
+    NullJoinNode* noNode = nullptr;
+    NullJoinNode* someNode = &node;
+    const NullJoinNode* noConst = nullptr;
+    const NullJoinNode* someConst = &node;
+    result &= Test("coalesce_pointer_generic",       nullJoinRead(noNode ?? someNode), 7);
+    result &= Test("coalesce_const_pointer_generic", nullJoinRead(noConst ?? someConst), 7);
+
+    IShape x = nullptr;
+    result &= Test("null_is_concrete",        x is Circle,    false);
+    result &= Test("null_is_interface",       x is IDrawable, false);
+    result &= Test("null_not_is",             !(x is Square), true);
+    int reached = 0;
+    if (x is Square && x.area() > 0) reached = 1;   // area() on null must never run
+    result &= Test("null_is_and_short_circuit", reached, 0);
+    result &= Test("null_is_param",           nullShapeIsCircle(x), false);
+    result &= Test("null_is_generic",         nullShapeIsAs<Circle>(x), false);
+    result &= Test("null_is_call_result",     makeNullShape() is Circle, false);
+    result &= Test("null_is_alias_call",      gNullShapeAlias() is Circle, false);
+
+    NullShapeHolder h = default;
+    result &= Test("null_is_field",           h.s is Circle, false);
+    NullShapeHolder* hp = nullptr;
+    result &= Test("null_is_null_conditional", hp?.s is Circle, false);
+
+    IShape[2] arr = default;
+    result &= Test("null_is_element",         arr[1] is Circle, false);
+
+    Circle c;
+    c.r = 2;
+    IShape sc = c;
+    arr[0] = sc;
+    result &= Test("nonnull_element_is",      arr[0] is Circle, true);
+    result &= Test("nonnull_generic_is",      nullShapeIsAs<Circle>(sc), true);
+
+    int kind = 7;
+    switch (x)
+    {
+        case Circle:   kind = 1; break;
+        case IDrawable: kind = 2; break;
+        default:       kind = 0; break;
+    }
+    result &= Test("null_switch_default",     kind, 0);
+    kind = 7;
+    switch (x)
+    {
+        case Circle: kind = 1; break;
+    }
+    result &= Test("null_switch_no_default",  kind, 7);
+
+    // A fixed array element of interface type is deleted like any owning slot (not refused).
+    IShape[2] owned = default;
+    owned[0] = new IfaceFixedCounted() as IShape;
+    result &= Test("fixed_element_live_before_delete", gIfaceFixedLive, 1);
+    delete owned[0];
+    result &= Test("fixed_element_delete_legal",       gIfaceFixedLive, 0);
+
+    return result;
+}
+
 extern int main()
 {
     int passed = 0;
     int total  = 0;
 
+    total++; passed += testIsOnNullInterface()   ? 1 : 0;
     total++; passed += testVTableDispatch()      ? 1 : 0;
     total++; passed += testIsOperator()          ? 1 : 0;
     total++; passed += testAsToStruct()          ? 1 : 0;
@@ -7651,6 +8329,8 @@ extern int main()
     total++; passed += testGiIfConstLiteralTypingForms()                 ? 1 : 0;
     total++; passed += testGiTwoUnroutedNamesInOneFile()                 ? 1 : 0;
     total++; passed += testGiUnroutedRejectionStaysNarrow()             ? 1 : 0;
+    total++; passed += testIfaceRecvLivesToFullExpression()             ? 1 : 0;
+    total++; passed += testIfaceStrResultStoredCopies()                  ? 1 : 0;
     total++; passed += testGiGlobalAndByValueParam()                     ? 1 : 0;
     total++; passed += testGiTransientNotYetInstantiated()               ? 1 : 0;
 
@@ -7680,6 +8360,11 @@ extern int main()
     total++; passed += testMoveInterfaceTempsReleased()                  ? 1 : 0;
     total++; passed += testNamedIfaceLocalSwitchDelete()                 ? 1 : 0;
     total++; passed += testClassTempAsInterfaceDestroyed()               ? 1 : 0;
+    total++; passed += testMoveIfaceParamOwned()                         ? 1 : 0;
+    total++; passed += testMoveIfaceConsumeForms()                       ? 1 : 0;
+    total++; passed += testMoveIfaceEscapes()                            ? 1 : 0;
+    total++; passed += testMoveIfaceUnprovenCallers()                    ? 1 : 0;
+    total++; passed += testMoveIfaceHeldBoxes()                          ? 1 : 0;
 
     printf("Interface/is/as tests: %d/%d passed.\n", passed, total);
     return passed == total ? 0 : 1;

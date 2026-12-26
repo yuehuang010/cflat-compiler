@@ -1,0 +1,12 @@
+// Nested-struct statics of a namespaced, a top-level and a generic owner, imported by test_basic.cb.
+namespace SnNs
+{
+    struct O { struct I { static int n = 4; int k = 0; }; };
+}
+struct SnTop { struct I { static int n = 8; static int g() { return 2; } }; };
+struct SnGI<T> { struct I { static int n = 5; }; };
+int snSet(int v)
+{
+    SnNs.O.I.n = v;
+    return SnNs.O.I.n;
+}

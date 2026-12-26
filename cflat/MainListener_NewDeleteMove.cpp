@@ -1388,24 +1388,34 @@ LLVMBackend::NamedVariable MainListener::ParseNewExpression(CFlatParser::NewExpr
             auto* idx2 = compiler->builder->CreateLoad(i64Ty, indexAlloca);
             auto* elemPtr = compiler->builder->CreateGEP(elemType, typedPtr, idx2, "new_elem");
             {
+                // A lowered CFlat struct holding a C++ class is built in its element slot too, as
+                // the single-object new does: a temporary would be bit-copied (a dangling self).
+                const bool cflatElementSret = !nativeCtorSret
+                    && compiler->IsLoweredCFlatOnlyStruct(typeName)
+                    && compiler->ReturnsViaInPlaceSret(typeName);
+                const bool elementSret = nativeCtorSret || cflatElementSret;
                 LLVMBackend::UnwindPartialScope builtElements(*compiler);
                 compiler->NoteUnwindArrayPrefix(typedPtr, elemType, idx2, typeName);
-                if (nativeCtorSret)
+                if (elementSret)
                 {
                     compiler->pendingCxxSretDest_ = elemPtr;
                     compiler->pendingCxxSretTypeName_ = typeName;
                     compiler->pendingCxxSretForFixedArray_ = true;
                 }
+                if (cflatElementSret)
+                    compiler->pendingCxxSretReturn_ = true;
                 llvm::Value* structVal = compiler->CreateOverloadedFunctionCall(
                     typeName, {}, forceRootType);
-                const bool builtInPlace = nativeCtorSret
+                const bool builtInPlace = elementSret
                     && compiler->pendingCxxSretDest_ == nullptr;
-                if (nativeCtorSret)
+                if (elementSret)
                 {
                     compiler->pendingCxxSretDest_ = nullptr;
                     compiler->pendingCxxSretTypeName_.clear();
                     compiler->pendingCxxSretForFixedArray_ = false;
                 }
+                if (cflatElementSret)
+                    compiler->pendingCxxSretReturn_ = false;
                 if (structVal && !builtInPlace)
                     compiler->builder->CreateStore(structVal, elemPtr);
             }
@@ -1604,7 +1614,36 @@ LLVMBackend::NamedVariable MainListener::ParseNewExpression(CFlatParser::NewExpr
                             && compiler->IsForeignNontrivialCxxClass(argClass)))
                         argVar = argNV;
                     else
-                        argVar.TypeAndValue = argNV.TypeAndValue;
+                    {
+                        // The name (no storage) lets the RESOLVED overload's move parameter consume a whole
+                        // variable, as a call does; a by-value struct without storage keeps its refusal.
+                        const bool wholeVariable = argNV.FieldName.empty() && !argNV.IsElementAccess
+                            && llvm::isa_and_nonnull<llvm::AllocaInst>(argNV.Storage)
+                            && compiler->FindVariableNameByStorage(argNV.Storage) == argNV.CallerName.get();
+                        // A member, element or global empties its own slot, which needs its storage:
+                        // pass it as the declaration form `T x = T(place);` does when a ctor can sink it.
+                        bool ctorMayMove = false;
+                        const std::string argName = namedArg->Identifier() != nullptr
+                            ? namedArg->Identifier()->getText() : std::string();
+                        if (auto ctors = compiler->functionTable.find(typeName);
+                            ctors != compiler->functionTable.end())
+                            for (const auto& candidate : ctors->second)
+                                for (size_t i = 0; !candidate.IsCxx && i < candidate.Parameters.size(); ++i)
+                                    ctorMayMove |= candidate.Parameters[i].IsMove && (argName.empty()
+                                        ? i == ctorArgs.size() : candidate.Parameters[i].VariableName == argName);
+                        if (!wholeVariable && ctorMayMove
+                            && (argNV.Storage != nullptr || argNV.MovableTempField))
+                        {
+                            argVar = argNV;
+                            // The call path drops this mark: a dynamic index consumes the whole array.
+                            argVar.IsElementAccess = false;
+                        }
+                        else
+                        {
+                            argVar.TypeAndValue = argNV.TypeAndValue;
+                            if (wholeVariable) argVar.CallerName = argNV.CallerName;
+                        }
+                    }
                     argVar.BaseType = argVal->getType();
                     argVar.Primary = argVal;
                     argVar.IsTupleLiteral = argNV.IsTupleLiteral;
@@ -1890,6 +1929,32 @@ LLVMBackend::NamedVariable MainListener::ParseDeleteExpression(CFlatParser::Dele
         return ParseDeleteOperand(ctx, ctx->expression());
     }
 
+MainListener::DeleteSuffixKind MainListener::DeleteOperandSuffix(
+        CFlatParser::UnaryExpressionContext* ue, CFlatParser::UnaryExpressionContext*& innermost) {
+        // Walks '(expr)' primaries inward; a suffix is read from the parse tree, never from text.
+        innermost = ue;
+        for (int depth = 0; ue != nullptr && depth < 64; ++depth)
+        {
+            innermost = ue;
+            auto* postfix = ue->postfixExpression();
+            if (postfix == nullptr) return DeleteSuffixKind::None;
+            if (postfix->children.size() > 1)
+            {
+                auto* last = TreeAs<antlr4::tree::TerminalNode>(postfix->children.back());
+                if (last == nullptr) return DeleteSuffixKind::None;
+                const size_t type = last->getSymbol()->getType();
+                if (type == CFlatParser::RightParen) return DeleteSuffixKind::Call;
+                if (type == CFlatParser::RightBracket) return DeleteSuffixKind::Subscript;
+                return DeleteSuffixKind::None;
+            }
+            auto* primary = postfix->primaryExpression();
+            if (primary == nullptr || primary->LeftParen() == nullptr || primary->expression() == nullptr)
+                return DeleteSuffixKind::None;
+            ue = tryGetUnaryExpression(primary->expression());
+        }
+        return DeleteSuffixKind::None;
+    }
+
 LLVMBackend::NamedVariable MainListener::ParseDeleteOperand(
         CFlatParser::DeleteExpressionContext* ctx, antlr4::ParserRuleContext* operand) {
         // Split joins keep master's join rule: arms whose pointee types differ are refused.
@@ -1924,6 +1989,13 @@ LLVMBackend::NamedVariable MainListener::ParseDeleteOperand(
                     auto* doneBlock = llvm::BasicBlock::Create(*compiler->context, "delete.ternary.done", fn);
                     std::vector<LLVMBackend::TypeAndValue> arms;
                     auto* parentArms = std::exchange(deleteArmTypes_, &arms);
+                    // Restored on every exit: a refused arm can unwind through here, and a stale pointer
+                    // to this frame's `arms` would crash the next delete (expect_error keeps compiling).
+                    struct DeleteArmsRestore {
+                        std::vector<LLVMBackend::TypeAndValue>*& slot;
+                        std::vector<LLVMBackend::TypeAndValue>* saved;
+                        ~DeleteArmsRestore() { slot = saved; }
+                    } armsRestore{ deleteArmTypes_, parentArms };
                     compiler->CreateConditionJump(conditionValue, trueBlock, falseBlock);
                     compiler->SwitchToBlock(trueBlock);
                     ParseDeleteOperand(ctx, join->expression());
@@ -1962,6 +2034,13 @@ LLVMBackend::NamedVariable MainListener::ParseDeleteOperand(
                     auto* doneBlock = llvm::BasicBlock::Create(*compiler->context, "delete.coalesce.done", fn);
                     std::vector<LLVMBackend::TypeAndValue> arms;
                     auto* parentArms = std::exchange(deleteArmTypes_, &arms);
+                    // Restored on every exit: a refused arm can unwind through here, and a stale pointer
+                    // to this frame's `arms` would crash the next delete (expect_error keeps compiling).
+                    struct DeleteArmsRestore {
+                        std::vector<LLVMBackend::TypeAndValue>*& slot;
+                        std::vector<LLVMBackend::TypeAndValue>* saved;
+                        ~DeleteArmsRestore() { slot = saved; }
+                    } armsRestore{ deleteArmTypes_, parentArms };
                     compiler->CreateConditionJump(hasValue, leftBlock, rightBlock);
                     compiler->SwitchToBlock(leftBlock);
                     ParseDeleteOperand(ctx, leftUnary);
@@ -2176,10 +2255,18 @@ LLVMBackend::NamedVariable MainListener::ParseDeleteOperand(
             // non-empty CallerName and is not this direct-call case.
             // `&aliasResult` drops the alias markers (it is a plain borrowed pointer for stores),
             // so the provenance flag is the form this gate sees for an address-of operand.
+            // A call or subscript operand (through parentheses) is unbound even when the result is by
+            // reference: an interface result carries the receiver or callee name as CallerName and
+            // a Storage, so the two tests above miss it and the fat value would reach DeleteInterfaceValue.
+            // Interfaces only: a C++ `T*&` element has both too, and `delete v[i]` frees it legally.
+            CFlatParser::UnaryExpressionContext* suffixUnary = nullptr;
+            const DeleteSuffixKind suffix = DeleteOperandSuffix(ue, suffixUnary);
             if ((namedVar.TypeAndValue.IsAlias || namedVar.PointsToAliasBorrow)
-                && (namedVar.Storage == nullptr || namedVar.CallerName.empty()))
+                && (namedVar.Storage == nullptr || namedVar.CallerName.empty()
+                    || (isInterfaceOperand && suffix != DeleteSuffixKind::None)))
             {
-                std::string calleeName = DeleteOperandCalleeName(ue);
+                std::string calleeName = suffix == DeleteSuffixKind::Subscript ? std::string("operator[]")
+                    : DeleteOperandCalleeName(suffix == DeleteSuffixKind::None ? ue : suffixUnary);
                 // A borrowing container hands back a borrow even from take()/removeAt(), so
                 // steering to them would be circular - point at the real owner instead.
                 bool calleeIsOwningAccessor = (calleeName == "take" || calleeName == "removeAt");

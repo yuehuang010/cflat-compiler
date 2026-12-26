@@ -267,6 +267,59 @@ struct LinkerPaths {
 // LSP-pool backends don't stomp each other.
 struct GenericTemplateState
 {
+    /*
+     * One active instance in a chain of generic bodies that instantiate each other. Only instances of
+     * the same generic count: different generics are finite. A chain is endless when its type arguments
+     * keep getting longer than any before (`grown`), or when it never ends at all (`steps`).
+     */
+    struct ChainLevel
+    {
+        std::string name;
+        size_t steps = 1;    // active instances of this generic, this one included
+        size_t grown = 1;    // those whose type arguments were longer than every earlier one's
+        size_t longest = 0;  // longest spelled type arguments among them
+        std::shared_ptr<const ChainLevel> parent;
+    };
+    using Chain = std::shared_ptr<const ChainLevel>;
+
+    static constexpr size_t kMaxGrownTypes = 128;
+    static constexpr size_t kMaxGrownFunctions = 64;  // each level re-mangles a longer name
+    static constexpr size_t kMaxSteps = 4096;         // S<K + 1> without a floor
+    static constexpr size_t kMaxGrownLength = 4096;   // R<Pr<T, T>> doubles its name per level
+    static constexpr size_t kGrownSettled = 4;        // up to here a long argument may be a finite one
+
+    static bool WithinLimits(const ChainLevel& level, size_t maxGrown)
+    {
+        return level.grown <= maxGrown && level.steps <= kMaxSteps
+            && (level.grown <= kGrownSettled || level.longest <= kMaxGrownLength);
+    }
+
+    // True when `name` is an active instance in `chain`: the body being compiled, or a caller of it.
+    static bool Names(const Chain& chain, const std::string& name)
+    {
+        for (const ChainLevel* at = chain.get(); at != nullptr; at = at->parent.get())
+            if (at->name == name) return true;
+        return false;
+    }
+
+    // The chain of an instance of `name` requested inside the body that `parent` describes.
+    static Chain Extend(const Chain& parent, const std::string& name, const std::vector<std::string>& typeArgs)
+    {
+        auto level = std::make_shared<ChainLevel>();
+        level->name = name;
+        level->parent = parent;
+        for (const auto& arg : typeArgs) level->longest += arg.size() + 1;
+        for (const ChainLevel* at = parent.get(); at != nullptr; at = at->parent.get())
+            if (at->name == name)
+            {
+                level->steps = at->steps + 1;
+                level->grown = at->grown + (level->longest > at->longest ? 1 : 0);
+                level->longest = std::max(level->longest, at->longest);
+                break;
+            }
+        return level;
+    }
+
     struct PendingInstantiation
     {
         std::string templateName;
@@ -281,6 +334,8 @@ struct GenericTemplateState
         // Queued only through a pointer use (`Wrap<S>* p`). Its body waits until every struct
         // argument is defined, since a pointer needs the name, never the layout or methods.
         bool pointerOnly = false;
+        // This record as a level below the bodies that queued it.
+        Chain chain;
     };
 
     // The record ProcessPendingInstantiations is draining right now, when it has at least one
@@ -314,6 +369,8 @@ struct GenericTemplateState
     // recorded by the pre-pass so copy-on-entry can classify a user method that mutates a field.
     std::unordered_map<std::string, std::unordered_map<std::string,
         std::vector<CFlatParser::FunctionDefinitionContext*>>>                  structMethodBodies;
+    // Non-generic struct types with a user-written no-arg constructor: a global default fold never runs it.
+    std::unordered_set<std::string>                                             userDefaultCtorTypes;
     std::unordered_map<std::string, CFlatParser::ClassDefinitionContext*>       genericClassTemplates;
     std::unordered_map<std::string, std::vector<std::string>>                   genericStructTypeParams;
     // Parallel to the type-parameter vectors: empty means a TYPE parameter; otherwise this is
@@ -2482,6 +2539,8 @@ public:
         std::string BorrowedUniqueField;
         std::string OwnedElementContainer; // container variable name, for the delete diagnostic
         std::string OwningLocalOrigin; // that owning binding's name, for the diagnostic
+        // `IFace b = a;` copied a plain owner of the same type; `move` of `b` is refused.
+        std::string IfaceCopyOfOwner;
         /*
          * Past the FIRST dynamic index (`h.arr[i].p`): the MovePathKey of the indexed array
          * (`arr`), its extent (0 = unknown, or a second dynamic index) and the static path below
@@ -2660,6 +2719,8 @@ public:
         // A proven C++ record pointer at a C++ class slot (call argument, operator operand,
         // copy-init) may convert through a pointer-taking ctor. Transient, not cached.
         bool AllowCxxClassPointerCtorConversion : 1 = false;
+        // STRVIEW: a method result (or its receiver) rooted in an owned temporary. Transient.
+        bool TempReceiverView : 1 = false;
         // Also `Foo*` -> bool -> `T(bool)` at class parameters. Transient, not cached.
         bool AllowCxxClassPointerBoolCtorConversion : 1 = false;
         bool CFlatOperatorLiteralIdentitySuffixed = false;
@@ -3163,6 +3224,16 @@ public:
         std::vector<AnnotationValue> Annotations;
     };
 
+    // What a by-value object of a type needs to be a shared static member.
+    static constexpr uint8_t TraitRecorded = 1;
+    static constexpr uint8_t TraitOwning = 2;
+    static constexpr uint8_t TraitHasCtor = 4;          // a written constructor, here or in a member
+    static constexpr uint8_t TraitConstructed = 8;      // one default construction runs
+    static constexpr uint8_t TraitUnproven = 16;        // a field default the global fold may not reproduce
+    static constexpr uint8_t TraitVTable = 32;          // with AggregateArray, the fold fails
+    static constexpr uint8_t TraitAggregateArray = 64;     // struct array field (owning: only with `default` / `{}`)
+    static constexpr uint8_t TraitConditional = 128;    // owning only through an `if const` arm
+
     struct StructData
     {
         llvm::StructType* StructType;
@@ -3189,6 +3260,8 @@ public:
         std::vector<BitfieldInfo> Bitfields;
         // `static` data members (name and type): one global "Owner.name" each, no layout slot.
         std::vector<DeclTypeAndValue> SharedStatics;
+        // StaticTrait bits of a CFlat definition; 0 for a record without one.
+        uint8_t StaticTraits = 0;
         // Cached NeedsCxxLoweringType answer; Known is set once the field graph was complete.
         bool NeedsCxxLowering : 1 = false;
         bool NeedsCxxLoweringKnown : 1 = false;
@@ -4981,6 +5054,8 @@ private:
 
     void SetSourceLocation(size_t line, size_t column) { currentLine = line; currentColumn = column; }
 
+    // STRCOAL: name bound to a `??` left side -> its source text, for diagnostics.
+    std::map<std::string, std::string> coalesceDiagnosticNames_;
     void LogError(const std::string& message) const;
     void LogRawError(const std::string& message) const;
     // Command-environment error (bad MACOSX_DEPLOYMENT_TARGET): printed without a source position.
@@ -4990,6 +5065,9 @@ private:
     mutable size_t emitErrorCount_ = 0;  // every EmitError; a memoized cleanup region must add none
     void LogErrorMessage(const std::string& englishTemplate,
                          const std::vector<std::string>& arguments = {}) const;
+    // The one refusal for a generic that comes back to itself past its limit (types and functions).
+    // Returns false after reporting; true while the chain is within every limit.
+    bool CheckGenericNestingLimit(const GenericTemplateState::Chain& chain, size_t maxGrown) const;
     void LogBorrowedPointerMoveSinkError(const std::string& sourceDescription,
                                          const std::string& parameterName,
                                          const std::string& functionName,
@@ -6947,6 +7025,7 @@ private:
         llvm::Function* ParentFunction = nullptr;
         size_t ParentScope = 0;
         DeferredExpectation ParentPosition;
+        size_t BorrowSinkMark = 0;   // move sinks recorded before this arm
     };
     std::vector<FileScopeExpectationFrame> fileScopeExpectationFrames_;
     size_t fileScopeExpectationTotal_ = 0;
@@ -7142,6 +7221,32 @@ private:
     mutable EmptyFastSet<std::string> coreFileNames_;
 
     llvm::Function* currentFunction = nullptr;
+    // A global constant fold (a throwaway function, no currentFunction): its blocks go to
+    // constantFoldFunction_, and `&&` / `||` fold in place while the builder writes into it.
+    // Kept apart from currentFunction: a `?:` in a constant context keys its eager form on that.
+    llvm::Function* constantFoldFunction_ = nullptr;
+    // False inside a body instantiated during the fold: that is real code and must short-circuit.
+    bool InsideConstantFold() const
+    {
+        auto* block = builder->GetInsertBlock();
+        return constantFoldFunction_ != nullptr && block != nullptr && block->getParent() == constantFoldFunction_;
+    }
+    struct ConstantFoldScope
+    {
+        LLVMBackend* backend;
+        llvm::Function* savedFunction;
+        ConstantFoldScope(LLVMBackend* owner, llvm::Function* foldFunction)
+            : backend(owner), savedFunction(owner->constantFoldFunction_)
+        {
+            backend->constantFoldFunction_ = foldFunction;
+        }
+        ~ConstantFoldScope()
+        {
+            backend->constantFoldFunction_ = savedFunction;
+        }
+        ConstantFoldScope(const ConstantFoldScope&) = delete;
+        ConstantFoldScope& operator=(const ConstantFoldScope&) = delete;
+    };
     // The function whose `return` operand is being parsed (nullptr outside). A call in it keeps
     // the return flush's own answer (T234) instead of gating its temp args (DropRetainedJoinArmPtrTemps).
     const llvm::Function* returnOperandFunction_ = nullptr;
@@ -7469,12 +7574,73 @@ private:
     // EmitOwningPtrCleanup (single pointer) must not run on it - EmitOwningInterfaceCleanup handles
     // the fat-ptr teardown instead.
     bool IsOwningInterfaceValue(const NamedVariable& namedVar) const;
+    // A declared `move IV` parameter or local: it owns its box like a `move T*` binding.
+    bool IsDeclaredMoveInterface(const NamedVariable& namedVar) const;
+    // The declared-move interface bindings of the function being emitted.
+    std::vector<NamedVariable*> DeclaredMoveInterfaceBindings();
+    // Run-time disarm: every such binding holding this box stops owning it, the value stays
+    // readable. Skips bindings that outlive a plain local `destination`.
+    void DisarmDeclaredMoveInterfacesHolding(llvm::Value* fatValue, llvm::Value* destination);
+    // The declared-move binding held in `slot`, or nullptr.
+    NamedVariable* FindDeclaredMoveInterfaceBinding(const llvm::Value* slot);
+    void ActivateInterfaceOwnFlag(NamedVariable& nv);
+    // Sets its runtime owner bit; the value stays readable (container add, a consumed copy).
+    void StoreDeclaredMoveInterfaceOwns(const llvm::Value* slot, bool owns);
+    // Releases the old box of a declared-move binding before a plain '=' replaces it.
+    void DropDeclaredMoveInterfaceForStore(const llvm::Value* slot, llvm::Value* incoming);
+    // Binding slot an interface value was read from.
+    llvm::Value* InterfaceSourceSlot(const NamedVariable& value) const;
+    void LogNonHeapMoveArgument(const std::string& functionName, const std::string& paramName);
+    void ClearOwningLocalBorrow(const std::string& name);
+    // Nulls every other plain owning interface local that holds the box a `move` callee takes.
+    void ReleasePlainInterfaceOwnersHolding(llvm::Value* fatValue, const llvm::Value* argSlot);
+    // True when the local in `first` is declared in a scope nested inside the one of `second`.
+    bool SlotDiesBefore(const llvm::Value* first, const llvm::Value* second);
+    // Tags `name` as a copy of the owning interface binding in `sourceSlot` (or of its owner).
+    void NoteInterfaceCopy(const std::string& name, llvm::Value* sourceSlot);
+    // True when every value the slot / box can hold is boxed from a stack or global object.
+    bool InterfaceValueBoxesNonHeapObject(llvm::Value* value, int depth = 0) const;
+    // True when every return of `fn` hands back a field, element, global or parameter.
+    bool InterfaceReturnIsProvablyBorrowed(const llvm::Function* fn) const;
+    // Settles the lowered value of a `move IFace` argument for any call path: refuses borrows,
+    // moves a class value to the heap, disarms or clears the source. Null when refused.
+    llvm::Value* PrepareMoveInterfaceArg(const std::string& functionName, const TypeAndValue& param,
+                                         const NamedVariable& arg, llvm::Value* lowered, bool stores);
+    // A list / channel / spsc_queue method: it stores the value, it never destroys it.
+    bool MethodStoresInCoreContainer(const FunctionSymbol& candidate) const;
+    // `u.reset(u.get())` on a core unique<IFace>: reset keeps the box it already holds.
+    bool ResetsUniqueToOwnValue(const FunctionSymbol& candidate, const llvm::Value* receiver,
+                                const NamedVariable& arg) const;
+    // The `move IFace` twin of the `move T*` argument refusals; true when it logged.
+    bool RejectMoveInterfaceFromBorrow(const std::string& functionName, const std::string& paramName,
+                                       const NamedVariable& arg, llvm::Value* lowered, bool stores);
 
     // Free a `unique`/`move` interface VALUE (local or param): load the fat value from its slot
     // and route through DeleteInterfaceValue (vtable dtor slot + operator delete), nulling the
     // slot's data field so a prior explicit delete (which also nulls it) makes this a no-op. The
     // interface name is the value's TypeName.
     void EmitOwningInterfaceCleanup(const NamedVariable& namedVar);
+    void EmitInterfaceBoxRelease(const NamedVariable& namedVar);
+
+    // A raw pointer out of an interface downcast, and a call that may keep a borrowed operand:
+    // both are settled at end of module (ResolveDeferredMoveIfaceDisarms).
+    struct MoveIfaceEscape { llvm::WeakTrackingVH At; int Operand; };
+    struct MoveIfaceOwner { llvm::WeakTrackingVH Slot; llvm::WeakTrackingVH Flag; };
+    std::vector<MoveIfaceEscape> moveIfaceEscapes_;
+    std::vector<MoveIfaceOwner> moveIfaceOwners_;
+    // (store clearing a plain owner, the box it handed on)
+    std::vector<std::pair<llvm::WeakTrackingVH, llvm::WeakTrackingVH>> moveIfacePlainNulls_;
+    struct MoveIfaceProof;
+    void ForEachCallee(const llvm::CallBase* call, unsigned argIndex,
+        const std::function<void(llvm::Function*)>& visit);
+    bool InterfaceCallPassesOwnedTemp(const llvm::CallBase* call, int depth) const;
+    bool CarriesClosure(llvm::Type* type) const;
+    void NoteMoveIfaceDowncast(llvm::Value* pointer);
+    void NoteMoveIfaceCall(llvm::Value* result);
+    bool MoveIfaceCalleeMayKeep(const llvm::CallBase* call, unsigned argIndex);
+    void ResolveDeferredMoveIfaceDisarms();
+    void EmitDeferredMoveIfaceDisarm(llvm::IRBuilder<>& at, llvm::Value* value,
+        const std::vector<std::pair<llvm::AllocaInst*, llvm::AllocaInst*>>& owners);
 
     // True when a fixed-array local (`unique T*[N]` / `unique IFace[N]`) owns every element and
     // must be torn down slot by slot. A directly-declared unique array FIELD is rejected outright;
@@ -7574,6 +7740,8 @@ private:
      * ownership of).
      */
     void RegisterOwnedPtrTemp(llvm::Value* value, llvm::Value* releaseGate = nullptr);
+    // An owned interface receiver of a method call: freed by the owned-temp flush (DeleteInterfaceValue).
+    void RegisterOwnedIfaceRecvTemp(llvm::Value* fatVal, const std::string& ifaceName);
 
     // True when `value` is a still-unadopted owning-POINTER temp: an owning-RETURN call result or
     // a raw `new` result. Exactly the set RegisterOwnedPtrTemp accepts.
@@ -7911,7 +8079,8 @@ private:
     bool ValueMayReachReturn(const llvm::Value* root, int depth,
                              bool unknownPointerResultMayReach = false,
                              const llvm::Value* pendingReturnValue = nullptr,
-                             ReturnReachLeaves* leaves = nullptr);
+                             ReturnReachLeaves* leaves = nullptr,
+                             const llvm::Value* releaseSlot = nullptr);
 
     /*
      * The RETURN-IDENTITY ALIAS PROOF: strictly stronger than ParameterMayReachReturn ("one path
@@ -8519,6 +8688,8 @@ private:
     // When a `?:` value moves into an owning slot, drop its arm entries so the destination is the
     // one owner. True only when every incoming value of the join had its own entry.
     bool AdoptTernaryArmStructTemps(llvm::PHINode* join);
+    // A `?:` argument whose arms registered temps, bound to a parameter that takes ownership.
+    void AdoptTernaryArmTempsForSink(const NamedVariable& arg);
     // A produced value stored into an owning slot is owned there; drop its temp entry to avoid a
     // second destructor for the same value.
     void UnregisterOwnedStructTempsHolding(llvm::Value* value);
@@ -8709,6 +8880,9 @@ private:
     void EnsureStringDtorRegistered();
 
     llvm::Value* ClearStringOwnedBit(llvm::Value* value);
+    // STRVIEW: called where a string is stored; a view from a method of an owned temporary is
+    // replaced by an owned temp string (the result's own buffer when it has one, else a copy).
+    void OwnTempReceiverView(NamedVariable& value);
 
     // Recursively clear the runtime OWNED bit on every owning value-type field of a struct SSA
     // value, turning the value into a BORROW. Used when an accessor returns a struct taken from a
@@ -11422,6 +11596,10 @@ public:
     std::string CAbiSignatureKey(const TypeAndValue& ret, const std::vector<TypeAndValue>& params) const;
     llvm::Function* GetOrCreateThinToFatForwarder(const TypeAndValue& ret,
         const std::vector<TypeAndValue>& params, const AbiRecipe& cAbi);
+    // SINKOWN A2: a thin move-return signature (hidden count last) widened to a closure: the fat
+    // convention passes env where that count sits, so this moves the count behind env.
+    llvm::Function* GetOrCreateThinRawCountForwarder(const TypeAndValue& ret,
+        const std::vector<TypeAndValue>& params);
 
     llvm::Value* WrapBareValueAsFatStruct(llvm::Function* original);
 
@@ -12188,7 +12366,8 @@ public:
     // `throughPointer`: the source path crosses a pointer even when the caller cleared the flag.
     std::string ImplicitOutlivingOwnerConsumeError(const NamedVariable& source,
                                                    bool sourceIsMove,
-                                                   bool throughPointer = false) const;
+                                                   bool throughPointer = false,
+                                                   bool renamedGlobals = false) const;
     std::string ImplicitThisFieldConsumeError(const NamedVariable& source,
                                                bool sourceIsMove) const;
     bool IsFunctionValueType(const TypeAndValue& type) const;
@@ -12723,6 +12902,9 @@ public:
         ActiveAggregateInstanceScope& operator=(const ActiveAggregateInstanceScope&) = delete;
     };
     const DeclTypeAndValue* FindSharedStatic(const std::string& owner, const std::string& name) const;
+    // Bare-name lookup: the first of `owner` and its enclosing owners ("A.B" then "A") holding a shared
+    // static `name`, or "". The walk ends at the first owner with any other member of that name.
+    std::string LexicalSharedStaticOwner(const std::string& owner, const std::string& name) const;
     // The struct of the innermost frame's implicit 'this', or "".
     std::string FrameMemberOwner() const;
     // Host of the interpolation segment being compiled: its tree is detached from the program's.
@@ -12740,16 +12922,24 @@ public:
         std::unordered_map<std::string, antlr4::ParserRuleContext*> Aggregates;
         std::unordered_map<std::string, StaticSourceGlobal> Globals;
         std::unordered_set<std::string> Functions;
+        std::unordered_map<std::string, std::vector<antlr4::ParserRuleContext*>> FunctionReturns;   // their specifiers
         std::unordered_map<std::string, CFlatParser::InterfaceDefinitionContext*> Interfaces;
         // Memo: how deep the type nests others, 0 when it is not foldable.
         std::unordered_map<const antlr4::ParserRuleContext*, size_t> FoldableAggregates;
+        // Memo: StaticTrait bits per definition and type arguments.
+        std::map<std::pair<const antlr4::ParserRuleContext*, std::string>, uint8_t> Traits;
     };
     std::unordered_map<const antlr4::tree::ParseTree*, StaticSourceIndex> staticSourceIndexes_;
+    // StaticTrait bits of a complete type another file declared; nothing for an unknown name.
+    std::optional<uint8_t> DeclaredStaticTraits(const std::string& name);
+    // What the CFlat functions of this name return, and what the one-parameter constructors of a struct take.
+    std::vector<TypeAndValue> FunctionReturnTypes(const std::string& name) const;
+    std::vector<TypeAndValue> SingleParameterConstructors(const std::string& typeName) const;
+    // The generic struct or class template of this name (parsed now if it came from the cache), or null.
+    antlr4::ParserRuleContext* MaterializeGenericAggregate(const std::string& name);
     // DecideSharedStatic's answer per (declaration, owner instance), so no pass can answer differently.
     // A generic template's declaration has one answer per instantiation (`Box<int>` vs `Box<long>`).
     std::map<std::pair<const antlr4::tree::ParseTree*, std::string>, int> sharedStaticDecisions_;
-    // Whether a type this file does not define may own a resource; an unknown name may.
-    bool ParsedTypeMayOwn(std::string scope, const std::string& name);
     // Align: effective (alignas included). Natural: the ABI alignment LLVM reports for the body,
     // which alignas does not change (it is only the explicit pad before the field).
     struct ScannedLayout { uint64_t Size = 0; uint64_t Align = 1; uint64_t Natural = 1; };
@@ -12882,6 +13072,66 @@ public:
     bool RejectMoveParamFromBorrowedPointerValue(const std::string& functionName,
                                                  const std::string& paramName,
                                                  const NamedVariable& arg, llvm::Value* value);
+    // Callee display name when a direct call is not known to own its result: the DIRECT sink rule.
+    std::string BorrowedCallResultName(const llvm::CallBase* call) const;
+    /*
+     * BORSINK: proof that a pointer value borrows what an owner still holds, for a move sink. Read off
+     * the emitted IR (reaching definitions), so a release, a move or a re-own retires it. Unproven
+     * always accepts. `copy` = the value is stored into a raw pointer, so reading a unique slot borrows
+     * it; at a sink itself that read is a transfer.
+     */
+    struct BorrowProof
+    {
+        bool Proven = false;
+        std::string Callee;   // the borrowing call; empty for a read of a unique slot
+        llvm::SmallVector<const llvm::Value*, 4> OwnerRoots;
+    };
+    BorrowProof ProveBorrow(const llvm::Value* value, bool copy, int depth, bool everyArm);
+    // A join: `everyArm` needs a proof from each non-null arm, else one proven arm answers.
+    BorrowProof ProveJoinArms(const std::vector<std::pair<const llvm::Value*, const llvm::Instruction*>>& arms,
+                              bool copy, int depth, bool everyArm);
+    // Every path's last write of the raw local is a proven borrow, and no owner was disturbed since.
+    BorrowProof ProveBorrowedSlot(const llvm::AllocaInst* slot, const llvm::Instruction* before,
+                                  int depth = 0);
+    bool HoldsUnlentOwner(const llvm::Value* receiver, const llvm::Instruction& use);
+    // Every non-null return of the body is a proven borrow, still held at the return.
+    bool FunctionReturnsProvenBorrow(const llvm::Function* fn, int depth);
+    bool FunctionCannotDisturb(const llvm::Function* fn, int depth = 0);
+    // A written destructor on the way to the borrowed field may give it up (on a flag, say).
+    bool DestructorMayGiveUp(const llvm::Value* address);
+    bool TypeDestructorMayGiveUp(const llvm::Type* type, unsigned field,
+        std::set<std::pair<const llvm::Type*, unsigned>>& cleared);
+    bool DestructorBodyGivesUp(const llvm::Function* dtor, unsigned field);
+    bool MayDisturbBorrowOwner(const llvm::Instruction& inst,
+                               std::unordered_set<const llvm::Value*>& storedSlots, int depth = 0);
+    // Some instruction on a path from `from` to `to` may release or re-own an owner.
+    bool DisturbedBetween(const llvm::Instruction* from, const llvm::Instruction* to,
+                          std::unordered_set<const llvm::Value*>& storedSlots,
+                          const llvm::Value* replaced = nullptr);
+    bool BorrowStillHeld(const BorrowProof& proof, const llvm::Value* value, const llvm::Instruction* use,
+                         const llvm::Value* replaced = nullptr);
+    bool IsCoreUniqueRawGetter(const FunctionSymbol* symbol) const;
+    // Marks a compiler join slot ('??', '?.'), whose stores are the join's arms.
+    static void MarkJoinTempSlot(llvm::Value* slot);
+    struct ProvenBorrowSink
+    {
+        llvm::WeakVH Value;   // the passed pointer; null once a dry run erased it
+        std::string Parameter, Function, Name, File;
+        size_t Line = 0, Column = 0;
+        size_t Order = 0;     // recording order, so an abandoned body's sinks can be dropped
+    };
+    std::vector<ProvenBorrowSink> pendingProvenBorrowSinks_;   // not yet decided
+    std::vector<ProvenBorrowSink> loopBorrowSinks_;            // wait for their loops to close
+    size_t borrowSinkCount_ = 0;
+    void DropBorrowSinksSince(size_t mark);
+    const llvm::Function* borrowBudgetFunction_ = nullptr;
+    size_t borrowBudgetUsed_ = 0;
+    bool BorrowBudgetSpent(const llvm::Function* fn);
+    void RecordBorrowSink(const std::string& functionName, const std::string& paramName,
+                          const llvm::Value* value);
+    void ResolveProvenBorrowSinks(bool atExpectBlockEnd = false);
+    void ReportProvenBorrowedLocal(const BorrowProof& proof, const std::string& name,
+                                   const std::string& paramName, const std::string& functionName);
     // The same proof for a NAMED source: its Primary when it has one, else a fixed array's storage
     // (an array name decays to its element pointer without a Primary value of its own).
     static bool IsProvableNonHeapAddressSource(const NamedVariable& source);

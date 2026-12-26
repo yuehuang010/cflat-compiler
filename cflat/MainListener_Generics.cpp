@@ -504,6 +504,11 @@ std::string MainListener::InstantiateGenericFunction(const std::string& baseName
         const std::vector<std::string>& spelledArgs, size_t candidateIndex) {
         if (StackBytesRemaining() < kMinStackHeadroomBytes)
             Compiler()->LogError("generic instantiation is nested too deeply; split it into named temporaries");
+        // A body that instantiates the same function with deeper type arguments (gf<list<T>> inside
+        // gf<T>) never ends, and each level is too small for the stack check: refuse at the limit.
+        const auto chain = GenericTemplateState::Extend(activeFunctionChain_, baseName, spelledArgs);
+        Compiler()->CheckGenericNestingLimit(chain, GenericTemplateState::kMaxGrownFunctions);
+        llvm::SaveAndRestore functionChainScope(activeFunctionChain_, chain);
         std::vector<std::string> typeArgs = spelledArgs;
         ResolveEnumTypeArguments(typeArgs);
         if (genericFunctionTemplates.count(baseName) != 0
@@ -1315,7 +1320,8 @@ MainListener::ArgumentTypeDeduction MainListener::DeduceArgumentTypeSpelling(
         auto storedConstLevels = [&]() -> uint32_t {
             std::string constName;
             if (auto* value = compilerLLVM->ArgumentPointerValue(argument))
-                return compilerLLVM->StoredConstLevels(value, constName);
+                // As the conversion check reads it: a `??` join says its const on the type alone.
+                return compilerLLVM->ConversionSourceConstLevels(value, tv, constName);
             return compilerLLVM->DeclaredPointeeConstLevels(tv);
         };
         if (paramStars == 0 && !paramView && !sourceTV.Pointer
@@ -3687,9 +3693,10 @@ void MainListener::PromotePointerOnlyInstantiation(const std::string& mangledNam
 void MainListener::DrainWaitingPointerInstance(const std::string& mangledName)
 {
         bool waiting = false;
+        // A member access through the record needs its layout now, even when it only waits for the outer drain.
         for (auto& pending : pendingInstantiations)
             if (pending.mangledName == mangledName && pending.pointerOnly
-                && PendingWaitsOnStructBody(pending))
+                && (PendingWaitsOnStructBody(pending) || (runningInstanceDrains_ > 0 && InDeepInstanceRecursion())))
             {
                 pending.pointerOnly = false;
                 waiting = true;
@@ -3717,6 +3724,8 @@ void MainListener::QueuePendingInstantiation(const std::string& templateName,
         }
         PendingInstantiation record{ templateName, typeArgs, mangledName };
         record.pointerOnly = pointerOnly;
+        // Counted against the bodies active where this instance is queued; the drain restores the chain.
+        record.chain = GenericTemplateState::Extend(activeTypeChain_, templateName, typeArgs);
         const auto& active = compilerLLVM->gts.activeInstantiationOrigin;
         if (active.valid)
         {
@@ -3771,13 +3780,19 @@ void MainListener::DropPendingInstantiationsSince(const std::unordered_map<std::
 }
 
 void MainListener::ProcessPendingInstantiations() {
+        // Inside an instance body a pointer needs no layout: its record waits for the outer drain loop,
+        // so a chain of pointer fields (R<K-1>* inside R<K>) does not nest one drain per level.
+        const bool inInstanceBody = runningInstanceDrains_ > 0 && InDeepInstanceRecursion();
         while (!pendingInstantiations.empty())
         {
             // Interface instantiations drain FIRST: a struct layout naming Container<int> in a
             // field (list<Container<int>>._data) needs interfaceTable to already hold it.
             // A pointer-only record over a struct still being defined stays queued: it drains from
             // that struct's own flush once the body exists (ParseStructDefinition, after the body).
-            auto waits = [&](size_t i) { return PendingWaitsOnStructBody(pendingInstantiations[i]); };
+            auto waits = [&](size_t i) {
+                return PendingWaitsOnStructBody(pendingInstantiations[i])
+                    || (inInstanceBody && pendingInstantiations[i].pointerOnly);
+            };
             size_t pick = pendingInstantiations.size();
             for (size_t i = pendingInstantiations.size(); i-- > 0; )
                 if (!waits(i))
@@ -3942,6 +3957,15 @@ void MainListener::ProcessPendingInstantiations() {
                                                valueParams, pending.typeArgs))
                 continue;
 
+            // A chain that names itself through pointers or value arguments (R<R<T>>* inside R<T>)
+            // never ends: refuse it at the limit, naming the generic, instead of expanding forever.
+            // Localized diagnostics take no source context; the deferred site is the generic's own.
+            if (!Compiler()->CheckGenericNestingLimit(pending.chain, GenericTemplateState::kMaxGrownTypes))
+                continue;
+            // The body's own queues (nested in ParseStructDefinition below) extend this chain.
+            llvm::SaveAndRestore typeChainScope(activeTypeChain_, pending.chain);
+            llvm::SaveAndRestore deadArmDrain(inUntakenArm_, false);  // a body drained here is not an untaken arm
+
             // Set up type substitutions for this instantiation
             auto savedSubst = activeTypeSubstitutions;
             auto savedValueSubst = activeValueSubstitutions;
@@ -4012,6 +4036,7 @@ void MainListener::ProcessPendingInstantiations() {
                 const antlr4::ParserRuleContext* templateDefinition = isStruct
                     ? static_cast<const antlr4::ParserRuleContext*>(structCtx)
                     : static_cast<const antlr4::ParserRuleContext*>(classCtx);
+                llvm::SaveAndRestore runningDrain(runningInstanceDrains_, runningInstanceDrains_ + 1);
                 LLVMBackend::ActiveAggregateInstanceScope instanceScope(*compilerLLVM, templateDefinition,
                     pending.mangledName);
                 auto failedBodies = failedAggregateMethodBodies_.find(pending.mangledName);
@@ -4052,6 +4077,7 @@ void MainListener::ProcessPendingInstantiations() {
             activePackSubstitutions = savedPackSubst;
             valueMacros.Restore();
         }
+        CompileDepthDeferredBodies();
     }
 
 void MainListener::PreDeclareInstantiationMembers(

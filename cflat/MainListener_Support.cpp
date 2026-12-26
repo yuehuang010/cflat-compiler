@@ -2178,7 +2178,8 @@ static std::optional<LLVMBackend::TypeAndValue> ScanTimeVariableType(
             return std::nullopt;
         return static_cast<const LLVMBackend::TypeAndValue&>(owner->StructFields[fieldIndex]);
     }
-    if (auto* shared = compiler->FindSharedStatic(SharedStaticOwnerAt(compiler, node), name))
+    if (auto* shared = compiler->FindSharedStatic(
+            compiler->LexicalSharedStaticOwner(SharedStaticOwnerAt(compiler, node), name), name))
         return static_cast<const LLVMBackend::TypeAndValue&>(*shared);
     if (auto field = ScanTimeEnclosingFieldType(compiler, node, name)) return field;
     if (auto scanType = compiler->GetScanTimeVariableType(name))
@@ -2849,7 +2850,13 @@ std::optional<int64_t> FoldCompileTimeIntLeaf(LLVMBackend* compiler, antlr4::tre
             {
                 int64_t bytes = 0;
                 if (compiler == nullptr) return std::nullopt;
-                if (compiler->TryGetScanTimeTypeSize(n->typeName()->getText(), bytes))
+                // A type parameter of the active instantiation measures the type it is bound to,
+                // before any global type of that name.
+                std::optional<std::string> bound;
+                if (activeFoldTypeParams != nullptr)
+                    if (auto* param = BareTypeNameIdentifier(n->typeName()))
+                        bound = (*activeFoldTypeParams)(param->getText());
+                if (compiler->TryGetScanTimeTypeSize(bound ? *bound : n->typeName()->getText(), bytes))
                     return FoldTyped(InScannerInt32Range(bytes) ? std::optional<int64_t>(bytes) : std::nullopt);
                 // A bare or qualified name parses as a type; an unknown type name measures an object instead.
                 std::optional<LLVMBackend::TypeAndValue> objectType;
@@ -3298,6 +3305,15 @@ void RegisterLexicalStructNamesInDeclaration(LLVMBackend* compiler,
         for (auto* child : tree->children) pending.push_back(child);
     }
 }
+// A value parameter of the active instantiation is bound as a compile-time macro (GenericValueMacroScope).
+// The lexical walk leaves such a parameter to that binding instead of shadowing it.
+static bool InstantiationBindsValueParam(LLVMBackend* compiler, const std::string& name)
+{
+    const auto macro = compiler->GetCompileTimeMacro(name);
+    return llvm::isa_and_nonnull<llvm::ConstantInt>(macro.value)
+        && (macro.type == "int" || macro.type == "i64");
+}
+
 std::optional<int64_t> FoldLexicalConstLocal(LLVMBackend* compiler, antlr4::tree::ParseTree* use,
     const std::string& name, const LexicalConstTypeParser& parseType, bool* found,
     ScannerFoldType* foldedType)
@@ -3347,8 +3363,12 @@ std::optional<int64_t> FoldLexicalConstLocal(LLVMBackend* compiler, antlr4::tree
         case LexicalBindingEventKind::ForDeclaration:
             result = event.Self ? shadow() : fold(event.Specifiers, event.Declarator);
             return true;
-        case LexicalBindingEventKind::FunctionParameter:
         case LexicalBindingEventKind::GenericParameter:
+            // Stops the walk with no binding claimed: the caller then reads the bound macro.
+            if (InstantiationBindsValueParam(compiler, name)) return true;
+            result = shadow();
+            return true;
+        case LexicalBindingEventKind::FunctionParameter:
         case LexicalBindingEventKind::LambdaParameter:
         case LexicalBindingEventKind::CaseBinding:
         case LexicalBindingEventKind::RangeBinding:
@@ -4127,6 +4147,25 @@ std::string ResolveContextualTypeName(LLVMBackend* compiler,
     if (isKnownType(resolvedName)) return {};
     return {};
 }
+// A struct nested in a generic instance's body names the instance's own nested type ("B<int>.I"),
+// not the template's ("B.I"). Empty when no enclosing aggregate is being parsed for an instance.
+static std::string NestedInstanceOwner(LLVMBackend* compiler, antlr4::tree::ParseTree* definition)
+{
+    std::string path;
+    for (auto* up = definition; up != nullptr; up = up->parent)
+    {
+        if (auto instance = compiler->ActiveAggregateInstance(TreeAs<antlr4::ParserRuleContext>(up));
+            !instance.empty())
+            return path.empty() ? instance : instance + "." + path;
+        std::string name;
+        if (auto* structure = RuleAs<CFlatParser::StructDefinitionContext>(up))
+            name = structure->directDeclarator()->getText();
+        else if (auto* classDefinition = RuleAs<CFlatParser::ClassDefinitionContext>(up))
+            name = classDefinition->directDeclarator()->getText();
+        if (!name.empty()) path = path.empty() ? name : name + "." + path;
+    }
+    return {};
+}
 std::string SharedStaticOwnerAt(LLVMBackend* compiler, antlr4::tree::ParseTree* use)
 {
     if (compiler == nullptr || !compiler->hasSharedStatics_) return {};
@@ -4142,6 +4181,8 @@ std::string SharedStaticOwnerAt(LLVMBackend* compiler, antlr4::tree::ParseTree* 
                 if (auto instance = compiler->ActiveAggregateInstance(TreeAs<antlr4::ParserRuleContext>(node));
                     !instance.empty())
                     return instance;
+                if (auto nested = NestedInstanceOwner(compiler, node); !nested.empty())
+                    return nested;
                 return EnclosingAggregateScopeFromContext(compiler, start);
             }
             // Outside every aggregate: only an implicit 'this' can name a member.
@@ -4154,8 +4195,9 @@ std::string SharedStaticOwnerAt(LLVMBackend* compiler, antlr4::tree::ParseTree* 
 std::string FindSharedStaticAt(LLVMBackend* compiler, antlr4::tree::ParseTree* use, const std::string& name)
 {
     const std::string owner = SharedStaticOwnerAt(compiler, use);
-    return compiler != nullptr && compiler->FindSharedStatic(owner, name) != nullptr
-        ? owner + "." + name : std::string();
+    if (compiler == nullptr) return {};
+    const std::string found = compiler->LexicalSharedStaticOwner(owner, name);
+    return found.empty() ? std::string() : found + "." + name;
 }
 std::vector<EnclosingAggregateLookupScope> EnclosingAggregateScopesForCall(
     LLVMBackend* compiler, antlr4::tree::ParseTree* node)
@@ -5231,6 +5273,8 @@ std::string ExtractLeadingDoc(antlr4::BufferedTokenStream* tokens, antlr4::Token
 {
     if (!tokens || !declStart) return "";
     size_t idx = declStart->getTokenIndex();
+    // A generic instantiated from another file keeps its own file's tokens: no doc to read here.
+    if (idx >= tokens->size() || tokens->get(idx) != declStart) return "";
     auto hidden = tokens->getHiddenTokensToLeft(idx);
     if (hidden.empty()) return "";
 

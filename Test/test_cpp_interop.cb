@@ -11351,8 +11351,25 @@ int CppQualifiedConstValueArgs()
     return 0;
 }
 
+// BORSINK: with C++ calls between, a borrow whose owner a later argument dropped is no borrow.
+struct BorsinkCxxN { int v = 0; BorsinkCxxN(int a) { v = a; } };
+struct BorsinkCxxH { unique<BorsinkCxxN> u; BorsinkCxxN* ref() { return u.get(); } };
+BorsinkCxxN* borsinkCxxParked = nullptr;
+int borsinkCxxDrop(BorsinkCxxH* h) { borsinkCxxParked = h->u.release(); cxxconv.reset(); return 1; }
+int borsinkCxxTake(move BorsinkCxxN* p, int extra) { int r = p->v + extra; delete p; return r; }
+int BorsinkCxxDroppedOwnerLegs()
+{
+    BorsinkCxxH h;
+    h.u = new BorsinkCxxN(7);
+    BorsinkCxxN* b = h.ref();
+    if (borsinkCxxTake(b, borsinkCxxDrop(&h)) != 8) return 51001;
+    return 0;
+}
+
 extern int main()
 {
+    int borsinkCxxCode = BorsinkCxxDroppedOwnerLegs();
+    if (borsinkCxxCode != 0) return borsinkCxxCode;
     int refmemReadCode = RefMemReadLegs();
     if (refmemReadCode != 0) return refmemReadCode;
     int globcxxCode = GlobCxxLegs();
@@ -44597,6 +44614,8 @@ int LoweredUserDtorAssignLegs(int argc)
     if (deepPtrR != 0) return deepPtrR;
     int copycountR = copycountLegs();
     if (copycountR != 0) return copycountR;
+    int coalesceCxxR = coalesceCxxLegs();
+    if (coalesceCxxR != 0) return coalesceCxxR;
     int ternelideR = ternelideLegs();
     if (ternelideR != 0) return ternelideR;
     int aliasret2R = aliasret2HolderLegs();
@@ -44795,6 +44814,50 @@ copycount.C AggelideF1Rbzd(aggelide4.ZD a) { copycount.St.note(5); return copyco
 copycount.C AggelideF1Rbzn(aggelide4.Z a) { copycount.St.note(5); return copycount.C(a.v); }
 int AggelideTwoThrow(int u) { copycount.CH2 o = { copycount.CHolder(AggelideRbn(copycount.ntc(1))), copycount.CHolder(AggelideRbn(copycount.nttc(2, 1))) }; return o.a.c.v * 10 + o.b.c.v; }
 int AggelideTwoNoThrow(int u) { copycount.CH2 o = { copycount.CHolder(AggelideRbn(copycount.ntc(1))), copycount.CHolder(AggelideRbn(copycount.nttc(2, 0))) }; return o.a.c.v * 10 + o.b.c.v; }
+
+// COALSTR legs 13980-13990: `T? p ?? X` on a C++ class is `p != nullptr ? *p : X`, counted as
+// clang++ -std=c++20 counts that `?:` (one copy of *p, or the other arm, destroyed once).
+copycount.C coalesceCxxReturn(copycount.C* p, copycount.C e) { return p ?? e; }
+copycount.C coalesceCxxNested(copycount.C* w, copycount.C* p) { return w ?? (p ?? copycount.mk(5)); }
+
+int coalesceCxxLegs()
+{
+    int v = 0;
+    copycount.C x = copycount.C(3);
+    copycount.C e = copycount.C(4);
+    copycount.C* p = &x;
+    copycount.C* z = nullptr;
+    copycount.St.reset();
+    { copycount.C r = p ?? e; v = r.v; }
+    if (!copycountIs(v, 103, 101, 0)) return 13980;
+    { copycount.C r = p ?? copycount.mk(7); v = r.v; }
+    if (!copycountIs(v, 103, 101, 0)) return 13981;
+    { copycount.C r = z ?? copycount.mk(8); v = r.v; }
+    if (!copycountIs(v, 8, 1001, 0)) return 13982;
+    { copycount.C r = z ?? p ?? e; v = r.v; }
+    if (!copycountIs(v, 103, 101, 0)) return 13983;
+    { copycount.C r = coalesceCxxReturn(z, e); v = r.v; }
+    if (!copycountIs(v, 204, 202, 0)) return 13984;
+    v = (z ?? copycount.mk(2)).v;
+    if (!copycountIs(v, 2, 1001, 0)) return 13985;
+    { copycount.C r = z ?? (p != nullptr ? *p : copycount.mk(2)); v = r.v; }
+    if (!copycountIs(v, 103, 101, 0)) return 13986;
+    { copycount.C r = coalesceCxxNested(z, p); v = r.v; }
+    if (!copycountIs(v, 103, 101, 0)) return 13987;
+    // A reference parameter takes the joined object itself; a temporary only binds `const C&`.
+    v = copycount.crefc(z ?? p ?? e).v;
+    if (!copycountIs(v, 3, 0, 0)) return 13988;
+    v = copycount.crefc(z ?? copycount.mk(8)).v;
+    if (!copycountIs(v, 8, 1001, 0)) return 13989;
+    copycount.refc(p ?? e).v = 30;
+    if (!copycountIs(x.v, 30, 0, 0)) return 13990;
+    copycount.NC a = copycount.mknc(1);
+    copycount.NC b = copycount.mknc(2);
+    copycount.NC* n = &a;
+    expect_error("its copy constructor is deleted") { copycount.NC r = n ?? b; }
+    copycount.St.reset();
+    return 0;
+}
 
 // COPYCOUNT legs 13640-13657: by-value class arguments built in place, counted against clang++
 // -std=c++20 (value, St::sig() = ctor/copy/move/dtor digits, St::order evaluation trace).

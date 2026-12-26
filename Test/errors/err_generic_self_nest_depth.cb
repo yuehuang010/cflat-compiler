@@ -1,0 +1,35 @@
+// A generic whose body names itself one level deeper through a pointer (R<R<T>>*) would instantiate
+// forever. Past the nesting limit it is refused with the depth, not compiled without end. The method
+// instance is drained after the file's statements, so the expectation is armed for the whole file.
+
+expect_error("levels deep through its own body");
+
+struct R<T>
+{
+    int d() { R<R<T>>* q = nullptr; return q == nullptr ? 1 : 2; }
+};
+
+int useR()
+{
+    R<int> r = default;
+    return r.d();
+}
+
+// A value chain with no arm to stop it (F<K + 1> inside F<K>) is refused with the same depth, and the
+// nested instances stay within the stack until the limit.
+expect_error("comes back to itself");
+class EndlessValue<int K> { int go() { EndlessValue<K + 1> a; return a.go() + 1; } };
+int useEndlessValue()
+{
+    EndlessValue<0> s;
+    return s.go();
+}
+
+// The same through bodies a static field defers: each deferred body still extends its chain.
+expect_error("comes back to itself");
+class EndlessStatic<int K> { static int hits = 0; int go() { hits++; EndlessStatic<K + 1> a; return a.go() + hits; } };
+int useEndlessStatic()
+{
+    EndlessStatic<0> s;
+    return s.go();
+}

@@ -6,6 +6,8 @@
 // call-result form is flagged - a named local is never rejected.
 
 import "list.cb";
+import "dictionary.cb";
+import "stack.cb";
 
 struct Box { int v = 0; };
 
@@ -39,6 +41,85 @@ expect_error("cannot delete the alias (borrowed) result of 'get'") {
         l.add(new Widget());
         int i = 0;
         while (i < l.count()) { delete l.get(i); i++; }
+        return 0;
+    }
+}
+
+// Interface elements (IFACENULL): a borrowed interface result is refused like a pointer one.
+// A subscript names 'operator[]'; a call names its callee.
+interface IBoxIface { int v(); };
+class BoxIface : IBoxIface { int n = 0; int v() { return n; } };
+IBoxIface gBoxIface = nullptr;
+alias IBoxIface aliasBoxIface() { return gBoxIface; }
+
+expect_error("cannot delete the alias (borrowed) result of 'operator[]'") {
+    int useIfaceSubscript() {
+        list<IBoxIface> l;
+        l.add(new BoxIface() as IBoxIface);
+        delete l[0];
+        return 0;
+    }
+}
+
+expect_error("cannot delete the alias (borrowed) result of 'operator[]'") {
+    int useIfaceSubscriptParen() {
+        list<IBoxIface> l;
+        l.add(new BoxIface() as IBoxIface);
+        delete (l[0]);
+        return 0;
+    }
+}
+
+expect_error("cannot delete the alias (borrowed) result of 'operator[]'") {
+    int useIfaceSubscriptTernary() {
+        list<IBoxIface> l;
+        l.add(new BoxIface() as IBoxIface);
+        l.add(new BoxIface() as IBoxIface);
+        int c = 1;
+        delete (c ? l[0] : l[1]);
+        return 0;
+    }
+}
+
+expect_error("cannot delete the alias (borrowed) result of 'get'") {
+    int useIfaceGet() {
+        list<IBoxIface> l;
+        l.add(new BoxIface() as IBoxIface);
+        delete l.get(0);
+        return 0;
+    }
+}
+
+expect_error("cannot delete the alias (borrowed) result of 'operator[]'") {
+    int useIfaceDictionarySubscript() {
+        dictionary<int, IBoxIface> d;
+        d.add(1, new BoxIface() as IBoxIface);
+        delete d[1];
+        return 0;
+    }
+}
+
+expect_error("cannot delete the alias (borrowed) result of 'get'") {
+    int useIfaceDictionaryGet() {
+        dictionary<int, IBoxIface> d;
+        d.add(1, new BoxIface() as IBoxIface);
+        delete d.get(1);
+        return 0;
+    }
+}
+
+expect_error("cannot delete the alias (borrowed) result of 'peek'") {
+    int useIfaceStackPeek() {
+        stack<IBoxIface> s;
+        s.push(new BoxIface() as IBoxIface);
+        delete s.peek();
+        return 0;
+    }
+}
+
+expect_error("cannot delete the alias (borrowed) result of 'aliasBoxIface'") {
+    int useIfaceAliasFunction() {
+        delete aliasBoxIface();
         return 0;
     }
 }

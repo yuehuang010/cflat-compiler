@@ -2080,6 +2080,10 @@ elif ! grep -Fq "simd define=3 const=4" "$defines_off_log"; then
 elif $TIMEOUT "$CFLAT" "$SRC/cli_defines_fixture.cb" -i "$LIB" --locale-dir "$LOCALE_DIR" \
     -D__MACOS__=0 --check >>"$defines_log" 2>&1; then
   write_result "$defines_name" "FAIL: -D redefined a builtin macro" "$defines_t0"
+elif $TIMEOUT "$CFLAT" "$SRC/cli_defines_fixture.cb" "$SRC/no_such_extra_input.cpp" -i "$LIB" \
+    -o "$RES/$defines_name.extra" --nologo >"$defines_off_log" 2>&1 \
+  || ! grep -Fq "is not a C source (.c)" "$defines_off_log"; then
+  write_result "$defines_name" "FAIL: an extra input that is not a .c file was ignored" "$defines_t0"
 else
   write_result "$defines_name" "PASS" "$defines_t0"
 fi

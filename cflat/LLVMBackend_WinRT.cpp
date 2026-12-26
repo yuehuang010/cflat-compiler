@@ -3441,7 +3441,20 @@ void LLVMBackend::DiagnoseBorrowedMoveSinkArg(const DeferredText& functionName,
         // A lambda capture lives in the closure env, not a local alloca: it is still checked below.
         const bool envCapture = arg.IsClosureBorrowCapture
             || (live != nullptr && live->IsClosureBorrowCapture);
-        if ((!storageIsLocalSlot && !envCapture) || !arg.FieldName.empty()) return;
+        // BORSINK: asked last, and on the paths that accept below, so the older diagnostics keep their text.
+        auto checkProvenLocal = [&] {
+            if (arg.FieldName.empty())
+                if (const auto* load = llvm::dyn_cast_or_null<llvm::LoadInst>(arg.Primary);
+                    load != nullptr && !load->hasMetadata("cflat.join-temp")
+                    && llvm::isa<llvm::AllocaInst>(load->getPointerOperand()))
+                    RecordBorrowSink(SpellFunctionSymbol(*this, functionName.get()), paramName, load);
+        };
+        if ((!storageIsLocalSlot && !envCapture) || !arg.FieldName.empty())
+        {
+            // `new T(b)` hands the value over with no storage.
+            if (moveSourceStorage == nullptr) checkProvenLocal();
+            return;
+        }
         const bool argOwns = arg.IsOwning || arg.IsOwningStruct || arg.IsOwningString
             || arg.OwnsInterfaceBox
             || (live != nullptr && (live->IsOwning || live->IsOwningStruct
@@ -3449,10 +3462,16 @@ void LLVMBackend::DiagnoseBorrowedMoveSinkArg(const DeferredText& functionName,
             || (!arg.CallerName.empty() && IsVariableOwning(arg.CallerName));
         if (argOwns || BorrowProofRetiredByRebind(arg)
             || (live != nullptr && BorrowProofRetiredByRebind(*live)))
+        {
+            checkProvenLocal();
             return;
+        }
         // The capture copied a value the outer binding had rebound to an owner: the direct sink is accepted.
         if (arg.IsClosureRetiredCapture || (live != nullptr && live->IsClosureRetiredCapture))
+        {
+            checkProvenLocal();
             return;
+        }
         const bool directBorrowParam = !arg.CallerName.empty()
             && IsFunctionParameter(arg.CallerName);
         // A local read out of a FIELD of the borrowed parameter copies an OWNING SLOT, not the
@@ -3488,10 +3507,14 @@ void LLVMBackend::DiagnoseBorrowedMoveSinkArg(const DeferredText& functionName,
         const NamedVariable& copy = live != nullptr ? *live : arg;
         if (!directBorrowParam && !throughField && copy.BorrowsOwningLocal
             && OwningLocalCopyStillAliases(copy))
+        {
             LogOwningLocalCopyMoveSinkError(
                     arg.CallerName.empty() ? FindVariableNameByStorage(arg.Storage) : arg.CallerName.get(),
                 copy.RareFields.get().OwningLocalOrigin, paramName, SpellFunctionSymbol(*this, functionName.get()),
                 copy.RarePtrs.get().OwningLocalStorage);
+            return;
+        }
+        checkProvenLocal();
 }
 
 void LLVMBackend::DiagnoseBorrowedViewFieldMoveArg(const DeferredText& functionName,
@@ -3535,10 +3558,10 @@ void LLVMBackend::DiagnoseBorrowedViewFieldMoveArg(const DeferredText& functionN
 }
 
 std::string LLVMBackend::ImplicitOutlivingOwnerConsumeError(const NamedVariable& srcNV,
-        bool srcIsMove, bool throughPointer) const
+        bool srcIsMove, bool throughPointer, bool renamedGlobals) const
 {
         throughPointer = throughPointer || srcNV.FieldPathHasPointerDereference;
-        if (srcIsMove || srcNV.TypeAndValue.IsMove || srcNV.IsExplicitMove
+        if (srcIsMove || srcNV.IsExplicitMove
             || (srcNV.Storage == nullptr && !srcNV.IsStaticLocal
                 && !srcNV.FieldPathHasPointerDereference))
             return {};
@@ -3558,9 +3581,17 @@ std::string LLVMBackend::ImplicitOutlivingOwnerConsumeError(const NamedVariable&
             globalName = global->getName().str();
             // User globals are recorded here; compiler globals (literal pools, vtables) are not.
             if (globalVariableTypes.find(globalName) == globalVariableTypes.end())
+            {
                 globalName.clear();
+                // A namespace member's LLVM symbol can be renamed; find it by storage when asked.
+                if (renamedGlobals)
+                    for (const auto& [userName, slot] : globalNamedVariable)
+                        if (slot == global) { globalName = userName; break; }
+            }
         }
         const bool outlivingGlobal = !globalName.empty();
+        // A declared `move` value is consumable out of frame storage; out of global or static storage it is not.
+        if (srcNV.TypeAndValue.IsMove && !srcNV.IsStaticLocal && !outlivingGlobal) return {};
         const bool alreadyCheckedBorrow = srcNV.RootIsBorrowedByValueParam
             || srcNV.RootIsAliasBorrowLocal || srcNV.PointsToBorrowedByValueParam
             || (srcNV.IsBorrowed && !srcNV.BorrowedOrigin.empty()
@@ -4534,6 +4565,19 @@ void LLVMBackend::ApplyMoveParamTransfer(const std::string& functionName,
                     if (srcBaseTy == nullptr) srcBaseTy = ref.BaseType;
                 }
 
+                // `p?.w` hands over the FIELD's owner, never `p`: empty that slot (a dummy when p is null).
+                auto* chainSlot = llvm::dyn_cast_or_null<llvm::PHINode>(
+                    args[i].RarePtrs.get().NullConditionalBorrowStorage);
+                const bool chainUniqueField = chainSlot != nullptr && args[i].Storage == nullptr
+                    && IsCoreUniqueType(args[i].TypeAndValue.TypeName) && paramConsumesSource;
+                if (chainUniqueField)
+                {
+                    auto* dummy = AllocaAtEntry(GetType(args[i].TypeAndValue), nullptr, "nc.moved.none");
+                    srcStorage = builder->CreateSelect(builder->CreateIsNull(chainSlot), dummy, chainSlot);
+                    srcBaseTy = dummy->getAllocatedType();
+                    isFieldAccess = true;
+                }
+
                 if (ApplyConditionalMoveParamSourceTransfer(args[i], isOwningSink,
                     params[i].IsMove, explicitFunctionMove, beforeCall))
                     continue;
@@ -4641,7 +4685,7 @@ void LLVMBackend::ApplyMoveParamTransfer(const std::string& functionName,
                     && srcStorage != nullptr)
                 {
                     if (!args[i].DeferMovedMark && !sourceName.empty() && !isFieldAccess
-                        && wholeBindingSource)
+                        && wholeBindingSource && !chainUniqueField)
                     {
                         if (!explicitFunctionMove)
                             MarkVariableMoved(sourceName, isPointeeMove(args[i]));
@@ -4651,7 +4695,7 @@ void LLVMBackend::ApplyMoveParamTransfer(const std::string& functionName,
                 // Covers pointer, owning-string, and struct move params - all cases where caller storage was zeroed.
                 // Moving a FIELD (`node->left`) marks only that field, not the whole base variable.
                 if (!args[i].DeferMovedMark && !fieldRootName.empty() && srcStorage != nullptr &&
-                    !isInterfaceBorrow && srcBaseTy != nullptr)
+                    !isInterfaceBorrow && srcBaseTy != nullptr && !chainUniqueField)
                 {
                     bool isPtr = llvm::isa<llvm::PointerType>(srcBaseTy);
                     bool isOwningStr = params[i].TypeName == "string" && args[i].IsOwningString;
@@ -6930,6 +6974,12 @@ llvm::Value* LLVMBackend::CallInterfaceMethod(llvm::Value* ifacePtr, const std::
                         RegisterBorrowedOwningStructTempAt(nv, tempAlloca);
                 }
                 callArgs.push_back(BuildInterfaceFatValue(vtable, argDataPtr));
+                if (param.IsMove)
+                {
+                    callArgs.back() = PrepareMoveInterfaceArg(ifaceName + "." + methodName, param, nv,
+                                                              callArgs.back(), false);
+                    if (callArgs.back() == nullptr) return nullptr;
+                }
             }
             else if (param.IsInterface && nv.TypeAndValue.IsInterface)
             {
@@ -6939,6 +6989,9 @@ llvm::Value* LLVMBackend::CallInterfaceMethod(llvm::Value* ifacePtr, const std::
                         methodInfo->Parameters.size(), static_cast<unsigned>(i)))
                     RegisterBorrowedInterfaceArgTemp(nv, transferParams[i]);
                 callArgs.push_back(ReboxInterfaceIfNeeded(val, nv.TypeAndValue.TypeName, param.TypeName));
+                if (param.IsMove && PrepareMoveInterfaceArg(ifaceName + "." + methodName, param, nv,
+                                                            val, false) == nullptr)
+                    return nullptr;
             }
             else if (ParameterIsAliasByPointer(param))
             {
@@ -7115,14 +7168,16 @@ llvm::Value* LLVMBackend::CallInterfaceMethod(llvm::Value* ifacePtr, const std::
         moveTransferConsumedTemps_.clear();
         auto* callResult = CreateCallOrInvoke(fnTy, fnPtr, callArgs, /*mayUnwind=*/true);
         // Name the dispatched slot so an escape walk can judge the receiver against every implementor.
-        if (!cxxSretReturn)
-            if (auto* dispatchCall = llvm::dyn_cast<llvm::CallBase>(callResult))
-                dispatchCall->setMetadata("cflat.iface-dispatch", llvm::MDNode::get(*context, {
+        // An sret slot keeps a name of its own: the retain walk still reads it as unknown.
+        if (auto* dispatchCall = llvm::dyn_cast<llvm::CallBase>(callResult))
+            dispatchCall->setMetadata(cxxSretReturn ? "cflat.iface-dispatch-sret" : "cflat.iface-dispatch",
+                llvm::MDNode::get(*context, {
                     llvm::MDString::get(*context, ifaceName), llvm::MDString::get(*context, methodInfo->Name),
                     llvm::MDString::get(*context, std::to_string(methodInfo->Parameters.size())) }));
         if (methodInfo->ReturnType.Pointer && !methodInfo->ReturnType.IsMove)
             callResult->setMetadata("cflat.borrowed-pointer-return", llvm::MDNode::get(*context, {}));
         unwindCallConsumedTemps_.clear();
+        NoteMoveIfaceCall(callResult);
         // Dispatch has no body to prove the callee borrows; keep retained join-arm temps.
         DropRetainedJoinArmPtrTemps(callResult);
         if (cxxSretRecipe.hasLowering)
@@ -7191,6 +7246,11 @@ llvm::Value* LLVMBackend::CallInterfaceMethod(llvm::Value* ifacePtr, const std::
             DiagnoseExplicitMoveToBorrowParam(SpellType(*this, TypeAndValue{ .TypeName = ifaceName })
                 + "." + methodName,
                 transferParams[i], callArgNVs[i]);
+        // BORSINK: a proven borrow at an interface method's `move T*` parameter.
+        for (size_t i = 0; i < transferParams.size() && i < callArgNVs.size(); i++)
+            if (transferParams[i].IsMove && transferParams[i].Pointer)
+                RecordBorrowSink(ifaceName + "." + methodName, transferParams[i].VariableName,
+                    callArgNVs[i].Primary);
         ApplyMoveParamTransfer(ifaceName + "." + methodName, transferParams, callArgNVs,
             true, false, false);
 

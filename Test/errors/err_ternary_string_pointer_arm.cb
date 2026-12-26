@@ -1,0 +1,52 @@
+// TERNARG: `string a = c ? *z : q` with `string* q` - no implicit string*->string, so the join
+// must refuse the pointer arm, not coerce it through operator string(char*).
+extern int main()
+{
+    expect_error("ternary branches have incompatible types 'string' and 'pointer'") {
+        string s0 = "hi";
+        string* z = &s0;
+        string* q = &s0;
+        string a = z != nullptr ? *z : q;
+    }
+    expect_error("ternary branches have incompatible types 'pointer' and 'string'") {
+        string s0 = "hi";
+        string* q = &s0;
+        bool k = true;
+        string a = k ? q : s0;
+    }
+    // The same join with no string destination, as a receiver, and nested in an arm.
+    expect_error("ternary branches have incompatible types 'string' and 'pointer'") {
+        string s0 = "hi";
+        string* q = &s0;
+        bool k = true;
+        auto a = k ? s0 : q;
+    }
+    expect_error("ternary branches have incompatible types 'string' and 'pointer'") {
+        string s0 = "hi";
+        string* q = &s0;
+        bool k = true;
+        int n = (int)(k ? s0 : q).length();
+    }
+    expect_error("ternary branches have incompatible types 'string' and 'pointer'") {
+        string s0 = "hi";
+        string* q = &s0;
+        bool k = true;
+        string a = k ? (k ? s0 : q) : "zz";
+    }
+    // Two string* arms into a string, as the plain store `a = q`.
+    expect_error("cannot convert 'string*' to 'string' implicitly") {
+        string s0 = "hi";
+        string* q = &s0;
+        string* r = &s0;
+        bool k = true;
+        string a = k ? q : r;
+    }
+    expect_error("cannot convert 'string*' to 'string' implicitly") {
+        string s0 = "hi";
+        string* q = &s0;
+        string* r = &s0;
+        bool k = true;
+        string a = default;
+        a = k ? q : r;
+    }
+}

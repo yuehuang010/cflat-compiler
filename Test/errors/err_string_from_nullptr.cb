@@ -104,3 +104,27 @@ expect_error("cannot initialize string 'mkT' from nullptr") {
     T mkT<T>() { return nullptr; }
     int tupsafeStringNullGenericReturn() { string s = mkT<string>(); return s.length(); }
 }
+
+// `string* ??` whose right side is no string value is refused at a string destination, as is a
+// pointer join: the joined string* would be read as chars.
+expect_error("cannot initialize string 'coalName' from nullptr") {
+    void coalStringNull(string* p) { string coalName = p ?? nullptr; }
+}
+
+expect_error("cannot convert 'string*' to 'string' implicitly") {
+    void coalStringPointer(string* p, string* q) { string value = p ?? q; }
+}
+
+expect_error("ternary branches have incompatible types 'string' and 'i8'") {
+    void coalStringNumber(string* p) { string value = p ?? 5; }
+}
+
+// STRCOAL call arguments: a `string*` pair joined into a by-value string parameter is refused like
+// its `?:` twin, not read as the chars of the string object through string(char*).
+int coalLenArg(string s) { return (int)s.length(); }
+expect_error("no overload of 'coalLenArg' matches the given arguments") {
+    int coalStringArgument(string* p, string* q) { return coalLenArg(p ?? q); }
+}
+expect_error("cannot convert 'string*' to 'string' implicitly") {
+    int coalStringTernaryArgument(int c, string* p, string* q) { return coalLenArg(c ? p : q); }
+}

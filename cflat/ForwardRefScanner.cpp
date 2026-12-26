@@ -1,4 +1,5 @@
 #include "MainListener.h"
+#include <llvm/Support/SaveAndRestore.h>
 
 static void RequireRecursiveWalkHeadroom(LLVMBackend* compiler,
                                          antlr4::ParserRuleContext* context)
@@ -3305,6 +3306,165 @@ void ForwardRefScanner::ValidateIsolatedIntegralPointerCasts(antlr4::tree::Parse
     validateCasts(validateCasts, tree);
 }
 
+// A value declared inside a generic (local, parameter, lambda parameter, case or loop variable, field,
+// method) whose name is a VALUE parameter of an enclosing generic is refused, as C++ refuses it: generic
+// values are compile-time macros that identifier lookup tries first, so the declaration would be ignored.
+// A field or method is refused only where its aggregate also reads the bare name: `f.K` works. Type parameters and
+// types of that name are found in type position and stay legal. Walks uninstantiated templates too.
+void ForwardRefScanner::ValidateGenericParameterHiding(antlr4::tree::ParseTree* tree)
+{
+    if (tree == nullptr) return;
+    std::vector<std::string> active;
+    auto pushValueParams = [&](CFlatParser::GenericTypeParametersContext* params) {
+        if (params == nullptr || params->typeParameterList() == nullptr) return;
+        for (auto* entry : params->typeParameterList()->typeParameterEntry())
+            if (auto* value = entry->valueParameterDeclaration(); value != nullptr && value->Identifier() != nullptr)
+                active.push_back(value->Identifier()->getText());
+    };
+    // The aggregate a declaration is a member of; nullptr for a local. An unnamed aggregate member is
+    // transparent: its fields belong to the aggregate around it.
+    auto memberOwner = [](antlr4::tree::ParseTree* site) -> antlr4::ParserRuleContext* {
+        for (auto* node = site->parent; node != nullptr; node = node->parent)
+        {
+            if (RuleAs<CFlatParser::CompoundStatementContext>(node)) return nullptr;
+            if (auto* sd = RuleAs<CFlatParser::StructDefinitionContext>(node)) return sd;
+            if (auto* cd = RuleAs<CFlatParser::ClassDefinitionContext>(node)) return cd;
+            if (auto* nested = RuleAs<CFlatParser::NestedAggregateFieldContext>(node)) return nested;
+            if (auto* inner = RuleAs<CFlatParser::AnonymousAggregateMemberContext>(node);
+                inner != nullptr && inner->directDeclarator() != nullptr)
+                return inner;
+        }
+        return nullptr;
+    };
+    auto rebinds = [](CFlatParser::GenericTypeParametersContext* params, const std::string& name) {
+        if (params == nullptr || params->typeParameterList() == nullptr) return false;
+        for (auto* entry : params->typeParameterList()->typeParameterEntry())
+        {
+            auto* value = entry->valueParameterDeclaration();
+            if (value != nullptr ? value->Identifier() != nullptr && value->Identifier()->getText() == name
+                                 : entry->typeSpecifier() != nullptr && entry->typeSpecifier()->getText() == name)
+                return true;
+        }
+        return false;
+    };
+    // A bare read of `name` in a body or member initializer below node, outside `own` (the member itself),
+    // nested types and generic methods that declare the name again.
+    auto readBare = [&](auto&& self, antlr4::tree::ParseTree* node, antlr4::tree::ParseTree* own,
+                        const std::string& name, bool inCode) -> bool {
+        for (auto* child : node->children)
+        {
+            if (child == own || RuleAs<CFlatParser::StructDefinitionContext>(child) != nullptr
+                || RuleAs<CFlatParser::ClassDefinitionContext>(child) != nullptr
+                || RuleAs<CFlatParser::NestedAggregateFieldContext>(child) != nullptr)
+                continue;
+            if (auto* inner = RuleAs<CFlatParser::AnonymousAggregateMemberContext>(child);
+                inner != nullptr && inner->directDeclarator() != nullptr)
+                continue;
+            if (auto* fn = RuleAs<CFlatParser::FunctionDefinitionContext>(child);
+                fn != nullptr && rebinds(fn->genericTypeParameters(), name))
+                continue;
+            const bool code = inCode || RuleAs<CFlatParser::CompoundStatementContext>(child) != nullptr
+                || RuleAs<CFlatParser::InitializerContext>(child) != nullptr
+                || RuleAs<CFlatParser::ArgumentExpressionListContext>(child) != nullptr; // base constructor call
+            if (code && RuleAs<CFlatParser::PrimaryExpressionContext>(child) != nullptr && child->getText() == name)
+                return true;
+            // `(K) + 1` parses as a cast to a type K; a value parameter there is a read.
+            if (auto* cast = RuleAs<CFlatParser::CastExpressionContext>(child);
+                code && cast != nullptr && cast->castTypeName() != nullptr && cast->castTypeName()->getText() == name)
+                return true;
+            if (self(self, child, own, name, code)) return true;
+        }
+        return false;
+    };
+    auto isActive = [&](const std::string& name) {
+        return !name.empty() && std::find(active.begin(), active.end(), name) != active.end();
+    };
+    auto checkBinder = [&](antlr4::ParserRuleContext* site, const std::string& name) {
+        if (!isActive(name)) return;
+        MainListener::LogErrorContext(compilerLLVM, site, compilerLLVM->LocalizeMessage(
+            "'{}' hides the generic parameter '{}'; use another name", { name, name }),
+            compilerLLVM->GetSourceFilePath());
+    };
+    // A member is reachable as `obj.K`, so it is refused only where its aggregate also reads the bare name.
+    // `own` is the subtree of the member's own declaration.
+    auto checkMember = [&](antlr4::ParserRuleContext* site, antlr4::ParserRuleContext* own, const std::string& name) {
+        if (!isActive(name)) return;
+        auto* owner = memberOwner(own);
+        if (owner == nullptr || readBare(readBare, owner, own, name, false)) checkBinder(site, name);
+    };
+    auto isConstructor = [&](CFlatParser::FunctionDefinitionContext* fn, const std::string& name) {
+        auto* owner = memberOwner(fn);
+        auto* sd = RuleAs<CFlatParser::StructDefinitionContext>(owner);
+        auto* cd = RuleAs<CFlatParser::ClassDefinitionContext>(owner);
+        auto* declared = sd != nullptr ? sd->directDeclarator() : cd != nullptr ? cd->directDeclarator() : nullptr;
+        return declared != nullptr && getDirectDeclName(declared) == name;
+    };
+    auto checkDeclarators = [&](CFlatParser::InitDeclaratorListContext* list) {
+        if (list == nullptr) return;
+        for (auto* init : list->initDeclarator())
+            if (init->declarator() != nullptr)
+                checkMember(init->declarator(), init, getDirectDeclName(init->declarator()->directDeclarator()));
+    };
+    auto walk = [&](auto&& self, antlr4::tree::ParseTree* node) -> void {
+        if (node == nullptr) return;
+        const size_t mark = active.size();
+        if (auto* fn = RuleAs<CFlatParser::FunctionDefinitionContext>(node))
+        {
+            const std::string name = fn->directDeclarator() != nullptr ? getDirectDeclName(fn->directDeclarator()) : "";
+            if (isActive(name) && !isConstructor(fn, name)) checkMember(fn, fn, name);
+            pushValueParams(fn->genericTypeParameters());
+        }
+        else if (auto* sd = RuleAs<CFlatParser::StructDefinitionContext>(node))
+            pushValueParams(sd->genericTypeParameters());
+        else if (auto* cd = RuleAs<CFlatParser::ClassDefinitionContext>(node))
+            pushValueParams(cd->genericTypeParameters());
+        else if (auto* nested = RuleAs<CFlatParser::NestedAggregateFieldContext>(node))
+        {
+            if (auto* field = nested->directDeclarator(1))
+                checkMember(field, nested, getDirectDeclName(field));
+        }
+        else if (auto* inner = RuleAs<CFlatParser::AnonymousAggregateMemberContext>(node))
+        {
+            if (inner->directDeclarator() != nullptr)
+                checkMember(inner->directDeclarator(), inner, getDirectDeclName(inner->directDeclarator()));
+        }
+        else if (auto* param = RuleAs<CFlatParser::ParameterDeclarationContext>(node))
+        {
+            if (param->declarator() != nullptr)
+                checkBinder(param, getDirectDeclName(param->declarator()->directDeclarator()));
+        }
+        else if (auto* lambdaParam = RuleAs<CFlatParser::LambdaParamContext>(node))
+        {
+            if (lambdaParam->Identifier() != nullptr)
+                checkBinder(lambdaParam, lambdaParam->Identifier()->getText());
+        }
+        else if (auto* arm = RuleAs<CFlatParser::LabeledStatementContext>(node))
+        {
+            if (arm->typeSpecifier() != nullptr && arm->Identifier() != nullptr)
+                checkBinder(arm, arm->Identifier()->getText());
+        }
+        else if (auto* loop = RuleAs<CFlatParser::IterationStatementContext>(node))
+        {
+            if (loop->In() != nullptr && loop->Identifier() != nullptr)
+                checkBinder(loop, loop->Identifier()->getText());
+        }
+        else if (auto* forDecl = RuleAs<CFlatParser::ForDeclarationContext>(node))
+            checkDeclarators(forDecl->initDeclaratorList());
+        else if (auto* decl = RuleAs<CFlatParser::DeclarationContext>(node))
+            checkDeclarators(decl->initDeclaratorList());
+        else if (auto* destr = RuleAs<CFlatParser::DestructuringDeclarationContext>(node))
+        {
+            for (auto* entry : destr->destructuringEntry())
+                if ((entry->declarationSpecifiers() != nullptr || destr->Auto() != nullptr)
+                    && entry->Identifier() != nullptr)
+                    checkBinder(destr, entry->Identifier()->getText());
+        }
+        for (auto* child : node->children) self(self, child);
+        active.resize(mark);
+    };
+    walk(walk, tree);
+}
+
 void ForwardRefScanner::PreRegisterRenameAliases(antlr4::RuleContext* ctx) {
         for (auto* child : ctx->children)
         {
@@ -3407,6 +3567,12 @@ LLVM_ATTRIBUTE_NOINLINE static void ResolveDefaultedCxxAliasTypeArgumentForScan(
 std::string ForwardRefScanner::ResolveForwardTypeArg(CFlatParser::TypeParameterEntryContext* entry) {
         if (entry->shiftExpression() != nullptr && entry->typeSpecifier() == nullptr)
         {
+            // The scan has no frames: a const local in the operand (`G<J + 0>`) resolves lexically.
+            const LexicalConstTypeParser parseType =
+                [this](CFlatParser::DeclarationSpecifiersContext* d) -> LLVMBackend::TypeAndValue {
+                    return ParseDeclarationSpecifiers(d);
+                };
+            LexicalConstParserScope lexicalScope(&parseType);
             auto folded = FoldCompileTimeValueArgSpelling(Compiler(entry), entry->shiftExpression(), /*fromScanner*/ true);
             if (!folded)
                 return "0";
@@ -4268,6 +4434,18 @@ void ForwardRefScanner::PreRegisterCppStructNames(antlr4::RuleContext* ctx)
             for (auto* ext : tu->externalDeclaration()) visitExternal(ext, {});
 }
 
+bool ForwardRefScanner::RecursesFromUntakenArm(antlr4::ParserRuleContext* use)
+{
+        if (!inUntakenArm_ || provisionalAliasChain_ == nullptr) return false;
+        return MentionsExpandingGeneric(use,
+            [&](const std::string& base, antlr4::ParserRuleContext* site)
+            {
+                return GenericTemplateState::Names(provisionalAliasChain_,
+                    ResolveGenericTemplateBaseAtUse(Compiler(site), base, site, base));
+            },
+            [&](const std::string& name) { return scanTypeSubstitutions_.count(name) != 0; });
+}
+
 void ForwardRefScanner::ScanGenericTypeUses(antlr4::RuleContext* ctx,
                                             const std::unordered_set<std::string>* localEnumNames) {
         RequireRecursiveWalkHeadroom(compilerLLVM,
@@ -4293,6 +4471,14 @@ void ForwardRefScanner::ScanGenericTypeUses(antlr4::RuleContext* ctx,
                 // No evidence of a generic TYPE template by this name anywhere: pre-declaring an
                 // opaque shell here would suppress the `unknown type` diagnostic the use is owed.
                 if (!compiler->AnyGenericTypeTemplateNamed(baseName)) return;
+                // The type specifier or primary expression that spells these arguments.
+                for (auto* up = genericParams->parent; up != nullptr && inUntakenArm_; up = up->parent)
+                    if (RuleAs<CFlatParser::TypeSpecifierContext>(up) != nullptr
+                        || RuleAs<CFlatParser::PrimaryExpressionContext>(up) != nullptr)
+                    {
+                        if (RecursesFromUntakenArm(static_cast<antlr4::ParserRuleContext*>(up))) return;
+                        break;
+                    }
                 if (GenericArgumentsNeedFunctionLocalEnumDeferral(
                         genericParams, localEnumNames, compiler,
                         &compiler->gts.scannedNonLocalEnumNames,
@@ -4400,6 +4586,7 @@ void ForwardRefScanner::ScanGenericTypeUses(antlr4::RuleContext* ctx,
                         // Undecidable at scan time: no arm's alias may bind, so every arm scans in
                         // a frame of its own - the main pass stays the only one that decides.
                         LLVMBackend::AliasScopeGuard armAliasScope(compilerLLVM);
+                        llvm::SaveAndRestore undecidedScope(inUntakenArm_, true);
                         ScanGenericTypeUses(ruleCtx, localEnumNames);
                         continue;
                     }
@@ -4411,7 +4598,10 @@ void ForwardRefScanner::ScanGenericTypeUses(antlr4::RuleContext* ctx,
                     ScanGenericTypeUses(sel->expression(), localEnumNames);
                     if (dead != nullptr)
                     {
+                        // Its aliases stay in their own frame; its uses are scanned as on master
+                        // except one that expands a template already active in the chain (see inUntakenArm_).
                         LLVMBackend::AliasScopeGuard deadArmAliasScope(compilerLLVM);
+                        llvm::SaveAndRestore deadArmScope(inUntakenArm_, true);
                         ScanGenericTypeUses(dead, localEnumNames);
                     }
                     if (taken != nullptr) ScanGenericTypeUses(taken, localEnumNames);
@@ -5879,9 +6069,19 @@ bool ForwardRefScanner::ScanTemplateAggregateAliases(const std::string& owner, c
             params.push_back(gid->Identifier()->getText());
         }
         if (params.size() != args.size()) return false;
+        // A signature that names its own template (R<R<T>>* in R<T>) adds an owner per level. The scan
+        // does not evaluate `if const`, so it only stops; instantiation reports a really endless one.
+        const auto ownerChain = GenericTemplateState::Extend(provisionalAliasChain_, base, args);
+        if (!GenericTemplateState::WithinLimits(*ownerChain, GenericTemplateState::kMaxGrownTypes)) return false;
         if (std::none_of(provisionalAliasOwners_.begin(), provisionalAliasOwners_.end(),
                          [&](const auto& seen) { return seen.owner == owner; }))
-            provisionalAliasOwners_.push_back({ owner, base, args });
+        {
+            // The scan is breadth first: two growing uses per body double the owners at every level.
+            constexpr size_t kMaxGrownOwners = 2048;
+            if (ownerChain->grown > 2 && ++provisionalGrownOwners_ > kMaxGrownOwners) return false;
+            provisionalAliasOwners_.push_back({ owner, base, args, ownerChain });
+        }
+        llvm::SaveAndRestore chainScope(provisionalAliasChain_, ownerChain);
         std::string ns;
         if (auto it = scannedGenericAggregateNs_.find(base); it != scannedGenericAggregateNs_.end())
             ns = it->second;
@@ -5930,6 +6130,10 @@ void ForwardRefScanner::RefreshProvisionalAggregateAliases() {
         {
             const auto entry = provisionalAliasOwners_[i];
             if (compilerLLVM->provisionalAggregateAliasScopes_.count(entry.owner) != 0)
+            {
+                // The owner's scan runs under its ancestors, so its new owners extend its chain.
+                llvm::SaveAndRestore chainScope(provisionalAliasChain_, entry.chain->parent);
                 ScanTemplateAggregateAliases(entry.owner, entry.base, entry.args, /*scanSignatures*/ true);
+            }
         }
 }

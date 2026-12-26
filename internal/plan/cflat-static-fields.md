@@ -1,11 +1,23 @@
 # CFlat `static` struct fields: shared storage
 
-Status: phase 1 LANDED ac2818e5f (2026-12-22): non-generic structs, constant initializers, arrays of scalars; one global per owner, out
-of the layout, across files; doc/LANGUAGE.md Structs. Kept per instance, as before: owning types and dynamic initializers (phase 3),
-a static that implements an interface field or shares a nested type's name, an initializer whose
-constness is not proven (C macros, same-file aliases, structs with named defaults), types nested deeper than 32.
-`p?.n` on null reads 0 as documented; `static int v[3];` (C declarator) stays refused as for globals. Phase 2 LANDED 36214d1f5 (box 23 STATGEN): one storage
-per instantiation, merged across files. Also per instance: `function<>` values, statics of `[cpp]` / winrt owners. Next: phase 3.
+Status: phases 1-4 DONE (phase 1 ac2818e5f, phase 2 36214d1f5; phase 3 STATDYN 45f225c1f; phase 4 STATNEST r1-r5).
+Phase 3: a static data member is one storage per owner (per instantiation) when the file-scope global path builds it with
+the right value. A run-time initializer (scalar, pointer, plain struct) runs once before `main`, in declaration order,
+through the GLOBDYN list. An owning type without a written constructor (`string`, `unique`, `list<T>`, a struct with a
+destructor) follows the globals ruling, so what a global refuses the static refuses; these are the only new refusals.
+Still per instance: a type with a written constructor (own, base or contained field) when default construction runs one or
+the value is not proven to convert (same type, exact parameter type, non-zero literal of its kind); a `const` without an initializer;
+a non-owning type whose default construction is not a constant (call, sibling, non-const global or const pointer / float
+field default, `&&` / `||`, array of interface classes without a constant list); an interface class holding a struct array
+field (owning: only with `default` / `{}`, BucketAllocator, which no global folds); C record / `function<>` / scalar `simd`
+fields (`function<>` only with an initializer), a field list with a run-time value; a type owning only through `if const` with
+unproven defaults; a non-owning array that is not all constants; `simd` other than none / `default`; a pointer from a
+literal (`= 0`); interface / view not naming a file-scope object / array; an initializer naming an instance field, method
+or `this`; a static that implements an interface field or shares a nested type's name; `function<>` values, function
+pointers, `using` aliases; statics of `[cpp]` / winrt owners. A comma
+declaration is decided as a whole. `lock` clause statics and field initializer lists of non-generic types are refused.
+Imported types carry their traits in StructData.StaticTraits (in the --init cache).
+Open: `thread_local static` (wanted?); static member functions are not part of this plan.
 
 ## Ruling
 
@@ -31,10 +43,22 @@ constexpr / const statics; runtime reads go through the C++ symbol).
    `b.value == 9`, `Spec.value == 9`, `sizeof(Spec) == 4`.
 2. Generic structs: one storage per instantiation (`Box<int>.count` and `Box<long>.count` are distinct), merged
    across modules that instantiate the same type.
-3. Non-constant initializers and owning types: initialization order and the globals ruling applied to a static
-   member (`unique T*`, `string`, a struct with a destructor).
-4. Surfaces: namespace-qualified and aliased owners, a static inside a nested struct, LSP hover / completion,
-   `--symbol-dump`, and the Structs section of `doc/LANGUAGE.md`.
+3. DONE (STATDYN r1/r2): non-constant initializers and owning types under the globals ruling.
+4. DONE (STATNEST r1): a static inside a nested struct (any depth, generic and namespaced owners, `using` aliases),
+   LSP hover / go-to-definition / completion for statics. Open: `--symbol-dump` of a nested static not checked.
+   DONE (STATNEST r2): nest statics emitted in source order across the nest (no per-instance exception); `O.n` and
+   bare outer statics from nested bodies (innermost, then outward; a bare name now beats a same-named global);
+   `B<bool>.I` spelled alone builds the instance first. Open: LSP bare outer static from a nested body.
+   DONE (STATNEST r3): the bare-name walk stops at the first struct with ANY member of the name (inner method,
+   field, nested type or static beats an outer static; the `static` method twin too). A nested struct's default
+   constructor is queued with the nest's statics, so `int k = n + 1;` reads a bare outer or own static.
+   DONE (STATNEST r4): nested constructors and bodies compile right after the nest's statics, before the outer's own,
+   in the order of a nest without statics. A nested generic instance owns its statics; a refused nest drops its
+   waiting members. r5: a waiting body reopens every enclosing generic instance, not only its own.
+   Newly refused in a nested struct, as at top level: `static P p = { a = 5 };` on a plain type (a file-scope global
+   refuses it too), `static int a[3];` and a static inside a `lock` clause; they were per object before.
+   Open: an outer static's initializer now runs ahead of the nested bodies in compile order.
+   Open: C++ base members (a `[cpp]` struct with a C++ base) not probed; `using` alias names are not in the walk.
 
 ## Open questions (ask before the phase that needs them)
 

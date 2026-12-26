@@ -1,0 +1,20 @@
+// Two growing uses in one class double the instances at every level: the scan before code generation
+// stops by their number, and the first chain is refused. Without that the compiler never ends. The
+// method instances are drained after the file's statements, so the expectation covers the file.
+
+expect_error("levels deep through its own body");
+
+struct FanItem<A, B> { A a = default; B b = default; };
+
+class FanSeq<T>
+{
+    T v = default;
+    FanSeq<FanItem<T, int>>* chunk() { return nullptr; }
+    FanSeq<FanItem<int, T>>* indexed() { return nullptr; }
+};
+
+int useFan()
+{
+    FanSeq<int> s;
+    return 0;
+}

@@ -2,6 +2,8 @@
 // between two named locals, a by-value parameter moved into a local, and a throw between the
 // local's construction and its return. Header-only; counts are read back by test_cpp_interop_bridge.cb.
 // Oracle: the same shapes in plain C++ under clang++ -std=c++20 (counts pinned by the legs).
+#include <initializer_list>
+#include <memory>
 #include <string>
 namespace retelide {
 struct RS_Stats {
@@ -69,4 +71,25 @@ struct MoveOnly {
 };
 struct Text { std::string value; Text(std::string text) : value(text) {} };
 struct Throwing { int value; Throwing(int x) : value(x) { if (x < 0) throw x; } };
+// CXXLIST3 (sole call element into a by-value class parameter; clang builds the call in the parameter).
+struct Val { int value; Val(int n) : value(n) { ++Stats::ctor; } Val(const Val& o) : value(o.value) { ++Stats::copy; }
+    Val(Val&& o) noexcept : value(o.value) { ++Stats::move; } ~Val() { ++Stats::dtor; } };
+struct ValHolder { int value; ValHolder(Val v) : value(v.value) {} };
+struct NoMove { int value; NoMove(int n) : value(n) { ++Stats::ctor; } NoMove(const NoMove&) = delete;
+    NoMove(NoMove&&) = delete; ~NoMove() { ++Stats::dtor; } };
+struct NoMoveHolder { int value; NoMoveHolder(NoMove n) : value(n.value) {} };
+struct ExplicitValHolder { int value; explicit ExplicitValHolder(Val v) : value(v.value) {} };
+struct ListValHolder { int value; ListValHolder(Val v) : value(v.value) {}
+    ListValHolder(std::initializer_list<Val> l) : value(100 + (int)l.size()) {} };
+struct UniqueHolder { int value; UniqueHolder(std::unique_ptr<int> p) : value(*p) {} };
+struct ThrowValHolder { int value; ThrowValHolder(Val v) : value(v.value) { if (v.value < 0) throw 1; } };
+inline Val val_make(int n) { return Val(n); }
+// Neither copyable nor movable, buildable from a Val: a call returning it must land in the return slot.
+struct FixedVal { int value; FixedVal(Val v) : value(v.value) {} FixedVal(const FixedVal&) = delete; FixedVal(FixedVal&&) = delete;
+    ~FixedVal() {} };
+// A C++ base whose static method is called unqualified from a derived struct.
+struct FixedBase { int b = 0; static FixedVal mk(int n) { return FixedVal(Val(n + 80)); } virtual ~FixedBase() {} };
+inline FixedVal fixed_make(int n) { return FixedVal(Val(n)); }
+inline NoMove nomove_make(int n) { return NoMove(n); }
+inline std::unique_ptr<int> unique_make(int n) { return std::make_unique<int>(n); }
 }

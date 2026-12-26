@@ -1,0 +1,10 @@
+// $cursor line=7 col=40
+// $expect hover contains="int Outer.Inner.count"
+struct Outer {
+    struct Inner {
+        static int count = 4;
+        int k = 0;
+        int get() { return count; }
+    };
+};
+extern int main() { return Outer.Inner.count; }

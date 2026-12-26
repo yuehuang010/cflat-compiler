@@ -1,0 +1,2 @@
+// $expect no_diagnostic
+extern int main() { unique<int> u = new int(4); return *u - 4; }

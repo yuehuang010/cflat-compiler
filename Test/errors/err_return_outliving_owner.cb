@@ -1,0 +1,120 @@
+// Returning a whole global or 'static' local by value copies it when the type copies (the copy
+// is the one `T x = g;` makes) and is refused otherwise: the storage outlives the call, so a move
+// out of it would leave it empty for the next entry. The refusal text is the one the unique
+// pointer form (`unique N* get() { return u; }`) gives. A struct with a unique field, a
+// stringbuilder, a channel and a `move` interface value are not copyable; a list of unique
+// pointers refuses in its own copy(), which is reported once per element type, so its expectation
+// is a file-scope bare form and both list returns share it. The `return move g;` and borrowing
+// `IV get()` forms stay legal (see Test/test_move.cb and the STATRET legs in Test/test_basic.cb).
+
+import "cruntime.cb";
+import "list.cb";
+import "channel.cb";
+import cpp "cpp_interop_statret.h";
+
+struct N { int v = 0; N(int a) { v = a; } ~N() { v = -7; } };
+struct R { unique N* u = default; int k = 0; };
+interface IV { int g(); };
+R gr;
+stringbuilder gs;
+channel<int> gc;
+move IV gi;
+
+struct Q { static move IV s; };
+
+expect_error("cannot consume owning value 'gr' out of storage that outlives this function") {
+    R getR() { return gr; }
+}
+
+expect_error("cannot consume owning value 's' out of storage that outlives this function") {
+    R getRs() { static R s; return s; }
+}
+
+expect_error("cannot consume owning value 'gs' out of storage that outlives this function") {
+    stringbuilder getSB() { return gs; }
+}
+
+expect_error("cannot consume owning value 'b' out of storage that outlives this function") {
+    stringbuilder getSBs() { static stringbuilder b; return b; }
+}
+
+expect_error("cannot consume owning value 'gc' out of storage that outlives this function") {
+    channel<int> getC() { return gc; }
+}
+
+expect_error("cannot consume owning value 'c' out of storage that outlives this function") {
+    channel<int> getCs() { static channel<int> c; return c; }
+}
+
+expect_error("cannot consume owning value 'gi' out of storage that outlives this function") {
+    move IV getI() { return gi; }
+}
+
+expect_error("cannot consume owning value 's' out of storage that outlives this function") {
+    move IV getIs() { static move IV s; return s; }
+}
+
+expect_error("cannot consume owning value 'Q.s' out of storage that outlives this function") {
+    move IV getIf() { return Q.s; }
+}
+
+// A `move` interface return takes only an object the function owns: a plain interface or unique
+// pointer in outliving storage is refused too, through a parent type and on every `?:` arm.
+interface IB { int h(); };
+interface IW : IB { int g(); };
+class K : IW { int g() { return 1; } int h() { return 2; } };
+IW gp;
+move IW gw;
+move IW gw2;
+unique K* gk;
+IW[2] ga;
+
+expect_error("cannot consume owning value 'gp' out of storage that outlives this function") {
+    move IW getPlain() { return gp; }
+}
+
+expect_error("cannot consume owning value 'gw' out of storage that outlives this function") {
+    move IB getParent() { return gw; }
+}
+
+expect_error("cannot consume owning value 'gw2' out of storage that outlives this function") {
+    move IW pick(int c) { return c > 0 ? new K() : gw2; }
+}
+
+expect_error("cannot consume owning value 'gw' out of storage that outlives this function") {
+    move IB pickBoth(int c) { return c > 0 ? gw : gw2; }
+}
+
+expect_error("cannot consume owning value 'gk' out of storage that outlives this function") {
+    move IW getUnique() { return gk; }
+}
+
+expect_error("cannot consume owning value 'gk' out of storage that outlives this function") {
+    move IW pickUnique(int c) { return c > 0 ? new K() : gk; }
+}
+
+expect_error("cannot consume owning value 'ga' out of storage that outlives this function") {
+    move IW getElement() { return ga[1]; }
+}
+
+expect_error("cannot consume owning value 'gp' out of storage that outlives this function") {
+    move IW assignThenReturn() { return gp = new K(); }
+}
+
+// A move-only C++ class static is refused like `statret.Only x = s;`, never moved out.
+expect_error("cannot copy C++ class 'statret.Only' into the return slot") {
+    statret.Only getOnly() { static statret.Only s; return s; }
+}
+
+list<unique N*> gl;
+
+expect_error("cannot copy a list of unique elements");
+list<unique N*> getL() { return gl; }
+list<unique N*> getLs() { static list<unique N*> l; return l; }
+
+extern int main()
+{
+    list<unique N*> a = getL();
+    list<unique N*> b = getLs();
+    return 0;
+}

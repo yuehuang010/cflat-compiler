@@ -145,3 +145,12 @@ clang equal). STILL OPEN: a class with neither copy nor move constructor (`retur
 constructor" (clang accepts, prints 6); three attempts (scoped brace-call capture, declaration return-temp recovery, return-slot sret
 scope) did not reach it. Notes: scratch/repro_keep/cxxlist2/ (report + matrix).
 Also open (same as master): a call through a Lambda local inside the return braces (`return {fn(8)};`) is still moved (c1 mv1 d2; clang mv0 d1).
+CXXLIST3 (box 23): `return {f()};` where f returns ANOTHER class now builds f's result in the constructor's by-value parameter, as the
+declaration form does (an immovable or move-only argument class is accepted). A struct's own method hiding a namespace function of the
+same name is honoured in both forms. STILL OPEN, return and declaration alike, each one extra move with the right value unless noted:
+a callee overloaded on class and non-class results (`PO {ov(3)}`; also any unrelated method of that name), a parenthesized call
+(`{(f())}`), a closure or generic callee, a callee taking a class argument (`{g(pb.PL(2))}`), an initializer_list constructor,
+`{{nm()}}` refused. Also refused, clang accepts: `return {f()};` / `T z = {f()};` where f returns T itself and T has a deleted move
+constructor and NO user destructor (`struct F { int v; F(V); F(F&&) = delete; };`); with a destructor it works.
+A bare callee that is also a static, generic or C++-base static member of the enclosing struct: the return form uses the old path (right
+value); the declaration form `T z = {mk(..)};` still judges by the other overloads (an extra copy, or refused for an immovable T).

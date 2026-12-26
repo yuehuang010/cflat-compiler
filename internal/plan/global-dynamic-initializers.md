@@ -14,7 +14,11 @@ at run time, `std.initializer_list`, and `thread_local` class globals with an in
 anonymous struct / union member ahead of a reference member reads 0; `RH b = {a.r, 1};` and `RH g = {*p, 1};` are refused; a
 `std::function` reference member whose signature has a reference parameter, a pointer to const, a function pointer or another
 `std::function` is refused at its read (REFMEM, 8b417300c): the closure type cannot name that C++ class.
-Phase 3 not started.
+Phase 3 LANDED (GLOBOWN round 1, steps A-D on fix/globown): owning globals and statics (`string`, `unique T*`, `unique<T>`,
+destructor structs) from a call, `new`, a constructor, a concatenation, designated or container brace lists, and owning
+fixed arrays (positional) run once before `main`, in declaration order. Still refused: an inferred view of owning elements
+(`string[] v = {...}`), a positional struct list with a run-time value (`N g = {seed()}`), a plain CFlat struct designated
+list with a run-time value, and a `unique<T>[N]` brace list with call elements (the local refuses it too).
 Ruled 2026-12-05 (maintainer accepted the rule-issues pick). Issues:
 `internal/issue/p3/cpp-capturing-closure-to-std-function.md` (file-scope `std.function`),
 `internal/issue/p3/cpp-class-converting-ctor-global-init-and-interface-copy.md` item 1. Related plan:

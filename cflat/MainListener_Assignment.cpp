@@ -1191,13 +1191,15 @@ LLVMBackend::NamedVariable MainListener::ParseAssignmentExpressionNamedRest(
                     result.TypeAndValue.PointerDepth = joinShape.pointerDepth;
                     result.TypeAndValue.ElemPointer = joinShape.elemPointer;
                 }
-                // One class at one depth: a `?:` call argument (`??`: C++ class only), or a native struct
-                // join with no typed destination (auto, deref, `->`), is that class pointer; typed ones convert per arm.
+                // One class at one depth: a `?:` / `??` call argument, or a native struct join with no typed
+                // destination (auto, deref, `->`), is that class pointer; typed ones convert per arm. A `??`
+                // over a class with interfaces stays unnamed: a pointer overload beats the boxed one there.
                 else if (joinShape.value == result.Primary && !joinShape.joinClassPointee.empty()
                          && InferTernaryArmType(result.Primary).TypeName.empty()
                          && ((inCallArgument_ && IsCallArgumentThroughParens(ctx)
                               && (condCtx->Question() != nullptr
-                                  || compilerLLVM->IsCxxRecord(joinShape.joinClassPointee)))
+                                  || compilerLLVM->IsCxxRecord(joinShape.joinClassPointee)
+                                  || compilerLLVM->GetDataStructure(joinShape.joinClassPointee).Interfaces.empty()))
                              || (!(inCallArgument_ && IsCallArgumentThroughParens(ctx))
                                  && !compilerLLVM->IsCxxRecord(joinShape.joinClassPointee)
                                  && (declExpectedType.TypeName.empty()
@@ -2241,6 +2243,16 @@ private:
         return false;
     }
 };
+
+// SINKOWN r2 b6: the root object of an element address through nested array/field GEPs (`a[1][0]`,
+// `h.a[i]`). A pointer load stops the walk, so an array reached through a pointer keeps its old rule.
+static llvm::Value* RootOfElementGepChain(llvm::Value* address)
+{
+    llvm::Value* base = address->stripPointerCasts();
+    while (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(base))
+        base = gep->getPointerOperand()->stripPointerCasts();
+    return base;
+}
 
 static llvm::Value* UntagClosureEnv(llvm::Value* value)
     {
@@ -8818,6 +8830,8 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                     !namedVar.TypeAndValue.Pointer && compiler->IsCxxRecord(namedVar.TypeAndValue.TypeName));
                 return ParseAssignmentExpressionNamed(assignCtx);
             }();
+            if (operatorText == "=" && !namedVar.TypeAndValue.Pointer && NamedVarIsString(namedVar))
+                compiler->OwnTempReceiverView(rightNV);
             // Plan converting-constructors.md phase 2: a native `t = u;` is `t = T(u);`. Point 2:
             // a native `operator=(U)` wins; its dispatch does not exist yet, so the refusal stays.
             const std::string assignedType = operatorText == "=" && !namedVar.TypeAndValue.Pointer
@@ -11095,16 +11109,54 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
             // later assignment supplies a borrow, release the old box first and clear that bit so
             // scope exit does not release the borrowed source. A concrete pointer upcast may have
             // transferred ownership while boxing, so include that value-keyed fact as well.
+            // A `move IV` parameter or local rebinds like a `move T*`: drop the old box, then the
+            // runtime owner bit records whether the new value is owned.
+            const bool destDeclaredMoveIface = operatorText == "=" && namedVar.FieldName.empty()
+                && namedVar.TypeAndValue.IsFatInterfaceValue() && destination != rightNV.Storage
+                && compiler->FindDeclaredMoveInterfaceBinding(destination) != nullptr;
+            llvm::Value* ifaceSourceSlot = compiler->InterfaceSourceSlot(rightNV);
+            const bool sourceIsDeclaredMoveIface = ifaceSourceSlot != destination
+                && compiler->FindDeclaredMoveInterfaceBinding(ifaceSourceSlot) != nullptr;
+            // `x = i` hands the box over only when `x` outlives `i`; else `x` just views it.
+            const bool adoptsDeclaredMoveIface = sourceIsDeclaredMoveIface
+                && compiler->SlotDiesBefore(ifaceSourceSlot, destination);
+            if (destDeclaredMoveIface)
+            {
+                compiler->DropDeclaredMoveInterfaceForStore(destination, right);
+                const auto* boxed = compiler->FindInterfaceBoxByFatValue(right);
+                const bool explicitMove = rightNV.TypeAndValue.IsMove
+                    && TopLevelMoveExpression(assignCtx) != nullptr && !rightNV.IsBorrowed;
+                const bool handsOver = sourceIsDeclaredMoveIface
+                    && !compiler->SlotDiesBefore(destination, ifaceSourceSlot);
+                const bool owned = heapBoxedProducedTemp || handsOver || explicitMove
+                    || (boxed != nullptr && (boxed->OwnershipTransferred
+                        || (boxed->DataPointer != nullptr && compiler->IsOwnedNewTemp(boxed->DataPointer))))
+                    || compiler->FindOwnedReturnEntry(rightNV.Primary) != nullptr
+                    || AsDirectNew(assignCtx) != nullptr;
+                if (explicitMove && rightNV.Storage != nullptr
+                    && rightNV.TypeAndValue.IsFatInterfaceValue())
+                {
+                    compiler->builder->CreateStore(
+                        llvm::Constant::getNullValue(compiler->GetFatPtrType()), rightNV.Storage);
+                    if (!rightNV.CallerName.empty()) compiler->MarkVariableMoved(rightNV.CallerName);
+                }
+                compiler->StoreDeclaredMoveInterfaceOwns(destination, owned);
+                if (handsOver)
+                    compiler->StoreDeclaredMoveInterfaceOwns(ifaceSourceSlot, false);
+            }
+
             bool destPlainInterfaceLocal = operatorText == "="
                 && namedVar.TypeAndValue.IsFatInterfaceValue()
                 && !namedVar.TypeAndValue.IsUnique
                 && namedVar.FieldName.empty() && !namedVar.CallerName.empty()
                 && llvm::isa_and_nonnull<llvm::AllocaInst>(destination)
-                && destination != rightNV.Storage;
+                && destination != rightNV.Storage && !destDeclaredMoveIface;
             if (destPlainInterfaceLocal)
             {
                 if (namedVar.IsOwning)
                     compiler->DropValue(namedVar);
+                // A copy of an owner is a borrow of it; anything else retires the copy tag.
+                compiler->ClearOwningLocalBorrow(namedVar.CallerName);
 
                 const auto* boxedRecord = compiler->FindInterfaceBoxByFatValue(right);
                 bool boxedOwnershipTransferred = boxedRecord != nullptr
@@ -11117,6 +11169,7 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                     compiler->FindOwnedReturnEntry(rightNV.Primary) != nullptr
                     || (srcIsOwnedForUniqueIface && TopLevelMoveExpression(assignCtx));
                 bool sourceTransfersInterfaceOwnership = heapBoxedProducedTemp
+                    || adoptsDeclaredMoveIface
                     || (sourceIsOwnedInterfaceResult
                         && (rightNV.Storage == nullptr || moveFromNamedInterface
                             || boxedOwnershipTransferred));
@@ -11141,6 +11194,8 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                     namedVar.CallerName, sourceTransfersInterfaceOwnership);
                 compiler->SetVariableOwnsProducedInterfaceBox(
                     namedVar.CallerName, sourceTransfersInterfaceOwnership && carriesProducedBox);
+                if (adoptsDeclaredMoveIface)
+                    compiler->StoreDeclaredMoveInterfaceOwns(ifaceSourceSlot, false);
             }
 
             // D5 (assignment leg): a `unique` interface local owns a heap-boxed object, and its
@@ -12119,6 +12174,15 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                         && !namedVar.IsElementAccess && !local->IsBorrowed && !local->AddressEscaped
                         && compiler->OwnsDroppableResource(*local))
                         right = llvm::Constant::getNullValue(compiler->GetClosureFatPtrType());
+            // SINKOWN B1: `a[i] = nullptr` on an element of a local fixed array this body owns releases the old env.
+            if (operatorText == "=" && destIsClosureFat && llvm::isa_and_nonnull<llvm::ConstantPointerNull>(right)
+                && destGep != nullptr && destGep->getSourceElementType()->isArrayTy())
+                if (auto* base = llvm::dyn_cast<llvm::AllocaInst>(RootOfElementGepChain(destGep));
+                    base != nullptr && base->getFunction() == compiler->builder->GetInsertBlock()->getParent())
+                    if (auto* local = compiler->FindStackVariableByStorage(base);
+                        local != nullptr && local->Storage == base && !local->IsBorrowed && !local->AddressEscaped
+                        && compiler->OwnsDroppableResource(*local))
+                        right = llvm::Constant::getNullValue(compiler->GetClosureFatPtrType());
             if (operatorText == "=" && right && right->getType()->isStructTy() && destIsClosureFat)
             {
                 right = CloneClosureFromNamedSource(rightNV, right, ctx);
@@ -12157,6 +12221,17 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                 }
                 if (!destSlotInitialized && !namedVar.OwningStructName.empty())
                     destSlotInitialized = isThisPointerLoad(destination);
+                // SINKOWN B1: free an element's old env only when the local root owns its closures. A by-value
+                // parameter shares them with the caller; a global element may hold the running closure.
+                if (!destSlotInitialized && destGep != nullptr
+                    && destGep->getSourceElementType()->isArrayTy())
+                    if (auto* base = llvm::dyn_cast<llvm::AllocaInst>(RootOfElementGepChain(destGep)))
+                    {
+                        if (auto* local = compiler->FindStackVariableByStorage(base))
+                            destSlotInitialized = !local->IsBorrowed && compiler->OwnsDroppableResource(*local);
+                        else if (auto* param = compiler->FindStackArgumentByStorage(base))
+                            destSlotInitialized = param->IsOwningStruct;
+                    }
                 // A UNION member is NOT a known-initialized closure slot: every arm names the same
                 // bytes, so the current contents may be an unrelated arm's value.
                 if (namedVar.RarePtrs.get().UnionFieldType != nullptr)

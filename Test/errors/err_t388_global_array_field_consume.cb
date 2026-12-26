@@ -26,4 +26,14 @@ expect_error("cannot consume field 'T388GlobalUA.q' through borrowed parameter '
     }
 }
 
+// SINKOWN A5: an implicit 'return gv;' of a global owner consumes storage that outlives the frame.
+unique T388GlobalPS* sinkownGlobalOwner = nullptr;
+
+expect_error("cannot consume owning value 'sinkownGlobalOwner' out of storage that outlives this function") {
+    unique T388GlobalPS* sinkownBareReturn()
+    {
+        return sinkownGlobalOwner;
+    }
+}
+
 extern int main() { return 0; }

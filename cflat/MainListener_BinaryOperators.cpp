@@ -1340,7 +1340,8 @@ LLVMBackend::TypedValue MainListener::ParseTypeCheckExpression(CFlatParser::Type
         return tv;
     }
 
-llvm::Value* MainListener::LoadTypeDescFromInterface(llvm::Value* interfaceValue, antlr4::ParserRuleContext* ctx) {
+llvm::Value* MainListener::LoadTypeDescFromInterface(llvm::Value* interfaceValue, antlr4::ParserRuleContext* ctx,
+                                                     bool nullIsNoType) {
         auto* compiler = Compiler(ctx);
         auto ptrTy = cflat_llvm::PointerTo(compiler->builder->getInt8Ty());
 
@@ -1356,9 +1357,28 @@ llvm::Value* MainListener::LoadTypeDescFromInterface(llvm::Value* interfaceValue
             vtablePtr = compiler->builder->CreateLoad(ptrTy, vtablePtrField);
         }
 
+        // `as` on a null interface (a moved-from global, say) matches no type and yields null.
+        llvm::BasicBlock* nullBlock = nullptr;
+        llvm::BasicBlock* doneBlock = nullptr;
+        if (nullIsNoType)
+        {
+            nullBlock = compiler->builder->GetInsertBlock();
+            auto* loadBlock = compiler->CreateBasicBlock("as_typedesc_load");
+            doneBlock = compiler->CreateBasicBlock("as_typedesc_done");
+            compiler->builder->CreateCondBr(compiler->builder->CreateIsNull(vtablePtr), doneBlock, loadBlock);
+            compiler->SwitchToBlock(loadBlock);
+        }
         // vtable[0] holds the type descriptor pointer
         auto typeDescField = compiler->builder->CreateGEP(ptrTy, vtablePtr, compiler->builder->getInt32(0));
-        return compiler->builder->CreateLoad(ptrTy, typeDescField);
+        llvm::Value* typeDesc = compiler->builder->CreateLoad(ptrTy, typeDescField);
+        if (!nullIsNoType) return typeDesc;
+        auto* loadedBlock = compiler->builder->GetInsertBlock();
+        compiler->builder->CreateBr(doneBlock);
+        compiler->SwitchToBlock(doneBlock);
+        auto* joined = compiler->builder->CreatePHI(typeDesc->getType(), 2);
+        joined->addIncoming(llvm::Constant::getNullValue(typeDesc->getType()), nullBlock);
+        joined->addIncoming(typeDesc, loadedBlock);
+        return joined;
     }
 
 std::string MainListener::ConcreteStructNameFromElemType(llvm::Type* elemType, LLVMBackend* compiler) {
@@ -1579,7 +1599,8 @@ llvm::Value* MainListener::GenerateIsCheck(llvm::Value* interfaceValue, const st
         // An OR-chain of typedesc compares - the same enumeration `switch` on an interface uses.
         if (compiler->HasInterface(targetTypeName))
         {
-            auto loadedDesc = LoadTypeDescFromInterface(interfaceValue, ctx);
+            // A null interface value is an empty answer, not a vtable load (`is` on null is false).
+            auto loadedDesc = LoadTypeDescFromInterface(interfaceValue, ctx, true);
             llvm::Value* result = compiler->builder->getInt1(false);
             for (auto& [sName, sd] : compiler->dataStructures)
             {
@@ -1610,7 +1631,7 @@ llvm::Value* MainListener::GenerateIsCheck(llvm::Value* interfaceValue, const st
             return nullptr;
         }
 
-        auto loadedDesc = LoadTypeDescFromInterface(interfaceValue, ctx);
+        auto loadedDesc = LoadTypeDescFromInterface(interfaceValue, ctx, true);
         return compiler->builder->CreateICmpEQ(loadedDesc, typeDesc);
     }
 
@@ -1737,7 +1758,7 @@ llvm::Value* MainListener::GenerateSafeCast(llvm::Value* interfaceValue, const s
             }
 
             // Load type descriptor from source
-            llvm::Value* loadedDesc = LoadTypeDescFromInterface(interfaceValue, ctx);
+            llvm::Value* loadedDesc = LoadTypeDescFromInterface(interfaceValue, ctx, true);
 
             // Alloca for result: defaults to null fat ptr (aggregate zero)
             auto* resultAlloca = compiler->CreateAlloca(fatTy);
@@ -1807,7 +1828,7 @@ llvm::Value* MainListener::GenerateSafeCast(llvm::Value* interfaceValue, const s
             dataPtr = compiler->builder->CreateLoad(ptrTy, dataPtrField);
         }
 
-        auto loadedDesc = LoadTypeDescFromInterface(interfaceValue, ctx);
+        auto loadedDesc = LoadTypeDescFromInterface(interfaceValue, ctx, true);
         auto typeMatches = compiler->builder->CreateICmpEQ(loadedDesc, typeDesc);
 
         // In opaque pointer mode, dataPtr is already the right pointer type - no bitcast needed
@@ -1820,7 +1841,9 @@ llvm::Value* MainListener::GenerateSafeCast(llvm::Value* interfaceValue, const s
             compiler->SetVariableOwning(srcBinding->CallerName, false);
             compiler->SetVariableOwnsInterfaceBox(srcBinding->CallerName, false);
         }
-        return compiler->builder->CreateSelect(typeMatches, dataPtr, nullPtr);
+        auto* downcast = compiler->builder->CreateSelect(typeMatches, dataPtr, nullPtr);
+        compiler->NoteMoveIfaceDowncast(downcast);
+        return downcast;
     }
 
 LLVMBackend::TypedValue MainListener::ParseRelationalExpression(CFlatParser::RelationalExpressionContext* ctx, ResultUse use) {

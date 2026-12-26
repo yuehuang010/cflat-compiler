@@ -5,6 +5,7 @@
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/IR/Dominators.h>
+#include <llvm/IR/GetElementPtrTypeIterator.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/Linker/Linker.h>
@@ -1260,6 +1261,13 @@ llvm::Value* LLVMBackend::LoadArgStorage(const NamedVariable& arg)
             && !llvm::isa<llvm::GlobalVariable>(arg.Storage)
             && !llvm::isa<llvm::GetElementPtrInst>(arg.Storage))
             return CreateLoad(arg.BaseType, arg.Storage);
+        // Element 0 of a global array folds to the global itself: its value type is the whole
+        // array, so the declared element type decides the load.
+        if (auto* global = llvm::dyn_cast<llvm::GlobalVariable>(arg.Storage);
+            global != nullptr && !arg.TypeAndValue.Pointer && arg.BaseType != nullptr
+            && global->getValueType()->isArrayTy() && arg.BaseType != global->getValueType()
+            && !arg.BaseType->isArrayTy() && !arg.BaseType->isPointerTy())
+            return CreateLoad(arg.BaseType, arg.Storage);
         return static_cast<llvm::Value*>(CreateLoad(arg.Storage));
     }
 
@@ -2292,20 +2300,39 @@ std::optional<LLVMBackend::ScannedLayout> LLVMBackend::ScannedAggregateLayout(
         return ScannedLayout{ llvm::alignTo(off, align), align, natural };
 }
 
-bool LLVMBackend::ParsedTypeMayOwn(std::string scope, const std::string& name)
+std::vector<LLVMBackend::TypeAndValue> LLVMBackend::FunctionReturnTypes(const std::string& name) const
 {
-        while (true)
-        {
-            const std::string candidate = scope.empty() ? name : scope + "." + name;
-            auto data = dataStructures.find(candidate);
-            if (data != dataStructures.end() && data->second.StructType != nullptr
-                && !data->second.StructType->isOpaque())
-                return IsOwningValueType(candidate);
-            if (enumDeclSites_.count(candidate) != 0 || IsInterfaceType(candidate)) return false;
-            if (scope.empty()) return true;
-            const auto dot = scope.rfind('.');
-            scope.resize(dot == std::string::npos ? 0 : dot);
-        }
+    std::vector<TypeAndValue> result;
+    if (auto found = functionTable.find(name); found != functionTable.end())
+        for (const auto& symbol : found->second)
+            if (!symbol.IsMethod) result.push_back(symbol.ReturnType);
+    return result;
+}
+
+std::vector<LLVMBackend::TypeAndValue> LLVMBackend::SingleParameterConstructors(const std::string& typeName) const
+{
+    std::vector<TypeAndValue> result;
+    if (auto found = functionTable.find(typeName); found != functionTable.end())
+        for (const auto& symbol : found->second)
+            if (!symbol.IsCxx && !symbol.IsMethod && symbol.Parameters.size() == 1) result.push_back(symbol.Parameters[0]);
+    return result;
+}
+
+std::optional<uint8_t> LLVMBackend::DeclaredStaticTraits(const std::string& name)
+{
+        const auto data = dataStructures.find(name);
+        if (data == dataStructures.end() || data->second.StructType == nullptr || data->second.StructType->isOpaque())
+            return std::nullopt;
+        if (data->second.StaticTraits != 0) return data->second.StaticTraits;
+        // A record with no CFlat definition (C, C++, WinRT).
+        return static_cast<uint8_t>(TraitUnproven | (IsOwningValueType(name) ? TraitOwning : 0));
+}
+
+antlr4::ParserRuleContext* LLVMBackend::MaterializeGenericAggregate(const std::string& name)
+{
+        if (gts.genericStructTemplates.count(name) != 0) return MaterializeGenericStruct(name);
+        if (gts.genericClassTemplates.count(name) != 0) return MaterializeGenericClass(name);
+        return nullptr;
 }
 
 bool LLVMBackend::UniqueChainReaches(const std::string& from, const std::string& target,
@@ -3017,17 +3044,22 @@ bool LLVMBackend::RejectMoveParamFromNonHeapAddress(const DeferredText& function
         const std::string& paramName, llvm::Value* value)
 {
         if (!IsProvableNonHeapAddress(value)) return false;
+        LogNonHeapMoveArgument(functionName, paramName);
+        return true;
+}
+
+void LLVMBackend::LogNonHeapMoveArgument(const std::string& functionName, const std::string& paramName)
+{
         LogErrorMessage(
             "call to '{}': cannot pass the address of a stack or global value to {} "
             "parameter '{}' - it takes ownership and frees the pointee at scope exit, "
             "but neither is heap-allocated and freeing it is undefined. Use '{}' to "
             "allocate on the heap, or drop '{}' if the callee only borrows.",
             { functionName, "'move'", paramName, "new", "new" });
-        return true;
 }
 
-// A method result on an owning temporary's own receiver (`makeBox().t`), a unique field borrow, or a
-// unique<T> accessor keeps the owner's own, more specific diagnostics. Free functions never qualify.
+// A method result on an owning temporary's own receiver (`makeBox().t`) or a unique field borrow keeps
+// the owner's own diagnostics. A unique<T> accessor (`h.u.get()`) has none: its result is a borrow.
 bool LLVMBackend::DirectCallIsDerivedFromTemp(const llvm::CallBase* call,
         const FunctionSymbol* symbol, const llvm::Function* fn) const
 {
@@ -3044,18 +3076,926 @@ bool LLVMBackend::DirectCallIsDerivedFromTemp(const llvm::CallBase* call,
         }
         if (!symbol->IsMethod) return false;
         if (FindUniqueFieldBorrowReturn(fn) != nullptr) return true;
-        if (!symbol->Parameters.empty() && IsCoreUniqueType(symbol->Parameters.front().TypeName))
-            return true;
         if (call->arg_size() == 0) return false;
         llvm::Value* receiver = call->getArgOperand(0);
         return IsOwningPtrTempValue(receiver) || IsMovedOutPtrValue(receiver)
             || IsOwnedNewTemp(receiver);
 }
 
+// Display name of the callee when a direct call returns a borrow; empty when it owns or is unknown.
+std::string LLVMBackend::BorrowedCallResultName(const llvm::CallBase* call) const
+{
+        const llvm::Function* fn = call != nullptr ? call->getCalledFunction() : nullptr;
+        if (fn == nullptr) return {};
+        // A raw read the compiler synthesizes off a unique slot is that slot's owned pointer, not a borrow.
+        if (call->hasMetadata("cflat.core-unique.raw-read")) return {};
+        const FunctionSymbol* symbol = FindSymbolForFunction(fn);
+        if (symbol == nullptr || symbol->IsCxx || symbol->External
+            || !symbol->ReturnType.Pointer || symbol->ReturnType.IsMove
+            || symbol->ReturnsInferredOwned
+            || DisplayDiagnosticName(symbol->SourceName).starts_with("operator new")
+            || DirectCallIsDerivedFromTemp(call, symbol, fn))
+            return {};
+        return DisplayDiagnosticName(symbol->SourceName);
+}
+
+bool LLVMBackend::IsCoreUniqueRawGetter(const FunctionSymbol* symbol) const
+{
+        return symbol != nullptr && symbol->IsMethod && !symbol->Parameters.empty()
+            && symbol->SourceName.ends_with("get")
+            && DisplayDiagnosticName(symbol->SourceName) == "get"
+            && IsCoreUniqueType(symbol->Parameters.front().TypeName);
+}
+
+void LLVMBackend::MarkJoinTempSlot(llvm::Value* slot)
+{
+        if (auto* alloca = llvm::dyn_cast_or_null<llvm::AllocaInst>(slot))
+            alloca->setMetadata("cflat.join-temp", llvm::MDNode::get(alloca->getContext(), {}));
+}
+
+// The local, parameter or global an owner is reached from: field steps and pointer reads stripped.
+static const llvm::Value* BorrowOwnerRoot(const llvm::Value* address)
+{
+        for (int hop = 0; address != nullptr && hop < 8; hop++)
+        {
+            if (const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(address))
+                address = gep->getPointerOperand();
+            else if (const auto* load = llvm::dyn_cast<llvm::LoadInst>(address))
+                address = load->getPointerOperand();
+            else
+                break;
+        }
+        return address;
+}
+
+// False for an instruction that cannot release or re-own anything an owner holds. A plain store of a
+// local only records the slot, which matters when that slot is the owner itself.
+bool LLVMBackend::MayDisturbBorrowOwner(const llvm::Instruction& inst,
+        std::unordered_set<const llvm::Value*>& storedSlots, int depth)
+{
+        if (const auto* store = llvm::dyn_cast<llvm::StoreInst>(&inst))
+        {
+            if (llvm::isa<llvm::AllocaInst>(store->getPointerOperand()))
+            {
+                storedSlots.insert(store->getPointerOperand());
+                return false;
+            }
+            const llvm::Type* type = store->getValueOperand()->getType();
+            return type->isPointerTy() || type->isAggregateType();
+        }
+        if (const auto* memory = llvm::dyn_cast<llvm::MemIntrinsic>(&inst))
+        {
+            if (!llvm::isa<llvm::AllocaInst>(memory->getRawDest())) return true;
+            storedSlots.insert(memory->getRawDest());
+            return false;
+        }
+        if (llvm::isa<llvm::IntrinsicInst>(&inst)) return false;
+        if (llvm::isa<llvm::AtomicRMWInst>(&inst) || llvm::isa<llvm::AtomicCmpXchgInst>(&inst)) return true;
+        const auto* call = llvm::dyn_cast<llvm::CallBase>(&inst);
+        if (call == nullptr) return false;
+        const llvm::Function* fn = call->getCalledFunction();
+        const FunctionSymbol* symbol = fn != nullptr ? FindSymbolForFunction(fn) : nullptr;
+        // `new T(b)` allocates between the write of `b` and its read, and replacing an owning raw
+        // local frees its old block; a user's own operator is user code like any other call.
+        if (IsCoreUniqueRawGetter(symbol)
+            || (symbol != nullptr && symbol->IsCoreLibraryFunction
+                && (symbol->SourceName == "operator new" || symbol->SourceName == "operator delete")))
+            return false;
+        // A variadic C function handed no pointer but literals (printf of a field).
+        if (symbol != nullptr && symbol->External && !symbol->IsCxx && fn->isVarArg())
+            return std::ranges::any_of(call->args(), [](const llvm::Use& use) {
+                const llvm::Value* arg = use.get();
+                return arg->getType()->isPointerTy()
+                    && (!llvm::isa<llvm::Constant>(arg) || llvm::isa<llvm::Function>(arg)); });
+        // A body that only reads and writes scalars (a counting destructor) cannot drop an owner.
+        return fn == nullptr || !FunctionCannotDisturb(fn, depth + 1);
+}
+
+// Instructions one proof may visit; over budget is unproven, which accepts the program.
+static constexpr size_t kBorrowWalkBudget = 4096;
+// And for all the sinks of one function, so many sinks of one long body stay linear.
+static constexpr size_t kBorrowFunctionBudget = 1 << 18;
+
+bool LLVMBackend::BorrowBudgetSpent(const llvm::Function* fn)
+{
+        if (borrowBudgetFunction_ != fn)
+        {
+            borrowBudgetFunction_ = fn;
+            borrowBudgetUsed_ = 0;
+        }
+        return borrowBudgetUsed_ > kBorrowFunctionBudget;
+}
+
+// Releasing the old value of the raw local being written, through a destructor not yet emitted.
+static bool ReleasesReplacedValue(const llvm::Instruction& inst, const llvm::Value* replaced)
+{
+        const auto* call = llvm::dyn_cast<llvm::CallBase>(&inst);
+        if (replaced == nullptr || call == nullptr || call->arg_size() != 1) return false;
+        const llvm::Function* fn = call->getCalledFunction();
+        const llvm::Value* old = call->getArgOperand(0);
+        if (const auto* element = llvm::dyn_cast<llvm::GetElementPtrInst>(old))
+            old = element->getPointerOperand();
+        const auto* load = llvm::dyn_cast<llvm::LoadInst>(old);
+        return fn != nullptr && fn->isDeclaration() && load != nullptr
+            && load->hasMetadata("cflat.own-release-read") && load->getPointerOperand() == replaced;
+}
+
+// `first` is above `later` in their block. Walks back: comesBefore renumbers the whole block
+// after every insertion, which is quadratic over many sinks of one long body.
+static bool IsAboveInBlock(const llvm::Instruction* first, const llvm::Instruction* later)
+{
+        if (first->getParent() != later->getParent()) return false;
+        auto it = later->getIterator();
+        for (size_t hop = 0; it != later->getParent()->begin() && hop < kBorrowWalkBudget; hop++)
+            if (&*--it == first) return true;
+        return false;
+}
+
+bool LLVMBackend::DisturbedBetween(const llvm::Instruction* from, const llvm::Instruction* to,
+        std::unordered_set<const llvm::Value*>& storedSlots, const llvm::Value* replaced)
+{
+        if (from == nullptr || to == nullptr || from->getFunction() != to->getFunction()) return true;
+        // Blocks `from` reaches without passing `to`: a join's other arm is not on the way.
+        std::unordered_set<const llvm::BasicBlock*> ahead{ from->getParent() };
+        if (!IsAboveInBlock(from, to))
+        {
+            std::vector<const llvm::BasicBlock*> next{ from->getParent() };
+            while (!next.empty())
+            {
+                const llvm::BasicBlock* block = next.back();
+                next.pop_back();
+                // A block still being emitted has no successors yet.
+                if ((block == to->getParent() && block != from->getParent())
+                    || block->empty() || !block->back().isTerminator())
+                    continue;
+                for (const llvm::BasicBlock* succ : llvm::successors(block))
+                    if (ahead.insert(succ).second) next.push_back(succ);
+                if (ahead.size() > kBorrowWalkBudget) return true;
+            }
+        }
+        size_t visited = 0;
+        std::unordered_set<const llvm::BasicBlock*> seen;
+        std::vector<std::pair<const llvm::BasicBlock*, const llvm::Instruction*>> work{ { to->getParent(), to } };
+        while (!work.empty())
+        {
+            auto [block, stop] = work.back();
+            work.pop_back();
+            auto it = stop != nullptr ? stop->getIterator() : block->end();
+            bool reached = false;
+            while (!reached && it != block->begin())
+            {
+                const llvm::Instruction& inst = *--it;
+                reached = &inst == from;
+                if (reached) break;
+                borrowBudgetUsed_++;
+                if (++visited > kBorrowWalkBudget) return true;
+                if (!ReleasesReplacedValue(inst, replaced) && MayDisturbBorrowOwner(inst, storedSlots))
+                    return true;
+            }
+            if (reached) continue;
+            for (const llvm::BasicBlock* pred : llvm::predecessors(block))
+                if (ahead.contains(pred) && seen.insert(pred).second) work.push_back({ pred, nullptr });
+        }
+        return false;
+}
+
+// Nothing in the body can release or re-own what an owner holds.
+bool LLVMBackend::FunctionCannotDisturb(const llvm::Function* fn, int depth)
+{
+        if (depth > 1 || fn->isDeclaration() || !FunctionBodyIsComplete(fn)) return false;
+        // A callee scanned while judging one instruction is kept tiny, so a walk stays cheap.
+        const size_t budget = depth > 0 ? 64 : kBorrowWalkBudget;
+        std::unordered_set<const llvm::Value*> storedSlots;
+        size_t visited = 0;
+        for (const llvm::BasicBlock& block : *fn)
+            for (const llvm::Instruction& inst : block)
+                if (++visited > budget || MayDisturbBorrowOwner(inst, storedSlots, depth))
+                    return false;
+        return true;
+}
+
+// The value was borrowed, and nothing on the way to `use` can have dropped its owner.
+bool LLVMBackend::BorrowStillHeld(const BorrowProof& proof, const llvm::Value* value,
+        const llvm::Instruction* use, const llvm::Value* replaced)
+{
+        std::unordered_set<const llvm::Value*> storedSlots;
+        if (const auto* made = llvm::dyn_cast<llvm::Instruction>(value))
+            if (made != use && DisturbedBetween(made, use, storedSlots, replaced)) return false;
+        return std::ranges::none_of(proof.OwnerRoots,
+            [&](const llvm::Value* root) { return storedSlots.contains(root); });
+}
+
+// A join: `everyArm` needs a proof from each non-null arm, else one proven arm answers.
+LLVMBackend::BorrowProof LLVMBackend::ProveJoinArms(
+        const std::vector<std::pair<const llvm::Value*, const llvm::Instruction*>>& arms,
+        bool copy, int depth, bool everyArm)
+{
+        const BorrowProof unproven;
+        BorrowProof merged;
+        for (const auto& [value, use] : arms)
+        {
+            if (const auto* constant = llvm::dyn_cast<llvm::Constant>(value);
+                constant != nullptr && constant->isNullValue())
+                continue;
+            BorrowProof arm = ProveBorrow(value, copy, depth + 1, everyArm);
+            const bool held = arm.Proven && BorrowStillHeld(arm, value, use);
+            if (held && !everyArm) return arm;
+            if (!held && everyArm) return unproven;
+            if (!held) continue;
+            if (merged.Callee.empty()) merged.Callee = arm.Callee;
+            merged.Proven = true;
+            merged.OwnerRoots.append(arm.OwnerRoots.begin(), arm.OwnerRoots.end());
+        }
+        return merged;
+}
+
+bool LLVMBackend::HoldsUnlentOwner(const llvm::Value* receiver, const llvm::Instruction& use)
+{
+        // A named slot is tagged, so a re-check after its scope closed still knows it.
+        const auto unnamed = [&](const llvm::Value* storage) {
+            auto* alloca = const_cast<llvm::AllocaInst*>(llvm::dyn_cast<llvm::AllocaInst>(storage));
+            if (alloca == nullptr || alloca->hasMetadata("cflat.owner-slot")
+                || alloca->hasMetadata("cflat.join-temp"))
+                return false;
+            if (FindVariableByStorage(alloca) == nullptr) return true;
+            alloca->setMetadata("cflat.owner-slot", llvm::MDNode::get(*context, {}));
+            return false;
+        };
+        if (!unnamed(receiver)) return false;
+        const llvm::StoreInst* parked = nullptr;
+        for (const llvm::Instruction* inst = use.getPrevNode(); inst != nullptr && parked == nullptr;
+             inst = inst->getPrevNode())
+            if (const auto* store = llvm::dyn_cast<llvm::StoreInst>(inst);
+                store != nullptr && store->getPointerOperand() == receiver)
+                parked = store;
+        // Only a plain read of a live slot lends; a call result or a temporary's field does not.
+        const auto* taken = parked != nullptr
+            ? llvm::dyn_cast<llvm::LoadInst>(parked->getValueOperand()) : nullptr;
+        if (taken == nullptr || taken->getParent() != parked->getParent()) return true;
+        const llvm::Value* base = taken->getPointerOperand();
+        while (const auto* field = llvm::dyn_cast<llvm::GEPOperator>(base))
+            base = field->getPointerOperand();
+        if (unnamed(base)) return true;
+        for (const llvm::Instruction* inst = taken->getNextNode(); inst != parked; inst = inst->getNextNode())
+            if (const auto* store = llvm::dyn_cast<llvm::StoreInst>(inst);
+                store != nullptr && store->getPointerOperand() == taken->getPointerOperand()
+                && llvm::isa<llvm::ConstantAggregateZero>(store->getValueOperand()))
+                return true;
+        return false;
+}
+
+static constexpr unsigned kAnyField = ~0u;   // `this` itself, or an object handed over whole
+// Values one owner walk may place; a longer chain is unplaced, which accepts the program.
+static constexpr size_t kOwnerWalkBudget = 256;
+
+// Whether destroying a `type` can give out what `field` holds: its own written destructor, or the
+// written destructor of another member, which can reach the field through a back pointer.
+bool LLVMBackend::TypeDestructorMayGiveUp(const llvm::Type* type, unsigned field,
+        std::set<std::pair<const llvm::Type*, unsigned>>& cleared)
+{
+        while (const auto* array = llvm::dyn_cast_or_null<llvm::ArrayType>(type))
+            type = array->getElementType();
+        const auto* record = llvm::dyn_cast_or_null<llvm::StructType>(type);
+        // Marked before the members are asked: `list<K>` inside K comes back here.
+        if (record == nullptr || !record->hasName() || !cleared.insert({ type, field }).second) return false;
+        const std::string name = record->getName().str();
+        // Library owners (unique<T>, list<T>, std::, the synthesized string and closure teardown).
+        if (name.starts_with("std.") || name == "string" || name == "__closure_fat_ptr") return false;
+        const auto found = dataStructures.find(name);
+        if (found == dataStructures.end()) return false;
+        const llvm::Function* dtor = found->second.Destructor;
+        const auto generic = gts.genericAggregateInstances.find(name);
+        if (generic != gts.genericAggregateInstances.end())
+        {
+            if (gts.coreGenericTemplates.count(generic->second.templateName) != 0)
+            {
+                // A library member destroys its elements, so their destructors run with the owner's.
+                if (field != kAnyField) return false;
+                return std::ranges::any_of(generic->second.typeArgs, [&](const std::string& arg) {
+                    const auto element = dataStructures.find(arg);
+                    return element != dataStructures.end()
+                        && TypeDestructorMayGiveUp(element->second.StructType, kAnyField, cleared); });
+            }
+            if (dtor != nullptr) return true;   // a user generic is not judged
+        }
+        else if (dtor != nullptr)
+        {
+            const FunctionSymbol* symbol = FindSymbolForFunction(dtor);
+            if (symbol != nullptr && symbol->IsCoreLibraryFunction) return false;
+            if ((symbol != nullptr && symbol->IsCxx) || !FunctionBodyIsComplete(dtor)
+                || DestructorBodyGivesUp(dtor, field))
+                return true;
+        }
+        for (unsigned i = 0; i < record->getNumElements(); i++)
+            if (i != field && TypeDestructorMayGiveUp(record->getElementType(i), kAnyField, cleared))
+                return true;
+        return false;
+}
+
+// A flag only matters if somebody reads it, and for a value that dies with its owner that reader is
+// the destructor: ask the owner's TYPE whether it can hand the field out. Every object the address
+// can be reached through is asked; an address the walk cannot place counts as yes.
+bool LLVMBackend::DestructorMayGiveUp(const llvm::Value* address)
+{
+        std::vector<const llvm::Value*> work;
+        std::unordered_set<const llvm::Value*> seen;
+        std::set<std::pair<const llvm::Type*, unsigned>> cleared;
+        const auto reach = [&](const llvm::Value* value) {
+            if (seen.insert(value).second) work.push_back(value);
+        };
+        const auto gepGivesUp = [&](const llvm::GEPOperator* gep) {
+            for (auto it = llvm::gep_type_begin(gep), end = llvm::gep_type_end(gep); it != end; ++it)
+                if (const llvm::StructType* type = it.getStructTypeOrNull())
+                    if (const auto* field = llvm::dyn_cast<llvm::ConstantInt>(it.getOperand());
+                        field != nullptr && TypeDestructorMayGiveUp(type,
+                            static_cast<unsigned>(field->getZExtValue()), cleared))
+                        return true;
+            return false;
+        };
+        // Everything a local pointer, pointer array or pointer member was given. False when the
+        // local is written some other way, so what it points at cannot be told.
+        const auto reachStored = [&](const llvm::AllocaInst* local) {
+            std::vector<const llvm::Value*> places{ local };
+            bool given = false;
+            for (size_t i = 0; i < places.size() && places.size() <= kOwnerWalkBudget; i++)
+                for (const llvm::User* user : places[i]->users())
+                {
+                    borrowBudgetUsed_++;
+                    if (llvm::isa<llvm::LoadInst>(user)) continue;
+                    if (llvm::isa<llvm::GEPOperator>(user)) { places.push_back(user); continue; }
+                    if (llvm::isa<llvm::MemTransferInst>(user)) return false;
+                    if (llvm::isa<llvm::IntrinsicInst>(user)) continue;
+                    // Default construction in place gives the object nothing of the caller's.
+                    if (const auto* made = llvm::dyn_cast<llvm::CallBase>(user);
+                        made != nullptr && made->arg_size() == 1
+                        && made->paramHasAttr(0, llvm::Attribute::StructRet))
+                        continue;
+                    const auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
+                    if (store == nullptr || store->getValueOperand() == places[i]) return false;
+                    const llvm::Value* value = store->getValueOperand();
+                    if (const auto* constant = llvm::dyn_cast<llvm::Constant>(value);
+                        constant != nullptr && constant->isNullValue())
+                        continue;
+                    if (value->getType()->isAggregateType())
+                    {
+                        if (const auto* made = llvm::dyn_cast<llvm::CallBase>(value);
+                            made != nullptr && made->arg_size() == 0)
+                            continue;
+                        // `S t = s;`: the copy holds what the other local was given.
+                        const auto* copied = llvm::dyn_cast<llvm::LoadInst>(value);
+                        const llvm::Value* source = copied != nullptr ? copied->getPointerOperand() : nullptr;
+                        if (source == nullptr || !llvm::isa<llvm::AllocaInst>(source)) return false;
+                        if (std::ranges::find(places, source) == places.end()) places.push_back(source);
+                        continue;
+                    }
+                    if (!value->getType()->isPointerTy()) continue;
+                    given = true;
+                    reach(value);
+                }
+            return given && places.size() <= kOwnerWalkBudget;
+        };
+        reach(address);
+        for (size_t i = 0; i < work.size(); i++)
+        {
+            borrowBudgetUsed_++;
+            if (work.size() > kOwnerWalkBudget) return true;
+            const llvm::Value* value = work[i];
+            // A parameter's owner stays the caller's, and a local object is its own.
+            if (llvm::isa<llvm::Argument>(value) || llvm::isa<llvm::AllocaInst>(value)
+                || llvm::isa<llvm::ConstantPointerNull>(value) || llvm::isa<llvm::UndefValue>(value))
+                continue;
+            if (const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(value))
+            {
+                if (gepGivesUp(gep)) return true;
+                reach(gep->getPointerOperand());
+            }
+            else if (const auto* global = llvm::dyn_cast<llvm::GlobalVariable>(value))
+            {
+                // A constant GEP at offset zero folds to the global itself.
+                if (i == 0 && TypeDestructorMayGiveUp(global->getValueType(), 0, cleared)) return true;
+            }
+            else if (const auto* load = llvm::dyn_cast<llvm::LoadInst>(value))
+            {
+                const llvm::Value* from = load->getPointerOperand();
+                for (int hop = 0; hop < 16; hop++)
+                {
+                    const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(from);
+                    if (gep == nullptr) break;
+                    if (gepGivesUp(gep)) return true;
+                    from = gep->getPointerOperand();
+                }
+                if (const auto* local = llvm::dyn_cast<llvm::AllocaInst>(from))
+                {
+                    if (!reachStored(local)) return true;
+                }
+                else
+                    reach(from);
+            }
+            else if (const auto* phi = llvm::dyn_cast<llvm::PHINode>(value))
+            {
+                for (const llvm::Use& arm : phi->incoming_values()) reach(arm.get());
+            }
+            else if (const auto* select = llvm::dyn_cast<llvm::SelectInst>(value))
+            {
+                reach(select->getTrueValue());
+                reach(select->getFalseValue());
+            }
+            else if (const auto* call = llvm::dyn_cast<llvm::CallBase>(value))
+            {
+                const llvm::Function* fn = call->getCalledFunction();
+                const FunctionSymbol* symbol = fn != nullptr ? FindSymbolForFunction(fn) : nullptr;
+                if (symbol == nullptr) return true;   // a stored callback or interface: unknown
+                if (IsCoreUniqueRawGetter(symbol) && call->arg_size() == 1)
+                {
+                    reach(call->getArgOperand(0));
+                    continue;
+                }
+                // Fresh storage has no owner above it.
+                if (symbol->ReturnType.IsMove || symbol->ReturnsInferredOwned
+                    || (symbol->IsCoreLibraryFunction && symbol->SourceName == "operator new")
+                    || (symbol->External && (symbol->SourceName == "malloc" || symbol->SourceName == "calloc")))
+                    continue;
+                // Otherwise the result may point into anything the callee was handed.
+                bool handed = false;
+                for (const llvm::Use& use : call->args())
+                {
+                    const llvm::Value* arg = use.get();
+                    const auto* global = llvm::dyn_cast<llvm::GlobalVariable>(arg);
+                    if (!arg->getType()->isPointerTy() || (global != nullptr && global->isConstant())
+                        || llvm::isa<llvm::ConstantPointerNull>(arg))
+                        continue;
+                    handed = true;
+                    const llvm::Type* whole = nullptr;
+                    if (const auto* local = llvm::dyn_cast<llvm::AllocaInst>(arg))
+                        whole = local->getAllocatedType();
+                    else if (const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(arg))
+                        whole = gep->getResultElementType();
+                    else if (global != nullptr)
+                        whole = global->getValueType();
+                    if (TypeDestructorMayGiveUp(whole, kAnyField, cleared)) return true;
+                    reach(arg);
+                }
+                if (!handed) return true;
+                for (const TypeAndValue& param : symbol->Parameters)
+                    if (const auto found = dataStructures.find(param.TypeName);
+                        found != dataStructures.end()
+                        && TypeDestructorMayGiveUp(found->second.StructType, kAnyField, cleared))
+                        return true;
+            }
+            else
+                return true;
+        }
+        return false;
+}
+
+// The body releases or moves out `field`, stores a pointer into it, or passes it (or `this`) to
+// something that can. Reading, printing and counting do not.
+bool LLVMBackend::DestructorBodyGivesUp(const llvm::Function* dtor, unsigned field)
+{
+        // {value reached from `this`, the field it came through}
+        std::vector<std::pair<const llvm::Value*, unsigned>> work;
+        std::unordered_set<const llvm::Value*> seen;
+        const auto reach = [&](const llvm::Value* value, unsigned from) {
+            if (seen.insert(value).second) work.push_back({ value, from });
+        };
+        if (dtor->arg_size() == 0) return true;
+        reach(dtor->getArg(0), kAnyField);
+        for (size_t i = 0; i < work.size(); i++)
+        {
+            const auto [value, from] = work[i];
+            const bool relevant = field == kAnyField || from == kAnyField || from == field;
+            const auto* spill = llvm::dyn_cast<llvm::AllocaInst>(value);
+            for (const llvm::User* user : value->users())
+            {
+                borrowBudgetUsed_++;
+                if (work.size() > kBorrowWalkBudget) return true;
+                if (const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(user))
+                {
+                    unsigned picked = from;
+                    if (from == kAnyField && gep->getNumIndices() >= 2)
+                        if (const auto* index = llvm::dyn_cast<llvm::ConstantInt>(gep->getOperand(2)))
+                            picked = static_cast<unsigned>(index->getZExtValue());
+                    reach(user, picked);
+                }
+                else if (const auto* load = llvm::dyn_cast<llvm::LoadInst>(user))
+                {
+                    const llvm::Type* type = load->getType();
+                    if (type->isPointerTy() || type->isAggregateType()) reach(load, from);
+                }
+                else if (const auto* store = llvm::dyn_cast<llvm::StoreInst>(user))
+                {
+                    const llvm::Type* type = store->getValueOperand()->getType();
+                    if (store->getValueOperand() == value)
+                    {
+                        if (llvm::isa<llvm::AllocaInst>(store->getPointerOperand()))
+                            reach(store->getPointerOperand(), from);
+                        else if (relevant && spill == nullptr)
+                            return true;   // the pointer leaves the object
+                    }
+                    else if (spill == nullptr && relevant
+                        && (type->isPointerTy() || type->isAggregateType()))
+                        return true;
+                }
+                else if (const auto* call = llvm::dyn_cast<llvm::CallBase>(user))
+                {
+                    const llvm::Function* fn = call->getCalledFunction();
+                    const FunctionSymbol* symbol = fn != nullptr ? FindSymbolForFunction(fn) : nullptr;
+                    if (llvm::isa<llvm::MemIntrinsic>(call) && relevant) return true;
+                    if (llvm::isa<llvm::IntrinsicInst>(call)) continue;
+                    // printf and friends only read what they are handed.
+                    if (symbol != nullptr && symbol->External && !symbol->IsCxx && fn->isVarArg()) continue;
+                    if (symbol != nullptr && symbol->External && symbol->SourceName == "free") continue;
+                    if (fn == nullptr) return true;   // a stored callback or interface: unknown
+                    // `u = nullptr` frees the value; it hands nothing out.
+                    if (symbol != nullptr && call->arg_size() >= 2 && !symbol->Parameters.empty()
+                        && llvm::isa<llvm::ConstantPointerNull>(call->getArgOperand(1))
+                        && IsCoreUniqueType(symbol->Parameters.front().TypeName)
+                        && DisplayDiagnosticName(symbol->SourceName) == "reset")
+                        continue;
+                    if (IsCoreUniqueRawGetter(symbol)) reach(call, from);
+                    else if (symbol != nullptr && symbol->IsCoreLibraryFunction
+                        && (symbol->SourceName == "operator new" || symbol->SourceName == "operator delete"))
+                        continue;
+                    else if (relevant && !FunctionCannotDisturb(fn))
+                        return true;
+                    else if (call->getType()->isPointerTy())
+                        reach(call, from);
+                }
+                else if (llvm::isa<llvm::CastInst>(user) || llvm::isa<llvm::PHINode>(user)
+                    || llvm::isa<llvm::SelectInst>(user) || llvm::isa<llvm::ExtractValueInst>(user)
+                    || llvm::isa<llvm::InsertValueInst>(user))
+                    reach(user, from);
+            }
+        }
+        return false;
+}
+
+LLVMBackend::BorrowProof LLVMBackend::ProveBorrow(const llvm::Value* value, bool copy, int depth,
+        bool everyArm)
+{
+        BorrowProof proof;
+        if (value == nullptr || depth > 8) return proof;
+        // Joins: a sink argument written as a join needs one borrowed arm, a stored one needs all.
+        if (const auto* phi = llvm::dyn_cast<llvm::PHINode>(value))
+        {
+            std::vector<std::pair<const llvm::Value*, const llvm::Instruction*>> arms;
+            for (unsigned i = 0; i < phi->getNumIncomingValues(); i++)
+                arms.push_back({ phi->getIncomingValue(i), phi->getIncomingBlock(i)->getTerminator() });
+            return ProveJoinArms(arms, copy, depth, everyArm);
+        }
+        if (const auto* select = llvm::dyn_cast<llvm::SelectInst>(value))
+            return ProveJoinArms({ { select->getTrueValue(), select }, { select->getFalseValue(), select } },
+                copy, depth, everyArm);
+        if (const auto* call = llvm::dyn_cast<llvm::CallBase>(value))
+        {
+            const llvm::Function* fn = call->getCalledFunction();
+            const FunctionSymbol* symbol = fn != nullptr ? FindSymbolForFunction(fn) : nullptr;
+            if (symbol == nullptr || symbol->IsCxx || symbol->External || !call->getType()->isPointerTy())
+                return proof;
+            if (IsCoreUniqueRawGetter(symbol) && call->arg_size() == 1)
+            {
+                // `return move w` or a temporary's owner parked for `get`: not a proven loan.
+                if (HoldsUnlentOwner(call->getArgOperand(0), *call)
+                    || DestructorMayGiveUp(call->getArgOperand(0)))
+                    return proof;
+                const bool rawRead = call->hasMetadata("cflat.core-unique.raw-read");
+                if (rawRead && !copy) return proof;
+                proof.Proven = true;
+                if (!rawRead) proof.Callee = "get";
+                proof.OwnerRoots.push_back(BorrowOwnerRoot(call->getArgOperand(0)));
+                return proof;
+            }
+            if (symbol->ReturnType.IsMove || symbol->ReturnsInferredOwned) return proof;
+            // A pass-through borrows exactly what its argument borrows, unless its body or a later
+            // argument can drop the owner.
+            const int passed = symbol->ReturnsSingleParameterIndex;
+            if (passed >= 0 && static_cast<unsigned>(passed) < call->arg_size()
+                && ParameterIsExactlyReturned(const_cast<llvm::Function*>(fn), passed))
+            {
+                const llvm::Value* lent = call->getArgOperand(passed);
+                BorrowProof through = ProveBorrow(lent, true, depth + 1, true);
+                if (!through.Proven || !FunctionCannotDisturb(fn) || !BorrowStillHeld(through, lent, call))
+                    return proof;
+                return through;
+            }
+            if (!FunctionReturnsProvenBorrow(fn, depth)) return proof;
+            for (const llvm::Use& use : call->args())
+            {
+                if (!use->getType()->isPointerTy()) continue;
+                // `w.inner.ref()`: an owner further out than the getter's `this`.
+                if (DestructorMayGiveUp(use.get())) return BorrowProof();
+                proof.OwnerRoots.push_back(BorrowOwnerRoot(use.get()));
+            }
+            proof.Proven = true;
+            proof.Callee = DisplayDiagnosticName(symbol->SourceName);
+            return proof;
+        }
+        const auto* load = llvm::dyn_cast<llvm::LoadInst>(value);
+        if (load == nullptr || !load->getType()->isPointerTy()) return proof;
+        const llvm::Value* address = load->getPointerOperand();
+        if (const auto* slot = llvm::dyn_cast<llvm::AllocaInst>(address))
+        {
+            if (!slot->hasMetadata("cflat.join-temp"))
+                return ProveBorrowedSlot(slot, load, depth + 1);
+            std::vector<std::pair<const llvm::Value*, const llvm::Instruction*>> arms;
+            for (const llvm::User* user : slot->users())
+                if (const auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
+                    store != nullptr && store->getPointerOperand() == slot)
+                    arms.push_back({ store->getValueOperand(), store });
+            return ProveJoinArms(arms, copy, depth, everyArm);
+        }
+        // `unique T*` is stored as core unique<T>: reading its pointer word borrows from that owner.
+        const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(address);
+        if (!copy || gep == nullptr || gep->getNumIndices() != 2 || !gep->hasAllZeroIndices()) return proof;
+        const auto* owner = llvm::dyn_cast<llvm::StructType>(gep->getSourceElementType());
+        if (owner == nullptr || !owner->hasName() || !IsCoreUniqueType(owner->getName().str())) return proof;
+        if (DestructorMayGiveUp(address)) return proof;
+        const llvm::Value* root = BorrowOwnerRoot(address);
+        const llvm::Value* base = gep->getPointerOperand();
+        while (const auto* field = llvm::dyn_cast<llvm::GEPOperator>(base))
+            base = field->getPointerOperand();
+        // An unnamed temporary is where `move h.w` parks what it took, or a temporary's own field
+        // (the temporary-field checks answer that one): neither is proven a borrow here.
+        if (auto* holder = const_cast<llvm::AllocaInst*>(llvm::dyn_cast<llvm::AllocaInst>(base));
+            holder != nullptr && !holder->hasMetadata("cflat.owner-slot"))
+        {
+            if (FindVariableByStorage(holder) == nullptr) return proof;
+            holder->setMetadata("cflat.owner-slot", llvm::MDNode::get(*context, {}));
+        }
+        // A local owner already emptied (`move u`, `u.release()`) lends nothing.
+        if (const auto* local = llvm::dyn_cast<llvm::AllocaInst>(gep->getPointerOperand()))
+        {
+            std::vector<std::pair<const llvm::BasicBlock*, const llvm::Instruction*>> work{
+                { load->getParent(), load } };
+            std::unordered_set<const llvm::BasicBlock*> seen;
+            size_t visited = 0;
+            while (!work.empty())
+            {
+                auto [block, stop] = work.back();
+                work.pop_back();
+                auto it = stop != nullptr ? stop->getIterator() : block->end();
+                bool settled = false;
+                while (!settled && it != block->begin())
+                {
+                    const llvm::Instruction* inst = &*--it;
+                    borrowBudgetUsed_++;
+                    if (++visited > kBorrowWalkBudget) return proof;
+                    if (const auto* store = llvm::dyn_cast<llvm::StoreInst>(inst);
+                        store != nullptr && store->getPointerOperand() == local)
+                    {
+                        const auto* constant = llvm::dyn_cast<llvm::Constant>(store->getValueOperand());
+                        if (constant != nullptr && constant->isNullValue()) return proof;
+                        settled = true;
+                    }
+                    else if (const auto* call = llvm::dyn_cast<llvm::CallBase>(inst);
+                             call != nullptr && !llvm::isa<llvm::IntrinsicInst>(call))
+                    {
+                        const llvm::Function* fn = call->getCalledFunction();
+                        if (!IsCoreUniqueRawGetter(fn != nullptr ? FindSymbolForFunction(fn) : nullptr)
+                            && std::ranges::any_of(call->args(),
+                                   [&](const llvm::Use& use) { return use.get() == local; }))
+                            return proof;
+                    }
+                }
+                if (!settled)
+                    for (const llvm::BasicBlock* pred : llvm::predecessors(block))
+                        if (seen.insert(pred).second) work.push_back({ pred, nullptr });
+            }
+        }
+        proof.Proven = true;
+        proof.OwnerRoots.push_back(root);
+        return proof;
+}
+
+LLVMBackend::BorrowProof LLVMBackend::ProveBorrowedSlot(const llvm::AllocaInst* slot,
+        const llvm::Instruction* before, int depth)
+{
+        const BorrowProof unproven;
+        if (slot == nullptr || before == nullptr || depth > 8 || !slot->getAllocatedType()->isPointerTy())
+            return unproven;
+        // '&b' taken or captured by reference: something else may rewrite it.
+        for (const llvm::User* user : slot->users())
+        {
+            if (llvm::isa<llvm::LoadInst>(user)) continue;
+            const auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
+            if (store == nullptr || store->getValueOperand() == slot) return unproven;
+        }
+        BorrowProof result;
+        size_t visited = 0;
+        std::unordered_set<const llvm::Value*> storedSlots;
+        std::unordered_set<const llvm::BasicBlock*> seen;
+        // {block, first instruction NOT to scan}; a null stop scans the whole block.
+        std::vector<std::pair<const llvm::BasicBlock*, const llvm::Instruction*>> work{
+            { before->getParent(), before } };
+        while (!work.empty())
+        {
+            auto [block, stop] = work.back();
+            work.pop_back();
+            auto it = stop != nullptr ? stop->getIterator() : block->end();
+            bool written = false;
+            while (!written && it != block->begin())
+            {
+                const llvm::Instruction& inst = *--it;
+                borrowBudgetUsed_++;
+                if (++visited > kBorrowWalkBudget) return unproven;
+                const auto* store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+                if (store == nullptr || store->getPointerOperand() != slot)
+                {
+                    if (MayDisturbBorrowOwner(inst, storedSlots)) return unproven;
+                    continue;
+                }
+                const llvm::Value* stored = store->getValueOperand();
+                BorrowProof write = ProveBorrow(stored, true, depth + 1, true);
+                // The value was made earlier: `move u` or a destructor can sit between it and the write.
+                if (!write.Proven || !BorrowStillHeld(write, stored, store, slot)) return unproven;
+                if (!result.Proven || result.Callee.empty()) result.Callee = write.Callee;
+                result.Proven = true;
+                result.OwnerRoots.append(write.OwnerRoots.begin(), write.OwnerRoots.end());
+                written = true;
+            }
+            if (written) continue;
+            if (block->isEntryBlock()) return unproven;
+            for (const llvm::BasicBlock* pred : llvm::predecessors(block))
+                if (seen.insert(pred).second) work.push_back({ pred, nullptr });
+        }
+        for (const llvm::Value* root : result.OwnerRoots)
+            if (storedSlots.contains(root)) return unproven;
+        return result;
+}
+
+bool LLVMBackend::FunctionReturnsProvenBorrow(const llvm::Function* fn, int depth)
+{
+        if (depth > 4 || !FunctionBodyIsComplete(fn) || !fn->getReturnType()->isPointerTy()) return false;
+        bool sawBorrow = false;
+        for (const llvm::BasicBlock& block : *fn)
+        {
+            const auto* ret = llvm::dyn_cast_or_null<llvm::ReturnInst>(block.getTerminator());
+            if (ret == nullptr) continue;
+            const llvm::Value* value = ret->getReturnValue();
+            if (value == nullptr || llvm::isa<llvm::ConstantPointerNull>(value)) continue;
+            // A local's destructor runs after the returned value is read.
+            const BorrowProof returned = ProveBorrow(value, true, depth + 2, true);
+            if (!returned.Proven || !BorrowStillHeld(returned, value, ret)) return false;
+            sawBorrow = true;
+        }
+        return sawBorrow;
+}
+
+// A raw local holding the passed value, or null for a value written directly in the argument.
+static const llvm::AllocaInst* BorrowSinkLocal(const llvm::Value* value)
+{
+        const auto* load = llvm::dyn_cast<llvm::LoadInst>(value);
+        const auto* slot = load != nullptr
+            ? llvm::dyn_cast<llvm::AllocaInst>(load->getPointerOperand()) : nullptr;
+        return slot != nullptr && !slot->hasMetadata("cflat.join-temp") ? slot : nullptr;
+}
+
+// The call the passed value goes into; null when it is not emitted (or is inlined).
+static const llvm::CallBase* BorrowConsumingCall(const llvm::Value* value)
+{
+        std::vector<const llvm::Value*> work{ value };
+        for (size_t i = 0; i < work.size() && i < 32; i++)
+            for (const llvm::User* user : work[i]->users())
+            {
+                if (const auto* call = llvm::dyn_cast<llvm::CallBase>(user);
+                    call != nullptr && !llvm::isa<llvm::IntrinsicInst>(call))
+                    return call;
+                if (llvm::isa<llvm::CastInst>(user) || llvm::isa<llvm::InsertValueInst>(user))
+                    work.push_back(user);
+                if (const auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
+                    store != nullptr && store->getValueOperand() == work[i]
+                    && llvm::isa<llvm::AllocaInst>(store->getPointerOperand()))
+                    for (const llvm::User* reader : store->getPointerOperand()->users())
+                        if (llvm::isa<llvm::LoadInst>(reader)) work.push_back(reader);
+            }
+        return nullptr;
+}
+
+// A value borrowed at a move sink is decided once its call is emitted: later arguments run first.
+void LLVMBackend::RecordBorrowSink(const std::string& functionName, const std::string& paramName,
+        const llvm::Value* value)
+{
+        const auto* passed = llvm::dyn_cast_or_null<llvm::Instruction>(value);
+        if (passed == nullptr || !passed->getType()->isPointerTy() || !IsInsertBlockLive()) return;
+        const llvm::AllocaInst* local = BorrowSinkLocal(passed);
+        std::string name;
+        if (local != nullptr)
+            name = FindVariableNameByStorage(const_cast<llvm::AllocaInst*>(local));
+        // Decided after a loop closed its scopes: prove once now, which tags the named owners.
+        if (!BorrowBudgetSpent(passed->getFunction()) && std::ranges::any_of(openDeferredLoops_,
+                [&](const auto& open) { return open.first == passed->getFunction(); }))
+        {
+            if (local != nullptr)
+                ProveBorrowedSlot(local, passed);
+            else
+                ProveBorrow(passed, false, 0, false);
+        }
+        pendingProvenBorrowSinks_.push_back({ llvm::WeakVH(const_cast<llvm::Instruction*>(passed)),
+            paramName, functionName, name, sourceFileName, currentLine, currentColumn, borrowSinkCount_++ });
+}
+
+void LLVMBackend::DropBorrowSinksSince(size_t mark)
+{
+        const auto since = [&](const ProvenBorrowSink& sink) { return sink.Order >= mark; };
+        std::erase_if(pendingProvenBorrowSinks_, since);
+        std::erase_if(loopBorrowSinks_, since);
+}
+
+// Sinks outside an open loop are decided; the rest are held until it closes. At the end of an
+// expect_error scope inside a loop, those settled within their own block are decided too.
+void LLVMBackend::ResolveProvenBorrowSinks(bool atExpectBlockEnd)
+{
+        if (atExpectBlockEnd)
+        {
+            std::ranges::move(loopBorrowSinks_, std::back_inserter(pendingProvenBorrowSinks_));
+            loopBorrowSinks_.clear();
+        }
+        if (pendingProvenBorrowSinks_.empty()) return;
+        std::vector<ProvenBorrowSink> ready, waiting;
+        for (ProvenBorrowSink& sink : pendingProvenBorrowSinks_)
+        {
+            const auto* passed = llvm::dyn_cast_or_null<llvm::Instruction>(
+                static_cast<llvm::Value*>(sink.Value));
+            if (passed == nullptr || passed->getParent() == nullptr) continue;
+            const bool looping = std::ranges::any_of(openDeferredLoops_,
+                [&](const auto& open) { return open.first == passed->getFunction(); });
+            if (looping && !atExpectBlockEnd)
+            {
+                loopBorrowSinks_.push_back(std::move(sink));
+                continue;
+            }
+            // No call yet: a generic body is being instantiated while this call is still lowered.
+            const bool lowered = BorrowConsumingCall(passed) != nullptr;
+            bool decide = lowered && !looping;
+            if (lowered && looping)
+            {
+                const llvm::AllocaInst* local = BorrowSinkLocal(passed);
+                decide = local == nullptr || std::ranges::any_of(local->users(), [&](const llvm::User* user) {
+                    const auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
+                    return store != nullptr && store->getParent() == passed->getParent()
+                        && IsAboveInBlock(store, passed);
+                });
+            }
+            (decide ? ready : waiting).push_back(std::move(sink));
+        }
+        pendingProvenBorrowSinks_ = std::move(waiting);
+        std::ranges::sort(ready, {}, &ProvenBorrowSink::Order);
+        for (const ProvenBorrowSink& sink : ready)
+        {
+            const auto* passed = llvm::cast<llvm::Instruction>(static_cast<llvm::Value*>(sink.Value));
+            if (BorrowBudgetSpent(passed->getFunction())) continue;
+            const llvm::CallBase* call = BorrowConsumingCall(passed);
+            const llvm::AllocaInst* local = BorrowSinkLocal(passed);
+            const BorrowProof proof = local != nullptr ? ProveBorrowedSlot(local, passed)
+                : ProveBorrow(passed, false, 0, false);
+            if (!proof.Proven || !BorrowStillHeld(proof, passed, call)) continue;
+            ReportingFileScope report(this, sink.File, sink.Line, sink.Column);
+            if (local != nullptr)
+                ReportProvenBorrowedLocal(proof, sink.Name, sink.Parameter, sink.Function);
+            else
+                LogBorrowedPointerMoveSinkError(proof.Callee.empty() ? std::string("a borrowed pointer")
+                        : std::format("the borrowed result of '{}'", proof.Callee),
+                    sink.Parameter, sink.Function, "", false);
+            return;
+        }
+}
+
+void LLVMBackend::ReportProvenBorrowedLocal(const BorrowProof& proof, const std::string& name,
+        const std::string& paramName, const std::string& functionName)
+{
+        if (!proof.Callee.empty())
+        {
+            LogBorrowedPointerMoveSinkError(std::format("the borrowed result of '{}'", proof.Callee),
+                paramName, functionName, "", false);
+            return;
+        }
+        for (const llvm::Value* root : proof.OwnerRoots)
+        {
+            const std::string owner = FindVariableNameByStorage(const_cast<llvm::Value*>(root));
+            const NamedVariable* binding = FindVariableByStorage(root);
+            if (!owner.empty() && binding != nullptr && binding->TypeAndValue.IsUnique)
+            {
+                LogOwningLocalCopyMoveSinkError(name, owner, paramName, functionName, root);
+                return;
+            }
+        }
+        LogBorrowedPointerMoveSinkError(std::format("borrowed pointer '{}'", name), paramName,
+            functionName, "", false);
+}
+
 bool LLVMBackend::RejectMoveParamFromBorrowedPointerValue(const std::string& functionName,
         const std::string& paramName, const NamedVariable& arg, llvm::Value* value)
 {
-        if (value == nullptr || !arg.TypeAndValue.Pointer) return false;
+        if (value == nullptr) return false;
+        // A raw local is judged by DiagnoseBorrowedMoveSinkArg; a direct value waits for its call.
+        const auto proveLater = [&] {
+            const auto* passed = llvm::dyn_cast<llvm::Instruction>(value);
+            if (passed != nullptr && BorrowSinkLocal(passed) == nullptr)
+                RecordBorrowSink(functionName, paramName, value);
+            return false;
+        };
+        // A '??' join can reach a move sink without the pointer flag set.
+        if (!arg.TypeAndValue.Pointer) return proveLater();
         std::string source;
         // An interior pointer is never an owning slot: any GEP is refused, zero offset included (`q + 0`,
         // `&p->first`), since the owning slot stays live and the sink frees it a second time.
@@ -3074,14 +4014,10 @@ bool LLVMBackend::RejectMoveParamFromBorrowedPointerValue(const std::string& fun
                     if (!arg.TypeAndValue.IsMove)
                         source = "the borrowed result of a function value";
                 }
-                else if (const FunctionSymbol* symbol = FindSymbolForFunction(fn);
-                         symbol != nullptr && !symbol->IsCxx && !symbol->External
-                         && symbol->ReturnType.Pointer && !symbol->ReturnType.IsMove
-                         && !symbol->ReturnsInferredOwned
-                         && !DisplayDiagnosticName(symbol->SourceName).starts_with("operator new")
-                         && !DirectCallIsDerivedFromTemp(call, symbol, fn))
-                    source = std::format("the borrowed result of '{}'",
-                                         DisplayDiagnosticName(symbol->SourceName));
+                // A unique<T> accessor's own result is proven like any borrow, after its call.
+                else if (std::string name = BorrowedCallResultName(call);
+                         !name.empty() && !IsCoreUniqueRawGetter(FindSymbolForFunction(fn)))
+                    source = std::format("the borrowed result of '{}'", name);
             }
         // A C macro wrapper whose pointer arguments include a borrow (`CM(1, &x)`, `CM(new T, s)`).
         if (source.empty())
@@ -3093,7 +4029,8 @@ bool LLVMBackend::RejectMoveParamFromBorrowedPointerValue(const std::string& fun
                     && wrapper->getMetadata("cflat.cmacro.pointer.borrowed") != nullptr)
                     source = "the borrowed result of a C macro";
             }
-        if (source.empty()) return false;
+        // Proof last, so a shape refused above keeps its wording.
+        if (source.empty()) return proveLater();
         LogBorrowedPointerMoveSinkError(source, paramName, functionName, "", false);
         return true;
 }

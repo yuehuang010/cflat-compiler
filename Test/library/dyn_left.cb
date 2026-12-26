@@ -2,3 +2,4 @@
 import "dyn_seq.cb";
 int dynLeftVal = dynSeqNext();
 static int dynSameLine = 1; int dynLeftSame() { return dynSameLine; }
+unique int* dynLeftOwn = new int(dynLeftVal * 10);

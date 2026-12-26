@@ -2462,6 +2462,7 @@ bool LLVMBackend::BeginFileScopeExpectations(
     frame.ParentScope = activeExpectScope_;
     frame.ParentPosition = activeExpectPosition_;
     frame.ActiveIndex = 0;
+    frame.BorrowSinkMark = borrowSinkCount_;
     fileScopeExpectationFrames_.push_back(std::move(frame));
     if (fileScopeExpectationFrames_.back().UsesExpectScope)
     {
@@ -2502,6 +2503,7 @@ bool LLVMBackend::AdvanceFileScopeExpectation(
 
     frame.SeenDeclarations = next + 1;
     frame.ActiveIndex = next;
+    frame.BorrowSinkMark = borrowSinkCount_;
     if (frame.UsesExpectScope)
     {
         expectedError = frame.Messages[next];
@@ -2550,6 +2552,8 @@ bool LLVMBackend::HandleFileScopeExpectationMatch()
     if (!IsActiveFileScopeExpectation()) return false;
     auto& frame = fileScopeExpectationFrames_.back();
     if (!frame.Matched[frame.ActiveIndex]) return false;
+    // The declaration was abandoned at its error, and its recorded sinks with it.
+    DropBorrowSinksSince(frame.BorrowSinkMark);
     if (frame.UsesExpectScope)
     {
         const size_t scope = frame.ActiveScope;
@@ -2977,6 +2981,17 @@ bool LLVMBackend::Compile(const ArgParser& args, const std::string& inputOverrid
         std::cout << std::format("Error: input file '{}' does not exist.\n", filename);
         return false;
     }
+
+    // An extra positional is a C source to link; in check mode the positionals are independent
+    // sources instead.
+    if (!checkOnly && inputOverride.empty())
+        for (size_t i = 1; i < args.positionalCount(); ++i)
+            if (const std::string extra = *args.getPositional(i); LowerExtension(extra) != ".c")
+            {
+                std::cout << std::format("Error: extra input '{}' is not a C source (.c). Use 'import' in the "
+                    "program for CFlat, C++ and header files, and --c-lib for a library.\n", extra);
+                return false;
+            }
 
     // Set the platform constant (__PLATFORM__) based on the target platform.
     // This is a compile-time constant available in all compiled files.
@@ -3534,6 +3549,7 @@ bool LLVMBackend::Compile(const ArgParser& args, const std::string& inputOverrid
             llvm::TimeTraceScope scanScope("ForwardRefScan", sourceFileName);
             if (verbose) std::cout << std::format("[verbose] forward-ref scan ({})\n", sourceFileName);
             scanner.ValidateIsolatedIntegralPointerCasts(computeUnit);
+            scanner.ValidateGenericParameterHiding(computeUnit);
             // First pass: pre-declare opaque types and constructors for every
             // generic instantiation found anywhere in the file (including inside
             // function bodies), so uses like Box<MyType> b = Box$MyType() resolve.
@@ -3737,6 +3753,7 @@ bool LLVMBackend::Compile(const ArgParser& args, const std::string& inputOverrid
         ResolveCxxThisEscapeGates();
         // Every callee body is linked now, so the return-keep leaves can be answered too.
         ResolveDeferredReturnKeepGates();
+        ResolveDeferredMoveIfaceDisarms();
     }
 
     InsertClosureNullChecks();
@@ -4886,6 +4903,7 @@ bool LLVMBackend::CompileImportedFile(const std::string& importingFilePath, cons
             llvm::TimeTraceScope scanScope("ForwardRefScan", importFilename);
             if (verbose) std::cout << std::format("[verbose]   forward-ref scan: {}\n", importFilename);
             scanner.ValidateIsolatedIntegralPointerCasts(computeUnit);
+            scanner.ValidateGenericParameterHiding(computeUnit);
             // Pre-declare opaque types for all generic instantiations found in the file
             // (including inside function/program bodies) before scanning declarations.
             // Without this pass, program definitions that pre-declare run(Name*, list$string)
@@ -5933,6 +5951,7 @@ bool LLVMBackend::Analyze(const std::string& filePath,
             QuietConstantIntegerFoldDiagnostics quietConstantFolds;
             llvm::TimeTraceScope scanScope("ForwardRefScan", sourceFileName);
             scanner.ValidateIsolatedIntegralPointerCasts(computeUnit);
+            scanner.ValidateGenericParameterHiding(computeUnit);
             // Generic interface templates first: a use like Container<int> must not be
             // pre-declared as an opaque struct shell (it is a fat-pointer interface).
             if (auto* tu = computeUnit->translationUnit())
@@ -5999,6 +6018,7 @@ bool LLVMBackend::Analyze(const std::string& filePath,
             NoCurrentFunctionScope noCurrent(this);
             ResolveOwnedReleaseGates();
             ResolveDeferredReturnKeepGates();
+            ResolveDeferredMoveIfaceDisarms();
         }
         ResolveMaterializedInterfaceUses();
         stream.close();
@@ -6093,12 +6113,16 @@ void ClearScannerSizeofFolds();
 void LLVMBackend::ResetForReanalysis()
 {
     ClearScannerSizeofFolds();
+    coalesceDiagnosticNames_.clear();
     coreCheckPath_.clear();
     coreCheckRuntimeDir_.clear();
     printedDiagnostics_.clear();
     anonRecordDeclHeaders_.clear();
     viewFieldBorrows_.clear();
     viewFieldBorrowIds_.clear();
+    moveIfaceEscapes_.clear();
+    moveIfaceOwners_.clear();
+    moveIfacePlainNulls_.clear();
     movedStateMergeStack_.reset();
     nativeConvertingCtorArgs_ = false;
     implicitUniqueReset = false;   // a throw inside the implicit reset must not leak the window
@@ -6142,6 +6166,9 @@ void LLVMBackend::ResetForReanalysis()
     userNoArgCtorTypes_.clear();
     loopIterationAssigned_.clear();
     ownFlagLoopReownSnapshots_.clear();
+    pendingProvenBorrowSinks_.clear();
+    loopBorrowSinks_.clear();
+    borrowBudgetFunction_ = nullptr;
     assignBorrowLoopDepth_.clear();
     ownReleaseGates_.clear();
     receiverScanFacts_.clear();
@@ -9295,6 +9322,7 @@ bool LLVMBackend::CompileCoreOnly(const std::string& platform)
         ResolveRawPointerCalleeStoreVerdicts();
         // Same return-keep answer as Compile; a gate left false would leak in a warm core.
         ResolveDeferredReturnKeepGates();
+        ResolveDeferredMoveIfaceDisarms();
     }
     InferCoreNoUnwind();
     return true;
@@ -9486,6 +9514,7 @@ bool LLVMBackend::SaveCoreBitcode(const std::string& cacheDir, const std::string
                 for (auto& f : sd.SharedStatics) statics.push_back(SerializeDtav(f));
                 so["shared_statics"] = std::move(statics);
             }
+            if (sd.StaticTraits != 0) so["static_traits"] = static_cast<int64_t>(sd.StaticTraits);
 
             llvm::json::Array ifaces;
             for (auto& i : sd.Interfaces) ifaces.push_back(i);
@@ -10251,6 +10280,8 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
                 for (auto& fe : *fields)
                     if (auto fo = fe.getAsObject()) sd.StructFields.push_back(DeserializeDtav(*fo));
 
+            if (auto traits = so->getInteger("static_traits"))
+                sd.StaticTraits = static_cast<uint8_t>(*traits);
             if (auto statics = so->getArray("shared_statics"))
                 for (auto& fe : *statics)
                     if (auto fo = fe.getAsObject())

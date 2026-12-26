@@ -1,0 +1,47 @@
+// A generic function whose body calls itself one type argument deeper (gf<Box<T>> inside gf<T>) would
+// instantiate forever. Past the nesting limit it is refused with the depth.
+
+struct Box<T> { T v; };
+
+int gf<T>(int n)
+{
+    if (n == 0) return 0;
+    return gf<Box<T>>(n - 1) + 1;
+}
+
+expect_error("levels deep through its own body") {
+    int useGf()
+    {
+        return gf<int>(2);
+    }
+}
+
+// The argument wraps instead of repeating: only its growing length shows the endless chain.
+struct Pair<A, B> { A* a = nullptr; B* b = nullptr; };
+
+int gp<T>(int n)
+{
+    if (n == 0) return 0;
+    return gp<Pair<T, short>>(n - 1) + 1;
+}
+
+expect_error("levels deep through its own body") {
+    int useGp()
+    {
+        return gp<int>(2);
+    }
+}
+
+// Doubling the argument at each level explodes the name long before the level limit.
+int gd<T>(int n)
+{
+    if (n == 0) return 0;
+    return gd<Pair<T, T>>(n - 1) + 1;
+}
+
+expect_error("comes back to itself with ever longer type arguments") {
+    int useGd()
+    {
+        return gd<int>(2);
+    }
+}

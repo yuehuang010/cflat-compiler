@@ -1,0 +1,26 @@
+struct NmcS { string s = default; NmcS(move string v) { s = move v; } };
+
+string nmcGlobal = default;
+struct NmcT { string s = default; void take() { expect_error("cannot consume owning field 's' out of the borrowed receiver 'this'") { NmcS* n = new NmcS(s); delete n; } } };
+
+extern int main()
+{
+    expect_error("cannot consume owning value 'nmcGlobal' out of storage that outlives this function") {
+        NmcS* g = new NmcS(nmcGlobal);
+        delete g;
+    }
+    // A dynamic index consumes the whole array, as `NmcS d = NmcS(l[i]);` does.
+    string[2] l = { "ab" + "c", "de" + "f" };
+    int i = l[0].length() % 2;
+    expect_error("use of moved variable 'l'") {
+        NmcS* d = new NmcS(l[i]);
+        int other = l[1 - i].length();
+        delete d;
+    }
+    string v = "ab" + "cd";
+    expect_error("use of moved variable 'v'") {
+        NmcS* n = new NmcS(v);
+        int len = v.length();
+        delete n;
+    }
+}

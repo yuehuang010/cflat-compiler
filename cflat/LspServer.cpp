@@ -377,9 +377,12 @@ inline std::string findEnclosingTypeName(const std::string& text, int line, int 
         else if (c == ';') { pending.clear(); expectName = false; }
     }
 
-    for (auto it = stack.rbegin(); it != stack.rend(); ++it)
-        if (!it->empty()) return *it;
-    return "";
+    // The named types open at the cursor, outermost first ("Outer.Inner"), so a nested member
+    // resolves under its full name.
+    std::string path;
+    for (const auto& name : stack)
+        if (!name.empty()) path += (path.empty() ? "" : ".") + name;
+    return path;
 }
 
 std::string findEnclosingNamespaceName(const std::string& text, int line, int character)
@@ -1066,6 +1069,9 @@ private:
         auto index = GetCurrentIndex();
         std::string receiver;
         const SymbolDef* def = index->LookupResolvedCall(filePath, line + 1, character, word);
+        if (!def && extractReceiverAt(text, line, character).first.empty() && !word.empty()
+            && !LocalInScope(index.get(), filePath, line, word))
+            def = ResolveImplicitThisMember(index.get(), text, line, character, word);
         if (!def)
             def = ResolveQualifiedSymbol(index.get(), text, line, character, word, receiver);
 
@@ -1090,7 +1096,6 @@ private:
                 def = ResolveImplicitThisMember(index.get(), text, line, character, word);
             }
         }
-
         if (def)
         {
             std::vector<std::string> cands;
@@ -1319,6 +1324,26 @@ private:
 
     // Resolve a bare word as a member accessed via implicit 'this' inside a method,
     // by resolving it against the struct/class whose body encloses the cursor.
+    // True when a local or parameter of this file's enclosing function is named `word` at `line`.
+    // A same-named variable of another file is no local: the index's name fallback returns those.
+    bool LocalInScope(LspSymbolIndex* index, const std::string& filePath, int line, const std::string& word)
+    {
+        int scopeStartLine = 0;
+        int scopeEndLine = 0;
+        auto functions = index->FunctionsEnclosing(filePath, line + 1);
+        if (!functions.empty())
+        {
+            const FunctionRange* closest = *std::min_element(functions.begin(), functions.end(),
+                [](const FunctionRange* a, const FunctionRange* b) {
+                    return (a->endLine - a->startLine) < (b->endLine - b->startLine);
+                });
+            scopeStartLine = closest->startLine;
+            scopeEndLine = closest->endLine;
+        }
+        const VariableInfo* vi = index->LookupVariable(word, filePath, line + 1, scopeStartLine, scopeEndLine);
+        return vi != nullptr && vi->file == filePath;
+    }
+
     const SymbolDef* ResolveImplicitThisMember(LspSymbolIndex* index, const std::string& text,
                                                int line, int character, const std::string& word)
     {
@@ -1410,6 +1435,11 @@ private:
         // otherwise hijack the answer with a same-named top-level function.
         std::string receiver;
         const SymbolDef* def = index->LookupResolvedCall(filePath, line + 1, character, word);
+        // A bare member (static or field) of the enclosing struct wins over a global of the same name.
+        if (!def && extractReceiverAt(text, line, character).first.empty() && !word.empty()
+            && !LocalInScope(index.get(), filePath, line, word)
+            && !isDeclarationContext(text, line, character, index.get()))
+            def = ResolveImplicitThisMember(index.get(), text, line, character, word);
         if (!def)
             def = ResolveQualifiedSymbol(index.get(), text, line, character, word, receiver);
 
@@ -1461,7 +1491,6 @@ private:
         if (!def && receiver.empty() && !word.empty()
             && !isDeclarationContext(text, line, character, index.get()))
             def = ResolveImplicitThisMember(index.get(), text, line, character, word);
-
         if (!def) { SendResponse(id, nullptr); return; }
 
         lsp::Range range{
@@ -2419,10 +2448,16 @@ private:
             bool ok = false;
             llvm::CrashRecoveryContext crc;
             const auto analyzeStart = std::chrono::steady_clock::now();
+            // An escaping exception takes the crash path below: dropped silently, the file would
+            // never get a diagnostic.
+            std::optional<std::string> thrown;
             bool recovered = crc.RunSafely([&]
             {
-                ok = backend->Analyze(tempPath, importSearchDirs_, runtimeDir_);
-            });
+                try { ok = backend->Analyze(tempPath, importSearchDirs_, runtimeDir_); }
+                catch (const CompilerAbortException&) { ok = false; } // already reported to the sink
+                catch (const std::exception& e) { thrown = e.what(); }
+                catch (...) { thrown = "unknown exception"; }
+            }) && !thrown;
             if (job.irRequest)
                 timings.analyzeMs = ElapsedMs(analyzeStart);
             analysisRecovered = recovered;
@@ -2441,7 +2476,7 @@ private:
                 // Name the actual fault. CrashRecoveryContext::RetCode is the signal number on
                 // POSIX and the SEH exception code on Windows; a generic wrapper here is what
                 // kept the stack-overflow root cause of this crash class dark for so long.
-                std::string cause = DescribeCrash(crc.RetCode);
+                std::string cause = thrown ? *thrown : DescribeCrash(crc.RetCode);
                 std::cerr << std::format("[lsp] compiler crash on slot {} analyzing '{}': {}\n",
                                          slot, filePath.empty() ? uri : filePath, cause);
 

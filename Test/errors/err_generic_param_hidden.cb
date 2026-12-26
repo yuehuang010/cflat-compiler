@@ -1,0 +1,12 @@
+// A local declaration inside a generic that reuses the name of a generic parameter is refused at
+// the declaration, as C++ refuses it (`int K = 7;` under `template<int K>`). CFlat would otherwise
+// resolve `K` to the parameter and silently ignore the local. Scan-time diagnostics stop the compile,
+// so each refusal shape has its own err file. The legal shapes are value legs in Test/test_generics.cb.
+
+expect_error("'K' hides the generic parameter 'K'; use another name");
+struct PhLocal<int K> { int go() { int K = 7; return K; } };
+
+extern int main()
+{
+    return 0;
+}

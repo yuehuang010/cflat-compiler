@@ -1,4 +1,5 @@
 #include "MainListener.h"
+#include <llvm/ADT/ScopeExit.h>
 #include "MainListener_ExpressionsShared.h"
 #include "CxxSpelling.h"
 #include <llvm/Analysis/ValueTracking.h>
@@ -4441,6 +4442,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
             size_t prevRuleId = 0;
             size_t prevToken = 0;
             LLVMBackend::NamedVariable namedVar;
+            // STRVIEW: set once the chain reads an owned temporary; later views die with it.
+            bool tempRootedChain = false;
             LLVMBackend::NamedVariable structVar;
             LLVMBackend::NamedVariable interfaceVar;
             bool receiverWasFixedArray = false;
@@ -4966,6 +4969,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 || IsCallArgumentReadPath(ctx))
                                 compiler->RegisterOwnedStructTemp(temp, recvType);
                             arrowOwnedTemps_.push_back({ temp, ctx });
+                            tempRootedChain = true;   // the pointee dies with the temp
                         }
                     }
                     else if (receiver.IsParenthesizedProducedTemp
@@ -4983,9 +4987,17 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 || InPostfixSubscriptIndex(ctx) || IsDerefOperandChain(ctx)
                                 || IsCallArgumentReadPath(ctx))
                             && !compiler->IsOwnedStructTempSince(allTemps, thisNV.Storage))
+                        {
+                            // `(c ? mk() : mk())->v()`: each arm registered its own temp; the joined
+                            // slot takes those entries over (one owner, one free).
+                            auto* join = receiver.TernaryTempAlreadyRegistered
+                                ? llvm::dyn_cast_or_null<llvm::PHINode>(receiver.Primary) : nullptr;
+                            if (join != nullptr) compiler->AdoptTernaryArmStructTemps(join);
                             compiler->RegisterOwnedStructTemp(thisNV.Storage,
                                                               receiver.TypeAndValue.TypeName);
+                        }
                         arrowOwnedTemps_.push_back({ thisNV.Storage, ctx });
+                        tempRootedChain = true;
                     }
 
                     // A core unique receiver is also a named local read: consult its merged move state.
@@ -6889,6 +6901,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         // Records WHO owns the field for the temp-source diagnostics:
                                         // the temp itself, or whatever an `alias` return borrowed from.
                                         namedVar.OwningTempParent = parentOwnsTemp;
+                                        tempRootedChain |= parentOwnsTemp;
                                         llvm::Value* parentTempStorage = nullptr;
                                         if (parentOwnsTemp && !structVar.FromOwningTempField)
                                         {
@@ -7187,7 +7200,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     // result so `delete obj->field` / scope-exit free via __delete_aligned.
                                     // [PFX-2c-ref] A C++ reference member: the slot holds the referent's
                                     // address, so re-base on it; the referent's depth is the recorded one.
-                                    if (((fieldType.IsAlias && fieldType.Pointer)
+                                    // A CFlat `alias T*` member holds the pointer value, read as is.
+                                    if (((fieldType.IsAlias && fieldType.Pointer && fieldType.IsCxxRef())
                                             || namedVar.IsCxxFunctionReferenceValue)
                                         && namedVar.Primary != nullptr)
                                     {
@@ -13170,6 +13184,23 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                     indirectTargetName, indirectParamName, argValue))
                                                 nullFunctionValuePointerArg();
                                         }
+                                        // A `move IFace` slot of a function value refuses and takes as a call does.
+                                        if (argValue && argParamIndex < funcPtrTV.Rare.get().FuncPtrParams.size()
+                                            && funcPtrTV.Rare.get().FuncPtrParams[argParamIndex].IsMove
+                                            && !argExpectedDest.Pointer
+                                            && backend->IsInterfaceType(argExpectedDest.TypeName))
+                                        {
+                                            auto param = argExpectedDest;
+                                            param.VariableName = indirectParamName;
+                                            if (auto* taken = backend->PrepareMoveInterfaceArg(
+                                                    indirectTargetName, param, argNV, argValue, false))
+                                                argValue = taken;
+                                        }
+                                        // A function value has no body to ask: a borrowed box may be kept.
+                                        else if (argValue && argValue->getType()->isStructTy()
+                                            && argParamIndex < funcPtrTV.Rare.get().FuncPtrParams.size()
+                                            && !funcPtrTV.Rare.get().FuncPtrParams[argParamIndex].IsMove)
+                                            backend->DisarmDeclaredMoveInterfacesHolding(argValue, nullptr);
                                         if (argValue) callArgs.push_back(argValue);
                                         argNVs.push_back(argNV);
                                         argNVContexts.push_back(namedArgument->assignmentExpression());
@@ -13387,10 +13418,16 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 // A borrowed argument (or copy of an owning local) bound to a declared
                                 // `move` parameter is the direct call's SLOT-MOVE refusal.
                                 for (size_t i = 0; i < pcount && i < argNVs.size(); i++)
-                                    if (funcPtrTV.Rare.get().FuncPtrParams[i].IsMove && funcPtrTV.Rare.get().FuncPtrParams[i].Pointer)
+                                    if (funcPtrTV.Rare.get().FuncPtrParams[i].IsMove && (funcPtrTV.Rare.get().FuncPtrParams[i].Pointer
+                                        || Compiler(ctx)->IsInterfaceType(funcPtrTV.Rare.get().FuncPtrParams[i].TypeName)))
+                                    {
                                         Compiler(ctx)->DiagnoseBorrowedMoveSinkArg(
                                             DeferredText([&] { return functionName; }),
                                             std::format("parameter {}", i + 1), argNVs[i]);
+                                        if (i < callArgs.size() && funcPtrTV.Rare.get().FuncPtrParams[i].Pointer)
+                                            Compiler(ctx)->RecordBorrowSink(functionName,
+                                                std::format("parameter {}", i + 1), callArgs[i]);
+                                    }
                                 // A lambda literal's INFERRED owning sinks ride the funcptr type;
                                 // transfer the caller's source exactly as a direct call does.
                                 Compiler(ctx)->ApplyFuncPtrSinkTransfer(
@@ -14158,6 +14195,17 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 const void* braceCallSite = !cleanupInlineOwnedReceiver
                                     && !nullConditionalPending && ncIfacePtr == nullptr
                                     ? static_cast<const void*>(callParen) : nullptr;
+                                if (cleanupInlineOwnedReceiver && ifacePtr != nullptr)
+                                {
+                                    // Lives to the end of the full expression. Queued before the
+                                    // dispatch so a throwing method frees it too.
+                                    Compiler(ctx)->SuppressCallerRelease(interfaceVar.Primary);
+                                    auto* receiver = Compiler(ctx)->CreateLoad(
+                                        Compiler(ctx)->GetFatPtrType(), ifacePtr);
+                                    Compiler(ctx)->RegisterOwnedIfaceRecvTemp(
+                                        receiver, interfaceVar.TypeAndValue.TypeName);
+                                    tempRootedChain = true;
+                                }
                                 namedVar.Primary = Compiler(ctx)->CallInterfaceMethod(
                                     ifacePtr,
                                     interfaceVar.TypeAndValue.TypeName,
@@ -14169,14 +14217,6 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     braceCallSite
                                 );
                                 RecordPendingCallResult(callParen, namedVar.Primary);
-                                if (cleanupInlineOwnedReceiver && ifacePtr != nullptr)
-                                {
-                                    Compiler(ctx)->SuppressCallerRelease(interfaceVar.Primary);
-                                    auto* receiver = Compiler(ctx)->CreateLoad(
-                                        Compiler(ctx)->GetFatPtrType(), ifacePtr);
-                                    Compiler(ctx)->DeleteInterfaceValue(
-                                        receiver, interfaceVar.TypeAndValue.TypeName, ifacePtr);
-                                }
                                 namedVar.Storage = nullptr;
                                 namedVar.BaseType = namedVar.Primary ? namedVar.Primary->getType() : nullptr;
                                 // Populate TypeAndValue from the interface method's return type and
@@ -14190,6 +14230,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 interfaceVar.Reset();
                                 structVar.Reset();
                                 ClassifyPostfixCallResult(ctx, namedVar, structVar, interfaceVar);
+                                // STRVIEW: a view from a chain rooted in an owned temporary dies with
+                                // it (a borrowed link included); a named receiver keeps its borrow.
+                                namedVar.TempReceiverView = tempRootedChain;
                             }
                             else
                             {
@@ -14224,6 +14267,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 interfaceVar.Reset();
                                 structVar.Reset();
                                 ClassifyPostfixCallResult(ctx, namedVar, structVar, interfaceVar);
+                                namedVar.TempReceiverView = tempRootedChain;
                             }
                         }
                         else
@@ -14380,6 +14424,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 argumentNamedVar.TypeAndValue.VariableName = "";
                                 // An owning-value rvalue temp receiver is dropped after the call - destruct it.
                                 RegisterOwningTempReceiver(ctx, structVar, argumentNamedVar, functionName);
+                                tempRootedChain |= argumentNamedVar.TempReceiverView;
                                 // A UFCS receiver is the callee's first parameter, so give it the same
                                 // canonical lock path the explicit-argument door records.
                                 argumentNamedVar.CallerLockPath = LockPathForOperandText(lastMemberReceiverPath);
@@ -19720,6 +19765,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         ? &implicitCallReceiver : nullptr,
                                     lexicalAggregateScopes);
                                 RecordPendingCallResult(callParen, namedVar.Primary);
+                                namedVar.TempReceiverView = tempRootedChain;
                                 markDataMutParamOwning(structVar, namedVar.Primary);
                                 globalScopeCall = false;
                                 Compiler(ctx)->pendingCallSite_ = nullptr;
@@ -20302,6 +20348,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     ? nullptr
                                     : createResolvedCall();
                                 RecordPendingCallResult(callParen, namedVar.Primary);
+                                namedVar.TempReceiverView = tempRootedChain;
                                 markDataMutParamOwning(structVar, namedVar.Primary);
                                 globalScopeCall = false;
                                 Compiler(ctx)->pendingCallSite_ = nullptr;
@@ -20475,6 +20522,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         auto* resultAlloca = inPlaceResult ? resultTemp
                             : registerResult ? compiler->AllocaAtEntry(finalType, nullptr, "nc.result")
                                              : compiler->CreateAlloca(finalType);
+                        LLVMBackend::MarkJoinTempSlot(resultAlloca);
                         if (!inPlaceResult)
                             compiler->CreateAssignment(namedVar.Primary, resultAlloca);
                         if (registerResult)
@@ -22201,13 +22249,15 @@ LLVMBackend::NamedVariable MainListener::ParseLambdaExpression(CFlatParser::Lamb
                     else
                         p.TypeName = encodedName;
                 }
-                else if (!activeTypeSubstitutions.empty()
-                    && ((namedType != nullptr && namedType->genericTypeParameters() != nullptr)
-                        || activeTypeSubstitutions.count(CanonicalTypeSpecifierText(
+                else if ((namedType != nullptr && namedType->genericTypeParameters() != nullptr)
+                    || (param->typeSpecifier()->qualifiedGenericIdentifier() != nullptr
+                        && param->typeSpecifier()->qualifiedGenericIdentifier()->genericTypeParameters() != nullptr)
+                    || (!activeTypeSubstitutions.empty()
+                        && activeTypeSubstitutions.count(CanonicalTypeSpecifierText(
                                param->typeSpecifier(), param->multiWordTypeSuffix())) != 0))
                 {
-                    // A generic parameter (`T`) or a generic spelling over one (`list<T>`) resolves
-                    // through the enclosing instantiation's substitutions, as a signature does.
+                    // A generic spelling (`G<K - 1>`, `B<T>`) resolves and instantiates through the signature
+                    // path, as a function parameter does; a bare name over a substitution does too.
                     bool pointer = param->pointer() != nullptr;
                     int stars = PointerDepthOf(param->pointer());
                     uint32_t constMask = 0;
@@ -22669,7 +22719,12 @@ LLVMBackend::NamedVariable MainListener::ParseLambdaExpression(CFlatParser::Lamb
         // LAMRET: a literal belongs to the nest / probe of the literal whose body it is written in; one
         // emitted into any other function (a generic instance) does not.
         auto* hostFn = compiler->currentFunction;
-        auto* fn = compiler->CreateFunctionDefinition(lambdaName, returnType, allParams);
+        // SINKOWN A3: a 'move T*' slot makes the invoker an owned-return body, so its returns get the
+        // same ownership check a named 'move' function gets (a borrowed '&gv' is refused there).
+        auto* fn = compiler->CreateFunctionDefinition(lambdaName, returnType, allParams,
+            false, false, 0, returnType.IsMove && returnType.Pointer);
+        // Marks the invoker for the return check: a whole-local return stays accepted here, as on master.
+        fn->addFnAttr("cflat-lambda-invoker");
         const bool probeRun = role == LambdaRole::Probe;
         if (lambdaNest_ != nullptr
             && ((isRoot && role != LambdaRole::Source) || lambdaNest_->Functions.contains(hostFn)))
@@ -23222,6 +23277,11 @@ static TupleLiteralTargetUse ClassifyTupleLiteralTargetUse(
                 || RuleAs<CFlatParser::ArgumentNamedExpressionContext>(parent) != nullptr)
                 return TupleLiteralTargetUse::CallArgument;
             if (RuleAs<CFlatParser::InitializerContext>(parent) != nullptr)
+                return TupleLiteralTargetUse::Declaration;
+            // A tuple arm of a destructuring RHS (`(T a, U b) = c ? (1, v) : (2, w)`) is stored like a
+            // declaration; each arm adopts its named borrows in its own block, as a plain RHS does.
+            if (RuleAs<CFlatParser::DestructuringDeclarationContext>(parent) != nullptr
+                && inConditionalArm != nullptr && *inConditionalArm)
                 return TupleLiteralTargetUse::Declaration;
             if (auto* assignment = RuleAs<CFlatParser::AssignmentExpressionContext>(parent);
                 assignment != nullptr && assignment->assignmentOperator() != nullptr)
@@ -25894,14 +25954,12 @@ LLVMBackend::NamedVariable MainListener::ParseIdentifier(antlr4::tree::TerminalN
             return addressPredicateResult;
         };
         auto isDirectBareCallDesignator = [&]() {
-            for (auto* parent = node->parent; parent != nullptr; parent = parent->parent)
+            // One walk, keeping the child on the path: a deep `??` / `?:` chain has many postfix ancestors.
+            antlr4::tree::ParseTree* directChild = node;
+            for (auto* parent = node->parent; parent != nullptr; directChild = parent, parent = parent->parent)
                 if (auto* postfix = RuleAs<CFlatParser::PostfixExpressionContext>(parent))
                 {
-                    antlr4::tree::ParseTree* directChild = node;
-                    while (directChild->parent != nullptr && directChild->parent != postfix)
-                        directChild = directChild->parent;
-                    if (directChild->parent == postfix
-                        && postfix->primaryExpression() == directChild
+                    if (postfix->primaryExpression() == directChild
                         && IsFollowedByCall(postfix, directChild)
                         && isBareIdentifierExpression(directChild))
                         return true;
@@ -27329,6 +27387,13 @@ void MainListener::RegisterOwningTempReceiver(antlr4::ParserRuleContext* ctx,
                                     const std::string& functionName) {
         const std::string& typeName = receiver.TypeAndValue.TypeName;
         bool parenthesizedSpill = receiver.IsParenthesizedProducedTemp;
+        // STRVIEW: text a method views in a temporary, or in a part of one, dies with it.
+        const bool producedTemp = ((receiver.Primary != nullptr && receiver.Storage == nullptr) || parenthesizedSpill)
+            && receiver.BaseType != nullptr && receiver.BaseType->isStructTy()
+            && !receiver.TypeAndValue.Pointer && !receiver.TypeAndValue.IsAlias
+            && (typeName == "string" || Compiler(ctx)->IsOwningValueType(typeName));
+        if (producedTemp || (receiver.FromOwningTempField && receiver.OwningTempParent))
+            thisArg.TempReceiverView = true;
         if (receiver.Primary == nullptr && (!parenthesizedSpill || receiver.Storage == nullptr)) return;
         if (receiver.Storage != nullptr && !parenthesizedSpill) return;
         if (receiver.BaseType == nullptr || !receiver.BaseType->isStructTy()) return;
@@ -27455,6 +27520,7 @@ void MainListener::QueueGenericTypeSpecifierUse(CFlatParser::TypeSpecifierContex
                 baseName = ResolveGenericTemplateBaseAtScope(
                     compiler, baseName, enclosingScope, typeSpec, spelledBase);
                 if (baseName.empty()) return;
+                if (RecursesFromUntakenArm(typeSpec)) return;
                 if ((insideScopedExpectation || afterBareExpectation)
                     && IsCflatGenericTemplate(Compiler(typeSpec), baseName))
                     return;  // Let the source-order declaration drain this body under its expectation.
@@ -27513,6 +27579,55 @@ void MainListener::QueueGenericTypeSpecifierUse(CFlatParser::TypeSpecifierContex
                                               : MangledGenericName(baseName, typeArgs, typeSpec), genParams,
                                           IsPointerOnlyTypeUse(typeSpec));
             }
+}
+
+bool MainListener::RecursesFromUntakenArm(antlr4::ParserRuleContext* use)
+{
+        if (!inUntakenArm_ || !ExpandsActiveTemplate(use)) return false;
+        ++skippedArmUses_;
+        return true;
+}
+
+bool MainListener::ExpandsActiveTemplate(antlr4::ParserRuleContext* use)
+{
+        if (activeTypeChain_ == nullptr) return false;
+        return MentionsExpandingGeneric(use,
+            [&](const std::string& base, antlr4::ParserRuleContext* site)
+            {
+                auto* compiler = Compiler(site);
+                const std::string enclosingScope = !structScopeStack.empty() ? structScopeStack.back()
+                    : EnclosingAggregateScopeFromContext(compiler, site);
+                return GenericTemplateState::Names(activeTypeChain_,
+                    ResolveGenericTemplateBaseAtScope(compiler, base, enclosingScope, site, base));
+            },
+            [&](const std::string& name)
+            {
+                return activeTypeSubstitutions.count(name) != 0 || activeValueSubstitutions.count(name) != 0
+                    || activePackSubstitutions.count(name) != 0;
+            });
+}
+
+void MainListener::ProcessPendingInstantiationsMidBody()
+{
+        auto* compiler = Compiler();
+        auto savedState = compiler->SaveBuilderState();
+        auto savedStack = std::move(compiler->stackNamedVariable);
+        compiler->stackNamedVariable.clear();
+        auto restore = llvm::make_scope_exit([&]
+        {
+            compiler->stackNamedVariable = std::move(savedStack);
+            compiler->RestoreBuilderState(savedState);
+        });
+        ProcessPendingInstantiations();
+}
+
+void MainListener::QueueTakenArmUses(CFlatParser::StatementContext* arm)
+{
+        {
+            LLVMBackend::AliasScopeGuard armAliasScope(Compiler());
+            ScanAndQueueGenericTypeUses(arm, /*topLevel*/ false);
+        }
+        ProcessPendingInstantiationsMidBody();
 }
 
 void MainListener::ScanAndQueueGenericTypeUses(antlr4::RuleContext* ctx, bool topLevel,
@@ -27662,11 +27777,17 @@ void MainListener::ScanAndQueueGenericTypeUses(antlr4::RuleContext* ctx, bool to
                 if (sel != nullptr && sel->If() != nullptr && sel->Const() != nullptr)
                 {
                     auto folded = FoldCompileTimeInt(Compiler(), sel->expression());
+                    const size_t skippedBefore = skippedArmUses_;
+                    auto recordSkipped = llvm::make_scope_exit([&]
+                    {
+                        if (skippedArmUses_ != skippedBefore) ifConstWithSkippedUses_.insert(sel);
+                    });
                     if (!folded.has_value())
                     {
                         // Undecidable at scan time: no arm's alias may bind, so every arm scans in
                         // a frame of its own - the main pass stays the only one that decides.
                         LLVMBackend::AliasScopeGuard armAliasScope(Compiler());
+                        llvm::SaveAndRestore undecidedScope(inUntakenArm_, true);
                         ScanAndQueueGenericTypeUses(ruleCtx, /*topLevel*/ false, localEnumNames,
                             insideScopedExpectation, afterBareExpectation);
                         continue;
@@ -27682,6 +27803,7 @@ void MainListener::ScanAndQueueGenericTypeUses(antlr4::RuleContext* ctx, bool to
                     if (dead != nullptr)
                     {
                         LLVMBackend::AliasScopeGuard deadArmAliasScope(Compiler());
+                        llvm::SaveAndRestore deadArmScope(inUntakenArm_, true);
                         ScanAndQueueGenericTypeUses(dead, /*topLevel*/ false, localEnumNames,
                             insideScopedExpectation, afterBareExpectation);
                     }
@@ -27707,6 +27829,7 @@ void MainListener::ScanAndQueueGenericTypeUses(antlr4::RuleContext* ctx, bool to
                             auto* init = initDecl->initializer();
                             auto* ne = init != nullptr ? AsDirectNew(init->assignmentExpression()) : nullptr;
                             if (ne == nullptr || ne->assignmentExpression() == nullptr) continue;
+                            if (RecursesFromUntakenArm(ne)) continue;
                             std::string elem = NewExpressionElementTypeName(ne);
                             QueueGenericInstantiation("array", { elem }, MangledGenericName("array", { elem }));
                         }
@@ -27785,6 +27908,7 @@ void MainListener::ScanAndQueueGenericTypeUses(antlr4::RuleContext* ctx, bool to
                         const bool spelledGenericBaseAlias = Compiler()->IsGenericBaseAlias(spelledBase)
                             && !Compiler()->HasCxxAliasTemplate(spelledBase);
                         auto* compiler = Compiler(primaryExpr);
+                        if (RecursesFromUntakenArm(primaryExpr)) continue;
                         if (insideScopedExpectation
                             && (IsCflatGenericTemplate(compiler, baseName)
                                 || genericFunctionTemplates.count(compiler->ResolveGenericFunctionBase(baseName)) != 0))

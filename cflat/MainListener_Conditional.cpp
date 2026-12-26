@@ -1795,7 +1795,8 @@ bool MainListener::IsCxxSideEffectFreeScalarExpression(antlr4::tree::ParseTree* 
                     return true;
                 }
             }
-            if (auto* shared = compiler->FindSharedStatic(SharedStaticOwnerAt(compiler, identifier), name))
+            if (auto* shared = compiler->FindSharedStatic(
+                    compiler->LexicalSharedStaticOwner(SharedStaticOwnerAt(compiler, identifier), name), name))
             {
                 type = static_cast<const LLVMBackend::TypeAndValue&>(*shared);
                 return true;
@@ -2868,6 +2869,37 @@ bool MainListener::UnifyTernaryArmTypes(CFlatParser::ConditionalExpressionContex
                               llvm::BasicBlock* armTempHoist) {
         auto* compiler = Compiler(ctx);
         if (!trueValue || !falseValue) return true;
+
+        // There is no implicit string* -> string: coercing a string* arm through operator string(char*)
+        // reads the string object as characters. Refused beside a string value, and for a string store.
+        {
+            const auto trueArmType = InferTernaryArmType(trueShape);
+            const auto falseArmType = InferTernaryArmType(falseShape);
+            const auto isString = [&](const LLVMBackend::TypeAndValue& t, bool pointer) {
+                return t.Pointer == pointer && compiler->ResolveTypeAlias(t.TypeName) == "string";
+            };
+            // A `string[N]` arm carries its element type too, but its value is an address: it decays.
+            const auto isStringValue = [&](const LLVMBackend::TypeAndValue& t, const llvm::Value* value) {
+                return isString(t, false) && !value->getType()->isPointerTy();
+            };
+            const bool truePointer = isString(trueArmType, true);
+            const bool falsePointer = isString(falseArmType, true);
+            if ((truePointer && isStringValue(falseArmType, falseValue))
+                || (isStringValue(trueArmType, trueValue) && falsePointer))
+            {
+                LogErrorContext(ctx, std::format(
+                    "ternary branches have incompatible types '{}' and '{}'",
+                    truePointer ? "pointer" : "string", falsePointer ? "pointer" : "string"));
+                return false;
+            }
+            // Among overloads the destination is only the first candidate: resolution decides there.
+            if (truePointer && falsePointer && storeDestination != nullptr && isString(*storeDestination, false)
+                && !(inCallArgument_ && !callArgDestinationUnique_))
+            {
+                LogErrorContext(ctx, compiler->NonCharPointerIntoStringText(trueArmType));
+                return false;
+            }
+        }
 
         // Two views have their own element-join rule; a single view arm decays like a pointer.
         if (!(trueShape.isArrayView && falseShape.isArrayView))
@@ -5757,23 +5789,23 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                                               DerivedArmState& arm,
                                               bool& deferred, bool& built) {
             if (!cxxTernaryDecl) return;
-            // A scalar arm (an enum value) is no producer of the class: both scalar arms join as
-            // a value and the declaration converts it like any other initializer.
+            // A scalar arm (a number, an enum value) is no producer of the class: both scalar arms
+            // join as a value and the declaration converts it like any other initializer.
             auto* scalarDeclSlot = llvm::dyn_cast_or_null<llvm::AllocaInst>(cxxTernaryDeclDest);
-            if (armValue != nullptr && armValue->getType()->isIntegerTy()
+            if (armValue != nullptr
+                && (armValue->getType()->isIntegerTy() || armValue->getType()->isFloatingPointTy())
                 && (scalarDeclSlot == nullptr
                     || armValue->getType() != scalarDeclSlot->getAllocatedType()))
             {
                 ++cxxTernaryDeclScalarArms;
                 return;
             }
-            // So is a C++ record pointer (or null) arm: the declaration converts the joined pointer.
+            // So is a pointer (or null) arm, a text literal too: the declaration converts the joined pointer.
             if (armValue != nullptr && armValue->getType()->isPointerTy()
                 && (llvm::isa<llvm::ConstantPointerNull>(armValue)
                     || (armType.Pointer && armType.ValuePointerDepth() == 1
                         && compiler->IsCxxRecord(armType.TypeName))
-                    || (cxxNestedCallTernaryClaim_
-                        && !compiler->IsCxxRecord(compiler->ResolveTypeAlias(armType.TypeName)))))
+                    || !compiler->IsCxxRecord(compiler->ResolveTypeAlias(armType.TypeName))))
             {
                 ++cxxTernaryDeclScalarArms;
                 return;
@@ -6565,7 +6597,8 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                     falseFirst && !falseLambdaArm ? &falseShape : nullptr);
             }
             const bool trueNested = cxxTernaryDecl && use != ResultUse::Discard
-                && ArmTernaryThroughParens(expressionTrueCtx) != nullptr;
+                && (ArmTernaryThroughParens(expressionTrueCtx) != nullptr
+                    || IsSoleCoalesceExpression(expressionTrueCtx));
             armNestedCxxTernary(trueNested);
             if (use == ResultUse::Discard)
             {
@@ -6848,7 +6881,8 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                     !falseFirst && !trueLambdaArm ? &trueShape : nullptr);
             }
             const bool falseNested = cxxTernaryDecl && use != ResultUse::Discard
-                && ArmTernaryThroughParens(expressionFalseCtx) != nullptr;
+                && (ArmTernaryThroughParens(expressionFalseCtx) != nullptr
+                    || IsSoleCoalesceExpression(expressionFalseCtx));
             armNestedCxxTernary(falseNested);
             auto parsedFalse = parseTernaryDefaultArm(expressionFalseCtx, [&] {
                 return parseFunctionDestinationConditionalArm(expressionFalseCtx, outerExpected);
@@ -9354,6 +9388,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
         {
             llvm::Type* loweredType = trueValue->getType();
             auto* joinTemp = compiler->CreateAlloca(loweredType);
+            LLVMBackend::MarkJoinTempSlot(joinTemp);
             auto buildLoweredArm = [&](llvm::Value* value, llvm::Value* storage, bool explicitMove,
                                        bool prvalueSubobject, llvm::AllocaInst* freshTemp) {
                 if (freshTemp != nullptr)
@@ -11129,11 +11164,378 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
         return foldLiteralExpression ? narrowFoldedResult(std::move(result)) : result;
 }
 
+/*
+ * STRCOAL: parse `c != nullptr ? *c : c` at the `??` expression's line, then give it the real rhs as
+ * its false arm. `c` is the lhs identifier, or a hidden name bound to any other lhs.
+ */
+MainListener::CoalesceTernary* MainListener::BuildCoalesceTernary(
+        CFlatParser::ConditionalExpressionContext* ctx) {
+        const std::string text = ctx->getText();
+        auto& slot = coalesceTernaries_[ctx];
+        if (slot != nullptr && slot->text == text) return slot.get();
+        auto entry = std::make_unique<CoalesceTernary>();
+        auto* bare = BareIdentifierInExpression(ctx->logicalOrExpression());
+        if (bare == nullptr) entry->hidden = std::format("__coalesce{}", coalesceTernaries_.size());
+        const std::string name = bare != nullptr ? bare->getText() : entry->hidden;
+        const size_t line = ctx->getStart()->getLine();
+        const std::string source = std::string(line > 0 ? line - 1 : 0, '\n')
+            + std::string(ctx->getStart()->getCharPositionInLine(), ' ')
+            + name + " != nullptr ? *" + name + " : " + name;
+        entry->input = std::make_unique<SourceInputStream>(source);
+        entry->lexer = std::make_unique<SourceLexer>(entry->input.get());
+        entry->tokens = std::make_unique<antlr4::CommonTokenStream>(entry->lexer.get());
+        entry->parser = std::make_unique<CFlatParser>(entry->tokens.get());
+        MemoizedParserATNSimulator::Install(*entry->parser);
+        entry->lexer->removeErrorListeners();
+        entry->parser->removeErrorListeners();
+        entry->root = entry->parser->conditionalExpression();
+        NormalizeForInitTree(*entry->parser, entry->root);
+        if (entry->root == nullptr || entry->root->expression() == nullptr
+            || entry->root->conditionalExpression() == nullptr
+            || entry->parser->getNumberOfSyntaxErrors() != 0)
+            return nullptr;
+        // Analyses keyed on the token index (last use) see the lhs position.
+        for (auto* token : entry->tokens->getTokens())
+            if (auto* common = dynamic_cast<antlr4::CommonToken*>(token))
+                common->setTokenIndex(ctx->logicalOrExpression()->getStop()->getTokenIndex());
+        entry->text = text;
+        slot = std::move(entry);
+        return slot.get();
+}
+
+MainListener::CoalesceShape MainListener::CoalesceLeafShape(CFlatParser::ConditionalExpressionContext* leaf) {
+        auto* compiler = Compiler(leaf);
+        CoalesceShape shape;
+        if (IsDefaultOnlyExpression(leaf))
+        {
+            shape.valid = shape.isDefault = shape.temporary = true;
+            return shape;
+        }
+        if (IsSoleLambdaArm(leaf))
+        {
+            shape.valid = shape.pointerLike = true;
+            return shape;
+        }
+        const std::pair<llvm::Function*, const antlr4::ParserRuleContext*> key{ compiler->currentFunction, leaf };
+        if (auto found = coalesceShapes_.find(key); found != coalesceShapes_.end()) return found->second;
+        auto* move = TopLevelMoveExpression(leaf);
+        // The peek must not claim the declaration's in-place slot; a `?:` in it also clears the claim.
+        const auto operand = [&]() {
+            llvm::SaveAndRestore<llvm::Value*> noTernaryDest(compiler->pendingCxxTernaryDeclDest_, nullptr);
+            llvm::SaveAndRestore<std::string> noTernaryType(compiler->pendingCxxTernaryDeclTypeName_, {});
+            llvm::SaveAndRestore<bool> noTernaryDone(compiler->pendingCxxTernaryDeclConsumed_, false);
+            llvm::SaveAndRestore<bool> noTernaryFail(compiler->pendingCxxTernaryDeclFailed_, false);
+            llvm::SaveAndRestore<llvm::Value*> noSretDest(compiler->pendingCxxSretDest_, nullptr);
+            return EvaluateOperandTypeOnly([&]() {
+                auto value = move != nullptr ? ParseTernaryMoveArm(move, leaf)
+                                             : ParseConditionalExpression(leaf, ResultUse::Value);
+                LLVMBackend::NamedVariable named;
+                named.Primary = value.value;
+                named.Storage = value.storage;
+                named.TypeAndValue = value.hasSourceType ? value.sourceType.get()
+                    : InferTernaryArmType(value.value);
+                named.IsRvalue = value.isRvalue;
+                return named;
+            });
+        }();
+        shape.valid = operand.HasValue;
+        shape.typeName = operand.Type.TypeName;
+        shape.pointerLike = operand.Type.Pointer || operand.Type.IsArrayView || operand.Type.ConstArraySize != 0
+            || operand.Type.IsFunctionPointer;
+        shape.stringLiteral = operand.IsStringLiteral;
+        shape.temporary = operand.IsRvalue || move != nullptr;
+        shape.zeroLiteral = leaf->getText() == "0";
+        shape.scalar = !operand.Type.Pointer && operand.ValueType != nullptr
+            && (operand.ValueType->isIntegerTy() || operand.ValueType->isFloatingPointTy());
+        shape.nullLiteral = IsNullptrLiteralExpressionTree(leaf);
+        shape.pointerLike |= shape.nullLiteral || shape.stringLiteral;
+        coalesceShapes_[key] = shape;
+        return shape;
+}
+
+MainListener::CoalesceShape MainListener::CoalesceOperandShape(
+        antlr4::ParserRuleContext* node, const std::string& valueName) {
+        // Through parentheses and single-child rules down to a nested join or the leaf.
+        CFlatParser::ConditionalExpressionContext* leaf = nullptr;
+        for (antlr4::tree::ParseTree* child = node; child != nullptr;)
+        {
+            auto* ctx = TreeAs<antlr4::ParserRuleContext>(child);
+            if (ctx == nullptr) break;
+            if (auto* conditional = RuleAs<CFlatParser::ConditionalExpressionContext>(ctx))
+            {
+                // A `??` yields what its right side yields: the value, or the pointer join.
+                if (conditional->QuestionQuestion() != nullptr)
+                    return CoalesceOperandShape(conditional->conditionalExpression(), valueName);
+                if (conditional->Question() != nullptr)
+                {
+                    const auto first = CoalesceOperandShape(conditional->expression(), valueName);
+                    const auto second = CoalesceOperandShape(conditional->conditionalExpression(), valueName);
+                    auto* compiler = Compiler(conditional);
+                    auto isValue = [&](const CoalesceShape& s) {
+                        return s.valid && !s.isDefault && !s.pointerLike
+                            && compiler->ResolveTypeAlias(s.typeName) == valueName;
+                    };
+                    CoalesceShape joined = isValue(first) ? first
+                        : isValue(second) || first.isDefault || !first.valid ? second : first;
+                    joined.temporary = first.temporary || second.temporary;
+                    joined.nullLiteral = first.nullLiteral || second.nullLiteral;
+                    return joined;
+                }
+                leaf = conditional;
+            }
+            if (ctx->children.size() == 1) { child = ctx->children[0]; continue; }
+            auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(ctx);
+            if (primary == nullptr || primary->expression() == nullptr || primary->children.size() != 3) break;
+            child = primary->expression();
+        }
+        if (auto* conditional = RuleAs<CFlatParser::ConditionalExpressionContext>(node)) leaf = conditional;
+        else if (auto* expression = RuleAs<CFlatParser::ExpressionContext>(node))
+        {
+            if (expression->assignmentExpression() != nullptr)
+                leaf = expression->assignmentExpression()->conditionalExpression();
+        }
+        return leaf != nullptr ? CoalesceLeafShape(leaf) : CoalesceShape{};
+}
+
+bool MainListener::IsCoalesceValueConsumed(antlr4::ParserRuleContext* ctx) {
+        for (antlr4::tree::ParseTree* node = ctx; node->parent != nullptr; node = node->parent)
+        {
+            auto* parent = TreeAs<antlr4::ParserRuleContext>(node->parent);
+            if (parent == nullptr) return false;
+            if (RuleAs<CFlatParser::ArgumentNamedExpressionContext>(parent)
+                || RuleAs<CFlatParser::LambdaBodyContext>(parent))
+                return true;
+            if (RuleAs<CFlatParser::JumpStatementContext>(parent))
+                return parent->children[0]->getText() == "return";
+            if (auto* conditional = RuleAs<CFlatParser::ConditionalExpressionContext>(parent))
+            {
+                if (conditional->Question() != nullptr
+                    && node == static_cast<antlr4::tree::ParseTree*>(conditional->logicalOrExpression()))
+                    return false;
+                continue;
+            }
+            if (parent->children.size() == 1) continue;
+            auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(parent);
+            if (primary == nullptr || primary->expression() == nullptr || primary->children.size() != 3)
+                return false;
+        }
+        return false;
+}
+
+/*
+ * STRCOAL: `p != nullptr ? copy of *p : X` for a copyable owning T, where the `?:` refuses a temporary
+ * X beside the borrowed `*p`. The result is one owned temporary the consumer adopts.
+ */
+LLVMBackend::TypedValue MainListener::ParseCoalesceOwnedCopies(
+        CFlatParser::ConditionalExpressionContext* ctx, llvm::Value* lhs, const std::string& valueName) {
+        auto* compiler = Compiler(ctx);
+        auto* rhsCtx = ctx->conditionalExpression();
+        auto* type = compiler->GetType(LLVMBackend::TypeAndValue{ .TypeName = valueName });
+        auto* slot = compiler->AllocaAtEntry(type, nullptr, "coalesce.value");
+        auto copyOf = [&](llvm::Value* value) {
+            AssignSourceKind kind;
+            llvm::Value* owned = ClassifyOwningAssignSource(value, valueName, false, ctx, kind);
+            return kind == AssignSourceKind::Copy ? owned : value;
+        };
+        auto* nullBlock = compiler->CreateBasicBlock("nullcoal_null");
+        auto* notNullBlock = compiler->CreateBasicBlock("nullcoal_notnull");
+        auto* resumeBlock = compiler->CreateBasicBlock("nullcoal_resume");
+        compiler->CreateConditionJump(compiler->builder->CreateIsNotNull(lhs), notNullBlock, nullBlock);
+        auto* branchBlock = notNullBlock->getSinglePredecessor();
+        compiler->builder->CreateStore(copyOf(compiler->CreateLoad(type, lhs)), slot);
+        compiler->CreateJump(resumeBlock);
+        compiler->SwitchToBlock(nullBlock);
+        {
+            OwnershipControlScope armControlScope(compiler);
+            BranchPostfixScope rhsPostfix(this);  // the RHS runs only when the LHS is null
+            auto mark = compiler->MarkOwnedTemps();
+            auto* move = TopLevelMoveExpression(rhsCtx);
+            std::optional<DeclExpectedTypeScope> expected;  // a bare `default` is T's default
+            if (IsDefaultOnlyExpression(rhsCtx))
+                expected.emplace(&declExpectedType, LLVMBackend::TypeAndValue{ .TypeName = valueName });
+            auto rhs = move != nullptr ? ParseTernaryMoveArm(move, rhsCtx)
+                                       : ParseConditionalExpression(rhsCtx, ResultUse::Value);
+            llvm::Value* value = rhs.value;
+            if (!rhs.isRvalue && !rhs.isExplicitMove
+                && (rhs.storage != nullptr || rhs.receiverStorage != nullptr))
+                value = copyOf(value);
+            bool deepCopied = false;
+            FinishTernaryArm(compiler, value, mark, deepCopied, branchBlock, false);
+            compiler->builder->CreateStore(value, slot);
+            rhsPostfix.Flush();
+            compiler->CreateJump(resumeBlock);
+        }
+        compiler->SwitchToBlock(resumeBlock);
+        // A produced owned value: a call argument registers the slot so the adopting call takes it.
+        llvm::Value* joined = compiler->CreateLoad(type, slot);
+        compiler->nullConditionalTempResults_.push_back(joined);
+        compiler->lastLoweredRetTemp_ = slot;
+        compiler->lastLoweredRetValue_ = joined;
+        LLVMBackend::TypedValue result{ joined, false };
+        result.isRvalue = true;
+        result.sourceType.mut().TypeName = valueName;
+        result.hasSourceType = true;
+        return result;
+}
+
+/*
+ * STRCOAL: `T? p ?? X` with a T value X (a char* literal converts to string) is the value
+ * `p != nullptr ? *p : X`, so the `?:` owns every copy / move / refusal rule. Empty = pointer join.
+ */
+std::optional<LLVMBackend::TypedValue> MainListener::TryParseCoalesceAsTernary(
+        CFlatParser::ConditionalExpressionContext* ctx, const LLVMBackend::TypedValue& lhsTv,
+        const LLVMBackend::TypeAndValue& outerExpected, ResultUse use, bool autoDeclTernary) {
+        auto* compiler = Compiler(ctx);
+        auto* rhsCtx = ctx->conditionalExpression();
+        llvm::Value* lhs = lhsTv.value;
+        // A C++ `T&` / `const T&` parameter takes a value; T*& stays a pointer join.
+        const bool cxxReference = outerExpected.IsCxxRef() && !outerExpected.IsCxxRefToPointer;
+        const bool pointerDestination = outerExpected.Pointer && !cxxReference;
+        if (pointerDestination || outerExpected.IsInterface || IsSoleLambdaArm(rhsCtx))
+            return std::nullopt;
+        auto lhsType = InferTernaryArmType(lhsTv);
+        // A `unique T*` left side is read as its raw pointer: the value join only borrows `*p`.
+        bool uniqueLeft = false;
+        llvm::Value* ownerResult = nullptr;   // a call result nothing else destroys
+        std::string ownerType;
+        if (auto* wrapper = llvm::dyn_cast<llvm::StructType>(lhs->getType());
+            wrapper != nullptr && compiler->IsCoreUniqueType(lhsType.TypeName))
+        {
+            auto found = compiler->dataStructures.find(lhsType.TypeName);
+            if (found == compiler->dataStructures.end() || wrapper->getNumElements() != 1
+                || found->second.StructFields.empty() || !found->second.StructFields[0].Pointer)
+                return std::nullopt;
+            if (lhsTv.storage == nullptr && llvm::isa<llvm::CallBase>(lhs))
+            {
+                ownerResult = lhs;
+                ownerType = lhsType.TypeName;
+            }
+            lhsType = found->second.StructFields[0];
+            lhs = compiler->builder->CreateExtractValue(lhs, 0);
+            uniqueLeft = true;
+        }
+        if (!lhs->getType()->isPointerTy() || compiler->IsOwnedNewTemp(lhs))
+            return std::nullopt;
+        const std::string valueName = lhsType.TypeName;
+        if (!lhsType.Pointer || lhsType.PointerDepth > 1 || lhsType.ElemPointer || lhsType.IsArrayView
+            || lhsType.IsInterface || valueName.empty()
+            || compiler->IsCoreUniqueType(valueName) || compiler->IsInterfaceType(valueName)
+            || compiler->dataStructures.find(valueName) == compiler->dataStructures.end())
+            return std::nullopt;
+        const auto operand = CoalesceOperandShape(rhsCtx, valueName);
+        if (!operand.valid || (operand.isDefault && coalescePointerDestination_)) return std::nullopt;
+        const bool charArm = valueName == "string"
+            && (operand.stringLiteral || (operand.pointerLike && operand.typeName == "char"));
+        const bool valueArm = operand.isDefault || (!operand.pointerLike
+            && compiler->ResolveTypeAlias(operand.typeName) == valueName);
+        // An overloaded call guesses its expected type, so only other destinations are trusted.
+        const bool wantsValue = !inCallArgument_ && !outerExpected.TypeName.empty()
+            && compiler->ResolveTypeAlias(outerExpected.TypeName) == valueName;
+        // A unique left side joins only values; any other right side keeps the pointer join.
+        if (uniqueLeft && (!(valueArm || charArm) || (operand.isDefault && !wantsValue && !inCallArgument_)))
+            return std::nullopt;
+        // A string* join converted to string reads the string object as chars.
+        if (wantsValue && valueName == "string")
+        {
+            if (operand.nullLiteral)
+                LogErrorContext(ctx, std::format("cannot initialize string '{}' from nullptr",
+                                                 outerExpected.VariableName));
+            else if (operand.pointerLike && !charArm)
+                LogErrorContext(ctx, compiler->NonCharPointerIntoStringText(
+                    LLVMBackend::TypeAndValue{ .TypeName = operand.typeName, .Pointer = true }));
+        }
+        // A number (or another C++ class) is not a pointer join: the `?:` refuses or converts it.
+        if (!charArm && !valueArm
+            && !(operand.scalar && (!operand.zeroLiteral || wantsValue))
+            && !(!operand.pointerLike && compiler->IsCxxRecord(valueName)
+                 && compiler->IsCxxRecord(operand.typeName)))
+            return std::nullopt;
+        if (ownerResult != nullptr)
+        {
+            // The owner lives to the end of the full expression; an alias would outlive it.
+            if (outerExpected.IsAlias) return std::nullopt;
+            auto* slot = compiler->AllocaAtEntry(ownerResult->getType(), nullptr, "coalesce.owner");
+            compiler->builder->CreateStore(ownerResult, slot);
+            compiler->RegisterOwnedStructTemp(slot, ownerType);
+        }
+
+        // A copyable owning struct: a temporary X, or a consumed result, joins two owned values.
+        // Otherwise (and under an alias destination) the `?:` names the objects themselves.
+        if (valueArm && use != ResultUse::Discard && !outerExpected.IsAlias && valueName != "string"
+            && !compiler->IsCxxRecord(valueName) && compiler->IsOwningValueType(valueName)
+            && compiler->IsCopyableType(valueName)
+            && (operand.temporary || IsCoalesceValueConsumed(ctx)))
+            return ParseCoalesceOwnedCopies(ctx, lhs, valueName);
+        auto* entry = BuildCoalesceTernary(ctx);
+        if (entry == nullptr || ctx->parent == nullptr) return std::nullopt;
+        if (!entry->hidden.empty())
+        {
+            // The bound name only borrows; diagnostics print the source text of the left side.
+            lhsType.IsUnique = false;
+            auto* left = ctx->logicalOrExpression();
+            std::string leftText = left->getStart()->getInputStream()->getText(antlr4::misc::Interval(
+                left->getStart()->getStartIndex(), left->getStop()->getStopIndex()));
+            if (leftText.find(' ') != std::string::npos) leftText = "(" + leftText + ")";
+            compiler->coalesceDiagnosticNames_[entry->hidden] = std::move(leftText);
+            lhsType.VariableName = entry->hidden;
+            compiler->RegisterPrimaryVariable(lhsType, lhs);
+        }
+        // Put the `?:` where the `??` sits, so upward and downward walks agree, then restore. Restoring
+        // the previous links (not the originals) stays right if a generic body re-enters this `??`.
+        struct Splice {
+            antlr4::tree::ParseTree*& sibling;
+            antlr4::tree::ParseTree* savedSibling;
+            antlr4::tree::ParseTree*& falseArm;
+            antlr4::tree::ParseTree* savedFalseArm;
+            antlr4::tree::ParseTree*& falseArmParent;
+            antlr4::tree::ParseTree* savedFalseArmParent;
+            ~Splice() {
+                sibling = savedSibling;
+                falseArm = savedFalseArm;
+                falseArmParent = savedFalseArmParent;
+            }
+        };
+        auto* root = entry->root;
+        auto& siblings = TreeAs<antlr4::ParserRuleContext>(ctx->parent)->children;
+        auto self = std::find_if(siblings.begin(), siblings.end(),
+            [&](antlr4::tree::ParseTree* child) { return child == ctx || child == root; });
+        auto arm = std::find(root->children.begin(), root->children.end(),
+            static_cast<antlr4::tree::ParseTree*>(root->conditionalExpression()));
+        if (self == siblings.end() || arm == root->children.end()) return std::nullopt;
+        Splice splice{ *self, *self, *arm, *arm, rhsCtx->parent, rhsCtx->parent };
+        root->parent = ctx->parent;
+        *self = root;
+        *arm = rhsCtx;
+        rhsCtx->parent = root;
+        // The `?:` sees the destination the `??` had; its own entry gate withdrew it.
+        DeclExpectedTypeScope expected(&declExpectedType, outerExpected);
+        llvm::SaveAndRestore<bool> autoInit(autoDeclTernaryInit_, autoDeclTernary);
+        // A discarded string `?:` leaks its join; keep the join as a temporary the statement frees.
+        return ParseConditionalExpression(root,
+            valueName == "string" && use == ResultUse::Discard ? ResultUse::Value : use);
+}
+
 LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
         CFlatParser::ConditionalExpressionContext* ctx, ResultUse use) {
         RequireStackHeadroom(ctx);
         LLVMBackend::TypeAndValue outerExpected = declExpectedType;
         auto* compiler = Compiler(ctx);
+        // STRCOAL: operands under a pointer destination keep `default` a null pointer; leaf shapes
+        // live until the outermost `??` / `?:` ends.
+        const bool isJoin = ctx->Question() != nullptr || ctx->QuestionQuestion() != nullptr;
+        llvm::SaveAndRestore<bool> coalescePointer(coalescePointerDestination_,
+            isJoin && !outerExpected.TypeName.empty()
+                ? outerExpected.Pointer && !outerExpected.IsCxxRef() : coalescePointerDestination_);
+        struct CoalesceScope {
+            MainListener& self;
+            const bool active;
+            CoalesceScope(MainListener& listener, bool join) : self(listener), active(join) {
+                if (active) ++self.coalesceDepth_;
+            }
+            ~CoalesceScope() {
+                if (active && --self.coalesceDepth_ == 0) self.coalesceShapes_.clear();
+            }
+        } coalesceScope(*this, isJoin);
         const bool opensDeferredCallMoveSlot = inCallArgument_
             && deferredConditionalCallMoveSlot_ == nullptr
             && (ctx->Question() != nullptr || ctx->QuestionQuestion() != nullptr);
@@ -11476,6 +11878,9 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
                 lhs = lhsTv.value;
             }
             if (!lhs) return {};
+            if (!ArmIsExplicitMove(logicCtx))
+                if (auto value = TryParseCoalesceAsTernary(ctx, lhsTv, outerExpected, use, autoDeclTernary))
+                    return *value;
             // A `move` arm is explicit by parse shape: mark its join source before the join is built.
             if (ArmIsExplicitMove(logicCtx))
                 compiler->MarkUniqueFieldReadExplicitMove(lhs, lhsTv.receiverStorage,
@@ -11633,6 +12038,7 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
                     }
             }
             auto* resultAlloca = compiler->CreateAlloca(resultType);
+            LLVMBackend::MarkJoinTempSlot(resultAlloca);
             auto* rawCountAlloca = compiler->CreateAlloca(compiler->builder->getInt64Ty());
             TernaryArrayCountState lhsCount;
             TernaryArrayCountState rhsCount;
@@ -13176,6 +13582,37 @@ LLVMBackend::TypedValue MainListener::ParseConditionOperand(
         return ParseLogicalOrExpression(ctx->logicalOrExpression(), use);
 }
 
+/*
+ * An operand a folded `&&` / `||` does not need. It is still parsed, so its diagnostics (an
+ * undefined name, a bad call) are reported as anywhere else, but its IR goes to a throwaway function:
+ * a call in it must not count as an effect of the global's constant.
+ */
+void MainListener::ParseDiscardedFoldOperand(const std::function<void()>& parse)
+{
+        auto* compiler = Compiler();
+        LLVMBackend::BuilderStateGuard savedState(compiler);
+        auto* voidTy = llvm::FunctionType::get(compiler->builder->getVoidTy(), false);
+        auto* discardFn = llvm::Function::Create(
+            voidTy, llvm::Function::PrivateLinkage, "__global_fold_discard_tmp", compiler->module.get());
+        compiler->builder->SetInsertPoint(llvm::BasicBlock::Create(*compiler->context, "entry", discardFn));
+        LLVMBackend::ConstantFoldScope discardScope(compiler, discardFn);
+        try
+        {
+            ShortCircuitMovedStateScope discardedMovedState(compiler);
+            LLVMBackend::OwnedTempMark mark = compiler->MarkOwnedTemps();
+            parse();
+            compiler->FlushOwnedTempsSince(mark, nullptr);
+        }
+        catch (...)
+        {
+            savedState.restore();
+            discardFn->eraseFromParent();
+            throw;
+        }
+        savedState.restore();
+        discardFn->eraseFromParent();
+}
+
 LLVMBackend::TypedValue MainListener::ParseLogicalOrExpression(CFlatParser::LogicalOrExpressionContext* ctx, ResultUse use) {
         if (auto* operand = OperandBelow(ctx)) return ParseOperatorLevel(operand, use);
         DeclExpectedTypeGate declExpectedGate(&declExpectedType, ctx->children.size() == 1);
@@ -13213,6 +13650,30 @@ LLVMBackend::TypedValue MainListener::ParseLogicalOrExpression(CFlatParser::Logi
                 if (resumeAt >= logicCtxs.size()) return classChain;
                 seed = classChain;
                 resumed = true;
+            }
+
+            // A global's constant fold has no blocks (no function holds them): a constant left operand
+            // that is true decides the result and skips the rest; otherwise the value is an eager `or`,
+            // which does not fold, so the caller reports "could not be reduced" as for any other value.
+            if (compiler->InsideConstantFold())
+            {
+                llvm::Value* acc = compiler->CoerceToBoolCondition(ConvertConditionToBool(seed));
+                for (size_t k = resumed ? resumeAt : 1; k < logicCtxs.size(); ++k)
+                {
+                    const auto* constant = llvm::dyn_cast<llvm::ConstantInt>(acc);
+                    if (constant != nullptr && !constant->isZero())
+                    {
+                        ParseDiscardedFoldOperand([&] { ParseLogicalAndExpression(logicCtxs[k], ResultUse::Value); });
+                        continue;
+                    }
+                    auto operand = ParseCxxFoldOperand(compiler, [&] {
+                        return ParseLogicalAndExpression(logicCtxs[k], ResultUse::Value);
+                    });
+                    llvm::Value* right = compiler->CoerceToBoolCondition(ConvertConditionToBool(operand));
+                    acc = constant != nullptr ? right
+                        : compiler->CreateOperation(LLVMBackend::Operation::LogicalOr, acc, right);
+                }
+                return { acc, false };
             }
 
             LLVMBackend::TypeAndValue boolValue = { .TypeName = "bool",.VariableName = "", .Pointer = false };
@@ -13317,6 +13778,28 @@ LLVMBackend::TypedValue MainListener::ParseLogicalAndExpression(CFlatParser::Log
                 if (resumeAt >= inclusiveCtxs.size()) return classChain;
                 seed = classChain;
                 resumed = true;
+            }
+
+            // Constant fold: no blocks (see the `||` twin). A false left operand decides the result.
+            if (compiler->InsideConstantFold())
+            {
+                llvm::Value* acc = compiler->CoerceToBoolCondition(ConvertConditionToBool(seed));
+                for (size_t k = resumed ? resumeAt : 1; k < inclusiveCtxs.size(); ++k)
+                {
+                    const auto* constant = llvm::dyn_cast<llvm::ConstantInt>(acc);
+                    if (constant != nullptr && constant->isZero())
+                    {
+                        ParseDiscardedFoldOperand([&] { ParseInclusiveOrExpression(inclusiveCtxs[k], ResultUse::Value); });
+                        continue;
+                    }
+                    auto operand = ParseCxxFoldOperand(compiler, [&] {
+                        return ParseInclusiveOrExpression(inclusiveCtxs[k], ResultUse::Value);
+                    });
+                    llvm::Value* right = compiler->CoerceToBoolCondition(ConvertConditionToBool(operand));
+                    acc = constant != nullptr ? right
+                        : compiler->CreateOperation(LLVMBackend::Operation::LogicalAnd, acc, right);
+                }
+                return { acc, false };
             }
 
             LLVMBackend::TypeAndValue boolValue = { .TypeName = "bool",.VariableName = "", .Pointer = false };

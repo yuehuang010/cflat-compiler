@@ -544,7 +544,6 @@ more than one constructor overload
 narrows in list-initialization
 nested named brace initializer is not supported for inferred array-view elements
 nested named brace initializer is not supported in container elements
-nested named brace initializer is not supported in global fixed-array elements
 no matching function for call to
 no operator '+' for type 'cppi_pbi.PbiPriv': member 'operator+' of C++ class 'cppi_pbi.PbiPriv' is inaccessible: 'cppi_pbi.PbiBase' is a private base of 'cppi_pbi.PbiPriv'
 no operator '-' for type 'cppi_pbi.PbiPriv': member 'operator-' of C++ class

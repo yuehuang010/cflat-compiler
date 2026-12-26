@@ -465,6 +465,39 @@ git -C <repo> merge --ff-only fix/<slug>
 If the rebase conflicts or the post-rebase suite fails, stop and report - do not
 force anything.
 
+### Bulk landing (maintainer ruling 2026-12-23)
+
+One full bar may gate SEVERAL finished branches. Default whenever two or more are ready; a lone
+ready branch lands by itself as above - never hold a finished fix to wait for company. Branches
+that become ready while a gate runs go into the next one.
+
+Each member, before it may join:
+- its own review is CLEAN and its own gates were green on its branch (the bulk bar replaces the
+  per-branch landing bar, never the review or the implementer's gates);
+- exactly one commit, with its own message. Members stay SEPARATE commits on master (no squash
+  across members), so one can be reverted alone.
+
+At most 6 members. Put the likeliest to conflict or fail last.
+
+```bash
+S=internal/skill/fix-issue/bulk_land.sh           # run from the main checkout
+bash $S prepare <name> fix/<a> fix/<b> ...        # ../cflat-fix-bulk-<name>: master + one commit per member
+# full bar ONCE in ../cflat-fix-bulk-<name>, output to a log; torch / LSP sweep if ANY member needs it
+#   the log starts with "HEAD <sha of the stack>" and ends with "BAR DONE"
+bash $S land <name> <bar-log>                     # checks the log, ff-only merge, removes member worktrees
+```
+
+- Conflict in `prepare`: resolve it in the bulk worktree only if it is mechanical (both sides added
+  tests); else drop that member to the next gate. A resolution that touches compiler sources needs
+  that member's reviewer again.
+- Red bar: nothing lands. Find the member (failing test on its own branch, then on the stack minus
+  that member), send it back, `prepare` again without it and run the FULL bar again - the tested
+  tree must be the landed tree. Two members that fail only together: the later one goes back.
+- `land` refuses if the stack changed after the bar started or if master gained anything outside
+  `internal/` since `prepare`.
+- Afterwards: ONE main rebuild + quick check (the bar already ran on that exact tree) and ONE Queue
+  commit naming every member with its own hash.
+
 ## Step 5 - Clean up
 
 - Delete the `internal/issue/<slug>.md` file if the issue is now fixed (the repo
@@ -487,6 +520,7 @@ git branch -d fix/<slug>
   branch is not In flight or parked in Queue.md is removed (verify it landed by grepping the
   tests its tip commit added on master - after a squash its commits are not ancestors).
 
+- After a bulk landing: rebuild only, see Bulk landing. Otherwise:
 - **Rebuild the main checkout at the merged HEAD and re-run the full bar there**
   (`./cmake_build.sh release && ./test.sh Release && bash test_example.sh Release`).
   This is not redundant: the worktree verified the commit, but the main checkout's

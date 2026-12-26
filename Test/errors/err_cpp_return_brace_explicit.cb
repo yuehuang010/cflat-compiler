@@ -2,4 +2,8 @@ import cpp "cpp_retelide.h";
 expect_error("chosen constructor is explicit in copy-initialization") {
     retbrace.ExplicitPair make() { return {3, 4}; }
 }
+// CXXLIST3: a sole call element into an explicit by-value constructor stays refused.
+expect_error("chosen constructor is explicit in copy-initialization") {
+    retbrace.ExplicitValHolder make_call() { return {retbrace.val_make(3)}; }
+}
 extern int main() { return 0; }

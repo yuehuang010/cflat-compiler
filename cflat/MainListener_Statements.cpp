@@ -641,6 +641,7 @@ MainListener::ExpectErrorRecoveryMark MainListener::MarkExpectErrorRecoveryState
         mark.currentLockSet = currentLockSet;
         mark.lambdaReturnInferredFn = lambdaReturnInferredFn_;
         mark.lambdaReturnInferredName = lambdaReturnInferredName_;
+        mark.borrowSinkMark = compilerLLVM->borrowSinkCount_;
         mark.straightLineReturned = straightLineReturned_;
         mark.currentFunctionIsVariadic = currentFunctionIsVariadic;
         mark.addressOfOperandDepth = addressOfOperandDepth_;
@@ -699,6 +700,8 @@ void MainListener::RestoreExpectErrorRecoveryState(const ExpectErrorRecoveryMark
         currentLockSet = mark.currentLockSet;
         lambdaReturnInferredFn_ = mark.lambdaReturnInferredFn;
         lambdaReturnInferredName_ = mark.lambdaReturnInferredName;
+        // Every abandoned body is restored through here: a sink it recorded must not report later.
+        compilerLLVM->DropBorrowSinksSince(mark.borrowSinkMark);
         straightLineReturned_ = mark.straightLineReturned;
         currentFunctionIsVariadic = mark.currentFunctionIsVariadic;
         addressOfOperandDepth_ = mark.addressOfOperandDepth;
@@ -1554,6 +1557,7 @@ void MainListener::ParseBlockItemList(CFlatParser::BlockItemListContext* ctx) {
 
             auto* compiler = Compiler(blockItem);
             expectErrorRecoveryBlock_ = nullptr;
+            compiler->ResolveProvenBorrowSinks();   // the previous item's calls are all emitted
 
             // Dead code after a return/break/continue (typically one nested in a compound
             // block or an `if const` arm, which inline into this block): the insert block is
@@ -1604,6 +1608,7 @@ void MainListener::ParseBlockItemList(CFlatParser::BlockItemListContext* ctx) {
                     if (nv.IsAliasBorrow)
                         RecordAliasBorrowDeclBlock(compiler, nv);
         }
+        enumBackend->ResolveProvenBorrowSinks();
     }
 
 void MainListener::EnsureTupleInstantiated(const std::string& mangledName) {
@@ -4825,7 +4830,9 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                         auto* primary = postfix != nullptr ? postfix->primaryExpression() : nullptr;
                         if (PostfixExpressionEndsInCall(postfix) && primary != nullptr
                             && primary->genericIdentifier() != nullptr
-                            && postfix->LeftParen().size() == 1)
+                            && postfix->LeftParen().size() == 1
+                            && !CallReturnsOtherClassOnly(compiler, resolvedTypeName,
+                                element->assignmentExpression(0), true))
                         {
                             const size_t captureMark = compiler->cxxBraceCallCaptures_.size();
                             const void* callSite = postfix->LeftParen().back();
@@ -4941,7 +4948,7 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
             }
         }
         const bool cxxReturnTernary = cxxSretReturn && assignExpr != nullptr
-            && SoleTernaryExpression(assignExpr) != nullptr;
+            && (SoleTernaryExpression(assignExpr) != nullptr || IsSoleCoalesceExpression(assignExpr));
         const bool loweredCflatReturn = cxxSretReturn
             && !compiler->IsForeignNontrivialCxxReturnClass(compiler->currentFunctionReturnTypeName);
         const bool explicitLoweredReturnMove = loweredCflatReturn && assignExpr != nullptr
@@ -4992,6 +4999,10 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
             compiler->lastOwningResult = false;
             returnNV = ParseAssignmentExpressionNamed(assignExpr, ResultUse::ReturnOperand);
             trivialCxxMoveSite_ = nullptr;
+            if (!compiler->currentFunctionReturnTV.IsAlias && compiler->currentFunction != nullptr
+                && compiler->currentFunction->getReturnType()
+                    == llvm::StructType::getTypeByName(*compiler->context, "string"))
+                compiler->OwnTempReceiverView(returnNV);
             // Ruling C2: a borrowing C macro's pointer result is a plain `T*` return value.
             if ((returnNV.TypeAndValue.IsAlias || returnNV.IsAliasBorrow || returnNV.PointsToAliasBorrow)
                 && !compiler->currentFunctionReturnTV.IsAlias)
@@ -5053,6 +5064,10 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                 compiler->LogBorrowedMoveSlotError();
             GuardRawPointerIntoOwningTempField(returnNV, compiler->currentFunctionReturnTV,
                 true, compiler->currentFunctionReturnTV.IsAlias, "return value", errCtx);
+            // SINKOWN A5: an implicit `return gv;` of a global or static owner consumes storage that
+            // outlives the frame; `return move gv;` is the explicit form and stays legal.
+            if (uniqueReturnDestination && !returnType.IsAlias)
+                RejectImplicitConsumeOfOutlivingOwner(compiler, returnNV, false, errCtx);
             // A returned function-pointer VALUE must match the declared return slot (variadic-ness and bind rule).
             const auto* encodedReturnSource = returnNV.TypeAndValue.Pointer
                 ? nullptr : compiler->GetEncodedClosureType(returnNV.TypeAndValue.TypeName);
@@ -5777,6 +5792,8 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
             else if (!explicitMove && IsBareIdentifierText(retText)
                 && compiler->FunctionArgumentValue(retText) == nullptr
                 && compiler->ScopedLocalOrArgumentStorage(retText) != nullptr
+                // A static local outlives the call: `return s;` runs the copy constructor.
+                && !compiler->GetScopedLocalOrArgument(retText).IsStaticLocal
                 && !compiler->GetScopedLocalOrArgument(retText).IsBorrowed
                 && !compiler->GetScopedLocalOrArgument(retText).IsBorrowedOwningValue
                 && !compiler->GetScopedLocalOrArgument(retText).IsAliasBorrow
@@ -6247,6 +6264,8 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                 && localNV.TypeAndValue.TypeName == compiler->currentFunctionReturnTypeName
                 && !compiler->currentFunctionReturnTV.Pointer
                 && !localNV.IsAliasBorrow && !localNV.BorrowsOwnedString
+                // A static local outlives the call: its value is copied, never handed over.
+                && !localNV.IsStaticLocal
                 // A range-for variable's Storage is the container's element slot, not a local.
                 && !localNV.IsRangeForBorrow
                 && localNV.RareFields.get().BorrowedUniqueField.empty()
@@ -7069,7 +7088,6 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
             compiler->IsBorrowStringParamStorage(returnNV.Storage);
         bool clearReturnedStringBorrowBit =
             NamedVarIsString(returnNV)
-            && !compiler->currentFunctionReturnsOwned
             && !returnExprOwned
             && (!returnIsWholeLocal || returnIsBorrowStringParam)
             && !returnIsCallResult;
@@ -7090,8 +7108,14 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
             && !returnIsWholeLocal
             && !returnIsCallResult;
 
-        if (compiler->currentFunctionReturnsOwned && right != nullptr
-            && !llvm::isa<llvm::Constant>(right)
+        // SINKOWN A4: a global's address is a Constant (`ret ptr @gv`), so only a null constant, or a
+        // literal feeding a 'move string' return (copied into the owned string), is exempt.
+        const bool lambdaWholeLocalReturn = returnIsWholeLocal && compiler->currentFunction != nullptr
+            && compiler->currentFunction->hasFnAttribute("cflat-lambda-invoker");
+        if (compiler->currentFunctionReturnsOwned && right != nullptr && !lambdaWholeLocalReturn
+            && !(llvm::isa<llvm::Constant>(right)
+                && (llvm::isa<llvm::ConstantPointerNull>(right)
+                    || compiler->currentFunctionReturnTV.TypeName == "string"))
             && right->getType()->isPointerTy())
         {
             bool returnIsOwned = compiler->IsOwningValue(right)
@@ -7656,11 +7680,35 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
         }
 
         /*
+         * `return g;` / `return sv;` of a whole global or `static` local: the storage outlives the
+         * call, so the caller gets the copy `T x = g;` makes (with the source's own storage, as the
+         * declaration copy passes it), or the implicit consume is refused. Nothing is zeroed.
+         */
+        if (right != nullptr && assignExpr != nullptr
+            && right->getType()->isStructTy()
+            && !compiler->currentFunctionReturnTV.IsAlias
+            && !returnNV.FromOwningTempField
+            && !returnNV.IsClosureValueCapture
+            && ReturnSourceIsOutlivingWholeOwner(returnNV))
+        {
+            // An interface value has no copy: it is refused like any other non-copyable owner.
+            if (!returnNV.TypeAndValue.IsInterface && compiler->IsCopyableType(returnNV.TypeAndValue.TypeName))
+            {
+                right = EmitCopyableOwnerCopy(returnNV, right, errCtx);
+                clearReturnedStructBorrowBits = false;
+                clearReturnedStringBorrowBit = false;
+            }
+            else
+                RejectImplicitConsumeOfOutlivingOwner(compiler, returnNV, false, errCtx);
+        }
+
+        /*
          * Returning an owning `string` FIELD of a struct that dies with this frame
          * (`B b; b.s = "ab" + "cd"; return b.s;`). The borrow classification above hands the
          * caller the field's {ptr,len} while the frame's destructor frees that buffer, so the
-         * caller read back an empty string - a SILENT wrong value, not an abort. Deep-copy so
-         * the caller owns an independent buffer. Gated on the borrow classification still being
+         * caller read back an empty string - a SILENT wrong value, not an abort. A global or
+         * `static` root is the same: a later write to the field frees it under the caller.
+         * Deep-copy so the caller owns an independent buffer. Gated on the borrow classification still being
          * live, which is what keeps the temp-field, closure-capture and fixed-array-element arms
          * above (each of which already took responsibility) from copying a second time.
          */
@@ -7674,7 +7722,8 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
             && compiler->currentFunction->getReturnType()
                 == llvm::StructType::getTypeByName(*compiler->context, "string")
             && right->getType() == llvm::StructType::getTypeByName(*compiler->context, "string")
-            && FieldPathRootIsFrameLocal(returnNV.Storage))
+            && (FieldPathRootIsFrameLocal(returnNV.Storage)
+                || llvm::isa<llvm::GlobalVariable>(llvm::getUnderlyingObject(returnNV.Storage, 0))))
         {
             right = compiler->EmitOwnedStringDeepCopy(right);
             clearReturnedStringBorrowBit = false;
@@ -7745,7 +7794,8 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
         // Borrow returns: hand the caller a non-owning copy (see the classification
         // above). Done after the temp-flush so the unregister logic above still sees
         // the original loaded value; a borrow is never a registered owned temp.
-        if (clearReturnedStringBorrowBit && !returnedPendingString)
+        // A `move string` function keeps the bit: whatever it returns is the caller's.
+        if (clearReturnedStringBorrowBit && !returnedPendingString && !compiler->currentFunctionReturnsOwned)
             right = compiler->ClearStringOwnedBit(right);
         else if (clearReturnedStructBorrowBits)
             right = compiler->ClearStructOwnedBits(right, returnNV.TypeAndValue.TypeName);
@@ -8001,6 +8051,13 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                         LLVMBackend::TypeAndValue{ .TypeName = ifaceName })));
             }
         }
+
+        // A `move` interface return hands the object to the caller: no arm may name outliving storage.
+        if (right != nullptr && assignExpr != nullptr && compiler->currentFunctionReturnTV.IsInterface
+            && compiler->currentFunctionReturnTV.IsMove && !compiler->currentFunctionReturnTV.IsAlias)
+            if (const std::string refusal = CheckMoveInterfaceReturnSources(assignExpr, right);
+                !refusal.empty())
+                LogErrorContext(errCtx, refusal);
 
         // Derived-interface -> parent-interface RETURN (`IElement f(){ IButton b = ...;
         // return b; }`). The returned value is already a fat pointer, but a derived
@@ -10326,6 +10383,8 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                 }
 
                 bool taken = decision != 0;
+                if (ifConstWithSkippedUses_.count(selectionStatement) != 0 && (taken || innerStatement.size() > 1))
+                    QueueTakenArmUses(innerStatement[taken ? 0 : 1]);
                 antlr4::tree::ParseTree* discardedArm = taken
                     ? (innerStatement.size() > 1 ? innerStatement[1] : nullptr) : innerStatement[0];
                 if (taken)
@@ -10654,8 +10713,8 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                         dataPtr = compiler->builder->CreateLoad(ptrTy, dpField);
                     }
 
-                    // Load type descriptor from vtable[0]
-                    llvm::Value* loadedDesc = LoadTypeDescFromInterface(condVal, expression);
+                    // Load type descriptor from vtable[0]; a null interface matches no case (default arm).
+                    llvm::Value* loadedDesc = LoadTypeDescFromInterface(condVal, expression, true);
 
                     // Emit linear dispatch chain: for each type case, check if it matches
                     for (auto* labeledCtx : orderedCaseLabels)
@@ -10967,6 +11026,8 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                 // An arm whose binding is anything but a plain borrow (copied, captured, consumed,
                 // returned, stored) hands the box to the user: null its owner (leak, not free).
                 for (const auto& [data, bindStore] : scrutineeArmBinds)
+                    compiler->NoteMoveIfaceDowncast(data);
+                for (const auto& [data, bindStore] : scrutineeArmBinds)
                     if (compiler->TypeCaseBindingMayEscape(data))
                     {
                         if (switchCtx.scrutineeNamedSlot != nullptr)
@@ -11020,6 +11081,8 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                 {
                     if (auto* blockList = cs->blockItemList())
                         ParseBlockItemList(blockList);
+                    // A sink in a loop inside this block is decided here when no back edge can change it.
+                    compilerLLVM->ResolveProvenBorrowSinks(true);
                 }
                 catch (const ExpectedErrorReceived&)
                 {
@@ -11077,6 +11140,18 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                             }
                             compilerLLVM->builder->SetInsertPoint(entryBB);
                             compilerLLVM->builder->CreateBr(resume);
+                            // The erased terminator may have been the body's branch into a join
+                            // (a `move` argument's copy/merge). Entry no longer reaches those
+                            // blocks, so their PHI edges from entry are stale for the verifier.
+                            for (auto& abandoned : *function)
+                            {
+                                if (&abandoned == resume)
+                                    continue;
+                                for (auto& inst : abandoned)
+                                    if (auto* phi = llvm::dyn_cast<llvm::PHINode>(&inst))
+                                        if (phi->getBasicBlockIndex(entryBB) >= 0)
+                                            phi->removeIncomingValue(entryBB, false);
+                            }
                         }
                         compilerLLVM->builder->SetInsertPoint(resume);
                         expectErrorRecoveryBlock_ = resume;

@@ -24,10 +24,12 @@
 // ============================================================
 
 #include <deque>
+#include <exception>
 #include <iostream>
 #include <unordered_map>
 #include <unordered_set>
 #include <format>
+#include <functional>
 #include <variant>
 #include <optional>
 #include <cstdlib>
@@ -584,6 +586,18 @@ struct LexicalConstParserScope
     ~LexicalConstParserScope() { activeLexicalConstTypeParser = saved; }
     LexicalConstParserScope(const LexicalConstParserScope&) = delete;
     LexicalConstParserScope& operator=(const LexicalConstParserScope&) = delete;
+};
+// The main pass sets this while it folds a value argument or a const initializer: a type parameter of
+// the active instantiation resolves to its bound spelling, so `sizeof(T)` folds to that type's size.
+using FoldTypeParamResolver = std::function<std::optional<std::string>(const std::string&)>;
+inline thread_local const FoldTypeParamResolver* activeFoldTypeParams = nullptr;
+struct FoldTypeParamScope
+{
+    const FoldTypeParamResolver* saved = activeFoldTypeParams;
+    explicit FoldTypeParamScope(const FoldTypeParamResolver* p) { activeFoldTypeParams = p; }
+    ~FoldTypeParamScope() { activeFoldTypeParams = saved; }
+    FoldTypeParamScope(const FoldTypeParamScope&) = delete;
+    FoldTypeParamScope& operator=(const FoldTypeParamScope&) = delete;
 };
 std::string getDirectDeclName(CFlatParser::DirectDeclaratorContext* d);
 bool LexicalIsUnder(antlr4::tree::ParseTree* node, antlr4::tree::ParseTree* ancestor);
@@ -1287,6 +1301,108 @@ static std::vector<Result*> MemberFilter(const std::vector<Member*>& members, Ge
 // and consumed by the C++-class path when that feature is enabled.
 std::vector<CFlatParser::BaseSpecifierContext*> BaseClauseIdentifiers(CFlatParser::ClassDefinitionContext* ctx);
 std::vector<CFlatParser::BaseSpecifierContext*> BaseClauseIdentifiers(CFlatParser::StructDefinitionContext* ctx);
+
+// The `= value` of a constant, or the target of a `using`, declared under `name` in a block or type body
+// around `use`; empty when `name` is not declared there.
+inline std::vector<antlr4::tree::ParseTree*> BodyNameDefinition(antlr4::tree::ParseTree* use, const std::string& name)
+{
+    std::vector<antlr4::tree::ParseTree*> found;
+    auto take = [&](CFlatParser::DeclarationContext* decl)
+    {
+        if (decl == nullptr || decl->initDeclaratorList() == nullptr) return;
+        for (auto* init : decl->initDeclaratorList()->initDeclarator())
+        {
+            auto* direct = init->declarator() != nullptr ? init->declarator()->directDeclarator() : nullptr;
+            if (direct != nullptr && direct->Identifier() != nullptr && direct->Identifier()->getText() == name
+                && init->initializer() != nullptr)
+                found = { init->initializer() };
+        }
+    };
+    auto takeAll = [&](const auto& members) { for (auto* member : members) take(member->declaration()); };
+    for (auto* child = use; child != nullptr && found.empty(); child = child->parent)
+    {
+        auto* parent = child->parent;
+        if (auto* items = RuleAs<CFlatParser::BlockItemListContext>(parent))
+            for (auto* item : items->blockItem())
+            {
+                if (item == child) break;
+                take(item->declaration());
+                auto* alias = item->usingDeclaration();
+                if (alias == nullptr || alias->Identifier() == nullptr || alias->Identifier()->getText() != name)
+                    continue;
+                found.clear();
+                for (size_t i = 3; i + 1 < alias->children.size(); ++i) found.push_back(alias->children[i]);
+            }
+        else if (auto* structDef = RuleAs<CFlatParser::StructDefinitionContext>(parent))
+            takeAll(structDef->aggregateMember());
+        else if (auto* classDef = RuleAs<CFlatParser::ClassDefinitionContext>(parent))
+            takeAll(classDef->aggregateMember());
+    }
+    return found;
+}
+
+// True when a generic argument can name a new instance at every level of a recursion: it wraps a body
+// parameter (`K - 1`, `T*`) or names a body constant / alias that does. The rest is a finite set.
+template <typename IsParameter>
+inline bool GenericArgumentExpands(const std::vector<antlr4::tree::ParseTree*>& parts,
+    const IsParameter& isParameter, std::unordered_set<std::string>& followed)
+{
+    if (parts.empty()) return false;
+    const bool bare = parts.size() == 1 && SpansOneToken(parts[0]);
+    std::vector<antlr4::tree::ParseTree*> pending = parts;
+    while (!pending.empty())
+    {
+        auto* node = pending.back();
+        pending.pop_back();
+        auto* leaf = TreeAs<antlr4::tree::TerminalNode>(node);
+        if (leaf == nullptr)
+        {
+            pending.insert(pending.end(), node->children.begin(), node->children.end());
+            continue;
+        }
+        if (leaf->getSymbol()->getType() != CFlatParser::Identifier) continue;
+        const std::string name = leaf->getText();
+        if (isParameter(name))
+        {
+            if (!bare) return true;
+        }
+        else if (followed.insert(name).second     // member constants may name each other
+            && GenericArgumentExpands(BodyNameDefinition(parts[0], name), isParameter, followed))
+            return true;
+    }
+    return false;
+}
+
+// True when `use` mentions, at any depth, a generic that `isActive` and whose arguments expand.
+template <typename IsActive, typename IsParameter>
+inline bool MentionsExpandingGeneric(antlr4::tree::ParseTree* use, const IsActive& isActive,
+    const IsParameter& isParameter)
+{
+    std::vector<antlr4::tree::ParseTree*> pending{ use };
+    while (!pending.empty())
+    {
+        auto* node = pending.back();
+        pending.pop_back();
+        std::string base;
+        antlr4::ParserRuleContext* site = nullptr;
+        CFlatParser::GenericTypeParametersContext* params = nullptr;
+        if (auto* typeSpec = RuleAs<CFlatParser::TypeSpecifierContext>(node))
+            params = GenericSpecOf(typeSpec, base), site = typeSpec;
+        else if (auto* id = RuleAs<CFlatParser::GenericIdentifierContext>(node))
+        {
+            if (id->Identifier() != nullptr) base = id->Identifier()->getText();
+            params = id->genericTypeParameters(), site = id;
+        }
+        if (params != nullptr && params->typeParameterList() != nullptr && !base.empty() && isActive(base, site))
+            for (auto* entry : params->typeParameterList()->typeParameterEntry())
+            {
+                std::unordered_set<std::string> followed;
+                if (GenericArgumentExpands({ entry }, isParameter, followed)) return true;
+            }
+        pending.insert(pending.end(), node->children.begin(), node->children.end());
+    }
+    return false;
+}
 
 template <typename TCtx>
 inline bool IsGeneratedCppStruct(TCtx* ctx)
@@ -3051,6 +3167,8 @@ void ScanInterfaceDefinition(CFlatParser::InterfaceDefinitionContext* ctx,
             // namespace-qualified typeName, or a namespaced class's ctor falls through below.
             if (!FunctionDeclaresReturnType(func) && getFunctionName(func) == baseTypeName)
             {
+                // A user-written no-arg constructor: a global of this type never folds it (GLOBLIST r2).
+                if (func->parameterTypeList() == nullptr && !isCppStruct) compiler->gts.userDefaultCtorTypes.insert(typeName);
                 // Constructor overload - no implicit this* parameter, returns the type
                 std::vector<LLVMBackend::TypeAndValue> allCtorParams;
                 if (func->parameterTypeList() != nullptr)
@@ -3169,6 +3287,8 @@ public:
     // Reject statically integral operands of pointer casts before code generation. The scanner
     // uses folded semantic constants and explicit scalar cast types, never source-text matching.
     void ValidateIsolatedIntegralPointerCasts(antlr4::tree::ParseTree* tree);
+    // Refuses a binder that hides a generic parameter of an enclosing generic (see the definition).
+    void ValidateGenericParameterHiding(antlr4::tree::ParseTree* tree);
 
     // Register generated [cpp] struct names before signatures are scanned, so a declaration that
     // precedes the struct can still park a nested C++ request for retry after codegen emits it.
@@ -3352,8 +3472,20 @@ public:
     EmptyFastMap<std::string, std::string> scannedGenericAggregateNs_;
     // Owners given a provisional alias frame during ScanGenericTypeUses, before record shells
     // exist; RefreshProvisionalAggregateAliases re-collects them once every shell is registered.
-    struct ProvisionalAliasOwner { std::string owner, base; std::vector<std::string> args; };
+    // chain: the active owners whose scans lead to this one, then this owner (see GenericTemplateState).
+    struct ProvisionalAliasOwner
+    {
+        std::string owner, base;
+        std::vector<std::string> args;
+        GenericTemplateState::Chain chain;
+    };
     std::vector<ProvisionalAliasOwner> provisionalAliasOwners_;
+    // The owner chain of the alias scan running now (empty at top level).
+    GenericTemplateState::Chain provisionalAliasChain_;
+    // Scanning an untaken or undecided `if const` arm: no expanding use of a template in provisionalAliasChain_.
+    bool inUntakenArm_ = false;
+    bool RecursesFromUntakenArm(antlr4::ParserRuleContext* use);
+    size_t provisionalGrownOwners_ = 0;  // owners whose template came back to itself, grown
     // Set while ScanTemplateAggregateAliases runs: the template's namespace ("" = file scope).
     std::optional<std::string> provisionalAliasNs_;
     void RefreshProvisionalAggregateAliases();
@@ -3773,10 +3905,22 @@ private:
     DynamicGlobalInit LowerDynamicGlobalInitializer(CFlatParser::DeclarationSpecifiersContext* declSpec,
         CFlatParser::InitDeclaratorListContext* initList, CFlatParser::InitDeclaratorContext* declarator,
         const std::string& namespaceName, const std::string& name);
+    // GLOBOWN step C: a fixed array of owning elements whose positional list does not fold. The global is
+    // the array; its list is lowered once as the local `T[N] name = {...};` in the module init function.
+    void EmitDynamicGlobalFixedArray(CFlatParser::DeclarationSpecifiersContext* declSpec,
+        CFlatParser::InitDeclaratorListContext* initList, CFlatParser::InitDeclaratorContext* declarator,
+        const std::string& namespaceName, const std::string& name, const LLVMBackend::DeclTypeAndValue& typeAndValue,
+        CFlatParser::DirectDeclaratorContext* direct);
     // Set while ParseDeclaration re-runs for one declarator of a dynamic global.
     CFlatParser::InitDeclaratorContext* dynamicGlobalDeclarator_ = nullptr;
+    // GLOBOWN r2: set by ParseDeclaration around EmitGlobalFixedArrayInit for an owning element type. A
+    // non-constant element then sets Requested and returns, and the caller lowers the array dynamically.
+    bool globalArrayFallbackAllowed_ = false;
+    bool globalArrayFallbackRequested_ = false;
     // The file-scope declarator whose initializer is being lowered into its init function.
     antlr4::tree::ParseTree* loweredGlobalInitializer_ = nullptr;
+    // The global's own declaration specifiers while it is lowered: its thread_local belongs to the global, not a local.
+    CFlatParser::DeclarationSpecifiersContext* loweredGlobalDeclSpec_ = nullptr;
     // Lexically in that initializer; a lambda body keeps the function lookup rules.
     bool InLoweredGlobalInitializer(antlr4::tree::ParseTree* node) const
     {
@@ -3949,6 +4093,7 @@ private:
         EmptyFastMap<std::string, LockMode> currentLockSet;
         llvm::Function* lambdaReturnInferredFn = nullptr;
         std::string lambdaReturnInferredName;
+        size_t borrowSinkMark = 0;
         bool straightLineReturned = false;
         bool currentFunctionIsVariadic = false;
         unsigned addressOfOperandDepth = 0;
@@ -4017,6 +4162,23 @@ private:
     // Names holds exactly that template's type parameter names (suppressed only when mentioned).
     int genericTemplateSignatureDepth_ = 0;
     EmptyFastSet<std::string> genericTemplateSignatureNames_;
+    // Generic type bodies being instantiated now, outermost first (a record queued from inside one
+    // carries this chain), and generic function instances on the current call chain.
+    GenericTemplateState::Chain activeTypeChain_;
+    // Queueing from an untaken or undecided `if const` arm: no expanding use of a template in activeTypeChain_.
+    bool inUntakenArm_ = false;
+    // Such a use inside that arm would instantiate a new level of the recursion forever. The arm the main
+    // pass then takes is scanned again (QueueTakenArmUses), so an undecided one loses nothing.
+    bool RecursesFromUntakenArm(antlr4::ParserRuleContext* use);
+    // True when `use` names a new instance of a template already active in this chain.
+    bool ExpandsActiveTemplate(antlr4::ParserRuleContext* use);
+    size_t skippedArmUses_ = 0;
+    // `if const` statements a scan skipped a use in.
+    std::unordered_set<const antlr4::tree::ParseTree*> ifConstWithSkippedUses_;
+    void QueueTakenArmUses(CFlatParser::StatementContext* arm);
+    // Drains the queued instances while a function body is open.
+    void ProcessPendingInstantiationsMidBody();
+    GenericTemplateState::Chain activeFunctionChain_;
 
     // Pack param index per template: index of the variadic param, or npos if not variadic
     std::unordered_map<std::string, size_t>& genericStructPackIndex;
@@ -4027,14 +4189,13 @@ private:
     // Active pack substitutions during instantiation: pack-param-name -> ["int", "float", "string"]
     EmptyFastMap<std::string, std::vector<std::string>> activePackSubstitutions;
 
-    enum class DeferredGenericMemberKind : uint8_t { Function, Constructor, Destructor };
+    enum class DeferredGenericMemberKind : uint8_t { Function, Constructor, Destructor, DefaultConstructor };
     struct DeferredGenericMemberBody
     {
         DeferredGenericMemberKind kind = DeferredGenericMemberKind::Function;
         CFlatParser::FunctionDefinitionContext* function = nullptr;
         CFlatParser::DestructorDefinitionContext* destructor = nullptr;
         std::string ownerName;
-        std::string templateName;
         std::string declaringNamespace;
         std::string nameOverride;
         bool suppliesNoArgCtor = false;
@@ -4044,8 +4205,34 @@ private:
         TypeSubstitutionMap typeSubstitutions;
         EmptyFastMap<std::string, std::string> valueSubstitutions;
         EmptyFastMap<std::string, std::vector<std::string>> packSubstitutions;
+        // The generic instance chain the body was deferred under: its own instantiations extend it.
+        GenericTemplateState::Chain typeChain;
+        // Generic instances enclosing the member (definition, instance name).
+        std::vector<std::pair<const antlr4::ParserRuleContext*, std::string>> enclosingInstances;
+        // Deferred only because of the recursion depth (see CompileDepthDeferredBodies).
+        bool forDepth = false;
+        // A nest member that waits only for the nest's statics; the nest root drains it.
+        bool waitForNestStatics = false;
+        std::function<void()> defaultConstructor;
     };
     std::vector<DeferredGenericMemberBody> deferredGenericMemberBodies_;
+    // Past this many active instances of one generic (a recursion), its member bodies queue as deferred
+    // bodies and pointer-only records wait for the outer drain, so the stack does not grow per level.
+    size_t runningInstanceDrains_ = 0;  // instance bodies being drained now; 0 = no outer drain to wait for
+    bool deferringForDepth_ = false;    // the member body being deferred now waits for nothing but depth
+    bool compilingDepthBodies_ = false;
+    // Compiles those bodies, one after another, as the outermost drain ends: still inside the declaration
+    // that asked for the recursion, so its diagnostics are raised there, as for a shallow one.
+    void CompileDepthDeferredBodies();
+    static constexpr size_t kNestedInstanceBodyDepth = 8;
+    bool InDeepInstanceRecursion() const
+    {
+        return activeTypeChain_ != nullptr && activeTypeChain_->steps > kNestedInstanceBodyDepth;
+    }
+    DeferredGenericMemberBody CaptureMemberContext(antlr4::ParserRuleContext* aggregate, const std::string& ownerName);
+    // Runs `action` under the captured substitutions and scopes of a member; nullopt keeps global_scope.
+    void RunInMemberContext(const DeferredGenericMemberBody& context, std::optional<bool> globalScope,
+        const std::function<void()>& action);
     bool GenericMemberNeedsDeferredBody(antlr4::ParserRuleContext* member);
     void DeferGenericMemberBody(antlr4::ParserRuleContext* member,
         antlr4::ParserRuleContext* aggregate, const std::string& ownerName,
@@ -4053,7 +4240,8 @@ private:
         bool suppliesNoArgCtor = false, size_t cppCtorIndex = SIZE_MAX,
         bool hasExplicitNoArgCtor = false, bool waitForEnclosingLayout = false);
     void ProcessDeferredGenericMemberBodies(size_t first = 0, bool enclosingLayoutReady = false,
-        const std::string& ownerPrefix = {});
+        const std::string& ownerPrefix = {}, bool nestStaticsOnly = false,
+        bool depthOnly = false);
     bool preparsingAggregateLayouts_ = false;
 
     // True while monomorphizing a generic template body. The body's tokens come from the
@@ -4803,6 +4991,14 @@ private:
     // accessor to the enclosing vectorize loop (Detection A). Saved/restored to survive nesting.
     int  currentVectorizeBodyLine_ = 0;
 
+    // The bound spelling of a type parameter of the active instantiation (FoldTypeParamResolver).
+    std::optional<std::string> SubstitutedFoldType(const std::string& name) const
+    {
+        auto it = activeTypeSubstitutions.find(name);
+        if (it == activeTypeSubstitutions.end()) return std::nullopt;
+        return it->second;
+    }
+
     // Recursively resolve a typeParameterEntry to its mangled string,
     // applying activeTypeSubstitutions and handling nested generics like Box<Box<T>>.
     std::string ResolveTypeArgEntry(CFlatParser::TypeParameterEntryContext* entry,
@@ -4977,6 +5173,9 @@ private:
 
     // Constant value of a type's default construction, or nullptr when it is not constant.
     llvm::Constant* TryFoldGlobalDefaultConstruction(const LLVMBackend::DeclTypeAndValue& typeValue);
+    // The function a default construction of typeValue calls (its no-argument constructor), or null.
+    void CollectDefaultConstructors(const std::string& typeName,
+        llvm::SmallPtrSetImpl<llvm::Function*>& constructors, std::unordered_set<std::string>& visited);
     // True when the default construction only writes zeros (the zero image already holds it).
     bool DefaultConstructionIsZero(const LLVMBackend::DeclTypeAndValue& typeValue);
     llvm::Constant* TryFoldGlobalDefaultConstruction(
@@ -5683,9 +5882,50 @@ public:
         const std::vector<LLVMBackend::DeclTypeAndValue>& fields, const std::string& ownerName,
         const std::vector<CFlatParser::DeclarationContext*>& members, SharedStaticMembers& statics,
         bool inLockGroup = false);
-    void EmitSharedStatics(const std::string& ownerName, const SharedStaticMembers& statics,
+    // Emits the shared statics of `owner`. A member of an open nest frame queues its statics there,
+    // and the frame's root emits them all in source order.
+    void EmitSharedStatics(antlr4::ParserRuleContext* owner, const std::string& ownerName,
+        const SharedStaticMembers& statics,
         const std::vector<LLVMBackend::DeclTypeAndValue>& fields,
         const std::vector<LLVMBackend::BitfieldInfo>& bitfields);
+    // One per aggregate parse that roots a nest: an outermost struct, or a generic instance with no
+    // open frame around it.
+    struct NestStaticFrame
+    {
+        const antlr4::ParserRuleContext* root = nullptr;
+        std::string rootName;
+        bool emitted = false;   // statics emitted: members parsed from now on no longer wait
+        struct Pending
+        {
+            CFlatParser::DeclarationContext* decl = nullptr;
+            size_t sourceIndex = 0;
+            // The nested owner's context; an empty ownerName marks the root's own static.
+            DeferredGenericMemberBody context;
+        };
+        std::vector<Pending> pending;
+    };
+    std::vector<NestStaticFrame> nestStaticFrames_;
+    // The open frame of the nest that lexically holds `aggregate`, named `name`; nullptr if none.
+    NestStaticFrame* FindNestStaticFrame(const antlr4::ParserRuleContext* aggregate, const std::string& name);
+    // Opens the frame when this aggregate parse roots a nest. Leaving by an error drops the nest's
+    // waiting members, which would otherwise compile outside the failing declaration.
+    struct NestFrameScope
+    {
+        MainListener& listener;
+        bool open;
+        size_t deferredAtEntry;
+        int exceptionsAtEntry = std::uncaught_exceptions();
+        NestFrameScope(MainListener& owner, antlr4::ParserRuleContext* aggregate, const std::string& name,
+            bool genericInstance);
+        ~NestFrameScope();
+        NestFrameScope(const NestFrameScope&) = delete;
+        NestFrameScope& operator=(const NestFrameScope&) = delete;
+    };
+    static antlr4::ParserRuleContext* OutermostAggregateOf(const antlr4::tree::ParseTree* node);
+    bool NestHasStaticMembers(antlr4::ParserRuleContext* root);
+    void CompileWaitingNestMembers(size_t first);
+    // True when a nested aggregate's members must wait for its nest's statics.
+    bool MustWaitForNestStatics(antlr4::ParserRuleContext* aggregate, const std::string& name);
 
     // Stage 1 of `unique`: the synthesized destructor deletes exactly one raw pointer per
     // field, so anything it cannot express that way is rejected rather than silently leaked.
@@ -5780,6 +6020,7 @@ public:
     // (`return (f ? x : y);`), or null. Shape probe only.
     static CFlatParser::ConditionalExpressionContext* SoleTernaryExpression(
         antlr4::tree::ParseTree* node);
+    bool IsSoleCoalesceExpression(antlr4::tree::ParseTree* node);
     // INPTERD: every leaf of a `?:` (nested ternaries included) is one call whose type is the
     // declared type, so the declaration slot is armed for all arms; any other arm answers false.
     bool NativeTernaryArmsBuildInPlace(antlr4::ParserRuleContext* arm, const std::string& declaredType);
@@ -5863,11 +6104,19 @@ public:
         bool rejectFrameBoundReferences = false,
         CFlatParser::FieldInitContext* preParsedElement = nullptr,
         const LLVMBackend::NamedVariable* preParsedValue = nullptr);
+    // The slot of a class field that a `= expr` default builds by the local declaration's rules.
+    struct CxxFieldSlotTarget
+    {
+        CFlatParser::InitializerContext* initializer;
+        llvm::Value* slot;
+        std::string what;
+    };
     bool TryDeclareForeignCxxLocal(CFlatParser::InitDeclaratorContext* initDeclarator,
                                    CFlatParser::DirectDeclaratorContext* direct,
                                    const LLVMBackend::DeclTypeAndValue& declType,
                                    const std::string& name, size_t line,
-                                   std::vector<std::pair<std::string, llvm::AllocaInst*>>& allocList);
+                                   std::vector<std::pair<std::string, llvm::AllocaInst*>>& allocList,
+                                   const CxxFieldSlotTarget* fieldTarget = nullptr);
     // Builds the paren constructor arguments of a C++ class into slotValue (a declaration local or a
     // new block). The declaration path and `new T(args)` with a braced sub-list share it.
     bool EmitCxxParenConstructorArgs(const std::string& typeName, llvm::Value* slotValue,
@@ -6708,6 +6957,12 @@ public:
     bool RawHeapBaseIsNewArrayLocal(llvm::Value* gepBase);
     // Return-position consume/copy of an owning value read out of another object's storage.
     bool ReturnSourceIsIndirectOwningLvalue(const LLVMBackend::NamedVariable& nv, llvm::Value* value);
+    // A whole global or static local returned by value: copied (or refused) like a field read.
+    bool ReturnSourceIsOutlivingWholeOwner(const LLVMBackend::NamedVariable& nv);
+    // The refusal (or empty) for a `move` interface return, checked per `?:` / `??` arm.
+    llvm::Value* InterfaceAsOperand(llvm::Value* value);
+    std::string CheckMoveInterfaceReturnSources(antlr4::tree::ParseTree* node, llvm::Value* value,
+        llvm::BasicBlock* armEnd = nullptr, bool explicitMove = false);
     bool FieldPathRootIsFrameLocal(llvm::Value* storage);
     void CheckReturnedStructFramePointerFields(LLVMBackend* compiler, llvm::Function* function);
     void RecordReturnedStructFrameCandidate(LLVMBackend* compiler, antlr4::ParserRuleContext* errCtx,
@@ -7512,6 +7767,8 @@ public:
 
     LLVMBackend::TypedValue ParseLogicalAndExpression(CFlatParser::LogicalAndExpressionContext* ctx,
                                                        ResultUse use = ResultUse::Value);
+    // Parses an operand whose value a folded `&&` / `||` discards, for its diagnostics only.
+    void ParseDiscardedFoldOperand(const std::function<void()>& parse);
 
     void EnsureOperatorBoolForValue(llvm::Value* value);
 
@@ -7543,6 +7800,43 @@ public:
     bool CastTypeNameNamesValue(CFlatParser::CastTypeNameContext* typeName);
     CFlatParser::AndExpressionContext* ReparseValueCast(CFlatParser::AndExpressionContext* ctx,
                                                         CFlatParser::CastExpressionContext* hazard);
+    // STRCOAL: `T? p ?? X` with a T value X is parsed as `p != nullptr ? *p : X`; this owns that tree.
+    struct CoalesceTernary {
+        std::unique_ptr<SourceInputStream> input;
+        std::unique_ptr<SourceLexer> lexer;
+        std::unique_ptr<antlr4::CommonTokenStream> tokens;
+        std::unique_ptr<CFlatParser> parser;
+        CFlatParser::ConditionalExpressionContext* root = nullptr;
+        std::string hidden; // name bound to a non-identifier lhs, empty otherwise
+        std::string text;   // the original `??` text, guards a recycled ctx address
+    };
+    EmptyFastMap<const antlr4::ParserRuleContext*, std::unique_ptr<CoalesceTernary>> coalesceTernaries_;
+    // STRCOAL: what a `??` right operand yields, read from its leaves without lowering the chain.
+    struct CoalesceShape {
+        bool valid = false;
+        bool pointerLike = false; // pointer, view, array or function value
+        bool isDefault = false;
+        bool temporary = false;   // a temporary, `move x` or `default`
+        bool stringLiteral = false;
+        bool zeroLiteral = false;
+        bool nullLiteral = false;
+        bool scalar = false;      // an integer or floating value
+        std::string typeName;
+    };
+    // Leaf answers per function and node, kept only while the outermost `??` / `?:` is lowered.
+    std::map<std::pair<llvm::Function*, const antlr4::ParserRuleContext*>, CoalesceShape> coalesceShapes_;
+    int coalesceDepth_ = 0;
+    bool coalescePointerDestination_ = false;
+    CoalesceShape CoalesceOperandShape(antlr4::ParserRuleContext* node, const std::string& valueName);
+    CoalesceShape CoalesceLeafShape(CFlatParser::ConditionalExpressionContext* leaf);
+    // True when the value of `ctx` goes straight to a `return` or a call argument.
+    static bool IsCoalesceValueConsumed(antlr4::ParserRuleContext* ctx);
+    LLVMBackend::TypedValue ParseCoalesceOwnedCopies(
+        CFlatParser::ConditionalExpressionContext* ctx, llvm::Value* lhs, const std::string& valueName);
+    std::optional<LLVMBackend::TypedValue> TryParseCoalesceAsTernary(
+        CFlatParser::ConditionalExpressionContext* ctx, const LLVMBackend::TypedValue& lhsTv,
+        const LLVMBackend::TypeAndValue& outerExpected, ResultUse use, bool autoDeclTernary);
+    CoalesceTernary* BuildCoalesceTernary(CFlatParser::ConditionalExpressionContext* ctx);
 
     // Interface comparisons use the data pointer: against nullptr, or between two fat values.
     // This keeps aggregate interface values out of LLVM icmp while preserving object identity.
@@ -7581,7 +7875,8 @@ public:
 
     // Returns the type descriptor pointer loaded from vtable[0].
     // Works whether interfaceValue is an aggregate {i8*,i8*} or a pointer to one.
-    llvm::Value* LoadTypeDescFromInterface(llvm::Value* interfaceValue, antlr4::ParserRuleContext* ctx);
+    llvm::Value* LoadTypeDescFromInterface(llvm::Value* interfaceValue, antlr4::ParserRuleContext* ctx,
+        bool nullIsNoType = false);
 
     // Returns the registered struct/class name if elemType names a concrete data structure
     // (a plain T* source), as opposed to the shared interface fat-pointer struct or a
@@ -8411,6 +8706,12 @@ public:
     void BindNamedFunctionToFuncPtrSlot(LLVMBackend* compiler,
         LLVMBackend::NamedVariable& value, const LLVMBackend::TypeAndValue& slot,
         antlr4::ParserRuleContext* site);
+    // A class value field whose type is not copied by its bytes (a C++ class or a CFlat holder).
+    bool FieldTakesLocalCxxRules(const LLVMBackend::TypeAndValue& field);
+    static void HoistFieldSlotToEntry(llvm::Value* slot);
+    void EmitClassValueIntoFieldSlot(const std::string& context,
+        const LLVMBackend::TypeAndValue& field, CFlatParser::AssignmentExpressionContext* ae,
+        LLVMBackend::NamedVariable& source, llvm::Value* value, llvm::Value* slot);
     // A scalar initializer of a C++ class field runs the converting constructor: built into
     // intoSlot when given (constructedInPlace set), else into a temporary whose value is returned.
     llvm::Value* ParseFieldDefaultInitializer(
@@ -8511,7 +8812,8 @@ public:
         const LLVMBackend::DeclTypeAndValue& field,
         CFlatParser::InitializerListContext* list,
         llvm::Value** outSlot = nullptr,
-        bool rejectFrameBoundReferences = false);
+        bool rejectFrameBoundReferences = false,
+        llvm::Value* inPlaceDest = nullptr);
 
     // Per-slot value-init of an array whose element type owns a resource: construct each slot
     // independently and re-apply the named overrides there, instead of splatting one seed.
@@ -9150,6 +9452,11 @@ public:
     // `T{T{..}}`: a sole same-class brace value element is built in the outer slot (clang elides it).
     bool TryDeferBraceConstruction(CFlatParser::BraceConstructionContext* ctx, const std::string& typeName,
         llvm::Type* objectType, LLVMBackend::NamedVariable& deferred, bool& failed);
+    // True when the sole call under `node` can only return a C++ class other than `typeName` (a
+    // constructor argument, never the object itself): such an element is not pre-parsed as a return.
+    static bool CallReturnsOtherClassOnly(LLVMBackend* compiler, const std::string& typeName,
+        antlr4::tree::ParseTree* node,
+                                          bool mixedSetRefuses = false);
     bool TryEmitSoleBraceElementInPlace(const std::string& typeName,
         CFlatParser::InitializerListContext* list, llvm::Value* slot);
     LLVMBackend::NamedVariable ParseStringFunctionalConstruction(
@@ -9211,6 +9518,12 @@ public:
     // trailing identifier after the last '.'/'->' (e.g. "l.get" -> "get", "foo" -> "foo").
     // Returns "" when no plausible identifier is found; detection does not depend on this.
     std::string DeleteOperandCalleeName(CFlatParser::UnaryExpressionContext* ue);
+
+    // The postfix suffix a delete operand ends in, looking through parentheses: a call or subscript
+    // result is an unbound borrow of its callee or receiver. `innermost` is the unary it ends in.
+    enum class DeleteSuffixKind { None, Call, Subscript };
+    DeleteSuffixKind DeleteOperandSuffix(CFlatParser::UnaryExpressionContext* ue,
+                                         CFlatParser::UnaryExpressionContext*& innermost);
 
     // Drill down single-rule-child chains to find the first actual cast expression
     // (one of the form '(' typeName ')' castExpression). Used by ParseDeleteExpression

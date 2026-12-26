@@ -1,0 +1,11 @@
+// A field named like a value parameter is refused where another member reads the bare name, here a
+// sibling field's initializer: `v` would silently get the parameter (5), not the field (2).
+// A field only reached as `f.K` stays legal: value legs in Test/test_generics.cb.
+
+expect_error("'K' hides the generic parameter 'K'; use another name");
+struct PhField<int K> { int K = 2; int v = K; };
+
+extern int main()
+{
+    return 0;
+}

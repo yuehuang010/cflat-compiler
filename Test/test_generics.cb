@@ -10068,6 +10068,32 @@ int WideIdGenericLegs()
     return 0;
 }
 
+// Shapes that stay legal next to the refusal of a binder hiding a generic parameter: a value
+// (or a `using`) named like a parameter where the type is found in type position, a generic method reusing a value
+// parameter's name, a designator, a generic argument, and a global hidden by a value parameter.
+struct PsBoxK<int K> { int v = K; };
+struct PsGenMethod<int K> { int g<int K>() { return K; } int go() { return g<3>(); } };
+struct PsDesig { int K = 1; };
+struct PsDesigHost<int K> { int go() { PsDesig p = { .K = 4 }; return p.K; } };
+struct PsFieldOnly<int K> { int v = K; int go() { return v; } };
+struct PsGenArg<int K> { int go() { PsBoxK<K> a = default; return a.v; } };
+int psK = 9;
+struct PsGlobalHidden<int psK> { int go() { return psK; } };
+struct PsBx2 { int v = 7; };
+struct PsTypeHidden<T> { int go(int T) { T b = default; return b.v; } };
+struct PsFieldNamed<int K> { int K = 2; int go() { return 1; } };
+struct PsMethodNamed<int K> { int v = 1; int K() { return 7; } int go() { return this.K(); } };
+struct K<int K> { int v; K() { v = K; } };
+struct PsInlineField<int K> { struct { int K; } s; int go() { return K; } };
+struct PsInnerRebinds<int K> { int K = 2; int g<int K>() { return K; } };
+int psUsingK<int K>() { using K = int; K z = 7; return z; }
+struct PsTypeUsing<T> { int go() { using T = int; T z = 3; return z; } };
+struct PsTypeLocal<T> { int go() { int T = 3; return T; } };
+struct PsTypeParamValue<T> { int go(int T) { return T; } };
+int psTypeLocalFree<T>() { int T = 3; return T; }
+int psTypeLambda<T>() { auto g = (int T) => T + 1; return g(3); }
+int psOutside() { int K = 3; return K; }
+
 extern int main()
 {
     int wideidCode = WideIdGenericLegs();
@@ -10276,6 +10302,9 @@ extern int main()
     total++; passed += testGenns2NestedSizeofUsesType()                ? 1 : 0;
     total++; passed += testGenericConstructorDeduction()        ? 1 : 0;
     total++; passed += testStructuralDeduction()                ? 1 : 0;
+    total++; passed += testLegalNestedGenericDepth();
+    total++; passed += testDifferentGenericChains() ? 1 : 0;
+    total++; passed += testGenericDependentArguments() ? 1 : 0;
 
     printf("%d/%d tests passed.\n", passed, total);
     return passed == total ? 0 : 1;
@@ -11368,5 +11397,365 @@ bool testStructuralDeduction()
     GnP gnGlobal = default;
     gnGlobal.x = 3;
     result &= Test("global-named struct visible outside generics", gnGlobal.x, 3);
+    PsGenMethod<5> psGm = default;
+    result &= Test("generic method reuses value param name", psGm.go(), 3);
+    PsDesigHost<5> psDh = default;
+    result &= Test("designator named like value param", psDh.go(), 4);
+    PsFieldOnly<5> psFo = default;
+    result &= Test("field initialised from value param", psFo.go(), 5);
+    PsGenArg<5> psGa = default;
+    result &= Test("generic argument named like value param", psGa.go(), 5);
+    PsGlobalHidden<5> psGh = default;
+    result &= Test("value param hides same-named global", psGh.go(), 5);
+    result &= Test("global psK unaffected", psK, 9);
+    PsTypeHidden<PsBx2> psTh = default;
+    result &= Test("type param beside a value of its name", psTh.go(3), 7);
+    PsFieldNamed<5> psFn = default;
+    result &= Test("field named like value param, read by member", psFn.K, 2);
+    PsMethodNamed<5> psMn = default;
+    result &= Test("method named like value param", psMn.K() * 10 + psMn.go(), 77);
+    K<5> psCt = K<5>();
+    result &= Test("constructor of a struct named like its value param", psCt.v, 5);
+    PsInlineField<5> psIf = default;
+    psIf.s.K = 2;
+    result &= Test("inline aggregate field named like value param", psIf.go() * 10 + psIf.s.K, 52);
+    PsInnerRebinds<5> psIr = default;
+    result &= Test("field beside a method that declares the param again", psIr.g<3>() * 10 + psIr.K, 32);
+    result &= Test("using named like value param", psUsingK<5>(), 7);
+    PsTypeUsing<int> psTu = default;
+    result &= Test("type param hidden by using, value use", psTu.go(), 3);
+    PsTypeLocal<int> psTl = default;
+    result &= Test("local value named like type param", psTl.go(), 3);
+    PsTypeParamValue<int> psTp = default;
+    result &= Test("param named like type param, value use", psTp.go(4), 4);
+    result &= Test("free generic local named like type param", psTypeLocalFree<int>(), 3);
+    result &= Test("lambda param named like type param", psTypeLambda<int>(), 4);
+    result &= Test("non-generic local with value param's name", psOutside(), 3);
     return result;
+}
+
+// Legal nesting: a generic argument that is itself generic, four levels down, is not a cycle.
+struct NestD<T> { T v; };
+
+int testLegalNestedGenericDepth()
+{
+    NestD<NestD<NestD<NestD<int>>>> nd = default;
+    nd.v.v.v.v = 7;
+    return Test("legal generic nesting 4 deep by value", nd.v.v.v.v, 7);
+}
+
+// A chain of 40 different generic functions (each calls the next): not one generic comes back to
+// itself, so no depth limit applies. A value-argument chain down<100> runs the same way.
+int chainFn0<T>(int n) { return n; }
+int chainFn1<T>(int n) { return chainFn0<T>(n) + 1; }
+int chainFn2<T>(int n) { return chainFn1<T>(n) + 1; }
+int chainFn3<T>(int n) { return chainFn2<T>(n) + 1; }
+int chainFn4<T>(int n) { return chainFn3<T>(n) + 1; }
+int chainFn5<T>(int n) { return chainFn4<T>(n) + 1; }
+int chainFn6<T>(int n) { return chainFn5<T>(n) + 1; }
+int chainFn7<T>(int n) { return chainFn6<T>(n) + 1; }
+int chainFn8<T>(int n) { return chainFn7<T>(n) + 1; }
+int chainFn9<T>(int n) { return chainFn8<T>(n) + 1; }
+int chainFn10<T>(int n) { return chainFn9<T>(n) + 1; }
+int chainFn11<T>(int n) { return chainFn10<T>(n) + 1; }
+int chainFn12<T>(int n) { return chainFn11<T>(n) + 1; }
+int chainFn13<T>(int n) { return chainFn12<T>(n) + 1; }
+int chainFn14<T>(int n) { return chainFn13<T>(n) + 1; }
+int chainFn15<T>(int n) { return chainFn14<T>(n) + 1; }
+int chainFn16<T>(int n) { return chainFn15<T>(n) + 1; }
+int chainFn17<T>(int n) { return chainFn16<T>(n) + 1; }
+int chainFn18<T>(int n) { return chainFn17<T>(n) + 1; }
+int chainFn19<T>(int n) { return chainFn18<T>(n) + 1; }
+int chainFn20<T>(int n) { return chainFn19<T>(n) + 1; }
+int chainFn21<T>(int n) { return chainFn20<T>(n) + 1; }
+int chainFn22<T>(int n) { return chainFn21<T>(n) + 1; }
+int chainFn23<T>(int n) { return chainFn22<T>(n) + 1; }
+int chainFn24<T>(int n) { return chainFn23<T>(n) + 1; }
+int chainFn25<T>(int n) { return chainFn24<T>(n) + 1; }
+int chainFn26<T>(int n) { return chainFn25<T>(n) + 1; }
+int chainFn27<T>(int n) { return chainFn26<T>(n) + 1; }
+int chainFn28<T>(int n) { return chainFn27<T>(n) + 1; }
+int chainFn29<T>(int n) { return chainFn28<T>(n) + 1; }
+int chainFn30<T>(int n) { return chainFn29<T>(n) + 1; }
+int chainFn31<T>(int n) { return chainFn30<T>(n) + 1; }
+int chainFn32<T>(int n) { return chainFn31<T>(n) + 1; }
+int chainFn33<T>(int n) { return chainFn32<T>(n) + 1; }
+int chainFn34<T>(int n) { return chainFn33<T>(n) + 1; }
+int chainFn35<T>(int n) { return chainFn34<T>(n) + 1; }
+int chainFn36<T>(int n) { return chainFn35<T>(n) + 1; }
+int chainFn37<T>(int n) { return chainFn36<T>(n) + 1; }
+int chainFn38<T>(int n) { return chainFn37<T>(n) + 1; }
+int chainFn39<T>(int n) { return chainFn38<T>(n) + 1; }
+int countDownValue<int K>() { if const (K <= 0) { return 0; } else { return 1 + countDownValue<K - 1>(); } }
+// 40 different generic structs, each holding the previous one by pointer.
+struct NestChain0<T> { T v; };
+struct NestChain1<T> { NestChain0<T>* inner; T v; };
+struct NestChain2<T> { NestChain1<T>* inner; T v; };
+struct NestChain3<T> { NestChain2<T>* inner; T v; };
+struct NestChain4<T> { NestChain3<T>* inner; T v; };
+struct NestChain5<T> { NestChain4<T>* inner; T v; };
+struct NestChain6<T> { NestChain5<T>* inner; T v; };
+struct NestChain7<T> { NestChain6<T>* inner; T v; };
+struct NestChain8<T> { NestChain7<T>* inner; T v; };
+struct NestChain9<T> { NestChain8<T>* inner; T v; };
+struct NestChain10<T> { NestChain9<T>* inner; T v; };
+struct NestChain11<T> { NestChain10<T>* inner; T v; };
+struct NestChain12<T> { NestChain11<T>* inner; T v; };
+struct NestChain13<T> { NestChain12<T>* inner; T v; };
+struct NestChain14<T> { NestChain13<T>* inner; T v; };
+struct NestChain15<T> { NestChain14<T>* inner; T v; };
+struct NestChain16<T> { NestChain15<T>* inner; T v; };
+struct NestChain17<T> { NestChain16<T>* inner; T v; };
+struct NestChain18<T> { NestChain17<T>* inner; T v; };
+struct NestChain19<T> { NestChain18<T>* inner; T v; };
+struct NestChain20<T> { NestChain19<T>* inner; T v; };
+struct NestChain21<T> { NestChain20<T>* inner; T v; };
+struct NestChain22<T> { NestChain21<T>* inner; T v; };
+struct NestChain23<T> { NestChain22<T>* inner; T v; };
+struct NestChain24<T> { NestChain23<T>* inner; T v; };
+struct NestChain25<T> { NestChain24<T>* inner; T v; };
+struct NestChain26<T> { NestChain25<T>* inner; T v; };
+struct NestChain27<T> { NestChain26<T>* inner; T v; };
+struct NestChain28<T> { NestChain27<T>* inner; T v; };
+struct NestChain29<T> { NestChain28<T>* inner; T v; };
+struct NestChain30<T> { NestChain29<T>* inner; T v; };
+struct NestChain31<T> { NestChain30<T>* inner; T v; };
+struct NestChain32<T> { NestChain31<T>* inner; T v; };
+struct NestChain33<T> { NestChain32<T>* inner; T v; };
+struct NestChain34<T> { NestChain33<T>* inner; T v; };
+struct NestChain35<T> { NestChain34<T>* inner; T v; };
+struct NestChain36<T> { NestChain35<T>* inner; T v; };
+struct NestChain37<T> { NestChain36<T>* inner; T v; };
+struct NestChain38<T> { NestChain37<T>* inner; T v; };
+struct NestChain39<T> { NestChain38<T>* inner; T v; };
+// 24 levels of a two-parameter generic: decoding the type's name must not take exponential time.
+struct DeepPair<A, B> { A* a = nullptr; B* b = nullptr; int depth() { return 24; } };
+struct DeepPlain { int k = 6; };
+// Finite chains that come back to the same generic: counting down 300 levels, and arguments that
+// alternate between a short and a long name without ever growing.
+struct CountdownNode<int K> { int k = 0; CountdownNode<(K > 0 ? K - 1 : 0)>* next = nullptr; int level() { return K; } };
+int alternateNames<T, int K>()
+{
+    if const (K <= 0) { return 0; }
+    else if const (K % 2 == 0) { return 1 + alternateNames<short, K - 1>(); }
+    else { return 1 + alternateNames<int, K - 1>(); }
+}
+// Recursion on a smaller instance behind `if const`: the arm not taken names the next level, which
+// is never instantiated. The arm is decided per instance by its value or type arguments.
+class IcOne<int K> { int k = K; int go() { if const (K <= 0) { return 1; } else { IcOne<K - 1> a; return a.go() + 1; } } };
+class IcPlain<int K> { int go() { if const (K > 0) { IcPlain<K - 1> a; return a.go() + 1; } return 1; } };
+struct IcPq<A, B> { A* a = nullptr; B* b = nullptr; };
+class IcFq<T, int K> { int k = K; int go() { if const (K <= 0) { return 1; } else { IcFq<IcPq<int, T>, K - 1> a; IcFq<IcPq<T, int>, K - 1> b; return a.go() + b.go(); } } };
+class IcFin<T, int K> { int k = K; int go() { if const (K <= 0) { return 1; } else { IcFin<list<T>, K - 1> a; IcFin<IcPq<T, int>, K - 1> b; return a.go() + b.go(); } } };
+class IcStatic<int K> { static int go() { if const (K <= 0) { return 0; } else { return IcStatic<K - 1>.go() + K; } } };
+class IcParam<int K> { int k = K; int go(int x) { if const (K <= 0) { return x; } else { IcParam<K - 1>* p = new IcParam<K - 1>(); int r = p->go(x + 1); delete p; return r; } } };
+class IcTwo<int K> { int k = K; int go() { if const (K <= 1) { return K; } else { IcTwo<K - 1> a; IcTwo<K - 2> b; return a.go() + b.go(); } } };
+class IcType<T, int K> { int k = K; int go() { if const (K <= 0) { return sizeof(T); } else { IcType<list<T>, K - 1> a; return a.go(); } } };
+class IcMutualA<int K> { int k = K; int go() { if const (K <= 0) { return 1; } else { IcMutualB<K - 1> b; return b.go() + 1; } } };
+class IcMutualB<int K> { int k = K; int go() { if const (K <= 0) { return 1; } else { IcMutualA<K - 1> b; return b.go() + 1; } } };
+class IcLambda<int K> { int k = K; int go() { if const (K <= 0) { return 1; } else { Lambda<int()> f = () => { IcLambda<K - 1> a; return a.go() + 1; }; return f(); } } };
+class IcNested<int K> { int k = K; int go() { if const (K <= 0) { return 1; } else { if const (K == 3) { return 30; } else { IcNested<K - 1> a; return a.go() + 1; } } } };
+struct IcDup<T> { T a = default; T b = default; };
+class IcSizeof<T> { T v = default; int go() { if const (sizeof(T) >= 64) { return 1; } else { IcSizeof<IcDup<T>> a; return a.go() + 1; } } };
+class IcDeep<int K> { int k = K; int go() { if const (K <= 0) { return 1; } else { IcDeep<K - 1> a; return a.go() + 1; } } };
+int icDtorLive = 0;
+class IcDtor<int K> { int k = K; IcDtor() { icDtorLive++; } ~IcDtor() { icDtorLive--; if const (K > 0) { IcDtor<K - 1> a; } } };
+// A static field defers the method bodies of each level: 300 levels keep their instance chain.
+class IcStaticField<int K> { static int hits = 0; int go() { hits++; if const (K <= 0) { return hits; } else { IcStaticField<K - 1> a; return a.go() + hits; } } };
+// The next level named through a local alias.
+class IcAlias<int K> { int go() { if const (K <= 0) { return 1; } else { using Next = IcAlias<K - 1>; Next a; return a.go() + 1; } } };
+struct IcSMethod<int K> { int k = K; int go() { if const (K <= 0) { return 1; } else { IcSMethod<K - 1> a; return a.go() + 1; } } };
+// Two pointer fields per level (a pair and the next level): 900 nested instances must neither
+// overflow the stack nor be refused.
+struct IcChain<T, int K> { IcChain<IcPq<int, short>, (K > 0 ? K - 1 : 0)>* a = nullptr; IcChain<int, (K > 0 ? K - 1 : 0)>* b = nullptr; int level() { return K; } };
+// A condition the body pre-scan cannot fold: the next level is reached through each use form.
+class IcUnNew<T, int K> { int go() { if const (sizeof(T) >= 32 || K <= 1) { return 1; } else { IcUnNew<T, K / 2>* a = new IcUnNew<T, K / 2>(); int r = a->go(); delete a; return r + 1; } } };
+class IcUnStatic<T, int K> { static int go() { if const (sizeof(T) >= 32 || K <= 1) { return 1; } else { return IcUnStatic<T, K / 2>.go() + 1; } } };
+class IcUnTemp<T, int K> { int k = K; int go() { if const (sizeof(T) >= 32 || K <= 1) { return 1; } else { return IcUnTemp<T, K / 2>().go() + 1; } } };
+class IcUnSizeof<T, int K> { T v = default; int go() { if const (sizeof(T) >= 32 || K <= 1) { return 1; } else { return (int)sizeof(IcUnSizeof<T, K / 2>); } } };
+namespace IcSpace
+{
+    class Counted<int K> { static int go() { if const (K <= 0) { return 0; } else { return Counted<K - 1>.go() + K; } } };
+    class Made<int K> { int k = K; int go() { if const (K <= 0) { return 0; } else { return Made<K - 1>().go() + 1; } } };
+}
+// The next level as an argument of another generic, and named through a local constant.
+struct IcHold<T> { T v = default; };
+class IcHeld<int K> { int k = K; int go() { if const (K <= 0) { return 1; } else { IcHold<IcHeld<K - 1>> h; return h.v.go() + 1; } } };
+class IcListed<int K> { int k = K; int go() { if const (K <= 0) { return 1; } else { list<IcListed<K - 1>*> l; IcListed<K - 1> a; l.add(&a); return l[0]->go() + 1; } } };
+int icCall<T>() { T t; return t.go(); }
+class IcCalled<int K> { int k = K; int go() { if const (K <= 0) { return 1; } else { return icCall<IcCalled<K - 1>>() + 1; } } };
+class IcConstArg<int K> { int k = K; int go() { if const (K <= 0) { return 1; } else { const int J = K - 1; IcConstArg<J> a; return a.go() + 1; } } };
+
+bool testDifferentGenericChains()
+{
+    bool passed = Test("chain of 40 different generic functions", chainFn39<int>(0), 39);
+    passed &= Test("value-argument chain down<100>", countDownValue<100>(), 100);
+    NestChain39<int> nc = default;
+    passed &= Test("chain of 40 different nested generic structs", nc.v, 0);
+    DeepPair<DeepPair<DeepPair<DeepPair<DeepPair<DeepPair<DeepPair<DeepPair<DeepPair<DeepPair<DeepPair<DeepPair<DeepPair<DeepPair<DeepPair<DeepPair<DeepPair<DeepPair<DeepPair<DeepPair<DeepPair<DeepPair<DeepPair<DeepPair<int, short>, DeepPlain>, short>, DeepPlain>, short>, DeepPlain>, short>, DeepPlain>, short>, DeepPlain>, short>, DeepPlain>, short>, DeepPlain>, short>, DeepPlain>, short>, DeepPlain>, short>, DeepPlain>, short>, DeepPlain>, short>, DeepPlain> deep = default;
+    passed &= Test("type nested 24 levels deep", deep.depth(), 24);
+    CountdownNode<300> countdown;
+    passed &= Test("value chain of 300 generic structs", countdown.level(), 300);
+    passed &= Test("generic function with alternating arguments", alternateNames<int, 80>(), 80);
+    IcOne<5> one;
+    passed &= Test("if const recursion, one level per instance", one.go(), 6);
+    IcPlain<5> plain;
+    passed &= Test("if const recursion, condition without else", plain.go(), 6);
+    IcFq<int, 4> fq;
+    passed &= Test("if const recursion over growing type arguments", fq.go(), 16);
+    IcFin<int, 7> fin;
+    passed &= Test("if const recursion over list and pair arguments", fin.go(), 128);
+    passed &= Test("static recursion behind if const", IcStatic<5>.go(), 15);
+    IcParam<5> param;
+    passed &= Test("if const recursion through a parameter and new", param.go(0), 5);
+    IcTwo<10> two;
+    passed &= Test("if const recursion with two calls per level", two.go(), 55);
+    IcType<int, 5> typed;
+    passed &= Test("if const recursion over nested list types", typed.go() > 0 ? 1 : 0, 1);
+    IcMutualA<6> mutual;
+    passed &= Test("if const mutual recursion between two classes", mutual.go(), 7);
+    IcLambda<4> lam;
+    passed &= Test("if const recursion from a lambda body", lam.go(), 5);
+    IcNested<5> nested;
+    passed &= Test("if const nested inside an untaken arm", nested.go(), 32);
+    IcSizeof<int> sized;
+    passed &= Test("if const on sizeof of a growing argument", sized.go(), 5);
+    IcDeep<300> deepChain;
+    passed &= Test("if const recursion 300 levels deep", deepChain.go(), 301);
+    {
+        IcDtor<5> dtorChain;
+    }
+    passed &= Test("destructor if const recursion balances", icDtorLive, 0);
+    IcSMethod<900> sm;
+    passed &= Test("struct method recursion 900 levels deep", sm.go(), 901);
+    IcStaticField<300> staticField;
+    passed &= Test("if const recursion with a static field per level", staticField.go(), 301);
+    IcAlias<12> aliased;
+    passed &= Test("if const recursion through a local alias", aliased.go(), 13);
+    IcUnNew<int, 8> unNew;
+    passed &= Test("unfolded if const recursion through new", unNew.go(), 4);
+    passed &= Test("unfolded if const recursion through a static call", IcUnStatic<int, 8>.go(), 4);
+    IcUnTemp<int, 8> unTemp;
+    passed &= Test("unfolded if const recursion through a temporary", unTemp.go(), 4);
+    IcUnSizeof<int, 8> unSize;
+    passed &= Test("unfolded if const recursion through sizeof", unSize.go(), 4);
+    passed &= Test("static recursion behind if const in a namespace", IcSpace.Counted<5>.go(), 15);
+    IcSpace.Made<5> made;
+    passed &= Test("temporary recursion behind if const in a namespace", made.go(), 5);
+    IcHeld<4> held;
+    passed &= Test("if const recursion as a generic struct argument", held.go(), 5);
+    IcListed<4> listed;
+    passed &= Test("if const recursion as a list argument", listed.go(), 5);
+    IcCalled<4> called;
+    passed &= Test("if const recursion as a generic function argument", called.go(), 5);
+    IcConstArg<4> constArg;
+    passed &= Test("if const recursion through a local constant", constArg.go(), 5);
+    IcChain<int, 900> ptrChain;
+    passed &= Test("pointer chains 900 levels deep", ptrChain.level(), 900);
+    return passed;
+}
+
+// Dependent generic arguments (`G<K - 1>`, `G<J>` over a const, `G<sizeof(T)>`) in every position of a
+// generic body: locals, lambda parameters and returns, members, calls, casts and new.
+struct GaDG<int K> { int v = K; };
+struct GaDS<int K> { static int sm = K; };
+namespace GaDNs { struct N<int K> { int v = K; }; }
+struct GaDH<type T, int K> { T t = default; int v = K; };
+struct GaDB<type U> { U v = default; };
+int GaDFree<int J>(GaDG<J> x) { return x.v; }
+struct GaDConst<int K> { int go() { const int J = K - 1; const int M = J; GaDG<M> a = default; return a.v; } };
+struct GaDPlus<int K> { int go() { const int J = K - 1; GaDG<J + 0> a = default; return a.v; } };
+struct GaDMul<int K> { int go() { const int J = K * 2 + 1; GaDG<J> a = default; return a.v; } };
+struct GaDShadow<int K> { int go() { const int J = 1; { const int J = K - 1; GaDG<J> a = default; return a.v; } } };
+const int GaDJ = 7;
+struct GaDGlobal<int K> { int go() { const int GaDJ = K - 1; GaDG<GaDJ> a = default; return a.v; } };
+struct GaDIf<int K> { int go() { if const (K > 0) { const int J = K - 1; GaDG<J> a = default; return a.v; } else { return 0; } } };
+struct GaDInLambda<int K> { int go() { auto g = (int z) => { const int J = K - 1; GaDG<J> a = default; return a.v + z; }; return g(0); } };
+struct GaDSizeConst<type T> { int go() { const int Z = sizeof(T); GaDG<Z> a = default; return a.v; } };
+struct GaDSizeArg<type T> { int go() { GaDG<sizeof(T)> a = default; return a.v; } };
+struct GaDLamAuto<int K> { int go() { auto g = (GaDG<K - 1> x) => x.v; GaDG<K - 1> a = default; return g(a); } };
+struct GaDLamFn<int K> { int go() { function<int(GaDG<K - 1>)> g = (GaDG<K - 1> x) => x.v; GaDG<K - 1> a = default; return g(a); } };
+struct GaDLamType<int K> { int go() { Lambda<int(GaDG<K - 1>)> g = (GaDG<K - 1> x) => x.v; GaDG<K - 1> a = default; return g(a); } };
+struct GaDLamMixed<int K> { int go() { auto g = (int z, GaDG<K - 1> x) => x.v + z; GaDG<K - 1> a = default; return g(1, a); } };
+struct GaDLamTwo<int K> { int go() { auto g = (GaDG<K - 1> x, GaDG<K - 2> y) => x.v + y.v; GaDG<K - 1> a = default; GaDG<K - 2> b = default; return g(a, b); } };
+struct GaDLamPtr<int K> { int go() { auto g = (GaDG<K - 1>* p) => p->v; GaDG<K - 1> a = default; return g(&a); } };
+struct GaDLamNested<int K> { int go() { auto g = (int q) => { auto inner = (GaDG<K - 1> x) => x.v + q; GaDG<K - 1> a = default; return inner(a); }; return g(1); } };
+struct GaDLamReturn<int K> { int go() { auto mk = () => GaDG<K - 1>(); GaDG<K - 1> a = mk(); return a.v; } };
+struct GaDLamTuple<int K> { int go() { auto g = ((int, GaDG<K - 1>) p) => p.item_1.v; (int, GaDG<K - 1>) t = (1, GaDG<K - 1>()); return g(t); } };
+struct GaDLamParamT<type T, int K> { int go() { auto g = (T t, GaDG<K - 1> x) => x.v; GaDG<K - 1> a = default; return g(1, a); } };
+struct GaDLamGenericB<type T> { int go() { auto g = (GaDB<T> x) => x.v; GaDB<T> b = default; b.v = 4; return g(b); } };
+struct GaDLamQualified<int K> { int go() { auto g = (GaDNs.N<K - 1> x) => x.v; GaDNs.N<K - 1> a = default; return g(a); } };
+int GaDCall(function<int(GaDG<4>)> f, GaDG<4> x) { return f(x); }
+struct GaDFnParam<int K> { int go() { function<int(GaDG<K - 1>)> g = (GaDG<K - 1> x) => x.v; GaDG<K - 1> a = default; return GaDCall(g, a); } };
+struct GaDRecFn<int K> { int go() { if const (K > 0) { function<int(GaDRecFn<K - 1>)> g = (GaDRecFn<K - 1> x) => x.go(); GaDRecFn<K - 1> a = default; return K + g(a); } else { return 0; } } };
+struct GaDRecAuto<int K> { int go() { if const (K > 0) { auto g = (GaDRecAuto<K - 1> x) => x.go(); GaDRecAuto<K - 1> a = default; return K + g(a); } else { return 0; } } };
+struct GaDLocal<int K> { int go() { GaDG<K * 2 + 1> a = default; GaDG<K * 2 + 1>* p = &a; return p->v - 7; } };
+struct GaDUsing<int K> { int go() { using R = GaDG<K - 1>; R a = default; return a.v; } };
+struct GaDCast<int K> { int go() { GaDG<K - 1> a = default; GaDG<K - 1>* p = (GaDG<K - 1>*)&a; return p->v; } };
+struct GaDNew<int K> { int go() { GaDG<K - 1>* p = new GaDG<K - 1>(); int r = p->v; delete p; return r; } };
+struct GaDSizeof<int K> { int go() { return sizeof(GaDG<K - 1>); } };
+struct GaDStatic<int K> { int go() { return GaDS<K - 1>.sm; } };
+struct GaDExplicit<int K> { int go() { GaDG<K - 1> a = default; return GaDFree<K - 1>(a); } };
+struct GaDDefault<int K> { int go(int z = GaDG<K - 1>().v) { return z; } };
+struct GaDMember<int K> { GaDG<K - 1> mem = default; int go() { return mem.v; } };
+struct GaDMethod<int K> { int go(GaDG<K - 1> x) { return x.v; } };
+struct GaDCtor<int K> { int r = 0; GaDCtor(GaDG<K - 1> x) { r = x.v; } int go() { return r; } };
+struct GaDGen<int K> { int m<int J>() { return J; } int go() { return m<K - 1>(); } };
+struct GaDHT<type T, int K> { int go() { GaDH<T, K - 1> h = default; return h.v; } };
+struct GaDUnique<int K> { int go() { unique<GaDG<K - 1>> u = new GaDG<K - 1>(); return u->v; } };
+struct GaDList<int K> { int go() { list<GaDG<K - 1>> xs = default; xs.add(GaDG<K - 1>()); return xs.get(0).v; } };
+struct GaDTuple<int K> { int go() { (int, GaDG<K - 1>) t = (1, GaDG<K - 1>()); return t.item_1.v; } };
+struct GaDArray<int K> { int go() { GaDG<K - 1>[2] arr = default; return arr[1].v; } };
+struct GaDMulArg<int K> { int go() { GaDG<K * 2 + 1> a = default; return a.v; } };
+// A type parameter named like a file-scope type measures the type it is bound to.
+struct GaDHidden { i64 p = 0; i64 q = 0; };
+struct GaDHides<type GaDHidden> { int go() { GaDG<sizeof(GaDHidden)> g = default; const int J = sizeof(GaDHidden); GaDG<J> h = default; return g.v * 100 + h.v; } };
+bool testGenericDependentArguments()
+{
+    bool passed = true;
+    GaDHides<char> hides; passed &= Test("sizeof of a type parameter named like a file-scope type", hides.go(), 101);
+    GaDHides<GaDHidden> hidesSelf; passed &= Test("the same parameter bound to that type", hidesSelf.go(), 1616);
+    GaDConst<5> c1; passed &= Test("dependent argument: const chain", c1.go(), 4);
+    GaDPlus<5> c2; passed &= Test("dependent argument: const plus zero", c2.go(), 4);
+    GaDMul<5> c3; passed &= Test("dependent argument: const multiply", c3.go(), 11);
+    GaDShadow<5> c4; passed &= Test("dependent argument: inner const shadows outer", c4.go(), 4);
+    GaDGlobal<5> c5; passed &= Test("dependent argument: local const shadows global", c5.go(), 4);
+    GaDIf<5> c6; passed &= Test("dependent argument: const under if const", c6.go(), 4);
+    GaDInLambda<5> c7; passed &= Test("dependent argument: const in lambda body", c7.go(), 4);
+    GaDSizeConst<int> c8; passed &= Test("dependent argument: const from sizeof(T)", c8.go(), 4);
+    GaDSizeArg<int> c9; passed &= Test("dependent argument: sizeof(T) argument", c9.go(), 4);
+    GaDLamAuto<5> l1; passed &= Test("dependent lambda parameter: auto", l1.go(), 4);
+    GaDLamFn<5> l2; passed &= Test("dependent lambda parameter: function type", l2.go(), 4);
+    GaDLamType<5> l3; passed &= Test("dependent lambda parameter: Lambda type", l3.go(), 4);
+    GaDLamMixed<5> l4; passed &= Test("dependent lambda parameter: mixed with int", l4.go(), 5);
+    GaDLamTwo<5> l5; passed &= Test("dependent lambda parameters: two arguments", l5.go(), 7);
+    GaDLamPtr<5> l6; passed &= Test("dependent lambda parameter: pointer", l6.go(), 4);
+    GaDLamNested<5> l7; passed &= Test("dependent lambda parameter: nested lambda", l7.go(), 5);
+    GaDLamReturn<5> l8; passed &= Test("dependent lambda: returns the struct", l8.go(), 4);
+    GaDLamTuple<5> l9; passed &= Test("dependent lambda parameter: tuple", l9.go(), 4);
+    GaDLamParamT<int, 5> l10; passed &= Test("dependent lambda parameter: next to type parameter", l10.go(), 4);
+    GaDLamGenericB<int> l11; passed &= Test("dependent lambda parameter: generic over T", l11.go(), 4);
+    GaDLamQualified<5> l12; passed &= Test("dependent lambda parameter: namespace-qualified", l12.go(), 4);
+    GaDFnParam<5> p1; passed &= Test("dependent function-type parameter", p1.go(), 4);
+    GaDRecFn<5> r1; passed &= Test("recursion through a function-type lambda", r1.go(), 15);
+    GaDRecAuto<5> r2; passed &= Test("recursion through an auto lambda", r2.go(), 15);
+    GaDLocal<5> p2; passed &= Test("dependent argument: local pointer", p2.go(), 4);
+    GaDUsing<5> p3; passed &= Test("dependent argument: local using", p3.go(), 4);
+    GaDCast<5> p4; passed &= Test("dependent argument: cast to pointer", p4.go(), 4);
+    GaDNew<5> p5; passed &= Test("dependent argument: new and delete", p5.go(), 4);
+    GaDSizeof<5> p6; passed &= Test("dependent argument: sizeof", p6.go(), 4);
+    GaDStatic<5> p7; passed &= Test("dependent argument: static member", p7.go(), 4);
+    GaDExplicit<5> p8; passed &= Test("dependent argument: explicit call", p8.go(), 4);
+    GaDDefault<5> p9; passed &= Test("dependent argument: default argument", p9.go(), 4);
+    GaDMember<5> p10; passed &= Test("dependent argument: field", p10.go(), 4);
+    GaDMethod<5> p11; GaDG<4> g4 = default; passed &= Test("dependent argument: method parameter", p11.go(g4), 4);
+    GaDCtor<5> p12 = GaDCtor<5>(g4); passed &= Test("dependent argument: constructor parameter", p12.go(), 4);
+    GaDGen<5> p13; passed &= Test("dependent argument: generic method", p13.go(), 4);
+    GaDHT<int, 5> p14; passed &= Test("dependent argument: second type argument", p14.go(), 4);
+    GaDUnique<5> p15; passed &= Test("dependent argument: unique", p15.go(), 4);
+    GaDList<5> p16; passed &= Test("dependent argument: list element", p16.go(), 4);
+    GaDTuple<5> p17; passed &= Test("dependent argument: tuple element", p17.go(), 4);
+    GaDArray<5> p18; passed &= Test("dependent argument: array element", p18.go(), 4);
+    GaDMulArg<5> p19; passed &= Test("dependent argument: multiplied", p19.go(), 11);
+    return passed;
 }

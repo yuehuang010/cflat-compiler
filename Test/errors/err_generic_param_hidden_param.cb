@@ -1,0 +1,12 @@
+// A method parameter inside a generic struct that reuses the name of the struct's value parameter
+// is refused at the declaration (`int go(int K)` under `struct F<int K>`), as C++ refuses it.
+// Without the refusal the parameter is ignored and `K` reads the generic value. Legal shapes are in
+// Test/test_generics.cb; the local-declaration refusal is in err_generic_param_hidden.cb.
+
+expect_error("'K' hides the generic parameter 'K'; use another name");
+struct PhParam<int K> { int go(int K) { return K; } };
+
+extern int main()
+{
+    return 0;
+}

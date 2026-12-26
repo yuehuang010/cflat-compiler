@@ -211,7 +211,90 @@ expect_error("cannot move the borrowed result of 'r5ForInit' into move parameter
     void r5UseGlobalAfterLoop() { sinkR5(r5ForInit(0)); }
 }
 
+// BORSINK: a borrow of a unique<T> accessor (`get`) or a borrowed call result held by a raw local is the
+// same double free as the direct result. Each shape names the callee its borrow comes from.
+struct BeN { int v = 0; BeN(int a) { v = a; } };
+struct BeHolder { unique<BeN> u; BeN* ref() { return u.get(); } };
+int takeBE(move BeN* p) { int r = p != nullptr ? p->v : -1; delete p; return r; }
+expect_error("cannot move the borrowed result of 'get'") {
+    void beGetNamed(BeHolder* h) { takeBE(h->u.get()); }
+}
+expect_error("cannot move the borrowed result of 'get'") {
+    void beGetLocal() { unique<BeN> u = new BeN(3); takeBE(u.get()); }
+}
+expect_error("cannot move the borrowed result of 'get'") {
+    void beTernary(BeHolder* h, int sel) { takeBE(sel == 1 ? h->u.get() : new BeN(5)); }
+}
+expect_error("cannot move the borrowed result of 'get'") {
+    void beCoalesce(BeHolder* h) { takeBE(h->u.get() ?? new BeN(5)); }
+}
+expect_error("cannot move the borrowed result of 'ref'") {
+    void beNullChain(BeHolder* p) { takeBE(p?.ref()); }
+}
+expect_error("cannot move the borrowed result of 'get'") {
+    void beLocalCopy(BeHolder* h) { BeN* b = h->u.get(); takeBE(b); }
+}
+expect_error("cannot move the borrowed result of 'ref'") {
+    void beLocalCopyMove(BeHolder* h) { BeN* b = h->ref(); takeBE(move b); }
+}
+
+// The proof follows the value: a copy of a copy, a join, a later write, a pass-through, a loop.
+BeN* bePass(BeN* p) { return p; }
+interface IBeSink { void eat(move BeN* p); };
+struct BeOwn { BeN* p = nullptr; BeOwn(move BeN* q) { p = q; } ~BeOwn() { delete p; } };
+expect_error("cannot move the borrowed result of 'ref'") {
+    void beCopyOfCopy(BeHolder* h) { BeN* b = h->ref(); BeN* d = b; takeBE(d); }
+}
+expect_error("cannot move borrowed pointer '") {
+    void beCopyOfOwnerLocal() { unique BeN* u = new BeN(3); BeN* q = u; takeBE(q); }
+}
+expect_error("cannot move the borrowed result of 'ref'") {
+    void beLocalJoin(BeHolder* h, int sel) { BeN* b = sel == 1 ? h->ref() : h->u.get(); takeBE(b); }
+}
+expect_error("cannot move the borrowed result of 'ref'") {
+    void beAssigned(BeHolder* h) { BeN* b = nullptr; b = h->ref(); takeBE(b); }
+}
+expect_error("cannot move the borrowed result of 'ref'") {
+    void bePassThrough(BeHolder* h) { BeN* b = bePass(h->ref()); takeBE(b); }
+}
+expect_error("cannot move the borrowed result of 'ref'") {
+    void beLoopSink(BeHolder* h) { for (int i = 0; i < 1; i++) { BeN* b = h->ref(); takeBE(b); } }
+}
+expect_error("cannot move the borrowed result of 'ref'") {
+    void beFunctionValue(BeHolder* h) { function<void(move BeN*)> f = (move BeN* p) => { delete p; }; BeN* b = h->ref(); f(b); }
+}
+expect_error("cannot move the borrowed result of 'ref'") {
+    void beInterfaceMethod(BeHolder* h, IBeSink s) { BeN* b = h->ref(); s.eat(b); }
+}
+expect_error("cannot move the borrowed result of 'ref'") {
+    void beNewCtorArgument(BeHolder* h) { BeN* b = h->ref(); BeOwn* o = new BeOwn(b); delete o; }
+}
+
+// A written destructor that only reads its field leaves the owner as it was.
+int beSeen = 0;
+struct BeRead { unique<BeN> u; BeN* ref() { return u.get(); } ~BeRead() { BeN* b = u.get(); if (b != nullptr) { beSeen = b->v; } } };
+expect_error("cannot move the borrowed result of 'ref'") {
+    void beReadingDestructor(BeRead* h) { BeN* b = h->ref(); takeBE(b); }
+}
+// A destructor that only frees the field hands nothing out: the sink would free it twice.
+struct BeReset { unique<BeN> u; BeN* ref() { return u.get(); } ~BeReset() { u = nullptr; } };
+expect_error("cannot move the borrowed result of 'ref'") {
+    void beResettingDestructor(BeReset* h) { BeN* b = h->ref(); takeBE(b); }
+}
+// A sink recorded in a body its expect_error abandoned is dropped, not reported after the block.
+int beTakeInt(move BeN* p) { int r = p != nullptr ? p->v : -1; delete p; return r; }
+expect_error("Undefined variable beGone") {
+    void beAbandonedLoop(BeHolder* h) { for (int i = 0; i < 1; i++) { BeN* b = h->ref(); takeBE(b); int q = beGone; } }
+}
+void beAbandonedBare(BeHolder* h) { expect_error("Undefined variable beGone"); BeN* b = h->ref(); int q = beTakeInt(b) + beGone; }
+expect_error("Undefined variable beGone") {
+    void beAbandonedCarried(BeHolder* h) { BeN* b = h->ref(); for (int i = 0; i < 2; i++) { if (i > 0) { takeBE(b); } int q = beGone; b = new BeN(1); } }
+}
+
 extern int main()
 {
     return 0;
 }
+
+// Keep last: a bare expect_error matched inside a loop ends the compile.
+void beBareInLoop(BeHolder* h) { for (int i = 0; i < 1; i++) { expect_error("cannot move the borrowed result of 'get'"); takeBE(h->u.get()); } }

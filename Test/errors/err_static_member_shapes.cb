@@ -7,11 +7,39 @@ expect_error("redeclaration of field 'value' in 'SmeFieldStatic'") {
 expect_error("redeclaration of field 'value' in 'SmeTwice'") {
     struct SmeTwice { static int value = 7; static int value = 8; int x = 0; };
 }
+// GLOBFOLD: a plain struct's static field list is accepted (test_basic.cb glob_fold_static_*). An owning
+// one (a string field) keeps the refusal here: its file-scope global accepts the list, the static does not.
 expect_error("a 'static' member with a field initializer list is not supported here yet") {
-    struct SmePair { int a = 0; int b = 0; };
-    struct SmeFieldInit { static SmePair p = { a = 5 }; int x = 0; };
+    struct SmeOwn { string s = "x"; int a = 0; int b = 0; };
+    struct SmeFieldInit { static SmeOwn p = { a = 5 }; int x = 0; };
 }
 expect_error("a 'static' member inside a lock clause is not supported here yet") {
     struct SmeGuarded { mutex m; lock (m) { static int v = 4; int w = 1; } int x = 0; };
+}
+// A field in a lock clause hides the global of its name, so the initializer reads the field.
+int smeLockV = 100;
+expect_error("field 'smeLockV' is read before initialization") {
+    struct SmeLockShadow { mutex m; lock (m) { int smeLockV = 4; } static int cap = smeLockV * 2; };
+}
+// A field named like a type stays a field in `(name) - x`: the clash is reported, not read as a cast.
+enum SmeKind : int { SmeX, SmeY };
+int smeTwo = 2;
+expect_error("is ambiguous: 'SmeKind' names both a variable and a type") {
+    struct SmeClash { int SmeKind = 7; static int a = (int)((SmeKind) - smeTwo); };
+}
+// A literal the constructor's parameter cannot hold exactly is refused as for a global.
+struct SmeFloat { float k = 1; SmeFloat(float z) { k = z; } };
+expect_error("cannot store a single scalar value into struct storage") {
+    struct SmeInexact { static SmeFloat a = 1.1; int x = 0; };
+}
+// A refused nest leaves no nested body behind to be compiled outside the failing declaration.
+expect_error("Undefined variable smeNestZ") {
+    struct SmeNest { struct I { static int q = smeNestZ; int k = 0; int g() { return q; } }; };
+}
+expect_error("Undefined variable smeNestY") {
+    class SmeNestClass { class I { static int q = smeNestY; int g() { return q; } }; };
+}
+expect_error("Undefined variable smeNestX") {
+    struct SmeNestOuter { static int s = smeNestX; struct I { int k = 0; int g() { return s + k; } }; };
 }
 extern int main() { return 0; }

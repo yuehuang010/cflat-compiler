@@ -1,0 +1,99 @@
+// A `move IFace` parameter refuses the borrows its `move T*` twin refuses.
+import "list.cb";
+import "channel.cb";
+
+interface IBw { int v(); };
+class BwObj : IBw { int n = 0; BwObj(int a) { n = a; } int v() { return n; } };
+move IBw bwMake(int a) { return new BwObj(a) as IBw; }
+void bwTake(move IBw x) { }
+class BwBox { IBw f = default; IBw get() { return f; } };
+IBw gBw;
+IBw bwPeek() { return gBw; }
+BwObj gBwObj = BwObj(1);
+interface IBwSink { void sink(move IBw x); };
+class BwSink : IBwSink { void sink(move IBw x) { } };
+
+expect_error("cannot pass the address of a stack or global value to 'move' parameter")
+{
+    void bwStack() { BwObj s = BwObj(4); bwTake(&s as IBw); }
+}
+
+expect_error("cannot pass the address of a stack or global value to 'move' parameter")
+{
+    void bwGlobal() { bwTake(&gBwObj as IBw); }
+}
+
+expect_error("cannot pass the address of a stack or global value to 'move' parameter")
+{
+    void bwStackLocal() { BwObj s = BwObj(4); IBw x = &s as IBw; bwTake(x); }
+}
+
+expect_error("cannot pass the address of a stack or global value to 'move' parameter")
+{
+    void bwJoin(bool c) { BwObj s = BwObj(4); bwTake(c ? &s as IBw : bwMake(2)); }
+}
+
+expect_error("cannot pass the address of a stack or global value to 'move' parameter")
+{
+    void bwValue() { BwObj s = BwObj(4); bwTake(s); }
+}
+
+expect_error("cannot move borrowed pointer 'b' (copied from owning local 'o') into move parameter")
+{
+    void bwCopy() { move IBw o = bwMake(4); IBw b = o; bwTake(b); }
+}
+
+expect_error("cannot move borrowed pointer 'b' (copied from owning local 'o') into move parameter")
+{
+    void bwPlainCopy() { IBw o = bwMake(4); IBw b = o; bwTake(b); }
+}
+
+expect_error("cannot move borrowed pointer 'b' (copied from owning local 'o') into move parameter")
+{
+    void bwNewCopy() { IBw o = new BwObj(4) as IBw; IBw b = o; bwTake(b); }
+}
+
+expect_error("cannot move the borrowed result of 'operator[]'")
+{
+    void bwElement() { list<IBw> l; l.add(bwMake(4)); bwTake(l[0]); }
+}
+
+expect_error("cannot move the borrowed result of 'get'")
+{
+    void bwGet() { list<IBw> l; l.add(bwMake(4)); bwTake(l.get(0)); }
+}
+
+expect_error("cannot move the borrowed result of 'get'")
+{
+    void bwAccessor() { BwBox k; bwTake(k.get()); }
+}
+
+expect_error("cannot move the borrowed result of 'bwPeek'")
+{
+    void bwFree() { bwTake(bwPeek()); }
+}
+
+expect_error("cannot pass the address of a stack or global value to 'move' parameter")
+{
+    void bwSend() { BwObj s = BwObj(4); channel<IBw> ch; ch.init(4); ch.send(&s as IBw); }
+}
+
+expect_error("cannot pass the address of a stack or global value to 'move' parameter")
+{
+    void bwMethodSlot() { BwSink h; IBwSink t = &h as IBwSink; BwObj s = BwObj(4); t.sink(&s as IBw); }
+}
+
+expect_error("cannot pass the address of a stack or global value to 'move' parameter")
+{
+    void bwFunction() { function<void(move IBw)> fp = bwTake; BwObj s = BwObj(4); fp(&s as IBw); }
+}
+
+expect_error("cannot move borrowed pointer 'b' (copied from owning local 'o') into move parameter")
+{
+    void bwFunctionCopy() { function<void(move IBw)> fp = bwTake; move IBw o = bwMake(4); IBw b = o; fp(b); }
+}
+
+extern int main()
+{
+    return 0;
+}

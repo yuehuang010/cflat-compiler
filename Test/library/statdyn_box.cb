@@ -1,0 +1,14 @@
+// Shared with test_basic.cb: a generic static with a run-time initializer, instantiated in two files.
+int sdynBoxCalls = 0;
+int sdynBoxMake() { sdynBoxCalls++; return 7; }
+struct SdynXBox<T> { static int count = sdynBoxMake() + 1; static T last = default; int x = 0; };
+int sdynXBoxInt() { return SdynXBox<int>.count; }
+// An owning static of a generic struct: one storage, moved and re-set here, read by test_basic.cb.
+int sdynGoMakes = 0;
+int sdynGoMake() { sdynGoMakes++; return 3; }
+struct SdynGo<T> { static unique int* up = nullptr; static int seed = sdynGoMake(); int x = 0; };
+int sdynGoRead() { unique int* m = move SdynGo<int>.up; int v = *m; SdynGo<int>.up = new int(v + 1); return v; }
+// Imported non-owning types: a plain one is shared, a constructed one stays per instance.
+struct SsrXPlain { int a = 1; };
+struct SsrXCtor { int a = 1; SsrXCtor() { a = 5; } };
+struct SsrXElem { int a = 4; };

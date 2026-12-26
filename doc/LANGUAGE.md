@@ -438,28 +438,78 @@ constructed first and then replaced.
 
 A `static` data member is one storage shared by every instance, as in C++: `Spec.value`, `a.value` and a bare
 `value` inside the struct name the same object, and it takes no slot in `sizeof` or alignment. A bare name means
-the member before any namespace, global, type or function of the same name. It is shared when a file-scope global
-of the same type and initializer is a compile-time constant:
+the member before any namespace, global, type or function of the same name. It is shared when a file-scope
+global of the same type and initializer is accepted (the exceptions are listed below). A compile-time constant is
+built before `main`; any other initializer (a call, another static, a global) is a run-time one that runs once before
+`main`, in declaration order with the file's globals. An owning type (`string`, `unique`, `list<T>`, a struct with a destructor) shares its storage
+under the globals ruling: its run-time initializer runs once before `main`, and what a global refuses (an implicit
+consume of a borrowed owner, a view) the static refuses with the same message; nothing is destroyed at exit. The forms that fold to a constant are:
 
 - a scalar: none (zero), `default`, or a constant expression over literals, enumerators, `sizeof` / `alignof` /
   `offsetof` / `countof`, const globals and earlier const statics;
 - a pointer: none, `default`, `nullptr`, a string literal, the address or array name of a global, or a cast of one;
 - a fixed array of those, written type-first (`static int[3] values;`): none, `default` or a brace list;
 - `simd` and interface types: none or `default`;
-- a non-generic CFlat struct, class or union of the same file with no constructor and only literal field
-  defaults: none or `default`.
+- a CFlat struct, class or union, of this file or an imported one (core types too), with no written constructor:
+  none, `default`, `{}` or a field list `{ a = 5 }`, when every field default and listed value is a constant;
+- an interface type: also the address or name of a file-scope object; a view (`int[]`): also a file-scope array.
+
+A non-owning struct with no written constructor also takes a run-time value (`static P p = makeP();`). `new T` and `new T[n]`
+are run-time pointer values.
 
 A generic struct or class has one storage per instantiation: `Box<int>.n` and `Box<long>.n` are distinct, and every
-object of one instantiation shares it. Its type and value parameters are substituted before the test, so
-`static T last = default;` is an `int` in `Box<int>`, and `static int n = K * 2;` is a constant for each `K`. A
-`static` member of an owning type (`string`, `unique`, a struct with a constructor or destructor) stays per instance.
+object of one instantiation, in every file that uses it, shares it; its initializer runs once per instantiation. Its
+type and value parameters are substituted before the test, so `static T last = default;` is an `int` in `Box<int>`,
+and `static int n = K * 2;` is a constant for each `K`.
 
-Refused for now: a struct field initializer list (`{ a = 5 }`), a `const` scalar without an initializer and a
-`static` member inside a `lock` clause. Every other `static` member - a different initializer, a member of a
-`[cpp]` or winrt type, an owning type, a type spelled with generic arguments or through a `using` alias of
-the same file, a function pointer, a `const` struct without an initializer - is not shared yet and keeps its
-per-instance meaning. So does a `static` member that implements an interface field, or is named like a type nested
-in the same struct.
+Refused for now: a field initializer list on an owning struct's `static` member, and a `static` member inside a `lock`
+clause. Both refusals, and the C-style size form `static int a[3];` (write `static int[3] a;`), hold in a nested struct
+too. A plain generic struct's field list is shared per instantiation, as its file-scope global is.
+
+A type with a written constructor is shared where the global can build the value: `Cc(4)`, `mc()` or another `Cc`; a
+value a one-parameter constructor takes as it is (a variable of exactly that type, a non-zero literal of its kind, and
+`+ - *` of these); and no initializer when default construction runs no constructor. `T` must be non-owning here.
+A literal the parameter cannot hold exactly (`1.1` for a `float`, 300 for a `u8`) is refused, as for a global.
+
+The other `static` members keep their per-instance meaning (each object has its own copy, counted in `sizeof`):
+
+- a member of a `[cpp]` or winrt type, a function pointer, `Lambda<>` or `function<>` value (`= default` too), a type
+  named through a `using` alias, and a `const` without an initializer;
+- a type with a written constructor (its own, a base's or a contained field's; generic or imported too) when default
+  construction runs one, or the value is not one listed above (a literal through `Cc(const char*)`, `nullptr`, a pointer, a
+  method call, an array element, a cast or widened value, a value of a type spelled differently inside its namespace);
+- a scalar whose value starts with a parenthesized const or array name (`(K) * 2`, `(arr) + 1`);
+- a non-owning type whose default construction is not a constant: a field default that is a call, reads a sibling
+  field, a non-const global or a `const` pointer or float by name, or uses `&&` / `||`; a fixed array of them, or of
+  a type that implements an interface, without a constant brace list; and a type that implements an interface and
+  holds a struct array field (an owning one only with `default` or `{}`, as `BucketAllocator`);
+- a struct with a C record field, a `function<>` field with an initializer or a scalar-built `simd` field, a C struct from
+  a call, a `(long)&x` value, and a field list with a run-time value (`{ a = mk() }`);
+- a type that owns only through an `if const` arm and whose defaults the compiler cannot prove constant;
+- a fixed array of non-owning elements that are not all constants (calls, enumerator names, field lists);
+- a `simd` built from anything but `default`, a pointer from a literal (`= 0`), and an interface or view that does
+  not name a file-scope object or array (`static I i = somePointer;`);
+- an initializer that names an instance field, instance method or `this` of its owner (fields inside `if const` and
+  `lock` groups included);
+- a `static` that implements an interface field or is named like a type nested in the same struct;
+- a `static` of a struct nested in a `[cpp]` or winrt struct.
+
+A struct nested in a struct (any depth, also in a generic or namespaced owner) has the same storage rule: one
+`static` per owner path, shared by every object and file, and not counted in `sizeof` of the nested struct or its
+outer struct. `Outer.Inner.n`, `ns.Outer.Inner.n` and a `using` alias of `Outer.Inner` name it, also from inside
+`Inner` (`Outer.n` names an outer static there). A bare `n` in `Inner`'s own methods, lambdas and initializers finds
+the innermost struct's static first, then each enclosing struct's outward, before any namespace or file-scope name.
+The walk stops at the first struct that has any member of that name: an inner method, field or nested type hides
+an outer static of the same name (C++ rule). A field default in `Inner` (`int k = n + 1;`) reads the same names,
+evaluated at each construction. A local or parameter still wins, and an outer instance field or method is still
+not reachable. So a bare name that
+is both an outer static and a file-scope global now means the outer static inside a nested struct (C++ rule; before,
+it read the global). Statics of a nest are initialized in source order across the nest, as C++ does for inline
+statics. A generic outer has one storage per instantiation: `Box<int>.Inner.n` and `Box<long>.Inner.n` are distinct.
+
+One comma declaration (`static int a = 1, b = x;`) is decided as a whole: if one name stays per instance, all do.
+A type name in a cast or `sizeof`, a name read after `.` or `->`, a named argument's label, and a lambda's parameters
+and locals are not references to the owner.
 
 ### Unions
 
@@ -2273,7 +2323,9 @@ initializer**: the global is zero-filled, then assigned once before `main` runs 
 taking their turn among them, and an imported file's globals run before its importer's, so a diamond
 import runs the shared file once. Scalars, pointers to any type, CFlat structs without a destructor,
 and by-value imported C++ class globals (`RvR gr = &ga;`, `RvI gi = 5;`, `std.function<int(int)> gf = f;`,
-`std.string s = "abc";`, a brace list `T g{1, 2};`) are in scope. The initializer converts, refuses and
+`std.string s = "abc";`, a brace list `T g{1, 2};`) are in scope, and so are owning CFlat values (`string`,
+`unique T*`, `unique<T>`, a struct with a destructor), built from a call, `new`, a constructor, a concatenation or a
+brace list. The initializer converts, refuses and
 constructs in place exactly as the same declaration in a function body does, so a C++ object is built
 once, at its own address, before `main`. A temporary that a brace list binds to a reference member of the
 global, at any depth, lives as long as the program when the member refers to a number, an enum, a
@@ -2285,8 +2337,17 @@ refused only when it binds a temporary (`const int& r = 5`). Two shapes a local
 accepts are also refused at file scope:
 a brace list on an `std.initializer_list` (or on a C++ aggregate holding one), whose backing array would
 die with the startup frame; and a brace list on a `thread_local` or `extern` C++ class global. A constant zero
-into a struct stays refused. An owning type (`unique T*` included), a struct with a destructor, an interface,
-a closure or a function-typed global, and a fixed array with a non-constant element keep the constant-only rule.
+into a struct stays refused. A global of an owning type holds the value until `move g` empties it (it may then be
+reassigned); reading without `move` borrows, and an implicit consume of a borrowed owner is refused. A fixed array of
+owning elements takes a positional list of run-time values, as the local would. An interface, a closure or a
+function-typed global, and a view keep the constant-only rule, and so does a fixed array of non-owning scalars with a
+non-constant element. A CFlat struct's brace list (named fields, nested lists, a fixed array of such structs, of any
+dimension) is built as the same list on a local: a list of constants folds to a constant global, also with a fixed
+array field, an enumerator, a union member or a nested list. A struct field that is an array of structs given
+named elements (`P[2] ps` in `{ ps = { {a = 1}, {b = 5} } }`) stays a run-time value, as does a list that calls a
+user function; a run-time value runs before `main`. A user-written no-argument constructor whose body reads memory
+(assigning a field counts) is never folded: a brace list of that struct, or of an array of it, runs before `main`
+(a `thread_local` one is refused), and a global of it with no list or `= default` is refused.
 A dynamic global is not a compile-time constant: `if const`, an array bound and a value argument
 refuse it. A direct reference to a later-declared global is still an error, and an initializer cannot
 name its own global. Inside a namespace a member hides an outer name from its declaration on; above
@@ -2318,7 +2379,8 @@ void setup()
 **2. An implicit consume out of that storage is an error.** A plain `=`, a by-value
 return, or a field default that would TRANSFER the value silently empties storage the
 next entry still reads, so it is rejected. Write `move` to say so, or give the type a
-`copy()` method:
+`copy()` method. A brace field (`{.f = g}`) follows `T x = g;`: it copies what that copies
+and refuses the rest. A raw pointer field only borrows:
 
 ```c
 struct Box { unique Resource* item = nullptr; };
@@ -2337,8 +2399,16 @@ Box moveIt() { Box o = move gBox; return o; }   // OK: transfers AND re-initiali
 ```
 
 Returning an owning **field** of a global is the same consume, and is rejected the same way
-(`return gWrap.b;`). Returning the whole global by value is a plain copy of a borrow and stays
-legal - it transfers nothing.
+(`return gWrap.b;`). Returning a whole global, a `static` field or a `static` local by value
+copies it when the type is copyable (`string`, `list`, a dictionary, a struct of those, a
+closure): the caller gets the copy `T x = g;` makes, and the storage keeps its value. A type
+that cannot be copied (a struct with a `unique` field, a `stringbuilder`, a `channel`, a list
+of `unique` pointers, a `move` interface value) is refused with the same error as above.
+`return move g;` takes the value and re-initializes the storage. An `alias R` return type
+hands out a borrow instead and transfers nothing.
+A `move` interface return hands the object to the caller, so a plain `IV` or `unique` global,
+`static` field or `static` local is refused there too, in any `?:` arm: write `return move last;`.
+This includes an assignment returned by value (`return last = new K(n);`): assign, then move.
 
 The declaration-init spelling (`Box o = gBox;`) is rejected by the same rule as assignment,
 return-of-field, and field-default consumes.

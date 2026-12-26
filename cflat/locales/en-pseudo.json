@@ -71,6 +71,10 @@
       "P",
       "Nope"
     ],
+    "arg0hidesthegenericp...erarg1useanothername3a2bcc52b8d2d0eb": [
+      "K",
+      "K"
+    ],
     "arg0isagenerictypety...xpectsarg1arg2egarg3a467eacbee1a674c": [
       "MyClass",
       "1 type parameter",
@@ -1152,6 +1156,16 @@
       "move",
       "f",
       "move"
+    ],
+    "genericarg0comesback...ersnowthelimitisarg21f70d74e70b16ff6": [
+      "gd",
+      "4603",
+      "4096"
+    ],
+    "genericarg0comesback...tagainthelimitisarg29f7d9f28135ba3d2": [
+      "gf",
+      "65",
+      "64"
     ],
     "genericcppstructisnotsupportedyet": [],
     "generictemplateoverl...adydefinedatarg1arg2c8cf5d18e33f4772": [
@@ -2412,6 +2426,7 @@
     "arg0failedtodefinearg1arg2": "{0}: failed to define {1}: {2}",
     "arg0failedtoinstallp...sssymbolresolverarg1fc80b8f9f6712b7c": "{0}: failed to install process symbol resolver: {1}",
     "arg0hasnomembertypenamedarg1": "'{0}' has no member type named '{1}'",
+    "arg0hidesthegenericp...erarg1useanothername3a2bcc52b8d2d0eb": "'{0}' hides the generic parameter '{1}'; use another name",
     "arg0isagenerictypety...xpectsarg1arg2egarg3a467eacbee1a674c": "'{0}' is a generic type; type arguments are required (expects {1}: {2}), e.g. {3}",
     "arg0isambiguousarg1n...sorrenamethevariable10b0bb33b930b563": "'({0})' is ambiguous: '{1}' names both a variable and a type; remove the parentheses or rename the variable",
     "arg0isamemberofarg1butnotatype": "'{0}' is a member of '{1}' but not a type",
@@ -2660,6 +2675,8 @@
     "functionarg0cannotbe...rg3insteadordroparg4a38c64f3d4498882": "function '{0}' cannot be used as a function pointer: its parameter '{1}' is '{2}', which is passed as a reference to the caller's object and has no function-pointer spelling. Declare the parameter '{3}' instead, or drop '{4}'",
     "functionarg0hasnoove...efunctionpointertype8d562b0f9fbd458d": "function '{0}' has no overload matching the '{1}' modifiers required by parameter '{2}' - '{3}' is part of the function-pointer type",
     "functionarg0isneverused": "function '{0}' is never used",
+    "genericarg0comesback...ersnowthelimitisarg21f70d74e70b16ff6": "generic '{0}' comes back to itself with ever longer type arguments ({1} characters now); the limit is {2}",
+    "genericarg0comesback...tagainthelimitisarg29f7d9f28135ba3d2": "generic '{0}' comes back to itself {1} levels deep through its own body (a pointer, value or nested type argument names it again); the limit is {2}",
     "genericcppstructisnotsupportedyet": "generic [cpp] struct is not supported yet",
     "generictemplateoverl...adydefinedatarg1arg2c8cf5d18e33f4772": "generic template overloading is not supported yet: redefinition of '{0}' - a template with a different parameter shape is already defined at {1}({2})",
     "getorcreateprogramvt...notimplementarg1arg27eb70aa4fbb83de6": "GetOrCreateProgramVTable: '{0}' does not implement '{1}::{2}'",

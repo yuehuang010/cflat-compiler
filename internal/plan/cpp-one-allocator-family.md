@@ -1,6 +1,6 @@
 # One allocation family for CFlat and C++ new/delete
 
-Status: PLANNED (ruled 2026-11-04, maintainer). Until it lands, the two families stay separate and mixing them for
+Status: PLANNED (ruled 2026-11-04, maintainer); phase 0 measured on macOS 2026-12-23, Windows open. Until it lands, the two families stay separate and mixing them for
 scalar / CFlat types is a documented error (p3/run-cxx-runtime-link-and-exit-gaps).
 
 ## Ruling
@@ -67,3 +67,65 @@ it. CFlat's own `new`/`delete` do not change.
   count (`move T*` slot) differ. Stays a documented error unless phase 0 shows the layouts already agree.
 - `malloc` / `free` mixed with `new` / `delete` in either language - undefined, as in C++.
 - `--run` with `program` (refused: --run is single-threaded).
+
+## Phase 0 results (macOS, 2026-12-23)
+
+Probes: scratch/spike/ (gitignored). "today" = no replacement; "repl" = counting replacement of all 18
+functions, brought in with `import cpp "repl.cpp";`. Windows: not measured. A header-inline `new int` / `delete`
+pair shows 0 calls because clang elides it. Rechecked with an independent program: std::locale and
+std::runtime_error internals reach the replacement in the -o exe and do not under --run.
+
+Site (-o unless noted)    | today -o binds to                   | repl -o            | repl --run
+new int / delete (.cpp)   | libc++abi operator new (lldb stub)  | new 1, delete 1    | new 1, delete 1
+new T[] / delete[] (.cpp) | operator new[] stub                 | new[] 1, delete[] 1| same
+aligned / nothrow (.cpp)  | stub (size, align_val_t) / nothrow  | align 1 / nothrow 1 | same
+header vector<int>, shared_ptr | not measured               | new 1, sized 1     | same
+libc++.1 internals        | not measured                        | 46/2/1/5 (libc++.1)| 0 (host)
+throw (exception object)  | __cxa_allocate_exception stub       | 0                  | 0
+std::thread state         | not measured                        | 3 (1 in libc++.1)  | 2
+third-party dylib new     | import __Znwm from libc++ (nm -m)   | 1 (counted)        | refused (LogError)
+
+Q2, replacement reaches library-internal allocations?
+- -o: YES (libc++.1 callers and the dylib hit the image's definition; exe exports all 18, WEAK_DEFINES set).
+- --run: NO for library-internal (0 counts); YES for the image's own calls. Host operator new is private.
+
+Q3, cross-language, today (8 pairs x 4 modes, matrix5_master.tsv): all compile and exit 0, no crash.
+--heap-audit: CFlat new -> C++ delete (scalar, array, aligned) gives one false LEAK each; the rest 0.
+
+Q4, program bodies:
+- Today: C++ allocations go to malloc, not the program allocator (p6_today). Default program allocator is
+  MallocAllocator (passthrough). Statics survive exit.
+- Forwarding repl (p7_fwd, -o): C++ allocations are counted by the program allocator; thread and early-ctor
+  cases fine; --asan fine; --heap-audit: one false LEAK (400 B static vector freed at exit).
+- Forwarding repl + explicit BlockAllocator (p8*):
+  (1) BlockAllocator refuses size > 64 B (block_allocator.cb:97): CFlat new char[200] returns null silently;
+      C++ string(100) throws bad_alloc in the program (first p8 run exit -1; cause inferred).
+  (2) Program-thread static freed at process exit after its allocator is gone: abort "pointer being freed was
+      not allocated" (p8b, rc 134).
+  (3) Main-thread malloc block freed on the program thread: BlockAllocator.dealloc ignores it
+      (block_allocator.cb:131-150), rc 0 (p8a).
+
+Phase 1 must emit (macOS only):
+- The 18 symbols: __Znwm __ZnwmRKSt9nothrow_t __ZnwmSt11align_val_t __ZnwmSt11align_val_tRKSt9nothrow_t
+  __Znam __ZnamRKSt9nothrow_t __ZnamSt11align_val_t __ZnamSt11align_val_tRKSt9nothrow_t __ZdlPv
+  __ZdlPvRKSt9nothrow_t __ZdlPvSt11align_val_t __ZdlPvm __ZdlPvmSt11align_val_t __ZdaPv __ZdaPvRKSt9nothrow_t
+  __ZdaPvSt11align_val_t __ZdaPvm __ZdaPvmSt11align_val_t. Strong, default visibility.
+- clang keeps replaceable operator new external even under a hidden pragma; visibility("hidden") is rejected
+  against libc++'s declaration. No dead-strip or export-list flags exist in cflat/*.cpp (their effect unmeasured).
+- Aligned pair: cflat binds operator new(i64, i32), clang expects (i64, i64) ("not bound", p2_v.log:30-35).
+- Forward to memory.cb's bodies, never to C++ new.
+
+Risks, in order: (1) program-thread blocks outlive their allocator (p8b, phase 3); (2) BlockAllocator 64 B cap
+turns big C++ allocations into null / bad_alloc (p8); (3) --run splits the families; (4) mis-routed free: silent
+leak or abort (p8a, p8b, phase 2); (5) HeapAudit false leaks for statics (p7 audit); (6) a dropped export
+silently disables interposition; (7) aligned signature mismatch.
+
+Facts for the open rulings (no decision):
+- Phase 2: both mis-free directions measured (p8a, p8b). MallocAllocator hides both (p7). __try_owner_dealloc
+  is set only by arena_allocator.cb and bucket_allocator.cb; BlockAllocator frees by address range.
+- Phase 3: program-thread statics survive with MallocAllocator (p7), abort with BlockAllocator (p8b), and
+  HeapAudit reports them as leaks (p7 audit).
+
+Not measured: Windows; .c files; dyld-time frees; -dead_strip / export-list effects; --run image sites without
+repl; libc++ internals without repl; Bucket/Arena as program allocators; aligned forwarding in a program;
+--run with --asan / --heap-audit. --run + program runs (rc 0) though doc/CLI.md says rejected.

@@ -10026,6 +10026,7 @@ extern int main(int argc, char** argv)
     total++; passed += testCalleeRefFunctionPointerAcceptSet() ? 1 : 0;
 
     total++; passed += testT414MoveSourcesNull() ? 1 : 0;
+    total++; passed += testStaticClosureArrayCaptures() ? 1 : 0;
 
     // Function pointer tests
     total++; passed += Test("global address picks int pointer", i1_pick_pointer(&i1_global), 11) ? 1 : 0;
@@ -10345,7 +10346,338 @@ extern int main(int argc, char** argv)
     total++; passed += testLamgenCallables() ? 1 : 0;
     total++; passed += testLamgenOwnershipOverloads() ? 1 : 0;
     total++; passed += testLamgenNamedOffers() ? 1 : 0;
+    total++; passed += testSinkownClosureArrays() ? 1 : 0;
+    total++; passed += testSinkownAcceptSet() ? 1 : 0;
+    total++; passed += testSinkownBraceSources() ? 1 : 0;
+    total++; passed += testSinkownBorrowCopyElements() ? 1 : 0;
+    total++; passed += testSinkownGlobalElements() ? 1 : 0;
+    total++; passed += testSinkownThinMoveToFunction() ? 1 : 0;
 
     printf("Function pointer / lambda tests: %d/%d passed.\n", passed, total);
     return passed == total ? 0 : 1;
+}
+
+// SINKOWN r1 A2/B1/B2: a 'move' thin pointer converted to Lambda keeps its owned return, closure
+// elements of a fixed array own their env across reassignment, and brace-init keeps the env alive.
+move int* sinkownOwnedMake(int x) { return new int(x); }
+
+bool testSinkownClosureArrays()
+{
+    function<move int*(int)> thin = sinkownOwnedMake;
+    Lambda<move int*(int)> viaLambda = thin;
+    unique int* owned = viaLambda(5);
+    bool passed = Test("sinkown_thin_move_to_lambda_value", *owned, 5) != 0;
+
+    string s = "abcdefghijklmnopqrstuvwxyz" + "x";
+    Lambda<int()>[2] braced = { () => { return (int)s.length(); }, () => { return (int)s.length() + 1; } };
+    passed &= Test("sinkown_brace_closure_capture_value", braced[0]() * 100 + braced[1](), 2728) != 0;
+
+    Lambda<int()>[2] reassigned;
+    int k = 7;
+    reassigned[0] = () => { return (int)s.length(); };
+    reassigned[0] = () => { return k; };
+    passed &= Test("sinkown_element_reassign_value", reassigned[0](), 7) != 0;
+    return passed;
+}
+
+// SINKOWN r1 accept-set: the valid neighbours of the A3/A4 refusals keep their values.
+int sinkownAcceptGv = 6;
+int[3] sinkownAcceptGa = {1, 2, 3};
+move int* sinkownAcceptNull() { return nullptr; }
+int* sinkownAcceptArrayBorrow() { return sinkownAcceptGa; }
+
+bool testSinkownAcceptSet()
+{
+    Lambda<int*()> borrowed = () => { return &sinkownAcceptGv; };
+    bool passed = Test("sinkown_accept_borrow_lambda_value", *borrowed(), 6) != 0;
+
+    Lambda<move int*()> fresh = () => { return new int(7); };
+    unique int* freshValue = fresh();
+    passed &= Test("sinkown_accept_new_lambda_value", *freshValue, 7) != 0;
+
+    Lambda<move int*()> local = () => { int* q = new int(9); return q; };
+    unique int* localValue = local();
+    passed &= Test("sinkown_accept_local_new_lambda_value", *localValue, 9) != 0;
+
+    passed &= Test("sinkown_accept_move_null_value", sinkownAcceptNull() == nullptr ? 1 : 0, 1) != 0;
+    passed &= Test("sinkown_accept_array_borrow_value", *sinkownAcceptArrayBorrow(), 1) != 0;
+    return passed;
+}
+
+// SINKOWN r2 e1-e11 / b6: a named closure in an array brace is cloned as `a[0] = f` clones it, and a
+// 2-D or struct-field closure slot is reassigned without losing its env.
+struct R2Holder { Lambda<int()>[2] a; };
+struct R2Field { Lambda<int()> f = default; };
+struct R2Grid { Lambda<int()>[2][2] a; };
+struct R2Lazy { Lambda<int()>[2] a; };
+Lambda<int()> r2Global;
+int r2ParamBrace(Lambda<int()> p) { Lambda<int()>[2] a = { p }; return a[0](); }
+
+bool testSinkownBraceSources()
+{
+    string s = "abcdefghijklmnopqrstuvwxyz" + "x";
+    Lambda<int()> f = () => { return (int)s.length(); };
+    Lambda<int()>[2] braced = { f };
+    int namedValue = braced[0]() * 10 + f();
+    bool passed = Test("sinkown_brace_named_value", namedValue, 297) != 0;
+
+    Lambda<int()> g = () => { return (int)s.length(); };
+    Lambda<int()>[2] movedBrace = { move g };
+    passed &= Test("sinkown_brace_move_value", movedBrace[0](), 27) != 0;
+
+    Lambda<int()> h = () => { return (int)s.length(); };
+    Lambda<int()>[2] mixedBrace = { h, move h };
+    passed &= Test("sinkown_brace_named_then_move_value", mixedBrace[0]() * 10 + mixedBrace[1](), 297) != 0;
+
+    Lambda<int()> k = () => { return (int)s.length(); };
+    R2Holder holder = {.a = { k }};
+    passed &= Test("sinkown_brace_struct_field_value", holder.a[0]() * 10 + k(), 297) != 0;
+
+    Lambda<int()> m = () => { return (int)s.length(); };
+    R2Field fld;
+    fld.f = m;
+    Lambda<int()>[2] fromField = { fld.f };
+    passed &= Test("sinkown_brace_from_field_value", fromField[0]() * 10 + fld.f(), 297) != 0;
+
+    Lambda<int()>[2] source;
+    source[0] = () => { return (int)s.length(); };
+    Lambda<int()>[2] fromElement = { source[0] };
+    passed &= Test("sinkown_brace_from_element_value", fromElement[0]() * 10 + source[0](), 297) != 0;
+
+    Lambda<int()> p = () => { return (int)s.length(); };
+    int fromParam = r2ParamBrace(p);
+    passed &= Test("sinkown_brace_from_param_value", fromParam * 10 + p(), 297) != 0;
+
+    r2Global = () => { return (int)s.length(); };
+    Lambda<int()>[2] fromGlobal = { r2Global };
+    passed &= Test("sinkown_brace_from_global_value", fromGlobal[0]() * 10 + r2Global(), 297) != 0;
+
+    Lambda<int()>[2][2] grid;
+    grid[1][0] = () => { return 1; };
+    grid[1][0] = () => { return (int)s.length(); };
+    passed &= Test("sinkown_grid_reassign_value", grid[1][0](), 27) != 0;
+    grid[1][0] = nullptr;
+    passed &= Test("sinkown_grid_null_value", grid[1][0] == nullptr ? 1 : 0, 1) != 0;
+
+    R2Grid gridField;
+    gridField.a[1][0] = () => { return (int)s.length(); };
+    gridField.a[1][0] = () => { return (int)s.length() + 2; };
+    passed &= Test("sinkown_grid_field_reassign_value", gridField.a[1][0](), 29) != 0;
+
+    R2Lazy lazy;
+    lazy.a[0] = () => { return (int)s.length(); };
+    lazy.a[0] = () => { return 4; };
+    passed &= Test("sinkown_field_array_reassign_value", lazy.a[0](), 4) != 0;
+
+    R2Lazy* lazyPtr = &lazy;
+    lazyPtr->a[1] = () => { return 3; };
+    passed &= Test("sinkown_field_array_through_pointer_value", lazyPtr->a[1](), 3) != 0;
+    return passed;
+}
+
+// SINKOWN r3: a borrow copy shares its closure envs with the source, so overwriting an element of
+// the copy must not free them. A closure made afterwards would reuse a wrongly freed env.
+struct R3Slots { Lambda<int(int)>[2] h; };
+struct R3Outer { R3Slots s; };
+struct R3Grid { Lambda<int(int)>[2][2] h; };
+Lambda<int(int)> r3Make(int n) { int[8] z; z[3] = n; return (int x) => { return x + z[3]; }; }
+R3Slots r3MakeSlots(int n) { R3Slots s; s.h[0] = r3Make(n); s.h[1] = r3Make(n + 1); return s; }
+int r3ByValue(R3Slots p) { p.h[0] = r3Make(5); return p.h[0](1); }
+int r3Nested(R3Outer p) { p.s.h[0] = r3Make(5); return p.s.h[0](1); }
+int r3Grid(R3Grid p) { p.h[1][0] = r3Make(5); return p.h[1][0](1); }
+int r3Loop(R3Slots p)
+{
+    for (int i = 0; i < 2; i++) p.h[i] = r3Make(5 + i);
+    return p.h[0](1) * 10 + p.h[1](1);
+}
+R3Slots r3Returned(R3Slots p) { p.h[0] = r3Make(5); return p; }
+int r3Moved(move R3Slots p) { p.h[0] = r3Make(5); return p.h[0](1); }
+int r3LocalCopy(R3Slots p) { R3Slots q = p; q.h[0] = r3Make(5); return q.h[0](1) * 10 + p.h[0](1); }
+int r3PointeeCopy(R3Slots* p) { R3Slots q = *p; q.h[0] = r3Make(5); return q.h[0](1) * 10 + p->h[0](1); }
+// The caller's element, read while two closures made after the call are alive.
+int r3AfterCall(R3Slots* s)
+{
+    Lambda<int(int)> first = r3Make(70);
+    Lambda<int(int)> second = r3Make(80);
+    return s->h[0](1) * 1000 + s->h[1](1) * 100 + first(0) + second(0) - 150;
+}
+
+bool testSinkownBorrowCopyElements()
+{
+    R3Slots s = r3MakeSlots(1);
+    int inside = r3ByValue(s);
+    bool passed = Test("sinkown_param_element_inside", inside, 6) != 0;
+    passed &= Test("sinkown_param_element_caller", r3AfterCall(&s), 2300) != 0;
+
+    R3Outer o;
+    o.s = r3MakeSlots(1);
+    passed &= Test("sinkown_param_nested_inside", r3Nested(o), 6) != 0;
+    passed &= Test("sinkown_param_nested_caller", r3AfterCall(&o.s), 2300) != 0;
+
+    R3Grid g;
+    g.h[1][0] = r3Make(1);
+    int gridInside = r3Grid(g);
+    Lambda<int(int)> gridChurn = r3Make(70);
+    passed &= Test("sinkown_param_grid_value", gridInside * 1000 + g.h[1][0](1) * 100 + gridChurn(0), 6270) != 0;
+
+    R3Slots lambdaSource = r3MakeSlots(1);
+    Lambda<int(R3Slots)> write = (R3Slots p) => { p.h[0] = r3Make(5); return p.h[0](1); };
+    passed &= Test("sinkown_lambda_param_element_inside", write(lambdaSource), 6) != 0;
+    passed &= Test("sinkown_lambda_param_element_caller", r3AfterCall(&lambdaSource), 2300) != 0;
+
+    R3Slots looped = r3MakeSlots(1);
+    passed &= Test("sinkown_param_loop_inside", r3Loop(looped), 67) != 0;
+    passed &= Test("sinkown_param_loop_caller", r3AfterCall(&looped), 2300) != 0;
+
+    R3Slots returnedSource = r3MakeSlots(1);
+    R3Slots returned = r3Returned(returnedSource);
+    passed &= Test("sinkown_param_returned_value", returned.h[0](1), 6) != 0;
+    passed &= Test("sinkown_param_returned_caller", r3AfterCall(&returnedSource), 2300) != 0;
+
+    // Owning copies keep releasing the element they replace.
+    passed &= Test("sinkown_owner_move_param_value", r3Moved(r3MakeSlots(1)), 6) != 0;
+    R3Slots copySource = r3MakeSlots(1);
+    passed &= Test("sinkown_owner_local_copy_value", r3LocalCopy(copySource), 62) != 0;
+    passed &= Test("sinkown_owner_pointee_copy_value", r3PointeeCopy(&copySource), 62) != 0;
+    R3Slots fromReturn = r3MakeSlots(1);
+    fromReturn.h[0] = r3Make(5);
+    passed &= Test("sinkown_owner_returned_struct_value", fromReturn.h[0](1) * 10 + fromReturn.h[1](1), 63) != 0;
+    R3Slots aliased = r3MakeSlots(1);
+    {
+        alias R3Slots view = aliased;
+        view.h[0] = r3Make(5);
+    }
+    passed &= Test("sinkown_alias_element_value", r3AfterCall(&aliased), 6300) != 0;
+    return passed;
+}
+
+// SINKOWN r3: a global element may hold the closure that is running, so replacing it keeps the env.
+Lambda<int(int)>[2] r3GlobalSlots;
+Lambda<int(int)>[2][2] r3GlobalGrid;
+R3Grid r3GlobalHolder;
+
+bool testSinkownGlobalElements()
+{
+    int[8] z;
+    z[3] = 7;
+    r3GlobalSlots[0] = (int x) => {
+        r3GlobalSlots[0] = r3Make(1);
+        Lambda<int(int)> churn = r3Make(70);
+        return z[3] + x;
+    };
+    bool passed = Test("sinkown_global_self_replace_value", r3GlobalSlots[0](1), 8) != 0;
+    int i = 1;
+    r3GlobalGrid[i][0] = (int x) => {
+        r3GlobalGrid[i][0] = r3Make(1);
+        Lambda<int(int)> churn = r3Make(70);
+        return z[3] + x;
+    };
+    passed &= Test("sinkown_global_grid_self_replace_value", r3GlobalGrid[i][0](1), 8) != 0;
+    r3GlobalHolder.h[i][1] = (int x) => {
+        r3GlobalHolder.h[i][1] = r3Make(1);
+        Lambda<int(int)> churn = r3Make(70);
+        return z[3] + x;
+    };
+    passed &= Test("sinkown_global_field_self_replace_value", r3GlobalHolder.h[i][1](1), 8) != 0;
+    passed &= Test("sinkown_global_replaced_value",
+        r3GlobalSlots[0](1) * 100 + r3GlobalGrid[i][0](1) * 10 + r3GlobalHolder.h[i][1](1), 222) != 0;
+    return passed;
+}
+
+// SINKOWN r3: 'toFunction' on a Lambda widened from 'function<move T*()>' gives the thin pointer back.
+move int* r3Four() { return new int(4); }
+move int* r3Next(int x) { return new int(x + 1); }
+struct R3Widened { Lambda<move int*()> f = default; };
+int r3ToFunction(Lambda<move int*()> g)
+{
+    function<move int*()> back = g.toFunction();
+    if (back == nullptr) return -1;
+    unique int* owned = back();
+    return *owned;
+}
+
+bool testSinkownThinMoveToFunction()
+{
+    function<move int*()> thin = r3Four;
+    Lambda<move int*()> wide = thin;
+    function<move int*()> back = wide.toFunction();
+    unique int* owned = back();
+    bool passed = Test("sinkown_tofunction_local_value", *owned, 4) != 0;
+    passed &= Test("sinkown_tofunction_param_value", r3ToFunction(thin), 4) != 0;
+
+    R3Widened holder;
+    holder.f = thin;
+    function<move int*()> fromField = holder.f.toFunction();
+    unique int* fieldOwned = fromField();
+    passed &= Test("sinkown_tofunction_field_value", *fieldOwned, 4) != 0;
+
+    function<move int*(int)> next = r3Next;
+    Lambda<move int*(int)>[2] slots;
+    slots[1] = next;
+    function<move int*(int)> fromElement = slots[1].toFunction();
+    unique int* elementOwned = fromElement(8);
+    passed &= Test("sinkown_tofunction_element_arg_value", *elementOwned, 9) != 0;
+
+    function<move int*()> none = nullptr;
+    passed &= Test("sinkown_tofunction_null_value", r3ToFunction(none), -1) != 0;
+    int n = 3;
+    passed &= Test("sinkown_tofunction_capturing_value", r3ToFunction(() => new int(n)), -1) != 0;
+    return passed;
+}
+
+// Static local arrays of closures or other types, captured by a lambda: the element 0 capture
+// must load the element, not the whole array (master: module verification failed).
+int staticClosureChainValue()
+{
+    static Lambda<int()>[2] f;
+    f[0] = () => 5;
+    f[1] = () => f[0]() + 1;
+    return f[1]();
+}
+
+int staticLambdaInLambdaValue()
+{
+    static Lambda<int()>[2] f;
+    f[0] = () => 5;
+    f[1] = () => { Lambda<int()> h = () => f[0](); return h() + 1; };
+    return f[1]();
+}
+
+int staticClosureArrayThreeValue()
+{
+    static Lambda<int()>[3] f;
+    f[0] = () => 5;
+    f[1] = () => f[0]() + 1;
+    f[2] = () => f[1]() + 1;
+    return f[2]();
+}
+
+int staticStringArrayCaptureValue()
+{
+    static string[2] ss;
+    ss[0] = "abc";
+    Lambda<int()> g = () => (int)ss[0].length();
+    return g();
+}
+
+struct StaticClosureHost
+{
+    int run()
+    {
+        static Lambda<int()>[2] f;
+        f[0] = () => 5;
+        f[1] = () => f[0]() + 1;
+        return f[1]();
+    }
+};
+
+bool testStaticClosureArrayCaptures()
+{
+    StaticClosureHost host = default;
+    bool passed = Test("static closure array in a method", host.run(), 6);
+    passed &= Test("static closure array chain", staticClosureChainValue(), 6);
+    passed &= Test("static lambda in lambda capture", staticLambdaInLambdaValue(), 6);
+    passed &= Test("static closure array of three", staticClosureArrayThreeValue(), 7);
+    passed &= Test("static string array element capture", staticStringArrayCaptureValue(), 3);
+    return passed;
 }

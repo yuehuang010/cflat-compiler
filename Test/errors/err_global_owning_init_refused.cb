@@ -1,0 +1,45 @@
+// Owning globals with a run-time initializer (GLOBOWN step A, doc/LANGUAGE.md): the initializer keeps the
+// verdict a local gives. Accepted shapes are in test_basic.cb (testDynamicGlobalInit, dyn_own_*).
+struct DynOwnErr { int v = 0; ~DynOwnErr() { } };
+unique DynOwnErr* dynErrP = new DynOwnErr();
+DynOwnErr dynMkErr() { DynOwnErr d = default; return d; }
+
+// A borrowed source (`.get()` leaves the owner in place) is refused as a local refuses it.
+expect_error("from borrowed value '") {
+    unique<DynOwnErr> dynErrH = new DynOwnErr();
+    unique<DynOwnErr> dynErrU = dynErrH.get();
+}
+
+// An implicit consume of an owning global is an error: `move dynErrP` is the spelling.
+expect_error("the source still owns it") {
+    unique DynOwnErr* dynErrC = dynErrP;
+}
+
+// A thread_local owning global with a run-time initializer is refused.
+expect_error("global variable initializer must be a compile-time constant") {
+    thread_local DynOwnErr dynErrTl = dynMkErr();
+}
+
+// A brace field takes an owning global's value no more than an assignment does.
+struct DynOwnBox { int a = 0; unique DynOwnErr* u = default; };
+struct DynOwnWrap { DynOwnBox box = default; };
+namespace DynErrNs { unique DynOwnErr* p = nullptr; }
+
+expect_error("cannot consume owning value 'dynErrP' out of storage that outlives this function") {
+    DynOwnBox dynErrField = {.u = dynErrP};
+}
+
+expect_error("cannot consume owning value 'dynErrP' out of storage that outlives this function") {
+    void dynErrLocalField() { DynOwnBox x = {.u = dynErrP}; }
+}
+
+expect_error("cannot consume owning value 'DynErrNs.p' out of storage that outlives this function") {
+    void dynErrNsField() { DynOwnBox x = {.u = DynErrNs.p}; }
+}
+
+DynOwnBox dynErrBox = {.a = 1};
+expect_error("cannot consume owning value 'dynErrBox' out of storage that outlives this function") {
+    void dynErrStructField() { DynOwnWrap x = {.box = dynErrBox}; }
+}
+
+extern int main() { return 0; }

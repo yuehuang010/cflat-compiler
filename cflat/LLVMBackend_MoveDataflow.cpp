@@ -2651,7 +2651,9 @@ LLVMBackend::TypeAndValue LLVMBackend::CxxReferenceReferentType(const TypeAndVal
 void LLVMBackend::RebaseCxxReferenceGlobal(NamedVariable& nv)
 {
         const TypeAndValue slot = nv.TypeAndValue;
-        if (!slot.IsAlias || !slot.Pointer || nv.Storage == nullptr) return;
+        // Only a C++ reference slot holds the address of its referent. A CFlat `alias T*` global
+        // holds the pointer value itself (like a `T*` global), so it is read as is.
+        if (!slot.IsAlias || !slot.Pointer || !slot.IsCxxRef() || nv.Storage == nullptr) return;
         // The slot's value is the referent's address: load it, then the referent when it has a value.
         TypeAndValue referent = slot;
         referent.Pointer = slot.PointerDepth >= 1;
@@ -4550,6 +4552,8 @@ void LLVMBackend::CreateReturnCall(llvm::Value* value, llvm::Value* returnedLoca
             // Interface locals are represented as SSA fat values rather than load-backed
             // slots. A returned local still transfers its box to the caller, so suppress
             // the scope cleanup using the storage identity threaded by the return site.
+            // A returned box must not be freed by a `move IFace` binding that still holds it.
+            DisarmDeclaredMoveInterfacesHolding(value, nullptr);
             if (returnedLocalStorage != nullptr
                 && value->getType() == GetFatPtrType())
             {

@@ -2136,8 +2136,30 @@ bool MainListener::EmitOneFieldInit(
             // Brace-init always targets a FRESH slot, so a self-assign is impossible here. There is no
             // second copy path in brace-init, so the copied flag is unused.
             bool braceCopied = false;
+            // A global or static member source has no CallerName, so the copy-or-refuse rule below
+            // skipped it: copy where `T x = g;` copies, else refuse the implicit consume.
+            // A raw pointer field only borrows, so it is not a consume.
+            LLVMBackend::NamedVariable globalSource;
+            const LLVMBackend::NamedVariable* storeSource = &rightNV;
+            if (!braceSrcGateFired && !fieldType.Pointer && !fieldType.IsAlias && !isForeignCxxField
+                && rightNV.Storage != nullptr && rightNV.CallerName.empty()
+                && !rightNV.TypeAndValue.Pointer && !rightNV.TypeAndValue.IsMove && val->getType()->isStructTy()
+                && rightNV.TypeAndValue.TypeName != "string")
+                if (const std::string consume = compiler->ImplicitOutlivingOwnerConsumeError(
+                        rightNV, false, false, /*renamedGlobals*/ true);
+                    !consume.empty() && compiler->GetOrCreateFullDestructor(rightNV.TypeAndValue.TypeName) != nullptr)
+                {
+                    if (!compiler->IsCopyableType(rightNV.TypeAndValue.TypeName))
+                    {
+                        LogErrorContext(errCtx, consume);
+                        return false;
+                    }
+                    globalSource = rightNV;
+                    globalSource.CallerName = rightNV.Storage->stripInBoundsOffsets()->getName().str();
+                    storeSource = &globalSource;
+                }
             if (!isForeignCxxField && !movePrvalueSubobject
-                && RejectOwningValueCopyIntoField(rightNV, val, false, braceCopied, errCtx))
+                && RejectOwningValueCopyIntoField(*storeSource, val, false, braceCopied, errCtx))
                 return false;
         }
 
@@ -2751,6 +2773,107 @@ void MainListener::BindNamedFunctionToFuncPtrSlot(LLVMBackend* compiler,
             value.Primary = bound;
 }
 
+bool MainListener::FieldTakesLocalCxxRules(const LLVMBackend::TypeAndValue& field)
+{
+        auto* compiler = Compiler();
+        return !field.Pointer && !field.ElemPointer && !field.IsAlias && !field.IsArrayView
+            && !field.IsInterface && field.ConstArraySize == 0 && field.TypeName != "auto"
+            && (compiler->IsForeignNontrivialCxxClass(field.TypeName)
+                || compiler->ReturnsViaCxxSret(field.TypeName));
+}
+
+// The local rules may rename a temporary onto the slot, so a field address must dominate every
+// use of that temporary: a constant field offset of an entry value moves up to the entry block.
+void MainListener::HoistFieldSlotToEntry(llvm::Value* slot)
+{
+        auto* gep = llvm::dyn_cast_or_null<llvm::GetElementPtrInst>(slot);
+        if (gep == nullptr || !gep->hasAllConstantIndices()) return;
+        llvm::BasicBlock& entry = gep->getFunction()->getEntryBlock();
+        llvm::Value* base = gep->getPointerOperand();
+        if (auto* baseAlloca = llvm::dyn_cast<llvm::AllocaInst>(base))
+        {
+            if (baseAlloca->getParent() != &entry) return;
+            // First in the block: a temporary's own entry-block setup must come after the address.
+            baseAlloca->moveBefore(entry, entry.begin());
+            gep->moveAfter(baseAlloca);
+        }
+        else if (llvm::isa<llvm::Argument>(base))
+            gep->moveBefore(entry, entry.getFirstInsertionPt());
+}
+
+// An evaluated value of the field's own class: adopt its own sret temporary, else copy or move
+// construct from the object's address. Never a byte store.
+void MainListener::EmitClassValueIntoFieldSlot(const std::string& context,
+        const LLVMBackend::TypeAndValue& field, CFlatParser::AssignmentExpressionContext* ae,
+        LLVMBackend::NamedVariable& source, llvm::Value* value, llvm::Value* slot)
+{
+        auto* compiler = Compiler(ae);
+        auto* classType = value->getType();
+        const bool explicitMove = source.IsExplicitMove || source.TypeAndValue.IsMove;
+        llvm::Value* temporary = compiler->LoweredSretTempOf(value, classType);
+        if (temporary == nullptr)
+            temporary = compiler->LoweredSretTempOf(source.Primary, classType);
+        if (temporary == nullptr && source.Storage != nullptr
+            && source.Storage == compiler->lastLoweredRetTemp_)
+            temporary = source.Storage;
+        if (temporary == nullptr && value == compiler->lastCxxRetValue_)
+            temporary = compiler->lastCxxRetTemp_;
+        LLVMBackend::NamedVariable probe;
+        probe.Primary = value;
+        probe.Storage = temporary;
+        probe.TypeAndValue.TypeName = field.TypeName;
+        // A declared variable may still be the last sret destination: never adopt a named one.
+        if (temporary != nullptr && !explicitMove && temporary != slot
+            && compiler->FindVariableNameByStorage(temporary).empty()
+            && (source.Storage == nullptr || source.Storage == temporary)
+            && (temporary == compiler->lastLoweredRetTemp_ || compiler->IsOwnedTempValue(probe)))
+        {
+            temporary->replaceAllUsesWith(slot);
+            compiler->UnregisterOwnedStructTemp(temporary);
+            if (compiler->lastLoweredRetTemp_ == temporary) compiler->lastLoweredRetTemp_ = nullptr;
+            compiler->lastCxxRetTemp_ = nullptr;
+            compiler->lastCxxRetValue_ = nullptr;
+            return;
+        }
+        llvm::Value* address = source.Storage;
+        if (address == nullptr)
+            if (auto* loaded = llvm::dyn_cast<llvm::LoadInst>(value))
+                address = loaded->getPointerOperand();
+        if (address == nullptr)
+        {
+            LogErrorContext(ae, std::format("cannot initialize C++ class '{}' from this expression; "
+                "its value has no storage to copy or move it from",
+                compiler->DisplayCxxClassName(field.TypeName)));
+            return;
+        }
+        const bool memberOfTemporary = source.Storage != nullptr
+            && compiler->IsFieldOfOwnedStructTemp(source.Storage, source.Primary);
+        const bool lowered = compiler->NeedsCxxLoweringType(field.TypeName);
+        if (explicitMove || memberOfTemporary || source.IsRvalue)
+        {
+            // `move x` nulled its source after loading it: restore the bytes, then move the members
+            // out; the source stays a live moved-from object its owner destroys.
+            if (explicitMove)
+            {
+                compiler->builder->CreateStore(value, address);
+                const std::string movedName = compiler->FindVariableNameByStorage(address);
+                if (!movedName.empty()) compiler->MarkVariableNotExplicitlyMovedNull(movedName);
+            }
+            if (lowered)
+                compiler->EmitLoweredMemberwiseMove(field.TypeName, classType, slot, address,
+                                                    context.c_str());
+            else
+                compiler->EmitCxxCopyOrMoveConstruct(field.TypeName, slot, address,
+                                                     /*useMove*/ true, context.c_str());
+            return;
+        }
+        if (lowered)
+            EmitLoweredValueIntoSlot(compiler, field.TypeName, slot, source, value, ae, context.c_str());
+        else
+            compiler->EmitCxxCopyOrMoveConstruct(field.TypeName, slot, address, /*useMove*/ false,
+                context.c_str(), {}, compiler->CxxConstReceiverKind(source) != 0);
+}
+
 llvm::Value* MainListener::ParseFieldDefaultInitializer(
         const std::string& structName,
         const LLVMBackend::TypeAndValue& field,
@@ -2775,6 +2898,31 @@ llvm::Value* MainListener::ParseFieldDefaultInitializer(
             && AsDirectNew(ae) != nullptr)
             compiler->pendingInitAllocAlign = field.AllocAlignValue;
         DeclExpectedTypeScope fieldExpectedScope(&declExpectedType, field, true);
+        // A class that cannot be copied by its bytes is declared like a local, into the field slot:
+        // the local rules elide, adopt, copy or move it, and refuse what they cannot build.
+        llvm::Value* classSlot = intoSlot != nullptr && FieldTakesLocalCxxRules(field)
+            ? intoSlot : nullptr;
+        if (auto* initializer = dynamic_cast<CFlatParser::InitializerContext*>(ae->parent);
+            classSlot != nullptr && initializer != nullptr)
+        {
+            HoistFieldSlotToEntry(classSlot);
+            LLVMBackend::DeclTypeAndValue declType;
+            static_cast<LLVMBackend::TypeAndValue&>(declType) = field;
+            const std::string ownerSpelling = SpellType(*compiler,
+                LLVMBackend::TypeAndValue{ .TypeName = structName });
+            const CxxFieldSlotTarget target{ initializer, classSlot,
+                std::format("into field '{}.{}'", ownerSpelling, field.VariableName) };
+            std::vector<std::pair<std::string, llvm::AllocaInst*>> noLocals;
+            if (TryDeclareForeignCxxLocal(nullptr, nullptr, declType, field.VariableName,
+                                          ae->getStart()->getLine(), noLocals, &target))
+            {
+                compiler->FlushOwnedTempsSince(fieldInitTemps, nullptr);
+                if (constructedInPlace != nullptr) *constructedInPlace = true;
+                return nullptr;
+            }
+        }
+        // A CFlat struct holding such a class has no constructor list to declare through: its
+        // value is placed below, once it is evaluated, as a local declaration places it.
         auto nv = ParseAssignmentExpressionNamed(ae);
         // Plan converting-constructors.md phase 2: a native field default `T f = u;` is `T(u)`.
         compiler->ConvertThroughNativeConvertingCtor(nv, field, /*cxxValueClass*/ false,
@@ -2839,6 +2987,16 @@ llvm::Value* MainListener::ParseFieldDefaultInitializer(
         // `struct W { X d = g; }` copy-initializes the field from `g` at every construction.
         RejectUnusableFieldCopy(ae, nv, field, field.VariableName);
         llvm::Value* val = LoadNamedVariable(nv);
+        if (classSlot != nullptr && val != nullptr && !nv.TypeAndValue.Pointer
+            && val->getType() == compiler->GetType(field))
+        {
+            EmitClassValueIntoFieldSlot(
+                std::format("into field '{}.{}'", structName, field.VariableName),
+                field, ae, nv, val, classSlot);
+            compiler->FlushOwnedTempsSince(fieldInitTemps, nullptr);
+            if (constructedInPlace != nullptr) *constructedInPlace = true;
+            return nullptr;
+        }
         // A scalar initializer of a C++ class field (`IntC c = 5;`) is a converting constructor
         // call, the same one a local `IntC c = 5;` makes; a plain store would leave the field unset.
         if (val != nullptr && !field.Pointer && !field.IsAlias && !field.IsArrayView
@@ -3239,6 +3397,17 @@ bool MainListener::FieldHasEmptyCxxBraceInitializer(
         return Compiler(context)->IsCxxRecord(field.TypeName);
 }
 
+// True when a named field under `list` (at any depth) takes a brace list: the shape a global element list refuses.
+static bool HasNestedNamedBrace(CFlatParser::InitializerListContext* list) {
+        if (list == nullptr) return false;
+        for (auto* fi : list->fieldInit())
+        {
+            if (fi->Identifier() != nullptr && fi->initializerList() != nullptr) return true;
+            if (HasNestedNamedBrace(fi->initializerList())) return true;
+        }
+        return false;
+    }
+
 bool MainListener::RejectNestedNamedBraceInitializer(
         CFlatParser::InitializerListContext* list, const std::string& message) {
         if (list == nullptr) return false;
@@ -3314,8 +3483,9 @@ void MainListener::EmitBraceElementIntoFixedSlot(
                     elemTypeName, elemPtr, elemStructTy, compiler->builder->getInt64(1), ctorError))
                 LogErrorContext(fi, ctorError);
         }
+        // A static local's slot is a constant GEP into its global, so the element type is stated.
         else if (seed != nullptr && seed->getType() == elemStructTy)
-            compiler->CreateAssignment(seed, elemPtr);
+            compiler->CreateAssignment(seed, elemPtr, false, elemStructTy);
         else
             compiler->builder->CreateStore(llvm::Constant::getNullValue(elemStructTy), elemPtr);
 
@@ -3542,7 +3712,7 @@ llvm::Value* MainListener::ParseFieldDefaultBraceValue(
         }
         if (field.ConstArraySize > 0)
             return EmitFieldDefaultFixedArrayBrace(
-                structName, field, list, nullptr, isFieldDeclarationDefault);
+                structName, field, list, nullptr, isFieldDeclarationDefault, inPlaceDest);
 
         bool isCoreUniqueField = compiler->IsCoreUniqueType(field.TypeName)
             && !field.Pointer;
@@ -3622,7 +3792,9 @@ llvm::Value* MainListener::ParseFieldDefaultBraceValue(
             compiler->builder->CreateStore(seed, slot);
         }
 
-        if (!freshBraceInit && !TryEmitContainerInitializer(slot, field, list))
+        // An empty list built by the seed constructor in place has no named fields to apply.
+        if (!freshBraceInit && !(seedInPlace && list == nullptr)
+            && !TryEmitContainerInitializer(slot, field, list))
             EmitFieldInitializer(slot, field.TypeName, list);
         if (seedInPlace || (freshBraceInit && inPlaceDest != nullptr))
             return nullptr;
@@ -3640,12 +3812,23 @@ llvm::Value* MainListener::EmitFieldDefaultFixedArrayBrace(
         const LLVMBackend::DeclTypeAndValue& field,
         CFlatParser::InitializerListContext* list,
         llvm::Value** outSlot,
-        bool rejectFrameBoundReferences) {
+        bool rejectFrameBoundReferences,
+        llvm::Value* inPlaceDest) {
         auto* compiler = Compiler(list);
         const std::string displayStructName = SpellType(*compiler,
             LLVMBackend::TypeAndValue{ .TypeName = structName });
         auto* arrTy = llvm::dyn_cast<llvm::ArrayType>(compiler->GetType(field));
         if (arrTy == nullptr) return nullptr;
+        // An armed field slot: the elements are built there, never in a temporary that is copied.
+        const bool constructInPlace = inPlaceDest != nullptr
+            && compiler->pendingCxxSretDest_ == inPlaceDest;
+        if (constructInPlace)
+        {
+            compiler->pendingCxxSretDest_ = nullptr;
+            compiler->pendingCxxSretTypeName_.clear();
+            compiler->pendingCxxSretReturn_ = false;
+            compiler->pendingCxxSretForFixedArray_ = false;
+        }
 
         // Positional ({v0, v1}) vs value-init ({} / {field=v}) - an element carrying no
         // field name is what distinguishes them, exactly as the declarator decides it.
@@ -3658,7 +3841,8 @@ llvm::Value* MainListener::EmitFieldDefaultFixedArrayBrace(
 
         std::string path = std::format("{}.{}", structName, field.VariableName);
         const std::string displayPath = displayStructName + "." + field.VariableName;
-        auto* slot = compiler->AllocaAtEntry(arrTy, nullptr, path + "_arrbrace");
+        auto* slot = constructInPlace ? inPlaceDest
+            : compiler->AllocaAtEntry(arrTy, nullptr, path + "_arrbrace");
         if (outSlot != nullptr) *outSlot = slot;
         compiler->builder->CreateStore(llvm::Constant::getNullValue(arrTy), slot);
 
@@ -3689,6 +3873,7 @@ llvm::Value* MainListener::EmitFieldDefaultFixedArrayBrace(
             // overrides onto it, then memcpy that seed into every slot.
             EmitFieldDefaultArraySplat(field, list, slot, arrTy, structData.StructType);
         }
+        if (constructInPlace) return nullptr;
         return compiler->builder->CreateLoad(arrTy, slot, path + "_braceinit");
     }
 
@@ -5913,6 +6098,17 @@ void MainListener::EmitPositionalFixedArrayIntoSlot(
             if (RejectUnusableElementCopy(fi, nv, fixedElemTV, i, name))
                 continue;
 
+            // A class-holding struct is built, moved or copied in the slot, never stored by bits.
+            if (loweredCxxElement && !dropLiveElements && !nv.TypeAndValue.Pointer
+                && val->getType() == compiler->GetType(fixedElemTV))
+            {
+                EmitClassValueIntoFieldSlot("into a fixed-array element", fixedElemTV,
+                                            assignment, nv, val, elemPtr);
+                compiler->FlushOwnedTempsSince(elementOwnedTempMark, nullptr, nullptr);
+                noteBuiltElement();
+                continue;
+            }
+
             compiler->RejectImplicitPointeePointerStore(nv, fixedElemTV);
 
             if (RejectImplicitPrimitiveToPointer(
@@ -5986,6 +6182,13 @@ void MainListener::EmitPositionalFixedArrayIntoSlot(
             if (dropLiveElements)
                 if (auto* dtor = compiler->GetOrCreateFullDestructor(tv.TypeName))
                     compiler->builder->CreateCall(dtor->getFunctionType(), dtor, { elemPtr });
+            // SINKOWN r2 e1/e4: a named closure source is cloned as `a[0] = f` clones it (`move f` transfers).
+            // The element then owns that env, so the owned-closure flush must not free it (SINKOWN B2).
+            if (val->getType() == compiler->GetClosureFatPtrType())
+            {
+                val = CloneClosureFromNamedSource(nv, val, fi);
+                compiler->UnregisterOwnedClosureTemp(val);
+            }
             {
                 LLVMBackend::NativeBraceScope braceScope(*compiler);
                 compiler->CreateAssignment(val, elemPtr,
@@ -6598,6 +6801,12 @@ void MainListener::EmitGlobalFixedArrayInit(
         llvm::GlobalVariable** backingResult) {
         auto* compiler = Compiler(errCtx);
         if (backingResult != nullptr) *backingResult = nullptr;
+        // The whole array lowers as the local does (the fallback) when the element type allows it.
+        if (globalArrayFallbackAllowed_ && HasNestedNamedBrace(initList))
+        {
+            globalArrayFallbackRequested_ = true;
+            return;
+        }
         if (RejectNestedNamedBraceInitializer(initList,
                 "nested named brace initializer is not supported in global fixed-array elements")) return;
         auto* arrTy = typeOverride != nullptr ? typeOverride
@@ -6812,6 +7021,13 @@ void MainListener::EmitGlobalFixedArrayInit(
                     leafDefault = TryFoldGlobalDefaultConstruction(defaultType);
                     if (leafDefault == nullptr || leafDefault->getType() != leafTy)
                     {
+                        // T524 refuses a written constructor for a global with no listed element; a partial list runs.
+                        if (globalArrayFallbackAllowed_
+                            && (!leaves.empty() || !compiler->gts.userDefaultCtorTypes.contains(tv.TypeName)))
+                        {
+                            globalArrayFallbackRequested_ = true;
+                            return;
+                        }
                         LogErrorContext(errCtx, std::format(
                             "native global '{}' of type '{}' has a default construction that could not be reduced to a compile-time constant; "
                             "it must be constructed in main or made foldable",
@@ -6826,6 +7042,7 @@ void MainListener::EmitGlobalFixedArrayInit(
                     voidTy, llvm::Function::PrivateLinkage, "__global_arr_init_tmp", compiler->module.get());
                 auto* tmpBB = llvm::BasicBlock::Create(*compiler->context, "entry", tmpFn);
                 compiler->builder->SetInsertPoint(tmpBB);
+                LLVMBackend::ConstantFoldScope elementFoldScope(compiler, tmpFn);
 
                 std::vector<llvm::Constant*> leafConstants(totalElements, leafDefault);
                 CFlatParser::FieldInitContext* codeValueElem = nullptr;
@@ -6927,6 +7144,12 @@ void MainListener::EmitGlobalFixedArrayInit(
                                 globalElemTV.IsUnsignedInteger() != -1);
                             c = CoerceConstantToArrayElement(compiler, c, leafTy, nv.TypeAndValue);
                         }
+                        if (c == nullptr && globalArrayFallbackAllowed_)
+                        {
+                            globalArrayFallbackRequested_ = true;
+                            ok = false;
+                            break;
+                        }
                         if (c == nullptr)
                         {
                             globalError = fi;
@@ -6944,6 +7167,13 @@ void MainListener::EmitGlobalFixedArrayInit(
 
                 tmpFn->eraseFromParent();
                 savedState.restore();
+                if (globalArrayFallbackRequested_) return;
+                // A named element of a plain struct lowers with the whole array, as in one dimension.
+                if (braceElem != nullptr && globalArrayFallbackAllowed_ && leafTy->isStructTy())
+                {
+                    globalArrayFallbackRequested_ = true;
+                    return;
+                }
                 if (globalError != nullptr) LogErrorContext(globalError, globalErrorMessage);
                 if (braceElem != nullptr)
                     LogErrorContext(braceElem, std::format(
@@ -6994,6 +7224,7 @@ void MainListener::EmitGlobalFixedArrayInit(
                 voidTy, llvm::Function::PrivateLinkage, "__global_arr_init_tmp", compiler->module.get());
             auto* tmpBB = llvm::BasicBlock::Create(*compiler->context, "entry", tmpFn);
             compiler->builder->SetInsertPoint(tmpBB);
+            LLVMBackend::ConstantFoldScope elementFoldScope(compiler, tmpFn);
 
             std::vector<llvm::Constant*> elems;
             elems.reserve(n);
@@ -7230,6 +7461,12 @@ void MainListener::EmitGlobalFixedArrayInit(
                         elemTy, globalElemTV.IsUnsignedInteger() != -1);
                     c = CoerceConstantToArrayElement(compiler, c, elemTy, nv.TypeAndValue);
                 }
+                if (!c && globalArrayFallbackAllowed_)
+                {
+                    globalArrayFallbackRequested_ = true;
+                    ok = false;
+                    break;
+                }
                 if (!c)
                 {
                     if (elemTy->isStructTy()
@@ -7251,6 +7488,17 @@ void MainListener::EmitGlobalFixedArrayInit(
 
             tmpFn->eraseFromParent();
             savedState.restore();
+            if (globalArrayFallbackRequested_) return;
+            // A designated or positional struct element that does not fold lowers with the whole array.
+            // (Through every inner dimension: P[2][2] lowers its rows of structs as one array.)
+            llvm::Type* structLeaf = elemTy;
+            while (auto* inner = llvm::dyn_cast<llvm::ArrayType>(structLeaf)) structLeaf = inner->getElementType();
+            if (globalArrayFallbackAllowed_ && codeValueElem == nullptr && structLeaf->isStructTy()
+                && (nonconstantStructElem != nullptr || braceElem != nullptr))
+            {
+                globalArrayFallbackRequested_ = true;
+                return;
+            }
 
             if (braceElem != nullptr)
                 LogErrorContext(braceElem, std::format(
@@ -7414,6 +7662,8 @@ void MainListener::EmitGlobalArrayViewInferredInit(
         }
 
         llvm::GlobalVariable* backing = nullptr;
+        // A view's backing array has no dynamic lowering to fall back to.
+        llvm::SaveAndRestore<bool> noFallback(globalArrayFallbackAllowed_, false);
         EmitGlobalFixedArrayInit(name, backingTV, initList, !elements.empty(), direct, errCtx,
             threadLocal, true, backingArrayTy, &backing);
         if (backing == nullptr) return;
