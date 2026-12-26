@@ -1,0 +1,600 @@
+&&-qualified and cannot be called on an lvalue receiver
+'++' is not allowed on a simd<bool, N> mask
+'--' is not allowed on a simd<bool, N> mask
+'AnonClashE' is ambiguous: C++ enum 'AnonClashE' is declared in an anonymous namespace in
+'AnonClashE.B' is ambiguous: C++ enum 'AnonClashE' is declared in an anonymous namespace in
+'AnonClashNs' is ambiguous: C++ enum 'AnonClashNs' is declared in an anonymous namespace in
+'AnonClashNs.B' is ambiguous: C++ enum 'AnonClashNs' is declared in an anonymous namespace in
+'AnonClashNs.C' is ambiguous: C++ enum 'AnonClashNs' is declared in an anonymous namespace in
+'C08Caller.get' implements const interface method 'IC08.get' but writes 'bump()'
+'C08Writer.get' implements const interface method 'IC08.get' but writes 'n'
+'T[]' is the only bracketed form valid as a generic or tuple type argument
+'cpp_group_k' is ambiguous: C++ internal-linkage variable 'cpp_group_k' is defined in both 'cpp_inline_static_a.hpp' and 'cpp_inline_static_b.hpp'
+'cpp_group_shared_p' is ambiguous: C++ internal-linkage variable 'cpp_group_shared_p' from 'cpp_group_shared.hpp' has one copy per import group, and the imports of 'cpp_group_shared.hpp' and 'cpp_inline_static_b.hpp' each reach it
+'cpp_group_shared_ptr' is ambiguous: C++ internal-linkage variable 'cpp_group_shared_ptr' from 'cpp_group_shared.hpp' has one copy per import group
+'cppuc.E' is an alias of 'cppuc_src.E' in 'cpp_interop_using_conflict_type.h' but an enum in 'cpp_interop_using_conflict_own.h'
+'cppuc.Red' is a function in 'cpp_interop_using_conflict_own.h' but an enumerator of 'cppuc_src.Col' in 'cpp_interop_using_conflict_value.h'
+'cppuc.S' is an alias of 'cppuc_src.S' in 'cpp_interop_using_conflict_class.h' but a class in 'cpp_interop_using_conflict_own.h'
+'cppuc.TT' is an alias of 'cppuc_src.TT' in 'cpp_interop_using_conflict_template.h' but a class template in 'cpp_interop_using_conflict_own.h'
+'function<int(T350MOwner<int>.CP*)>'
+'keepOut' stores that pointer into memory the caller supplied through parameter 'out'
+'operator const char *' and 'operator char *' each reach it through one standard
+'operator delete' is a private member of
+'operator+' is a private member of 'oprank::PrivateBinary'
+'operator+' is a protected member of 'cppsopd::T456ProtectedTemplateFree'
+'operator+' is a protected member of 'oprank::ProtectedBase'
+'operator+' is a protected member of 'oprank::ProtectedClassTemplate<int>'
+'operator+=' is a protected member of 'oprank::ProtectedCompound'
+'operator-' is a protected member of 'oprank::UnaryDerivedProtected'
+'operator<=>' is a protected member of 'oprank::ProtectedSpaceship'
+'operator==' is a protected member of 'oprank::ProtectedEq'
+'operator~(cppfopun.MR&)' was rejected because the operand is an rvalue
+'override' is only valid on a member function of a [cpp] struct
+'selNestedGlobals' stores that pointer into a global
+'selOfGlobalLoads' stores that pointer into a global
+'selTwoGlobals' stores that pointer into a global
+'t382GlobalUniqueArrow.p'
+'two_generic<int>' is 'int(int, int)' - it takes 2 parameter(s) but the call supplies 1
+'unique' on field 'FH.p': a function pointer or closure does not own an allocation
+'unique' on field 'S.x' requires a single-indirection pointer type
+'zero_plain' is 'int()' - it takes 0 parameter(s) but the call supplies 1
+(clang: call to deleted constructor of 'OtherSink')
+(clang: call to deleted constructor of 'OverloadSink')
+(clang: call to implicitly-deleted copy constructor of 'struct Hold')
+(clang: cannot initialize a variable of type 'int' with an lvalue of type 'const char[4]')
+(clang: no matching member function for call to 'begin')
+(clang: no matching member function for call to 'insert')
+(clang: no member named 'nonexistent' in 'sbl::Key')
+(clang: no member named 'nosuch' in 'OverloadSink')
+(clang: overload resolution selected deleted operator '=')
+(clang: type 'int' cannot be used prior to '::' because it has no members)
+AMBIGUOUS on the POINTER array element of 'earr'
+AMBIGUOUS on the POINTER declaration 'eb'
+AMBIGUOUS on the POINTER declaration 'en'
+AMBIGUOUS on the POINTER declaration 'ep'
+AMBIGUOUS on the POINTER declaration 'eu'
+AMBIGUOUS on the POINTER declaration 'gp'
+AMBIGUOUS on the POINTER declaration 'ip'
+AMBIGUOUS on the POINTER declaration 'x'
+AMBIGUOUS on the POINTER parameter default for 'p'
+C++ brace constructor call 'std.vector<int>' does not match (clang: type 'double' cannot be narrowed
+C++ class 'PRK' has no constructor whose parameter types match these arguments
+C++ class 'RefdiagOE' argument 3 is a non-const lvalue reference and cannot bind an rvalue
+C++ class 'RefdiagOE6' argument 3 is a non-const lvalue reference and cannot bind an rvalue
+C++ class 'RefdiagOE8' argument 5 is a non-const lvalue reference and cannot bind an rvalue
+C++ class 'Reffn2IR' member 'r' is a non-const lvalue reference and cannot bind an rvalue
+C++ class 'cppa.NoDef' has no default constructor cflat can call (it is deleted)
+C++ class 'cppcr.CastWrite' has no constructor whose parameter types match these arguments ('i64')
+C++ class 'cppcr.NpMutRef' has no constructor whose parameter types match
+C++ class 'cppcr.RvalueOrConst' has no constructor whose parameter types match these arguments ('i64')
+C++ class 'cppcr.RvalueOrConstInt' has no constructor whose parameter types match these arguments ('i64')
+C++ class 'dpt.pdvC4' has no constructor whose parameter types match these arguments
+C++ class 't78.Arity' has no constructor whose parameter types match these arguments
+C++ class 't78.RefCtor' has no constructor whose parameter types match these arguments
+C++ class 't78.Tmpl' has no constructor whose parameter types match these arguments
+C++ free function 'copycount.ncv' could not be bound (clang: call to deleted constructor of 'NC')
+C++ free function 'std.min' could not be bound (clang: no matching function for call to 'min')
+C++ function 'cppi.immediate.must_fold' is declared 'consteval'; an immediate function has no runtime symbol, so cflat cannot call it
+C++ function template 'by_ref' has no specialization of the function type it is bound to: clang: 
+C++ function template 'pick' has no specialization of the function type it is bound to: clang: 
+C++ variadic constructor call 't132.S7' does not match (clang: conversion from 'int' to 't132::S7' is ambiguous)
+C++20 rewritten operator '!=' from '==': clang: overload resolution selected deleted operator '=='
+Call arguments (1):\n    [0] string
+Copy the pointee into a local ('auto c = *q;')
+IHelperNamed.h(IHelperNamed, int, int, int)
+Lambda<void(move FmmBox)>
+POINTER array element of 'arr'
+POINTER declaration 'lp'
+POINTER declaration 'n'
+POINTER declaration 'p'
+POINTER declaration 'u'
+POINTER element of 'new PbiS*'
+POINTER parameter default for 'p'
+Pass a 'function<>[N]' array or another view to supply the shape it expects
+Unknown identifier 'missing'. (in 'Holder<K>' instantiated at
+[cppexp.ExHost.static_take] argument 0: C++ constructor 'cppexp.Ex(int)' is declared explicit
+[cppexp.conv_ip_explicit] argument 0: C++ constructor 'cppexp.ConvIpE(int*)' is declared explicit
+[cppexp.operator-] argument 1: C++ constructor 'cppexp.Ex(int)' is declared explicit
+[cppexp.opt_by_lref] argument 0: a user-defined conversion cannot bind to the non-const reference parameter 'cppexp.Options&'
+[cppexp.take_both] argument 0: C++ constructor 'cppexp.Both(int)' is declared explicit
+[cppexp.take_ex] argument 0: C++ constructor 'cppexp.Ex(int)' is declared explicit
+[cppexp.take_ex_cref] argument 0: C++ constructor 'cppexp.Ex(int)' is declared explicit
+[cppexp.take_ex_rref] argument 0: C++ constructor 'cppexp.Ex(int)' is declared explicit
+[cppexp.take_ex_two] argument 0: C++ constructor 'cppexp.Ex(int)' is declared explicit
+[cppexp.take_exdef] argument 0: C++ constructor 'cppexp.ExDef(int, int)' is declared explicit
+[member_lref] argument 1: a user-defined conversion cannot bind to the non-const reference parameter 'cppexp.Options&'
+[member_take] argument 1: C++ constructor 'cppexp.Ex(int)' is declared explicit
+a brace-list element narrows in list-initialization
+a closure that captures by reference ('box') cannot be passed to C++ 'cppi.apply_fn'
+a closure that captures by reference ('box') cannot be passed to C++ 'std.function<int(int)>'
+a closure that may carry captured state cannot become a C function pointer
+a data-pointer null is not a null spelling for a function slot
+alignment mismatch initializing 'unique<AlignUniquePointee, 64>': the declared type allocates at 64, but the value was allocated 'alignas(0, 32)'. Allocate the value with the matching 'alignas(0, 64)' clause, or declare the receiver with the alignment the value already has.
+alignment mismatch storing into global 'gAlignDeclared': the global is declared 'alignas(0, 64)' but the value was allocated without a matching allocation-alignment clause (ordinary alignment).
+alignment mismatch storing into global 'gAlignDeclared2': the global is declared 'alignas(0, 64)' but the value was allocated 'alignas(0, 32)'.
+all 2 implementors store it, e.g. 'KeepBothA.ifaceKeepBoth' into a global
+ambiguous call to 'add': no candidate ranks better than the others: add(const sbl.Key &), add(sbl.Key)
+ambiguous call to 'ambCallRound2': candidates 'ambCallRound2<T, U>(T*, U)' and 'ambCallRound2<T, U>(T, U*)'
+ambiguous call to 'cppi.variadic_ambig': no candidate ranks better than the others: cppi.variadic_ambig(long, int), cppi.variadic_ambig(int, ...)
+ambiguous call to 'mb': no candidate ranks better than the others: mb(CvaV &), mb(CvaV)
+ambiguous call to 'operator bool': identical parameter candidates are visible in scopes 'global', 'NsConvAmbigGlobal'
+ambiguous call to 'operator int': identical parameter candidates are visible in scopes 'NsConvAmbigM', 'NsConvAmbigN'
+ambiguous call to 'operator int': identical parameter candidates are visible in scopes 'global', 'NsConvAmbigGlobal'
+ambiguous call to 'qRound2': candidates 'qRound2<T>(T, int)' and 'qRound2<T>(T, T)'
+ambiguous generic function 'id' for callback candidates 'int(int)' and 'long(long)'
+arg=T465DiagOuter<int>.In
+argument type 'IS' is incomplete
+argument type cannot be spelled in C++
+as the right operand of '+=' on data type 'StoreRejRec8*' - a code address is not an offset
+as the right operand of '+=' on data type 'string' - a code address is not a value of that type
+asAl(), asAl()
+asCnt(), asCnt()
+asMac(), asMac()
+asSz(), asSz()
+asU((anonymous namespace)::AsT1), asU((anonymous namespace)::AsT2)
+asUseCtor(), asUseCtor()
+asUseKC(), asUseKC()
+asUseMth(), asUseMth()
+asUseMthState(), asUseMthState()
+asUseTt(), asUseTt()
+brace arguments must contain values of one C++ class type
+but parameter 'g' of 'fmmCall' does not spell it
+call through function pointer 'dpF': parameter 0 has type 'DpCircle*' and the argument has type 'DpCircle**'
+call through function pointer 'dpL': parameter 0 has type 'DpCircle*' and the argument has type 'DpCircle**'
+call through function pointer 'spF': parameter 0 has type 'SpCircle**' and the argument has type 'SpCircle*'
+call through function value 'f' returns 'void', so it produces no value to consume
+call through function value 'g' returns 'void', so it produces no value to consume
+call through function value 'vccGlobal' returns 'void', so it produces no value to consume
+call to 'keepForward': cannot pass unique field 'makeBox.t' of a temporary to plain pointer parameter 'n'
+call to 'keepGlobal': cannot pass unique field 'makeBox.t' of a temporary to plain pointer parameter 'n'
+call to 'keepGlobal': cannot pass unique field 'makeBox.t' of a temporary to plain pointer parameter 'n' - 'keepGlobal' stores that pointer into a global
+call to 'keepModGlobal': cannot pass unique field 'makeModBox.t' of a temporary to plain pointer parameter 'n' - 'keepModGlobal' stores that pointer into a global
+call to 'take': cannot pass unique field 'makeBox.t' of a temporary to plain pointer parameter 'n' - 'take' stores that pointer into memory the caller supplied through the receiver object
+call to constructor of 'CvaCN2' is ambiguous
+call to constructor of 'cpp_ptrref::C4' is ambiguous
+call to constructor of 'cppsfx::C5' is ambiguous
+call to constructor of 't132::S7' is ambiguous
+call to constructor of 't132::S8' is ambiguous
+call to constructor of 't132::SVoidBool' is ambiguous
+call to constructor of 't140::EX' is ambiguous
+call to constructor of 't140::SCL' is ambiguous
+call to constructor of 't140::SEL' is ambiguous
+call to constructor of 't140::SLL' is ambiguous
+call to constructor of 't140::SUH' is ambiguous
+call to constructor of 't140::SUI' is ambiguous
+call to constructor of 't140::SUS' is ambiguous
+call to constructor of 't310::DCh' is ambiguous
+call to constructor of 't310::PTc' is ambiguous
+call to constructor of 't87::S6' is ambiguous
+call to interface method 'IGenKeep<GenKeepNode>.gkeep': cannot pass unique field 'makeGenBox.t' of a temporary to plain pointer parameter 'n' - every implementor of this method stores that pointer into memory that outlives the call ('GenKeeper.gkeep' stores it into a global)
+call to interface method 'IKeepOne.ifaceKeep': cannot pass unique field 'makeBox.t' of a temporary to plain pointer parameter 'n' - every implementor of this method stores that pointer into memory that outlives the call ('KeepOneC.ifaceKeep' stores it into a global)
+call to interface method 'ILateKeep.lateKeep': cannot pass unique field 'makeLateBox.t' of a temporary to plain pointer parameter 'n' - every implementor of this method stores that pointer into memory that outlives the call ('KLateKeeper.lateKeep' stores it into a global)
+call to interface method 'ILaunderKeep.take': cannot pass unique field 'passLater' of a temporary to plain pointer parameter 'n' - every implementor of this method stores that pointer into memory that outlives the call ('LaunderKeeper.take' stores it into a global)
+call to method 'park': the receiver is a unique field of a temporary - 'park' stores the receiver into a global
+cannot adopt borrowed value 'p' into 'unique cpuq.Widget*' for an assigned destination
+cannot adopt borrowed value 'p' into 'unique cpuq.Widget*' for local 'w'
+cannot adopt borrowed value 's' into 'unique cpuq.Widget*' for local 'w'
+cannot assign a 'int*' value to 'function<>' destination
+cannot assign a 'int*' value to 'function<>' destination 'f'
+cannot assign a 'void*' value to 'function<>' destination 'DpaqBrace.f'
+cannot assign a 'void*' value to 'function<>' destination 'DpaqFieldDefault.f'
+cannot assign a 'void*' value to 'function<>' destination 'arr[0]'
+cannot assign a 'void*' value to 'function<>' destination 'b.item'
+cannot assign a 'void*' value to 'function<>' destination 'cb'
+cannot assign a 'void*' value to 'function<>' destination 'f'
+cannot assign a 'void*' value to 'function<>' destination 'fc'
+cannot assign a 'void*' value to 'function<>' destination 's.f'
+cannot assign a 'void*' value to closure destination 'DpaqFatFieldDefault.f'
+cannot assign a 'void*' value to closure destination 'cb'
+cannot assign to C++ class 'cppexp.ConvAmb' from this expression; the implicit conversion from 'int' is ambiguous
+cannot assign to C++ class 'cppexp.ConvExplicit' from this expression; C++ constructor 'cppexp.ConvExplicit(int)' is declared explicit
+cannot assign to C++ class 'cppi.XvMoveOnly' from the rvalue reference 'const cppi.XvMoveOnly&&' this call returns: clang: overload resolution selected deleted operator '='
+cannot assign to C++ class 'cppi.XvMultiMove' from the rvalue reference 'const cppi.XvMultiMove&&' this call returns: clang: overload resolution selected deleted operator '='
+cannot assign to C++ class 'cppi.XvNoMove' from the rvalue reference 'cppi.XvNoMove&&' this call returns: clang: overload resolution selected deleted operator '='
+cannot assign to variable 'r' with const-qualified type
+cannot brace-initialize a function-pointer or closure VALUE into element 0 of 'arr' of data type 'ArrRec*'
+cannot brace-initialize a function-pointer or closure VALUE into element 0 of 'gArrReject' of data type 'GlobRec*'
+cannot brace-initialize a function-pointer or closure VALUE into element 0 of 'v' of data type 'string'
+cannot brace-initialize a function-pointer or closure VALUE into field 'BareHolder.p' of data type 'BareRec*'
+cannot brace-initialize a function-pointer or closure VALUE into field 'BraceHolder.p' of data type 'BraceRec*'
+cannot brace-initialize a function-pointer or closure VALUE into field 'NewHolder.p' of data type 'NewRec*'
+cannot call non-const member 'Bump' on 'C04G': it is declared const
+cannot call non-const member 'Bump' on 's': it is declared const
+cannot call non-const member 'Clear' on 'cell': it is declared const
+cannot call non-const member 'Clear' on 'ptrCell': it is declared const
+cannot call non-const member 'Grab' on 's': it is declared const
+cannot call non-const member 'Mutate' on 'this.w': it is reached through a pointer to const ('this')
+cannot call non-const member 'Mutate' on 'w': it is reached through a pointer to const ('this')
+cannot call non-const member 'Ping' on 's': it is declared const
+cannot call non-const member 'Poke' on 'box': it is declared const
+cannot call non-const member 'Poke' on 's': it is declared const
+cannot call non-const member 'Pong' on 's': it is declared const
+cannot call non-const member 'Reset' on 'box': it is declared const
+cannot call non-const member 'Reset' on 's': it is declared const
+cannot call non-const member 'Set' on 'b': it is declared const
+cannot call non-const member 'Set' on 'box': it is declared const
+cannot call non-const member 'Set' on 'h.s': 'h' is const
+cannot call non-const member 'Set' on 's': it is declared const
+cannot call non-const member 'Set' on 'this': it is reached through a pointer to const ('this')
+cannot call non-const member 'Set' on 'view': it is reached through a pointer to const ('view')
+cannot call non-const member 'Set' on 'whole': it is reached through a pointer to const ('whole')
+cannot call non-const member 'Write' on 'x': it is declared const
+cannot call non-const member 'add' on 'numbers': it is declared const
+cannot call non-const member 'clear' on 'numbers': it is declared const
+cannot call non-const member 'get' on 'cppi.crMixedGet': it is a const C++ object
+cannot call non-const member 'only' on 'cppi.crConst': it is a const C++ object
+cannot call non-const member 'only' on 'cppi.crConstexpr': it is a const C++ object
+cannot call non-const member 'only' on 'cppi.crInherit': it is a const C++ object
+cannot call non-const member 'only' on 'cppi.cr_const_ptr()': it is a const C++ object
+cannot call non-const member 'only' on 'cppi.cr_const_ref()': it is reached through a C++ const reference result
+cannot call non-const member 'only' on 'q': it is a const C++ object
+cannot call non-const member 'operator+' on 's': it is declared const
+cannot call non-const member 'read' on 'k': it is declared const
+cannot call non-const member 'read' on 'p': it is declared const
+cannot call non-const member 'set' on 'f': it is declared const
+cannot call non-const member 'set' on 'h.i': 'h' is const
+cannot call non-const member 'write' on 'g': it is declared const
+cannot convert '?:' arm to interface 'IUniqueThing': 'UniqueThing' does not implement it
+cannot convert '?:' arm to interface 'IUniqueThing': the arm's concrete class cannot be determined
+cannot convert 'JaD[2][2]' to 'JaB*' for variable 'b': a multi-dimensional array decays to a pointer to its first row, not to a class pointer
+cannot convert 'JaD[2][2]' to 'JaX*' for variable 'x': a multi-dimensional array decays to a pointer to its first row, not to a class pointer
+cannot convert 'UrpBase*' to 'UrpDer*' for variable 'q' implicitly
+cannot convert 'UrpBase**' to 'UrpDer**' for variable 'q': a multi-level pointer converts only to the same class
+cannot convert 'UrpDer**' to 'UrpBase**' for field 'UrpPpHold.q': a multi-level pointer converts only to the same class
+cannot convert 'UrpDer**' to 'UrpBase**' for variable 'q': a multi-level pointer converts only to the same class
+cannot convert 'UrpDer**' to 'UrpBase**' for variable 'urpArrGlobalPp': a multi-level pointer converts only to the same class
+cannot convert 'UrpDer***' to 'UrpBase***' for variable 'q': a multi-level pointer converts only to the same class
+cannot convert 'cppi.PrivBoxDerived*' to 'cppi.BaseBox<int>*' for variable 'sneak': 'cppi.BaseBox<int>' is not a PUBLIC base of 'cppi.PrivBoxDerived'
+cannot copy C++ class 'cppi.NoCopy' in synthesized copy of struct 'PlainCopyBad', field 'item': its copy constructor is deleted
+cannot copy C++ class 'std.unique_ptr<int>' in synthesized copy of struct 'CppStructCopyMoveOnly', field 'value': its copy constructor is deleted
+cannot copy-assign struct 'CppopeqProtHost': field 'f' of C++ class 'cppopeq.Prot' cannot be assigned (clang: 'operator=' is a protected member
+cannot default-initialize a function-pointer or closure VALUE into field 'DefC.p' of data type 'DefRec2*'
+cannot default-initialize a function-pointer or closure VALUE into field 'DefH.p' of data type 'DefRec*'
+cannot default-initialize a function-pointer or closure VALUE into parameter 'p' of data type 'ParamRec*'
+cannot delete array-view 'gBraceViewForDelete' - it was bound from 'brace initializer backing storage'
+cannot delete array-view 'v' - it was bound from 'brace initializer backing storage'
+cannot delete interface 'sCoalesceCast' - it boxes an object that 'p' or 'q'
+cannot delete interface 'sCoalesceElemJoin' - it boxes an object that its container or 'q'
+cannot initialize C++ class 'cppexp.ConvAmb' from this expression; the implicit conversion from 'int' is ambiguous: C++ class 'cppexp.ConvAmb' has more than one converting constructor of equal rank (cppexp.ConvAmb(long), cppexp.ConvAmb(ulong))
+cannot initialize C++ class 'cppexp.ConvExplicit' from this expression; C++ constructor 'cppexp.ConvExplicit(int)' is declared explicit
+cannot initialize C++ class 'cppi.XvMoveOnly' from the rvalue reference 'const cppi.XvMoveOnly&&' this call returns: clang: call to deleted constructor of 'cppi::XvMoveOnly'
+cannot initialize C++ class 'cppi.XvMultiMove' from the rvalue reference 'const cppi.XvMultiMove&&' this call returns: clang: call to deleted constructor of 'cppi::XvMultiMove'
+cannot initialize C++ class 'cppi.XvNoMove' from the rvalue reference 'cppi.XvNoMove&&' this call returns: clang: call to deleted constructor of 'cppi::XvNoMove'
+cannot move borrowed parameter 'b' into move parameter
+cannot move borrowed parameter 'b' into move parameter 'parameter 1' of 'g'
+cannot move borrowed parameter 'borrowed' into move parameter 'q' of 'sink'
+cannot move borrowed parameter 'borrowed' into move parameter 's' of 'sinkIface'
+cannot move borrowed parameter 'borrowed' into move parameter 's' of 'sinkUnique'
+cannot move borrowed parameter 'p' into move parameter 'q' of 'sink'
+cannot move borrowed parameter 'p' into move parameter 'q' of 'sink' - the caller may still own this pointer and will free it on scope exit. Move it from its actual owner instead, or declare 'p' as 'move p' if this function owns it.
+cannot move borrowed pointer 'copy' (copied from parameter 'borrowed') into move parameter 'q' of 'sink'
+cannot move borrowed pointer 'p' (copied from parameter 'n') into move parameter 'q' of 'sink'
+cannot move borrowed pointer 'p' captured by a lambda
+cannot move the borrowed result of 'get' into move parameter 'p' of 'sinkR3'
+cannot move the borrowed result of 'get' into move parameter 'p' of 'sinkR4'
+cannot move the borrowed result of 'get' into move parameter 'p' of 'sinkR5'
+cannot move the borrowed result of 'r3ShadowGlobal' into move parameter 'p' of 'sinkR3'
+cannot move the borrowed result of 'r3ShadowParam' into move parameter 'p' of 'sinkR3'
+cannot move the borrowed result of 'r4UseBeforeDecl' into move parameter 'p' of 'sinkR4'
+cannot move the borrowed result of 'r5ForInit' into move parameter 'p' of 'sinkR5'
+cannot move-assign C++ class 'cppi.XvMultiMove' from 'move a' (std::move of a const 'cppi.XvMultiMove'): clang: overload resolution selected deleted operator '='
+cannot move-assign C++ class 'cppi.XvNoMove' from 'move a' (std::move of a 'cppi.XvNoMove'): clang: overload resolution selected deleted operator '='
+cannot move-assign struct 'CppopeqDelHost': field 'f' of C++ class 'cppopeq.Del' cannot be assigned (clang: overload resolution selected deleted operator '=')
+cannot move-construct C++ class 'cppi.XvMoveOnly' from 'move a' (std::move of a const 'cppi.XvMoveOnly'): clang: call to deleted constructor of 'cppi::XvMoveOnly'
+cannot move-construct C++ class 'cppi.XvNoMove' from 'move a' (std::move of a 'cppi.XvNoMove'): clang: call to deleted constructor of 'cppi::XvNoMove'
+cannot move-construct C++ class 'cppi.XvNoMove' from 'move a[0]' (std::move of a 'cppi.XvNoMove'): clang: call to deleted constructor of 'cppi::XvNoMove'
+cannot move-construct C++ class 'cppi.XvTrivialNoMove' from 'move a' (std::move of a 'cppi.XvTrivialNoMove'): clang: call to deleted constructor of 'cppi::XvTrivialNoMove'
+cannot move-construct C++ class 'e6mv.NoMove' from 'move k?movea:moveb' (std::move of a 'e6mv.NoMove'): clang: call to deleted constructor of 'e6mv::NoMove'
+cannot pass C++ const pointer argument 1 ('c5bConstR') to mutable C++ pointer parameter 'r'
+cannot pass C++ const pointer argument 2 ('diagArgPass(q)') to mutable C++ pointer parameter 'p'
+cannot pass C++ const pointer argument 3 ('ppq') to mutable C++ pointer parameter 'p'
+cannot pass a 'function<>' value to closure parameter 'fp', which expects a 'function<>*' pointer
+cannot pass a closure array to closure parameter 'f', which expects a 'function<>' value
+cannot pass a closure array to closure parameter 'value', which expects a 'function<>' value
+cannot pass a closure value to closure parameter 'fp', which expects a 'function<>*' pointer
+cannot pass a closure value to closure parameter 'fs', which expects a 'function<>[]' view
+cannot pass a function-pointer or closure VALUE into parameter 'p' of 'IIcv.take' data type 'IcvRec*'
+cannot pass a function-pointer or closure VALUE into parameter 'p' of 'IIcvFirst.take' data type 'IcvRec*'
+cannot pass a function-pointer or closure VALUE into parameter 'p' of 'IIcvMove.take' data type 'IcvRec*'
+cannot pass a function-pointer or closure VALUE into parameter 's' of 'IIcvStr.take' data type 'string' - code does not convert to a data pointer
+cannot pass a unique field of a temporary, reached through a '?:' / '??' join to plain pointer parameter 'n' - 'keepGlobal' stores
+cannot pass argument 1 ('<argument>') to C++ parameter 1 ('int *&'): the conversion would bind a const pointer object
+cannot pass argument 1 ('<argument>') to C++ parameter 1 ('int *&'): the conversion would discard the volatile qualifier
+cannot pass const pointer argument 1 ('c5bConstInt') to mutable C++ pointer parameter 'p'
+cannot pass const pointer argument 1 ('cp') to mutable C++ pointer parameter 'p'
+cannot pass const pointer argument 1 ('q') to mutable C++ pointer parameter 'p'
+cannot pass const pointer argument 2 ('((const int)*)px') to mutable C++ pointer parameter 'p'
+cannot pass const pointer argument 2 ('h.q') to mutable C++ pointer parameter 'p'
+cannot pass const pointer argument 2 ('pick ? q : q') to mutable C++ pointer parameter 'p'
+cannot pass const pointer argument 2 ('q') to mutable C++ pointer parameter 'argument 2'
+cannot pass const pointer argument 2 ('q') to mutable C++ pointer parameter 'p'
+cannot pass const pointer argument 3 ('q') to mutable C++ pointer parameter 'p'
+cannot pass non-trivial object of type 'cvt::Owned' to variadic function
+cannot pass object of non-trivial type 'vtt::Counted' through variadic constructor
+cannot pass object of non-trivial type 'vtt::Counted' through variadic function
+cannot pass object of non-trivial type 'vtt::Counted' through variadic method
+cannot pass owning heap array 'a' to parameter 'p' of 'take': unique<T> does not own arrays
+cannot pass parameter 'a' of 'IHelperBadType.h'
+cannot pass parameter 'p' of 'fnvbScalarErrorTarget' of type 'int*' from a value of type 'int'
+cannot pass parameter 'p' of 'fnvbScalarFieldErrorTarget' of type 'int*' from a value of type 'int'
+cannot pass parameter 'p' of 'narrowIntH' of type 'char*' from a value of type 'long'
+cannot pass parameter 'p' of 'narrowPtrH' of type 'char*' from a value of type 'long'
+cannot pass parameter 'p' of 'narrowStructH' of type 'char*' from a value of type 'long'
+cannot pass parameter 'p' of 'takePrimitivePointer'
+cannot pass parameter 's' of 'narrowMixH' of type 'char*' from a value of type 'int'
+cannot pass parameter 's' of 'opfl_ufcs' of type 'char*' from a value of type 'int'
+cannot return C++ class 'cppexp.ConvExplicit' from this expression; C++ constructor 'cppexp.ConvExplicit(int)' is declared explicit
+cannot return a 'void*' value as a 'function<>' value
+cannot return a 'void*' value as a closure
+cannot return the address of a '?:' arm: it points into this function's own frame
+cannot return the address of a '??' arm: it points into this function's own frame
+cannot return the address of local 'h' through 'h.a': it points into this function's own frame
+cannot return the address of local 'm' through 'h.v': it points into this function's own frame
+cannot return the address of local 'm' through 'h2.v': it points into this function's own frame
+cannot return the address of local 'm' through 'h3.v': it points into this function's own frame
+cannot return the address of local 'm' through 'hp.v': it points into this function's own frame
+cannot return the address of local 'm' through 'hs.v': it points into this function's own frame
+cannot return the address of local 'm' through 'k ? m : m2': it points into this function's own frame
+cannot return the address of local 'm' through 'k ? m : rvGlobal': it points into this function's own frame
+cannot return the address of local 'm' through 'k ? p : m': it points into this function's own frame
+cannot return the address of local 'm' through 'k ? rvGlobal : m': it points into this function's own frame
+cannot return the address of local 'm' through 'k ? rvGlobal : rvIdHolder(h).v'
+cannot return the address of local 'm' through 'k ? rvGlobal : rvMakeHolder(m).v'
+cannot return the address of local 'm' through 'm[1]': it points into this function's own frame
+cannot return the address of local 'm' through 'o.h.v': it points into this function's own frame
+cannot return the address of local 'm' through 'r': it points into this function's own frame
+cannot return the address of local 'o' through 'o.h.a': it points into this function's own frame
+cannot return the heap array from 'new' as 'double[]'
+cannot store 'FieldBorrowWrap.item' into unique field 'JoinBox.item' - it was returned as a borrow
+cannot store 'alias' into unique field 'Box.p' - it aliases 'a.p', a unique field
+cannot store 'k' into unique field 'JoinBox.item' - it was returned as a borrow of unique field 'FieldBorrowWrap.item'
+cannot store a 'void*' value into closure field 'gb.item'
+cannot store a string literal into parameter 'f' of 'cppexp.ternstr_no_ctor_cref'
+cannot store a string literal into parameter 'f' of 'cppexp.ternstr_no_ctor_mut'
+cannot store a view of local 'm' (through 'a.hs[1].v') into 'sa'
+cannot store a view of local 'm' (through 'h.v') into 'nescHolder'
+cannot store a view of local 'm' (through 'h.v') into 'nescKeep'
+cannot store a view of local 'm' (through 'h.v') into 's'
+cannot store a view of local 'm' (through 'h.v') into 'sh'
+cannot store a view of local 'm' (through 'h2.v') into 'nescHolder'
+cannot store a view of local 'm' (through 'h2.v') into 'nescKeep'
+cannot store a view of local 'm' (through 'h2.v') into 'sv'
+cannot store a view of local 'm' (through 'nescRelay') into 'nescKeep'
+cannot store a view of local 'm' (through 'v') into 'nescHolder.v'
+cannot store a view of local 'm' (through 'v') into 'nescHolderPtr.v'
+cannot store a view of local 'm' (through 'v') into 'nescKeep'
+cannot store a view of local 'm' (through 'v') into 'nescOuter.inner.v'
+cannot store a view of local 'm' (through 'v') into 'q.v'
+cannot store a view of local 'm' (through 'v') into 'sv'
+cannot store a view of local 'm' (through 'w') into 'nescKeep'
+cannot store a view of local 'm' into 'nescHolder.v'
+cannot store a view of local 'm' into 'nescKeep'
+cannot store a view of local 'm' into 'sv'
+cannot store an 'alias' string local
+cannot store an 'alias' value 'JoinBox' into an owning variable
+cannot store an 'alias' value 'aliasReturnProbePick' into an owning array element
+cannot store an 'alias' value 'k' into an owning variable
+cannot store an 'alias' value 'k2' into an owning variable
+cannot store an 'alias' value 'mid' into an owning variable
+cannot store an 'alias' value 'q' into an array element
+cannot store an 'alias' value 'r' into a tuple element
+cannot store an 'alias' value 'r' into an array element
+cannot store an 'alias' value 'x' into an owning variable
+cannot store an 'alias' value 'xaGet' into an owning variable
+cannot store an over-aligned buffer ('new T[n] alignas(0, 64)') into an element of 'arr': that alignment is a property of the allocation, not of the type, so a free through the slot cannot recover it.
+cannot store an over-aligned buffer ('new T[n] alignas(0, 64)') into field 'h': that alignment is a property of the allocation, not of the type, so a free through the field cannot recover it. Declare the field 'alignas(0, 64)' so the block alignment is recorded, or over-align the ELEMENT TYPE instead ('struct alignas(64) Chunk { ... };').
+cannot store an over-aligned buffer ('new T[n] alignas(0, 64)') into global 'AlignNS.gSlot'
+cannot store an over-aligned buffer ('new T[n] alignas(0, 64)') into global 'gAlignHole': that alignment is a property of the allocation, not of the type, so a free through the global cannot recover it. Declare the global 'alignas(0, 64)' so the block alignment is recorded, or over-align the ELEMENT TYPE instead ('struct alignas(64) Chunk { ... };').
+cannot store an over-aligned buffer ('new T[n] alignas(0, 64)') into global 'gAlignHole2'
+cannot store an over-aligned buffer ('new T[n] alignas(0, 64)') into global 'gAlignHole3'
+cannot store an over-aligned buffer ('new T[n] alignas(0, 64)') into global 'gAlignHoleD'
+cannot store an over-aligned buffer ('new T[n] alignas(0, 64)') into the slot behind 'pp': that alignment is a property of the allocation, not of the type, so a free through the slot cannot recover it.
+cannot store the result of 'IPassOne.ifacePassOne' into a local - 'IPassOne.ifacePassOne' may return its argument, which here is unique field 'makeBox.t' of a temporary
+cannot store the result of 'RwSlot' into a local
+cannot store the result of 'RwSlot' into the heap object 'new RwSlot' allocates
+cannot store the result of 'earlyPassNode' into a local - 'earlyPassNode' may return its argument, which here is unique field 'makeBox.t' of a temporary
+cannot store the result of 'lateReturnPassthru' into a local - 'lateReturnPassthru' may return its argument, which here is unique field 'makeLateRetBox.t' of a temporary
+cannot store the result of 'rwChain' into a local
+cannot store the result of 'rwPassthru' into a local
+cannot store the result of 'rwPassthru' into a longer-lived location
+cannot store the result of 'rwPassthru' into the return value
+cannot store the result of 'rwViaBranch' into a local
+cannot store the result of 'rwViaLocal' into a local
+cannot store unique field 'makeBox.t' of a temporary into a local
+cannot store unique field 'makeBox.t' of a temporary into a longer-lived location
+cannot store unique field 'makeBox.t' of a temporary into the return value
+cannot store unique field 'makeBox.t' of a temporary into unique field 'Box
+cannot store unique field 'makeIBox.t' of a temporary into a longer-lived location
+cannot store unique field 'makeIBox.t' of a temporary into an interface local
+cannot store unique field 'makeOutr.p' of a temporary into a local
+cannot store unique field 't' borrowed from a temporary into unique field 'Box
+cannot use 'OUT2': it embeds 'struct OUT' by value; cannot use 'OUT': it embeds 'struct NF'
+chosen constructor is explicit in copy-initialization
+clang reported an error inside the body it generated for 'sbl::VirtBad<int>::bad'
+clang: 'operator=' is a private member of 'cppopeq::Priv'
+clang: 'operator=' is a protected member of 'cppopeq::Prot'
+clang: 'operator=' is a protected member of 'cppopeq::ProtMove'
+clang: base 'FinalBase' is marked 'final'
+clang: call to 'templatePointerPick' is ambiguous
+clang: call to constructor of 'cpi_t42::T334ArrAmbiguous' is ambiguous
+clang: call to constructor of 'cpp_krseg::KrsegLpD1' is ambiguous
+clang: call to constructor of 'cpp_krseg::KrsegLpD2' is ambiguous
+clang: call to constructor of 'cpp_krseg::KrsegLpD3' is ambiguous
+clang: call to deleted constructor of 'cppi::XvNoMove'
+clang: call to deleted constructor of 'cpppick::PickNC'
+clang: call to deleted constructor of 'cpppickfr::PickNC'
+clang: call to deleted constructor of 'e6mv::NoMove'
+clang: cannot cast 'LfDPriv' to its private base class 'LfW'
+clang: cannot cast 'LfDProt' to its protected base class 'LfW'
+clang: cannot pass non-trivial object of type 'cvt::Owned' to variadic function
+clang: chosen constructor is explicit in copy-initialization
+clang: conversion from 'short' to 't140::TieW' is ambiguous
+clang: conversion from 't105::AmbiguousSource' to 't105::AmbiguousTarget' is ambiguous
+clang: failed to instantiate 't172::InvalidDtorBase<int>::~InvalidDtorBase'
+clang: failed to instantiate 't172::InvalidVirtual<int>::bad'
+clang: invalid operands to binary expression ('int *' and 'int *')
+clang: no matching constructor for initialization of 'cpi_t42::T334ArrChar'
+clang: no matching constructor for initialization of 'cpp_krseg::KrsegLpB'
+clang: no matching constructor for initialization of 'cppexp::ExCopy'
+clang: no matching constructor for initialization of 'cppexp::ExMixCopy'
+clang: no matching function for call to 'exists'
+clang: no member named 'nosuch' in namespace 'rv'
+clang: no member named 'nosuch' in namespace 'rv::a::b'
+clang: no member named 'nosuch' in namespace 'std::chrono'
+clang: no member named 'presen' in namespace 'rv'
+clang: no viable conversion from 'const cpi_t42::CvSource' to 'cpi_t42::CvTarget'
+clang: no viable conversion from 'const cppexp::RankSource' to 'cppexp::MutableRefRankTarget'
+clang: no viable conversion from 'cppexp::RankSource' to 'cppexp::MutableRefRankTarget'
+clang: static assertion failed
+clang: static assertion failed due to requirement 'sizeof(int) == 0': boom
+clang: static assertion failed due to requirement 'sizeof(int) == 0': invalid operands
+clang: type 'int' cannot be used prior to '::'
+clang: type 'int' cannot be used prior to '::' because it has no members
+clang: use of overloaded operator '%' is ambiguous
+clang: use of overloaded operator '&' is ambiguous
+clang: use of overloaded operator '*=' is ambiguous (with operand types 'cxxconv6::HrG' and 'int')
+clang: use of overloaded operator '*=' is ambiguous (with operand types 'cxxconv6::HrN' and 'int')
+clang: use of overloaded operator '+' is ambiguous
+clang: use of overloaded operator '+=' is ambiguous (with operand types 'cxxconv6::HdK' and 'int')
+clang: use of overloaded operator '+=' is ambiguous (with operand types 'cxxconv6::HdL' and 'int')
+clang: use of overloaded operator '+=' is ambiguous (with operand types 'cxxconv6::HdW' and 'int')
+clang: use of overloaded operator '+=' is ambiguous (with operand types 'cxxconv6::HrE' and 'int')
+clang: use of overloaded operator '<' is ambiguous
+clang: use of overloaded operator '<<' is ambiguous
+clang: use of overloaded operator '<=' is ambiguous
+clang: use of overloaded operator '==' is ambiguous
+clang: use of overloaded operator '>>' is ambiguous
+clang: use of overloaded operator '^' is ambiguous
+clang: use of overloaded operator '|' is ambiguous
+const class object cannot bind a non-const class reference
+const pointer argument 1 ('<argument>') to mutable C++ pointer parameter 'p'
+const pointer argument 1 ('ck') to mutable C++ pointer parameter 'p'
+constant integer operation '<<' is undefined for folded values 1 and 40: use a wider left operand, e.g. '(i64)1 << 40'
+constant integer operation '<<' is undefined for folded values 1 and 40: use a wider left operand, e.g. '(i64)1 << 40' or '1L << 40' (shift count must be in [0, 32))
+could not be bound (clang: no matching constructor for initialization of 't518refdef::NoDefault')
+could not be bound (clang: no matching conversion for functional-style cast
+cvrAmb(CvrI), cvrAmb(CvrJ)
+cvrSwap(CvrI, int), cvrSwap(int, CvrI)
+declared inside an 'if const (__WINDOWS__ && __MACOS__)' branch that is not taken in this build, further nested inside an 'if const (__WINDOWS__ || __LINUX__ || __MACOS__)' branch
+declared inside the else arm of an 'if const (__WINDOWS__ || __LINUX__ || __MACOS__)' that is not taken in this build
+discard the volatile qualifier of its pointee
+double_pointer_ref(choose?left:right)
+failed to instantiate 'sbl::vhelperT'
+for element 0 of 'ar2': a multi-level pointer converts only to the same class
+for element 0 of 'ptrSafeGArr' implicitly
+for element 1 of 'ar1' implicitly: 'PtrSafeD' is derived from 'PtrSafeF'
+for field 'PtrSafeCH.p' implicitly
+for variable 'q2' implicitly
+found ';' but expected {'move', '(', Identifier}
+found 'end of file' but expected StringLiteral
+generic argument for value parameter 'N' in template 'ValueBest' has the wrong kind; expected a compile-time value
+generic function 'id' has no matching callback candidates: 'int(int, int)' and 'double(double, double)'
+h2(double, long), h2(long, long)
+has no constructor whose parameter types match these arguments ('double', 'int')
+has no constructor whose parameter types match these arguments ('i64', 'int')
+has no constructor whose parameter types match these arguments ('int* volatile*')
+hboolsecond(double, int), hboolsecond(long, int)
+hboth(double, double), hboth(long, long)
+hdu(double), hdu(u32)
+hex escape sequence out of range
+hfl(float), hfl(long)
+hld(double), hld(long)
+hmulti(double, int), hmulti(long, int)
+hshortsecond(double, int), hshortsecond(long, int)
+implicit argument conversion refused: clang rejected the call through
+implicitly-deleted default constructor
+in compound assignment '+=': clang: overload resolution selected deleted operator '+'
+in compound assignment '+=': clang: use of overloaded operator '+' is ambiguous
+integer constant zero is not a null spelling for a function slot 'f'
+into 'std.unique_ptr<cpuq.Widget>' for a call argument
+into an array element
+into element 0 of 'arr' of data type 'ArrRec2**' - code does not convert to a data pointer; write an explicit '(ArrRec2**)' cast
+is a private member
+it does not convert to a scoped enum parameter
+it returns a borrowed pointer but the slot's return is owning
+it returns an owning 'move' pointer but the slot's return is borrowed
+its move or copy constructor is not accessible
+joins two borrowed 'JoinBox' arms into an owning variable
+matches more than one constructor overload
+member 'a' of C++ class 'w1demand.T424Demand' cannot be instantiated
+member 'a2' of C++ class 'w1demand.T424Demand' cannot be instantiated
+member 'b' of C++ class 'w1demand.T424Demand' cannot be instantiated
+member 'begin' of C++ class 'std.deque<cpin.Opaque>' has a signature clang could not instantiate for these template arguments
+member 'better' of C++ class 'FftieMethod' takes 'IS' by value
+member 'better' of C++ class 'FftieStatic' takes 'IS' by value
+member 'c' of C++ class 'w1demand.T424Demand' cannot be instantiated
+member 'cbegin' of C++ class 'std.deque<cpin.Opaque>' has a signature clang could not instantiate for these template arguments
+member 'end' of C++ class 'std.deque<cpin.Opaque>' has a signature clang could not instantiate for these template arguments
+member 'f' of C++ class 'FfrecvBothBetter' takes 'IS' by value
+member 'f' of C++ class 'FfrecvNonConst' takes 'IS' by value
+member 'f' of C++ class 'FfrecvRvalIncomplete' takes 'IS' by value
+member 'f' of C++ class 'FfrecvRvalRefDiff' takes 'IS' by value
+member 'f' of C++ class 'FfrecvVolBoth' takes 'IS' by value
+member 'h' of C++ class 'sbl.Shared<int>' cannot be instantiated
+member 'h2' of C++ class 'sbl.Shared<int>' cannot be instantiated
+member 'missing' of C++ class 'cppt.LazyRefused' returns 'cppt::NeverDefined<int>' by value, whose definition this translation unit does not have
+member 'observe' of C++ class 'sbl.Obs3<sbl.Key>' cannot be instantiated for these template arguments
+member 'observe' of C++ class 'sbl.Obs<int>' cannot be instantiated for these template arguments
+member 'operator delete' found in multiple base classes of different types
+member 'sh' of C++ class 'ISStatic' takes 'IS' by value
+member 'take' of C++ class 'ISMethod' takes 'IS' by value
+member 'take' of C++ class 'ISOverloadMethod' takes 'IS' by value
+member reference base type 'short'
+more than one constructor overload
+narrows in list-initialization
+nested named brace initializer is not supported for inferred array-view elements
+nested named brace initializer is not supported in container elements
+nested named brace initializer is not supported in global fixed-array elements
+no matching function for call to
+no operator '+' for type 'cppi_pbi.PbiPriv': member 'operator+' of C++ class 'cppi_pbi.PbiPriv' is inaccessible: 'cppi_pbi.PbiBase' is a private base of 'cppi_pbi.PbiPriv'
+no operator '-' for type 'cppi_pbi.PbiPriv': member 'operator-' of C++ class
+no overload of 'nvCallRound2' matches the given arguments; candidates: 'nvCallRound2<T>(T)' and 'nvCallRound2<T>(T, T)'
+no overload of interface method 'IOvA.go' takes 3 argument(s); expected 1 or 2
+no viable conversion from 'std::function<int (int)>' to 'std::vector
+octal escape sequence out of range
+only an explicit single-argument constructor
+only bracketed form valid as a function-type parameter
+operator delete' found in multiple base classes
+operator delete' is a private member
+operator int' and 'operator long
+operator+(L, double), operator+(L, long)
+operator+(int), operator+(unsigned int)
+parameter 'p' of 'IIcvG<int>.take' data type 'IcvRec*'
+parameter 'p' of 'IIcv__dunder.take' data type 'IcvRec*'
+parameter 'v' of 'IIcvV.take' data type 'void*'
+pick(int*)
+pointee of 'p' was moved; reassign 'p' before using it
+pointer cannot be cast to type 'simd<float
+pointer cannot be cast to type 'simd<int
+pointer to fixed array 'simd<float,4>[N]*' is not a valid type: a pointer to a simd vector is not supported
+ptrbool.all(int*)
+put' accepts these argument types (LocalTypeBox, OverloadSink) (clang: no member named 'nosuch' in 'L')
+put2' accepts these argument types (LocalTypeBox, OverloadSink) (clang: no member named 'nosuch' in 'L')
+reached through a cast or a '?:' / '??' join, into a local
+reached through a cast or a '?:' / '??' join, into a longer-lived location
+reference initialization of type 'cpi_t42::AmbTarget &&' with initializer of type 'cpi_t42::AmbSource' is ambiguous
+returns an owning 'move' pointer but the slot's return is borrowed
+set(array<IS>*, int, IS)
+temporary 'new' object (such as '&(new T(x))->field') into a local
+temporary 'new' object (such as '&(new T(x))->field') into a longer-lived location
+temporary 'new' object (such as '&(new T(x))->field') into field 'Ref.p'
+the declared return type does not spell it
+the discarded return value needs destruction
+the function takes a variadic '...' tail and the slot does not
+the only class implementing it, 'DeadElse', is declared inside the else path of an 'if const (__MACOS__ || __WINDOWS__ || __LINUX__)' that is not taken in this build, further nested inside the else arm of an 'if const (__WINDOWS__ && __MACOS__)'
+the only class implementing it, 'ElseIfOnly', is declared inside the else path of an 'if const (__MACOS__ || __WINDOWS__ || __LINUX__)' that is not taken in this build, further nested inside an 'if const (__ARM64__ || __X64__)' branch
+the only class implementing it, 'GuardedOnly', is declared inside an 'if const (__WINDOWS__ && __MACOS__)' branch that is not taken in this build
+the slot takes a variadic '...' tail and the function does not
+to C++ parameter 1 ('void *'): the conversion would discard the volatile
+too many elements in nested C++ aggregate initialization
+universal character name below U+00A0 must be $, @ or `
+universal character name cannot name a surrogate code point
+universal character name is above U+10FFFF
+unrelated struct type 'anonymous struct in 'UnionRound5D2.In''
+use of overloaded operator '>' is ambiguous (with operand types 'spaceqk::RW2' and 'spaceqk::RW2')
+use of overloaded operator '>' is ambiguous (with operand types 'spaceqk::RWL' and 'spaceqk::RWL')
+use of overloaded operator '>' is ambiguous (with operand types 'spaceqw::RW' and 'spaceqw::RX')
+uses a C++ class template specialization that the header never instantiates
+using alias 'MdvAlias': 'int' with an empty '[]' among several dimensions
+w1demand::StaticValue<int>::bad'
+which expects a 'Lambda<>' value

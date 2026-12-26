@@ -2,6 +2,7 @@ import "test_helper.cb";
 import "list.cb";
 import "string.cb";
 import "dictionary.cb";
+import "tuple.cb";
 import "library/c_variadic_fnptr.h";
 import "library/fnslot_nullmacro.h";
 import "library/c_variadic_aggregate.c";
@@ -8563,6 +8564,641 @@ bool testLamtGenericLambdaParams()
     return result;
 }
 
+// LAMSELF: inside a lambda, the name of the closure variable it initializes or is assigned to is the
+// closure itself. Live heap blocks are counted, so a lost or doubled environment shows as a nonzero balance.
+int lamselfLive = 0;
+void lamselfOnAlloc(void* p, u64 size) { lamselfLive++; }
+void lamselfOnFree(void* p) { lamselfLive--; }
+int lamselfBalance(function<bool()> body)
+{
+    lamselfLive = 0;
+    __alloc_audit_hook = lamselfOnAlloc;
+    __free_audit_hook = lamselfOnFree;
+    bool good = body();
+    __alloc_audit_hook = nullptr;
+    __free_audit_hook = nullptr;
+    return good ? lamselfLive : -1000;
+}
+struct LamselfBox { Lambda<int(int)> fn = default; };
+Lambda<int(int)> lamselfEven = default;
+Lambda<int(int)> lamselfOdd = default;
+Lambda<int(int)> lamselfKept = default;
+int lamselfPick(int value) { return value; }
+int lamselfApply(Lambda<int(int)> g, int n) { return g(n); }
+int lamselfEat(move Lambda<int(int)> g, int n) { return g(n); }
+int lamselfNamed(int n) { return 1000; }
+
+Lambda<int(int)> lamselfMake(int step)
+{
+    string pad = "a" + "b";
+    Lambda<int(int)> count = (int n) => {
+        if (n == 0) return step + pad.length();
+        return count(n - 1) + step;
+    };
+    return count;
+}
+
+Lambda<U(U)> lamselfGeneric<U>(U step)
+{
+    Lambda<U(U)> sum = (U n) => { if (n == 0) return step; return sum(n - 1) + step; };
+    return sum;
+}
+
+bool testLamselfRecursion()
+{
+    bool result = true;
+    Lambda<int(int)> fib = (int n) => { if (n < 2) return n; return fib(n - 1) + fib(n - 2); };
+    result &= Test("lamself_declared", fib(10), 55);
+
+    Lambda<int(int)> later = default;
+    later = (int n) => { if (n < 2) return n; return later(n - 1) + later(n - 2); };
+    result &= Test("lamself_assigned", later(10), 55);
+
+    Lambda<int(int)> expr = (int n) => n < 2 ? n : expr(n - 1) + expr(n - 2);
+    result &= Test("lamself_expression_body", expr(10), 55);
+
+    static Lambda<int(int)> kept = (int n) => { if (n == 0) return 0; return kept(n - 1) + 2; };
+    result &= Test("lamself_static_local", kept(4), 8);
+
+    function<int(int)> thin = (int n) => { if (n < 2) return n; return thin(n - 1) + thin(n - 2); };
+    result &= Test("lamself_function_pointer", thin(10), 55);
+
+    Lambda<int(int)> text = (int n) => { if (n == 0) return 0; string s = "{text(n - 1)}x"; return s.length(); };
+    result &= Test("lamself_interpolated", text(3), 2);
+
+    // The variable being assigned hides a function of the same name, as any local does.
+    Lambda<int(int)> lamselfNamed = (int n) => { if (n == 0) return 7; return lamselfNamed(n - 1); };
+    result &= Test("lamself_over_function", lamselfNamed(2), 7);
+
+    lamselfEven = (int n) => { if (n == 0) return 1; return lamselfOdd(n - 1); };
+    lamselfOdd = (int n) => { if (n == 0) return 0; return lamselfEven(n - 1); };
+    result &= Test("lamself_mutual_globals", lamselfEven(10) * 10 + lamselfEven(7), 10);
+    return result;
+}
+
+// A parameter or an inner local of the same name is the parameter or the local, not the closure.
+bool testLamselfShadowed()
+{
+    bool result = true;
+    Lambda<int(int)> f = (int f) => f + 1;
+    result &= Test("lamself_shadow_parameter", f(3), 4);
+    Lambda<int(int)> g = (int n) => { int g = n * 2; return g; };
+    result &= Test("lamself_shadow_local", g(3), 6);
+    Lambda<int(int)> h = (int n) => { Lambda<int(int)> inner = (int h) => h * 10; return inner(n); };
+    result &= Test("lamself_shadow_nested_parameter", h(3), 30);
+    return result;
+}
+
+bool testLamselfEscapes()
+{
+    bool result = true;
+    {
+        Lambda<int(int)> made = lamselfMake(3);
+        result &= Test("lamself_returned", made(4), 17);
+        Lambda<int(int)> moved = move made;
+        result &= Test("lamself_moved", moved(2), 11);
+        LamselfBox box = default;
+        box.fn = moved;
+        moved = (int n) => 100;
+        result &= Test("lamself_field_after_rebind", box.fn(2) + moved(0), 111);
+        result &= Test("lamself_borrowed_argument", lamselfApply(box.fn, 1), 8);
+        list<Lambda<int(int)>> all;
+        all.add(move box.fn);
+        result &= Test("lamself_list_element", all[0](1), 8);
+        result &= Test("lamself_move_argument", lamselfEat(lamselfMake(5), 2), 17);
+    }
+    result &= Test("lamself_generic", lamselfGeneric<int>(3)(4), 15);
+    return result;
+}
+
+// LAMCAP phase 2: a literal lambda written where it leaves (return, global or static store, pointer
+// field, move argument) MOVES its owned captures into the env. Dtor kind counts real objects only: the
+// moved-from source shell is zero-filled (id 0) and runs the destructor too.
+int lamcapDtors = 0;
+struct LamcapDtor { int id = 0; LamcapDtor(int i) { id = i; } ~LamcapDtor() { if (id != 0) lamcapDtors++; } };
+struct LamcapPlain { int id = 0; };
+struct LamcapFnHolder { Lambda<int()> fn = default; };
+Lambda<int()> lamcapGlobal = default;
+int lamcapEat(move Lambda<int()> f) { return f(); }
+
+Lambda<int()> lamcapReturnDtor() { LamcapDtor x = LamcapDtor(7); return () => { return x.id; }; }
+void lamcapGlobalDtor() { LamcapDtor x = LamcapDtor(7); lamcapGlobal = () => { return x.id; }; }
+int lamcapStaticDtor() { static Lambda<int()> keep = default; LamcapDtor x = LamcapDtor(7); keep = () => { return x.id; }; return keep(); }
+int lamcapFieldDtor() { LamcapDtor x = LamcapDtor(7); LamcapFnHolder hold = default; LamcapFnHolder* p = &hold; p->fn = () => { return x.id; }; return p->fn(); }
+int lamcapMoveArgDtor() { LamcapDtor x = LamcapDtor(7); return lamcapEat(() => { return x.id; }); }
+
+bool testLamcapDtorAll()
+{
+    bool result = true;
+    lamcapDtors = 0;
+    { Lambda<int()> f = lamcapReturnDtor(); result &= Test("lamcap_dtor_return", f(), 7); }
+    result &= Test("lamcap_dtor_return_count", lamcapDtors, 1);
+    lamcapDtors = 0;
+    lamcapGlobalDtor();
+    result &= Test("lamcap_dtor_global", lamcapGlobal(), 7);
+    lamcapGlobal = default;
+    result &= Test("lamcap_dtor_global_count", lamcapDtors, 1);
+    lamcapDtors = 0;
+    result &= Test("lamcap_dtor_field", lamcapFieldDtor(), 7);
+    result &= Test("lamcap_dtor_field_count", lamcapDtors, 1);
+    lamcapDtors = 0;
+    result &= Test("lamcap_dtor_movearg", lamcapMoveArgDtor(), 7);
+    result &= Test("lamcap_dtor_movearg_count", lamcapDtors, 1);
+    return result;
+}
+
+// The static env lives for the program: its destructor must not run early.
+bool testLamcapDtorStatic()
+{
+    lamcapDtors = 0;
+    bool result = Test("lamcap_dtor_static", lamcapStaticDtor(), 7) != 0;
+    result &= Test("lamcap_dtor_static_live", lamcapDtors, 0);
+    return result;
+}
+
+Lambda<int()> lamcapReturnPlain() { LamcapPlain p = default; p.id = 7; return () => { return p.id; }; }
+void lamcapGlobalPlain() { LamcapPlain p = default; p.id = 7; lamcapGlobal = () => { return p.id; }; }
+int lamcapFieldPlain() { LamcapPlain p = default; p.id = 7; LamcapFnHolder hold = default; LamcapFnHolder* h = &hold; h->fn = () => { return p.id; }; return h->fn(); }
+int lamcapMoveArgPlain() { LamcapPlain p = default; p.id = 7; return lamcapEat(() => { return p.id; }); }
+int lamcapStaticPlain() { static Lambda<int()> keep = default; LamcapPlain p = default; p.id = 7; keep = () => { return p.id; }; return keep(); }
+
+bool testLamcapPlainAll()
+{
+    bool result = true;
+    { Lambda<int()> f = lamcapReturnPlain(); result &= Test("lamcap_plain_return", f(), 7); }
+    lamcapGlobalPlain();
+    result &= Test("lamcap_plain_global", lamcapGlobal(), 7);
+    lamcapGlobal = default;
+    result &= Test("lamcap_plain_field", lamcapFieldPlain(), 7);
+    result &= Test("lamcap_plain_movearg", lamcapMoveArgPlain(), 7);
+    result &= Test("lamcap_plain_static", lamcapStaticPlain(), 7);
+    return result;
+}
+
+Lambda<int()> lamcapReturnList() { list<int> xs = default; xs.add(7); return () => { return xs.count() * 10 + xs[0]; }; }
+void lamcapGlobalList() { list<int> xs = default; xs.add(7); lamcapGlobal = () => { return xs.count() * 10 + xs[0]; }; }
+int lamcapMoveArgList() { list<int> xs = default; xs.add(7); return lamcapEat(() => { return xs.count() * 10 + xs[0]; }); }
+int lamcapStaticList() { static Lambda<int()> keep = default; list<int> xs = default; xs.add(7); keep = () => { return xs.count() * 10 + xs[0]; }; return keep(); }
+
+// Balance-checked: every list block allocated in the body is freed exactly once.
+bool testLamcapListAll()
+{
+    bool result = true;
+    { Lambda<int()> f = lamcapReturnList(); result &= Test("lamcap_list_return", f() + f(), 34); }
+    lamcapGlobalList();
+    result &= Test("lamcap_list_global", lamcapGlobal(), 17);
+    lamcapGlobal = default;
+    result &= Test("lamcap_list_movearg", lamcapMoveArgList(), 17);
+    // The err_bond_lambda_escape pointer-field shapes: the closure reads the list it moved.
+    {
+        list<int> xs = default;
+        LamcapFnHolder h = default;
+        LamcapFnHolder* p = &h;
+        p->fn = () => { xs.add(1); return xs.count(); };
+        result &= Test("lamcap_list_field", h.fn() + h.fn(), 3);
+    }
+    {
+        list<int> xs = default;
+        LamcapFnHolder h = default;
+        LamcapFnHolder* p = &h;
+        (p->fn) = () => { xs.add(1); return xs.count(); };
+        result &= Test("lamcap_list_field_parenthesized", h.fn() + h.fn(), 3);
+    }
+    return result;
+}
+
+// Positive legs for the two shapes removed from err_bond_lambda_escape.cb and err_static_local_array_view.cb:
+// a literal stored to a global moves its capture; the global holds the closure and reads it through.
+struct LamcapEscBox { int n = default; };
+Lambda<int()> lamcapGlobalListFn = default;
+void lamcapGlobalEscapeBox() { LamcapEscBox b = LamcapEscBox(); b.n = 11; lamcapGlobal = () => { return b.n; }; }
+void lamcapGlobalListShape() { list<int> xs = default; lamcapGlobalListFn = () => { xs.add(1); return xs.count(); }; }
+
+bool testLamcapGlobalShapes()
+{
+    bool result = true;
+    lamcapGlobalEscapeBox();
+    result &= Test("lamcap_global_plain_shape", lamcapGlobal(), 11);
+    lamcapGlobal = default;
+    return result;
+}
+
+bool testLamcapGlobalListShape()
+{
+    lamcapGlobalListShape();
+    bool result = Test("lamcap_global_list_shape", lamcapGlobalListFn() + lamcapGlobalListFn(), 3) != 0;
+    lamcapGlobalListFn = default;
+    return result;
+}
+
+// Positive legs for the two pointer-field shapes removed from err_bond_lambda_escape.cb (escapeHeapHolder,
+// escapeUniqueHolderField): the closure is stored through a heap / unique pointer, read through it, freed once.
+struct LamcapUniqueOwner { unique LamcapFnHolder* holder = nullptr; };
+
+bool testLamcapHeapPointerHolder()
+{
+    list<int> xs = default;
+    LamcapFnHolder* h = new LamcapFnHolder;
+    h->fn = () => { xs.add(1); return xs.count(); };
+    bool result = Test("lamcap_heap_list_field", h->fn() + h->fn(), 3) != 0;
+    delete h;
+    return result;
+}
+
+bool testLamcapUniqueFieldHolder()
+{
+    list<int> xs = default;
+    LamcapUniqueOwner owner = default;
+    owner.holder = new LamcapFnHolder;
+    owner.holder->fn = () => { xs.add(1); return xs.count(); };
+    bool result = Test("lamcap_unique_field_list", owner.holder->fn() + owner.holder->fn(), 3) != 0;
+    owner.holder = nullptr;
+    return result;
+}
+
+// LAMR5: a local closure that shadows a global still binds the local; a closure held in a global is
+// deep-copied (not shared) when copied into a local.
+Lambda<int()> lamr5GlobalSrc = default;
+Lambda<int()> lamr5G = default;
+int lamr5ShadowPlain() { LamcapPlain s = default; s.id = 1; Lambda<int()> lamr5G = default; lamr5G = () => { return s.id; }; s.id = 5; return lamr5G() * 10 + s.id; }
+int lamr5ShadowDtor() { LamcapDtor s = LamcapDtor(1); Lambda<int()> lamr5G = default; lamr5G = () => { return s.id; }; s.id = 5; return lamr5G() * 10 + s.id; }
+void lamr5MakeGlobalSrc() { LamcapDtor x = LamcapDtor(7); lamr5GlobalSrc = () => { return x.id; }; }
+
+bool testLamr5Shadow()
+{
+    bool result = Test("lamr5_shadow_plain", lamr5ShadowPlain(), 55) != 0;
+    lamcapDtors = 0;
+    result &= Test("lamr5_shadow_dtor", lamr5ShadowDtor(), 55) != 0;
+    return result;
+}
+
+bool testLamr5GlobalCopy()
+{
+    lamcapDtors = 0;
+    lamr5MakeGlobalSrc();
+    Lambda<int()> h = lamr5GlobalSrc;
+    bool result = Test("lamr5_global_copy_local", h(), 7) != 0;
+    result &= Test("lamr5_global_copy_global", lamr5GlobalSrc(), 7) != 0;
+    lamr5GlobalSrc = default;
+    result &= Test("lamr5_global_copy_after_release", h(), 7) != 0;
+    h = default;
+    result &= Test("lamr5_global_copy_destroyed_twice", lamcapDtors, 2) != 0;
+    return result;
+}
+
+bool testLamcapListStatic()
+{
+    return Test("lamcap_list_static", lamcapStaticList(), 17) != 0;
+}
+
+// Read as a value inside its own body: a borrowing parameter gets the running closure (shared captures),
+// everything else an independent copy that outlives the call.
+bool testLamselfReadAsValue()
+{
+    bool result = true;
+    {
+        string pad = "ab" + "cd";
+        int calls = 0;
+        Lambda<int(int)> walk = (int n) => {
+            calls++;
+            if (n == 0) return calls;
+            return lamselfApply(walk, n - 1);
+        };
+        result &= Test("lamself_shared_through_argument", walk(3), 4);
+
+        Lambda<int(int)> keep = (int n) => { if (n == 5) lamselfKept = keep; return pad.length() + n; };
+        result &= Test("lamself_copy_stored", keep(5), 9);
+        Lambda<int(int)> local = (int n) => {
+            if (n == 0) return pad.length();
+            Lambda<int(int)> again = local;
+            return again(n - 1) + 1;
+        };
+        result &= Test("lamself_copy_local", local(3), 7);
+        Lambda<int(int)> outer = (int n) => {
+            if (n == 0) return pad.length();
+            Lambda<int(int)> down = (int m) => outer(m);
+            return down(n - 1) + 1;
+        };
+        result &= Test("lamself_nested_lambda", outer(3), 7);
+    }
+    result &= Test("lamself_kept_copy_outlives", lamselfKept(1), 5);
+    lamselfKept = default;
+    return result;
+}
+
+// A body that also assigns its own name still shares captured state until the assignment, and the
+// assignment holds for that call only.
+bool testLamselfRebindInBody()
+{
+    bool result = true;
+    string pad = "ab" + "cd";
+    int calls = 0;
+    Lambda<int(int)> f = default;
+    f = (int n) => { calls++; if (n == 0) return calls; if (n == 99) f = nullptr; return f(n - 1); };
+    result &= Test("lamself_rebound_shares_state", f(3) * 10 + f(0), 45);
+    Lambda<int(int)> g = default;
+    g = (int n) => {
+        if (n == 0) { g = (int m) => m + pad.length(); g = (int m) => m * 2 + pad.length(); return g(50); }
+        return g(n - 1);
+    };
+    result &= Test("lamself_rebound_owned", g(3) + g(1), 208);
+    Lambda<int(int)> h = default;
+    h = (int n) => {
+        if (n == 7) h = nullptr;
+        if (h == nullptr) return pad.length();
+        Lambda<int(int)> again = h;
+        return again(n + 1) + 1;
+    };
+    result &= Test("lamself_rebound_copied", h(5), 6);
+    Lambda<int(int)> p = default;
+    (p) = (int n) => { if (n == 0) return pad.length(); if (n == 3) (p) = (int m) => 8; return p(n == 3 ? 0 : n - 1); };
+    result &= Test("lamself_rebound_parens", p(3) * 10 + p(1), 84);
+    Lambda<int(int)> q = default;
+    q = (int n) => { if (n == 3) ((q)) = nullptr; q; _ = q; return q == nullptr ? -1 : pad.length(); };
+    result &= Test("lamself_rebound_parens_null", q(3) * 10 + q(1), -6);
+    T529BondedRes owner;
+    owner.value = 4;
+    Lambda<int(int)> r = default;
+    r = (int n) => { owner.value++; if (r == nullptr) return -1; r; return n; };
+    Lambda<bool(int)> isNull = default;
+    isNull = (int n) => { owner.value++; if (n == 1) isNull = nullptr; return isNull == nullptr; };
+    result &= Test("lamself_null_test_ref_capture", r(1) == 1 && isNull(1) && !isNull(0) && owner.value == 7, true);
+    return result;
+}
+
+// Setting the variable that holds a running or borrowed closure to nullptr leaves its captures alive.
+Lambda<void()> lamselfDone = default;
+int lamselfSeen = 0;
+struct LamselfButton { Lambda<void()> on = default; void clear() { on = nullptr; } void press(int n) { lamselfSeen = n; } };
+LamselfButton* lamselfButton = nullptr;
+int lamselfDropAndCall(Lambda<int(int)> g, int n)
+{
+    lamselfKept = nullptr;
+    string other = "012345678901234567" + "x";
+    return g(n) + other.length() - 19;
+}
+
+bool testLamselfClearedWhileRunning()
+{
+    bool result = true;
+    int id = 7;
+    lamselfDone = () => { lamselfDone = nullptr; string other = "0123" + "4567"; lamselfSeen += id + other.length() - 8; };
+    lamselfDone();
+    if (lamselfDone != nullptr) lamselfDone();
+    result &= Test("lamself_one_shot_global", lamselfSeen, 7);
+
+    string pad = "ab" + "cd";
+    LamselfButton button = default;
+    lamselfButton = &button;
+    button.on = () => { lamselfButton->clear(); string other = "01" + "23"; lamselfSeen = pad.length() * 10 + other.length(); };
+    button.on();
+    result &= Test("lamself_one_shot_field", lamselfSeen, 44);
+    result &= Test("lamself_one_shot_field_null", button.on == nullptr, true);
+
+    lamselfKept = (int n) => pad.length() + n;
+    result &= Test("lamself_cleared_while_borrowed", lamselfDropAndCall(lamselfKept, 1), 5);
+    return result;
+}
+
+// A still-null capture is fine in a body that does not always call it.
+bool testLamselfNullCaptureNotCalled()
+{
+    bool result = true;
+    Lambda<int()> late = default;
+    Lambda<int()> guarded = () => { if (lamselfPick(0) == 1) return late(); return 3; };
+    result &= Test("lamself_null_capture_branch", guarded(), 3);
+    Lambda<int(int)> odd = default;
+    Lambda<int(int)> even = default;
+    even = (int n) => { if (n == 0) return 1; return odd(n - 1); };
+    result &= Test("lamself_null_capture_after_return", even(0), 1);
+    Lambda<int(int)> either = (int n) => n == 0 ? 2 : odd(n - 1);
+    result &= Test("lamself_null_capture_ternary", either(0), 2);
+    Lambda<bool(int)> both = (int n) => n > 0 && odd(n) > 0;
+    result &= Test("lamself_null_capture_and", both(0), false);
+    LamselfButton* nobody = nullptr;
+    Lambda<int()> skipped = () => { nobody?.press(odd(1)); return 6; };
+    result &= Test("lamself_null_capture_null_receiver", skipped(), 6);
+    Lambda<int()> sized = () => (int)sizeof(odd(1));
+    result &= Test("lamself_null_capture_sizeof", sized(), 4);
+    return result;
+}
+
+// Passing the closure itself to a borrowing parameter copies nothing.
+struct LamselfRunner { int got = 0; LamselfRunner(Lambda<int(int)> g, int n) { got = g(n); } };
+int lamselfAllocs = 0;
+void lamselfCountAlloc(void* p, u64 size) { lamselfAllocs++; }
+bool testLamselfLendsWithoutCopy()
+{
+    string pad = "ab" + "cd";
+    Lambda<int(int)> walk = (int n) => { if (n == 0) return pad.length(); return lamselfApply(walk, n - 1); };
+    lamselfAllocs = 0;
+    __alloc_audit_hook = lamselfCountAlloc;
+    int value = walk(50);
+    __alloc_audit_hook = nullptr;
+    bool result = Test("lamself_lent_value", value, 4) && Test("lamself_lent_allocations", lamselfAllocs, 0);
+    Lambda<int(int)> boxed = (int n) => {
+        if (n == 0) return pad.length();
+        LamselfRunner* runner = new LamselfRunner(boxed, n - 1);
+        int got = runner.got;
+        delete runner;
+        return got;
+    };
+    lamselfAllocs = 0;
+    __alloc_audit_hook = lamselfCountAlloc;
+    value = boxed(3);
+    __alloc_audit_hook = nullptr;
+    return Test("lamself_lent_new", value * 10 + lamselfAllocs, 43) && result;
+}
+
+// A closure declared without an initializer is null; a moved-from one is live again once assigned.
+bool testLamselfNullAndRevived()
+{
+    bool result = true;
+    Lambda<int(int)> bare;
+    result &= Test("lamself_bare_is_null", bare == nullptr, true);
+    for (int i = 0; i < 3; i++)
+    {
+        Lambda<int(int)> each;
+        result &= Test("lamself_bare_in_loop", each == nullptr, true);
+        each = (int n) => n + i;
+        result &= Test("lamself_bare_assigned", each(1), i + 1);
+    }
+    Lambda<int(int)>[2] pair;
+    pair[1] = (int n) => n;
+    result &= Test("lamself_bare_array", pair[0] == nullptr && pair[1](6) == 6, true);
+
+    // Assigned on one path only, or guarded: no refusal.
+    if (lamselfPick(1) == 1) bare = (int n) => n * 3;
+    result &= Test("lamself_maybe_assigned", bare(2), 6);
+    Lambda<int(int)> unset = default;
+    int seen = unset != nullptr ? unset(1) : -1;
+    result &= Test("lamself_guarded", seen, -1);
+
+    {
+        string pad = "a" + "b";
+        Lambda<int(int)> f = (int n) => pad.length() + n;
+        Lambda<int(int)> old = move f;
+        f = (int n) => old(n) * 10;
+        result &= Test("lamself_revived_after_move", f(1), 30);
+        Lambda<int(int)> spare = default;
+        if (lamselfPick(1) == 1) { spare = move f; f = (int n) => n; }
+        result &= Test("lamself_revived_in_branch", f(8) + spare(1), 38);
+    }
+    return result;
+}
+
+Lambda<int(int)> cloretFactory(int base) { return (int n) => base + n; }
+Lambda<int(int)> cloretFactoryConditional(bool choose) {
+    return choose ? cloretFactory(30) : cloretFactory(40);
+}
+Lambda<int(int)> cloretValueCaptureConditional(bool choose) {
+    int base = 50;
+    Lambda<int(int)> left = (int n) => base + n;
+    int other = 60;
+    Lambda<int(int)> right = (int n) => other + n;
+    return choose ? left : right;
+}
+int cloretCallConditionalInPlace(bool choose) {
+    Lambda<int(int)> left = (int n) => n + 70;
+    Lambda<int(int)> right = (int n) => n + 80;
+    return (choose ? left : right)(2);
+}
+Lambda<int(int)> cloretNoncapturingConditional(bool choose) {
+    return choose ? ((int n) => n + 90) : cloretFactory(100);
+}
+Lambda<int(int)> cloretStringClosure(int base) {
+    string text = "ab" + "cd";
+    return (int n) => text.length() * 100 + base + n;
+}
+(Lambda<int(int)>, int) cloretTupleReturn(Lambda<int(int)> value) {
+    return (value, 1);
+}
+(Lambda<int(int)>, int) cloretLocalTupleReturn() {
+    Lambda<int(int)> value = cloretStringClosure(5);
+    return (value, 3);
+}
+(Lambda<int(int)>, int) cloretFreshTupleReturn() {
+    return (cloretStringClosure(6), 4);
+}
+Lambda<(Lambda<int(int)>, int)()> cloretCapturedTupleFactory() {
+    Lambda<int(int)> value = cloretStringClosure(6);
+    return () => (value, 7);
+}
+(T, int) cloretGenericTupleReturn<T>(T value) { return (value, 2); }
+int cloretGenericTupleCallOne<T>(T value) { return 5; }
+int cloretGenericTupleCallTwo<T>(T value, Lambda<int(int)> next) { return next(0); }
+int cloretTupleArgumentThenSiblingCall() {
+    Lambda<int(int)> value = cloretStringClosure(300);
+    return cloretGenericTupleCallOne((value, 1)) + value(2);
+}
+int cloretTupleArgumentBeforeSameArgument() {
+    Lambda<int(int)> value = cloretStringClosure(300);
+    return cloretGenericTupleCallTwo((value, 1), value);
+}
+struct CloretClosureBox { Lambda<int(int)> fn = default; };
+CloretClosureBox cloretBraceReturn(Lambda<int(int)> value) { return { fn = value }; }
+ (Lambda<int(int)>, int) cloretFieldTupleReturn(CloretClosureBox* box) {
+    return (box->fn, 5);
+}
+int cloretTupleClosureSurvivesSourceClear() {
+    Lambda<int(int)> source = cloretStringClosure(2);
+    (Lambda<int(int)> result, int tag) = cloretTupleReturn(source);
+    source = nullptr;
+    return result(0) + tag - 1;
+}
+int cloretGenericTupleClosureSurvivesSourceClear() {
+    Lambda<int(int)> source = cloretStringClosure(3);
+    (Lambda<int(int)> result, int tag) = cloretGenericTupleReturn<Lambda<int(int)>>(source);
+    source = nullptr;
+    return result(0) + tag - 2;
+}
+int cloretBraceClosureSurvivesSourceClear() {
+    Lambda<int(int)> source = cloretStringClosure(4);
+    CloretClosureBox result = cloretBraceReturn(source);
+    source = nullptr;
+    return result.fn(0);
+}
+int cloretLocalTupleClosureValue() {
+    auto result = cloretLocalTupleReturn();
+    return result.item_0(0) + result.item_1;
+}
+int cloretFreshTupleClosureValue() {
+    auto result = cloretFreshTupleReturn();
+    return result.item_0(0) + result.item_1;
+}
+int cloretFieldTupleClosureValue() {
+    CloretClosureBox box = default;
+    box.fn = cloretStringClosure(7);
+    auto result = cloretFieldTupleReturn(&box);
+    return result.item_0(0) + box.fn(0) + result.item_1;
+}
+int cloretCapturedTupleClosureValue() {
+    auto factory = cloretCapturedTupleFactory();
+    auto result = factory();
+    factory = nullptr;
+    return result.item_0(0) + result.item_1;
+}
+int cloretTupleDeclarationValue() {
+    Lambda<int(int)> value = cloretStringClosure(8);
+    (Lambda<int(int)>, int) tuple = (value, 1);
+    value = nullptr;
+    return tuple.item_0(0) + tuple.item_1;
+}
+int cloretNestedTupleDeclarationValue() {
+    Lambda<int(int)> value = cloretStringClosure(9);
+    ((Lambda<int(int)>, int), int) tuple = ((value, 1), 2);
+    value = nullptr;
+    return tuple.item_0.item_0(0) + tuple.item_0.item_1 + tuple.item_1;
+}
+(Lambda<int(int)>, int) cloretLocalTupleSiblingCall() {
+    Lambda<int(int)> value = cloretStringClosure(10);
+    return (value, value(1));
+}
+(Lambda<int(int)>, Lambda<int(int)>) cloretLocalTupleSiblingSelf() {
+    Lambda<int(int)> value = cloretStringClosure(10);
+    return (value, value);
+}
+(Lambda<int(int)>, Lambda<int(int)>) cloretLocalTupleSiblingMove() {
+    Lambda<int(int)> value = cloretStringClosure(10);
+    return (value, move value);
+}
+int cloretNamedTupleUnpackCopy() {
+    Lambda<int(int)> value = cloretStringClosure(11);
+    (Lambda<int(int)>, int) tuple = (value, 1);
+    value = nullptr;
+    (Lambda<int(int)> result, int tag) = tuple;
+    tuple.item_0 = nullptr;
+    return result(0) + tag;
+}
+int cloretWholeTupleCopy() {
+    Lambda<int(int)> value = cloretStringClosure(12);
+    (Lambda<int(int)>, int) tuple = (value, 2);
+    (Lambda<int(int)>, int) copied = tuple;
+    tuple.item_0 = nullptr;
+    (Lambda<int(int)> result, int tag) = copied;
+    return result(0) + tag;
+}
+(Lambda<int(int)>, int) cloretPassTupleByValue((Lambda<int(int)>, int) value) {
+    return value;
+}
+int cloretTupleByValueCopy() {
+    Lambda<int(int)> value = cloretStringClosure(13);
+    (Lambda<int(int)>, int) tuple = (value, 3);
+    (Lambda<int(int)>, int) copied = cloretPassTupleByValue(tuple);
+    tuple.item_0 = nullptr;
+    (Lambda<int(int)> result, int tag) = copied;
+    return result(0) + tag;
+}
+int cloretNestedTupleUnpackCopy() {
+    Lambda<int(int)> value = cloretStringClosure(14);
+    ((Lambda<int(int)>, int), int) tuple = ((value, 4), 5);
+    value = nullptr;
+    ((Lambda<int(int)>, int) inner, int tag) = tuple;
+    (Lambda<int(int)> result, int innerTag) = inner;
+    tuple.item_0.item_0 = nullptr;
+    return result(0) + innerTag + tag;
+}
+
 extern int main(int argc, char** argv)
 {
     // The tooling regression harness passes one argument and calls this twice. The second call
@@ -8836,6 +9472,59 @@ extern int main(int argc, char** argv)
     total++; passed += testAliasFn3PureCFlatAliases() ? 1 : 0;
     total++; passed += testLamcapInterpolatedCaptures() ? 1 : 0;
     total++; passed += testLamtGenericLambdaParams() ? 1 : 0;
+    // LAMSELF: a lambda that names its own target, null closures, revival after a move.
+    total++; passed += testLamselfRecursion() ? 1 : 0;
+    total++; passed += testLamselfShadowed() ? 1 : 0;
+    total++; passed += testLamselfEscapes() ? 1 : 0;
+    total++; passed += testLamselfReadAsValue() ? 1 : 0;
+    total++; passed += testLamselfRebindInBody() ? 1 : 0;
+    total++; passed += testLamselfClearedWhileRunning() ? 1 : 0;
+    total++; passed += testLamselfNullCaptureNotCalled() ? 1 : 0;
+    total++; passed += testLamselfLendsWithoutCopy() ? 1 : 0;
+    total++; passed += testLamselfNullAndRevived() ? 1 : 0;
+    total++; passed += Test("lamself_escape_balance", lamselfBalance(testLamselfEscapes), 0) ? 1 : 0;
+    total++; passed += Test("lamself_value_balance", lamselfBalance(testLamselfReadAsValue), 0) ? 1 : 0;
+    total++; passed += Test("lamself_rebind_balance", lamselfBalance(testLamselfRebindInBody), 0) ? 1 : 0;
+    total++; passed += Test("lamself_revive_balance", lamselfBalance(testLamselfNullAndRevived), 0) ? 1 : 0;
+    // LAMCAP: a literal that leaves moves struct / list captures into the env (phase 2).
+    total++; passed += testLamcapDtorAll() ? 1 : 0;
+    total++; passed += testLamcapDtorStatic() ? 1 : 0;
+    total++; passed += testLamcapPlainAll() ? 1 : 0;
+    total++; passed += Test("lamcap_list_balance", lamselfBalance(testLamcapListAll), 0) ? 1 : 0;
+    total++; passed += testLamcapGlobalShapes() ? 1 : 0;
+    total++; passed += testLamr5Shadow() ? 1 : 0;
+    total++; passed += testLamr5GlobalCopy() ? 1 : 0;
+    total++; passed += Test("lamcap_global_list_balance", lamselfBalance(testLamcapGlobalListShape), 0) ? 1 : 0;
+    total++; passed += Test("lamcap_heap_list_balance", lamselfBalance(testLamcapHeapPointerHolder), 0) ? 1 : 0;
+    total++; passed += Test("lamcap_unique_field_balance", lamselfBalance(testLamcapUniqueFieldHolder), 0) ? 1 : 0;
+    total++; passed += testLamcapListStatic() ? 1 : 0;
+    total++; passed += Test("cloret_conditional_factory", cloretFactoryConditional(true)(2), 32) ? 1 : 0;
+    total++; passed += Test("cloret_value_capture_conditional", cloretValueCaptureConditional(false)(2), 62) ? 1 : 0;
+    total++; passed += Test("cloret_call_conditional_in_place", cloretCallConditionalInPlace(true), 72) ? 1 : 0;
+    total++; passed += Test("cloret_noncapturing_conditional", cloretNoncapturingConditional(true)(2), 92) ? 1 : 0;
+    total++; passed += Test("cloret_tuple_closure_copy", cloretTupleClosureSurvivesSourceClear(), 402) ? 1 : 0;
+    total++; passed += Test("cloret_generic_tuple_closure_copy", cloretGenericTupleClosureSurvivesSourceClear(), 403) ? 1 : 0;
+    total++; passed += Test("cloret_brace_closure_copy", cloretBraceClosureSurvivesSourceClear(), 404) ? 1 : 0;
+    total++; passed += Test("cloret_local_tuple_return", cloretLocalTupleClosureValue(), 408) ? 1 : 0;
+    total++; passed += Test("cloret_fresh_tuple_return", cloretFreshTupleClosureValue(), 410) ? 1 : 0;
+    total++; passed += Test("cloret_field_tuple_return_copy", cloretFieldTupleClosureValue(), 819) ? 1 : 0;
+    total++; passed += Test("cloret_captured_tuple_return_copy", cloretCapturedTupleClosureValue(), 413) ? 1 : 0;
+    total++; passed += Test("cloret_tuple_declaration_copy", cloretTupleDeclarationValue(), 409) ? 1 : 0;
+    total++; passed += Test("cloret_nested_tuple_declaration_copy", cloretNestedTupleDeclarationValue(), 412) ? 1 : 0;
+    total++; passed += Test("cloret_tuple_argument_then_sibling_call", cloretTupleArgumentThenSiblingCall(), 707) ? 1 : 0;
+    total++; passed += Test("cloret_tuple_argument_before_same_argument", cloretTupleArgumentBeforeSameArgument(), 700) ? 1 : 0;
+    (Lambda<int(int)> siblingCall, int siblingCallValue) = cloretLocalTupleSiblingCall();
+    total++; passed += Test("cloret_local_tuple_sibling_call", siblingCall(0) + siblingCallValue, 821) ? 1 : 0;
+    (Lambda<int(int)> siblingA, Lambda<int(int)> siblingB) = cloretLocalTupleSiblingSelf();
+    total++; passed += Test("cloret_local_tuple_sibling_self", siblingA(0) + siblingB(1), 821) ? 1 : 0;
+    (Lambda<int(int)> movedSiblingA, Lambda<int(int)> movedSiblingB) = cloretLocalTupleSiblingMove();
+    total++; passed += Test("cloret_local_tuple_sibling_move", movedSiblingA(0) + movedSiblingB(1), 821) ? 1 : 0;
+    total++; passed += Test("cloret_named_tuple_unpack_copy", cloretNamedTupleUnpackCopy(), 412) ? 1 : 0;
+    total++; passed += Test("cloret_whole_tuple_copy", cloretWholeTupleCopy(), 414) ? 1 : 0;
+    total++; passed += Test("cloret_tuple_by_value_copy", cloretTupleByValueCopy(), 416) ? 1 : 0;
+    total++; passed += Test("cloret_nested_tuple_unpack_copy", cloretNestedTupleUnpackCopy(), 423) ? 1 : 0;
+    total++; passed += Test("cloret_tuple_param_twice", cloretTupleClosureSurvivesSourceClear()
+        + cloretTupleClosureSurvivesSourceClear(), 804) ? 1 : 0;
 
     printf("Function pointer / lambda tests: %d/%d passed.\n", passed, total);
     return passed == total ? 0 : 1;

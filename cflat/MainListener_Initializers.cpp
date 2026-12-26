@@ -2515,9 +2515,7 @@ bool MainListener::EmitOneFieldInit(
             else if (arrayFieldStore && !nullOrLiteral
                 && (rightNV.TypeAndValue.ConstArraySize > 0 || rightNV.TypeAndValue.IsArrayView))
             {
-                auto* destArrTy = llvm::dyn_cast_or_null<llvm::ArrayType>(compiler->GetType(fieldType));
-                if (destArrTy == nullptr) return false;
-                EmitFixedArrayValueCopy(errCtx, fieldType, gep, destArrTy, val,
+                RefuseFixedArraySource(errCtx, fieldType,
                                         rightNV.TypeAndValue.TypeName,
                                         rightNV.TypeAndValue.Pointer,
                                         rightNV.TypeAndValue.ElemPointer,
@@ -4580,7 +4578,36 @@ void MainListener::EmitFieldInitializer(
                 rightNV = ParseAssignmentExpressionNamed(fi->assignmentExpression(0));
             }
             else
+            {
+                WholeArrayMoveScope arrayMove(*this, fi->assignmentExpression(0),
+                    initField != nullptr && initField->ConstArraySize > 0);
                 rightNV = ParseAssignmentExpressionNamed(fi->assignmentExpression(0));
+            }
+            // `{ f = a }` with f a whole fixed array: the one-field struct's construction of f.
+            if (initField != nullptr && initField->ConstArraySize > 0 && !initField->IsArrayView
+                && !initField->IsAlias && !initField->IsSimd && !initField->IsFlexibleArrayMember)
+                SpillReturnedArrayField(rightNV);
+            if (LLVMBackend::TypeAndValue sourceType; initField != nullptr
+                && initField->ConstArraySize > 0 && !initField->IsArrayView && !initField->IsAlias
+                && !initField->IsSimd && !initField->IsFlexibleArrayMember)
+                if (llvm::Value* sourceStorage = nullptr;
+                    NamesWholeFixedArray(rightNV, sourceType, sourceStorage))
+                {
+                    auto* slot = sd.IsUnion ? structPtr
+                        : compiler->CreateCxxFieldGEP(sd, structPtr, initFieldIndex, fieldName + "_array_init");
+                    StoreWholeFixedArray(fi, *initField, slot, rightNV,
+                        destinationIsFresh ? WholeArrayStore::Field : WholeArrayStore::FieldReplace);
+                    compiler->EndCastOccurrence(savedCastOcc);
+                    if (destinationIsFresh && !LLVMBackend::FixedArrayElementIsAddress(*initField))
+                    {
+                        llvm::Type* elemType = nullptr;
+                        const uint64_t count = LLVMBackend::PeelFixedArrayType(
+                            compiler->GetType(*initField), elemType);
+                        compiler->NoteUnwindArrayPrefix(slot, elemType,
+                            compiler->builder->getInt64(count), initField->TypeName);
+                    }
+                    continue;
+                }
             if (initField != nullptr)
                 GuardRawPointerIntoOwningTempField(
                     rightNV, *initField, true, initField->IsAlias, fieldName, fi);
@@ -5909,14 +5936,181 @@ std::string MainListener::OwningWholeArrayCopyError(antlr4::ParserRuleContext* c
                                                     const LLVMBackend::TypeAndValue& tv)
 {
     return std::format("cannot copy or move a whole fixed array '{}' - its element type '{}' owns "
-        "a resource. Assign the elements one by one instead.",
+        "a resource and has no copy. Use 'move' on the source array, or move its elements one by one.",
         DescribeArrayShape(tv), SpellType(*Compiler(ctx), tv));
 }
 
-void MainListener::EmitFixedArrayValueCopy(antlr4::ParserRuleContext* ctx,
+bool MainListener::NamesWholeFixedArray(const LLVMBackend::NamedVariable& nv,
+                                        LLVMBackend::TypeAndValue& type, llvm::Value*& storage)
+{
+        type = LLVMBackend::RowAsFixedArray(nv.TypeAndValue);
+        if (type.ConstArraySize == 0 || type.IsArrayView || type.IsFlexibleArrayMember
+            || type.IsZeroLengthArrayMember || type.IsIncompleteArrayGlobal)
+            return false;
+        storage = nv.Storage;
+        if (storage == nullptr && nv.Primary != nullptr && nv.Primary->getType()->isPointerTy()
+            && !llvm::isa<llvm::Constant>(nv.Primary))
+            storage = nv.Primary;
+        return storage != nullptr
+            && llvm::isa_and_nonnull<llvm::ArrayType>(compilerLLVM->GetType(type));
+}
+
+bool MainListener::StoreWholeFixedArray(antlr4::ParserRuleContext* ctx,
+        const LLVMBackend::TypeAndValue& destType, llvm::Value* dest,
+        const LLVMBackend::NamedVariable& source, WholeArrayStore kind,
+        const LLVMBackend::NamedVariable* destNV)
+{
+        auto* compiler = Compiler(ctx);
+        LLVMBackend::TypeAndValue sourceType;
+        llvm::Value* sourceStorage = nullptr;
+        if (!NamesWholeFixedArray(source, sourceType, sourceStorage)) return false;
+        const bool assign = kind == WholeArrayStore::Assign || kind == WholeArrayStore::FieldReplace;
+        const std::string destText = DescribeArrayShape(destType);
+        const std::string sourceText = DescribeArrayShape(sourceType);
+        const bool sameElement = compiler->ResolveTypeAlias(sourceType.TypeName)
+                == compiler->ResolveTypeAlias(destType.TypeName)
+            && FixedArrayElementStars(sourceType) == FixedArrayElementStars(destType)
+            && sourceType.IsSimd == destType.IsSimd
+            && (!destType.IsFunctionPointer || destText == sourceText);
+        if (!sameElement || sourceType.ConstArraySize != destType.ConstArraySize
+            || sourceType.Rare.get().ConstInnerDimensions != destType.Rare.get().ConstInnerDimensions)
+        {
+            if (kind == WholeArrayStore::Assign)
+                LogErrorContext(ctx, std::format(
+                    "cannot assign fixed array '{}' from '{}' - a fixed-array copy requires "
+                    "identical element type and extents", destText, sourceText));
+            else
+                LogErrorContext(ctx, std::format(
+                    "cannot initialize fixed array '{}' from '{}' - a fixed-array copy requires "
+                    "identical element type and extents", destText, sourceText));
+            return false;
+        }
+
+        // A moved source was checked where `move` read it.
+        if (!source.IsExplicitMove) CheckMovedValueRead(source, sourceStorage);
+        const std::string& elem = destType.TypeName;
+        const bool address = LLVMBackend::FixedArrayElementIsAddress(destType);
+        const bool plain = compiler->FixedArrayElementIsPlain(destType);
+        const bool runsCxx = !plain && compiler->FixedArrayElementRunsCxx(elem);
+        // An array field of a temporary this statement owns hands its elements over.
+        const bool useMove = source.IsExplicitMove
+            || (source.FromOwningTempField && source.MovableTempField)
+            || (runsCxx && compiler->IsFieldOfOwnedStructTemp(sourceStorage, source.Primary));
+        if (address)
+        {
+            // The conversion rules of one element: `const T*` elements never become `T*` ones.
+            LLVMBackend::NamedVariable sourceElement;
+            sourceElement.TypeAndValue = sourceType;
+            LLVMBackend::TypeAndValue destElement = destType;
+            for (auto* element : { &sourceElement.TypeAndValue, &destElement })
+            {
+                element->ConstArraySize = 0;
+                if (element->Rare.engaged()) element->Rare.mut().ConstInnerDimensions.clear();
+            }
+            if (!destType.IsFunctionPointer && !destType.IsInterface)
+            {
+                const std::string destName = destNV == nullptr ? destType.VariableName
+                    : !destNV->FieldName.empty() ? destNV->FieldName.get() : destNV->CallerName.get();
+                if (RejectConstRecordPointeeStore(ctx, destElement, sourceElement, "array element", destName))
+                    return false;
+                // The check reads the const levels off the loaded element; the load is for it alone.
+                auto& builder = *compiler->builder;
+                std::vector<llvm::Value*> first(2 + sourceType.Rare.get().ConstInnerDimensions.size(),
+                                                builder.getInt64(0));
+                auto* slot = builder.Insert(llvm::GetElementPtrInst::CreateInBounds(
+                    compiler->GetType(sourceType), sourceStorage, first, "array.const.slot"));
+                auto* loaded = builder.CreateLoad(builder.getPtrTy(), slot, "array.const.elem");
+                const bool rejected = RejectConstDiscardingConversion(ctx, sourceElement, loaded, destElement);
+                loaded->eraseFromParent();
+                slot->eraseFromParent();
+                if (rejected) return false;
+            }
+        }
+        if (!address && !source.IsExplicitMove && compiler->IsImmovableType(elem))
+        {
+            LogErrorContext(ctx, std::format(
+                "cannot copy fixed array '{}': its element type is [immovable], so an element may not be "
+                "copied or moved (construct the elements in place instead)", sourceText));
+            return false;
+        }
+        if (!plain)
+        {
+            // The struct-valued store checks; only the presence and class of the value are read.
+            auto* value = llvm::UndefValue::get(compiler->builder->getInt8Ty());
+            if (destNV != nullptr && RejectStoreIntoBorrowedField(compiler, *destNV, ctx)) return false;
+            const bool toField = kind == WholeArrayStore::Field || kind == WholeArrayStore::FieldReplace
+                || (destNV != nullptr && !destNV->FieldName.empty());
+            if (toField ? RejectAliasStoreIntoField(source, value, ctx)
+                        : sourceStorage != dest && RejectAliasBorrowAdoption(source, value,
+                              "an owning variable", ctx))
+                return false;
+            if (!useMove && !compiler->IsForeignNontrivialCxxClass(elem)
+                && !compiler->IsCopyableType(elem))
+            {
+                LogErrorContext(ctx, OwningWholeArrayCopyError(ctx, sourceType));
+                return false;
+            }
+        }
+
+        auto* arrayType = compiler->GetType(destType);
+        compiler->SetCurrentDebugLocation(ctx->getStart()->getLine());
+        // Both sides spell one slot (`a = a`, `p.h = p.h`, `h = h` in a method).
+        const bool sameSlotSpelled = destNV != nullptr && (dest == sourceStorage
+            || (destNV->CallerName == source.CallerName && destNV->FieldName == source.FieldName
+                && destNV->FieldPathText == source.FieldPathText && destNV->MovePathKey == source.MovePathKey
+                && (!destNV->FieldName.empty()
+                    || (!destNV->TypeAndValue.VariableName.empty()
+                        && destNV->TypeAndValue.VariableName == source.TypeAndValue.VariableName))));
+        auto emit = [&](bool live) {
+            return compiler->EmitWholeFixedArrayStore(destType, arrayType, dest, sourceStorage, live,
+                useMove, sameSlotSpelled, assign ? "in fixed-array assignment" : "in fixed-array initialization");
+        };
+        const bool wholeVariable = destNV != nullptr && !destNV->CallerName.empty()
+            && destNV->FieldName.empty() && !destNV->IsElementAccess;
+        // A released array (`_ = move a;`) holds destroyed C++ objects: they are constructed, not assigned.
+        llvm::Value* liveFlag = assign && runsCxx && wholeVariable
+            ? destNV->RarePtrs.get().ConditionalDropFlag : nullptr;
+        bool emitted = true;
+        if (liveFlag != nullptr)
+        {
+            auto* liveBlock = compiler->CreateBasicBlock("array.assign.live");
+            auto* rawBlock = compiler->CreateBasicBlock("array.assign.raw");
+            auto* joinBlock = compiler->CreateBasicBlock("array.assign.join");
+            compiler->CreateConditionJump(compiler->builder->CreateLoad(
+                compiler->builder->getInt1Ty(), liveFlag, "array.assign.livef"), liveBlock, rawBlock);
+            compiler->SwitchToBlock(liveBlock);
+            emitted = emit(true);
+            if (compiler->IsInsertBlockLive()) compiler->CreateJump(joinBlock);
+            compiler->SwitchToBlock(rawBlock);
+            emitted = emit(false) && emitted;
+            if (compiler->IsInsertBlockLive()) compiler->CreateJump(joinBlock);
+            compiler->SwitchToBlock(joinBlock);
+        }
+        else
+            emitted = emit(assign && !(runsCxx && wholeVariable && destNV->ExplicitlyMovedNull));
+        if (!emitted)
+        {
+            LogErrorContext(ctx, std::format("cannot {} fixed array '{}' element by element",
+                                             useMove ? "move" : "copy", sourceText));
+            return false;
+        }
+        // A row of a temporary's array field was moved out of the spilled copy: the temporary
+        // still owns those elements, so they are emptied there too.
+        if (useMove && !runsCxx && source.FromOwningTempField && source.MovableTempField)
+            compiler->ClearMovableTempField(source.RarePtrs.get().MoveTempStructType,
+                source.RarePtrs.get().MoveTempStructAlloca, source.RarePtrs.get().MoveTempFieldIndex,
+                arrayType, source.TernaryTempAlreadyRegistered);
+        // The destination is live again.
+        if (wholeVariable)
+        {
+            compiler->MarkVariableUnmoved(destNV->CallerName);
+            compiler->MarkVariableNotExplicitlyMovedNull(destNV->CallerName);
+        }
+        return true;
+}
+
+void MainListener::RefuseFixedArraySource(antlr4::ParserRuleContext* ctx,
                                  const LLVMBackend::TypeAndValue& destTV,
-                                 llvm::Value* destAlloc, llvm::ArrayType* destArrTy,
-                                 llvm::Value* srcPtr,
                                  const std::string& srcTypeName, bool srcPointer,
                                  bool srcElemPointer, int srcPointerDepth,
                                  uint64_t srcConstArraySize,
@@ -5955,23 +6149,9 @@ void MainListener::EmitFixedArrayValueCopy(antlr4::ParserRuleContext* ctx,
             return;
         }
 
-        // A memcpy of elements that own a resource would hand the same pointer to two arrays'
-        // scope-exit destructors (both run element-wise), so it is a double free. There is no
-        // element-wise copy constructor to fall back on, so reject rather than emit one. An
-        // array OF POINTERS (destStars > 0) is exempt: its elements are addresses, which the
-        // language already lets two variables hold, and no destructor runs over them.
-        if (destStars == 0 && compiler->IsOwningValueType(destTV.TypeName))
-        {
-            LogErrorContext(ctx, std::format(
-                "cannot copy fixed array '{}' - element type '{}' owns a resource, so a bitwise "
-                "copy would let both arrays destruct it. Copy the elements explicitly.",
-                destText, SpellType(*compiler, destTV)));
-            return;
-        }
-
-        uint64_t bytes = compiler->module->getDataLayout().getTypeAllocSize(destArrTy);
-        compiler->builder->CreateMemCpy(destAlloc, llvm::MaybeAlign(), srcPtr,
-                                        llvm::MaybeAlign(), bytes);
+        LogErrorContext(ctx, std::format(
+            "cannot copy fixed array '{}' from this expression - it does not name an array in memory. "
+            "Bind the array to a local first.", destText));
     }
 
 void MainListener::EmitFixedArrayDefaultInit(llvm::Value* arrAlloc, const LLVMBackend::TypeAndValue& tv,

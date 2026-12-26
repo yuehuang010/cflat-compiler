@@ -35,3 +35,23 @@ extern int main() {
 master e00e61cbb: `lf=3: 1 inf 2.5 lc=0 lin=3: 4 0 6 k=5`. Expected (per the scalar skip rule): `lc=2`, `lin=2: 4 6`;
 `1e40` into float is a separate decision (skip vs inf).
 Full probe (all list kinds, JSON + XML): scratch/repro_keep/jsonfix/scratch/jsonfix_review6/m1.cb.
+
+## Rulings 2026-12-16 (items 1 and 3)
+
+RULED 2026-12-16 (Fable, delegated by the maintainer; SPIKE - 8 pinned legs skip, 1 inserts; veto open), item 1: a `list<struct>`
+element that is not a JSON object (a number, string, array or `null`) is SKIPPED, like a non-fitting element of every other list
+kind; the list never holds an element the document did not supply. Rejected: the default-struct insert (keeps positions, but a
+fabricated element cannot be told from a real default one, and it is the only list kind that does it). Test consequence: leg
+`fromJson_wrongkind_list_elem` (Test/test_reflect.cb, document `[1, {"a": 2}, null]`) flips from 32 (count 3) to count 1 with
+`lin[0].a == 2`; the repro above prints `lin=2: 4 6`. Same rule for fromXml. NOT decided: an error channel for skipped elements.
+
+RULED 2026-12-16 (Fable, delegated by the maintainer; DEFAULT - one rule for "does not fit", the integer one; veto open), item
+3: a FINITE number whose value is outside the finite range of a `float` target does not fit: the list element is skipped and a
+scalar field keeps its default, exactly as an out-of-range integer does (legs fromJson_list_int_skip / fromJson_list_i64_skip).
+Rejected: storing `inf` (a finite document value silently becomes a non-finite one). Precision loss stays accepted (`0.1`).
+Test consequence: the repro prints `lf=2: 1 2.5`; a `float` field given `1e40` keeps its default. XML `INF` / `NaN` spellings
+still read as those values. NOT decided: a literal that overflows `double` itself (`1e400`).
+
+Measured 2026-12-16: pinned skip legs in Test/test_reflect.cb 1066-1084 (fromJson_list_i64_skip, _int_skip, _u64_skip,
+_bool_string_skip, _nested_skip, fromXml_list_skip, fromJson_list_enum_char_long_skip, fromJson_list_ulong_struct_skip); the
+one insert leg is line 1010. Wrong-kind scalar FIELDS already keep their default (fromJson_wrongkind_scalar, line 1019).

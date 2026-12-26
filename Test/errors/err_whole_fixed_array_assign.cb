@@ -1,12 +1,6 @@
-// Assigning to a WHOLE fixed array (not an element) is unsupported. Every spelling was
-// already broken: a non-literal RHS reached an invalid ptr -> [N x T] bitcast and failed
-// module verification, while a string literal folded that cast into a ConstantExpr the
-// verifier does not check - which miscompiled to garbage, or crashed the compiler in
-// SelectionDAG on an indexed read. Element assignment (`b[i] = ...`) is unaffected.
+// Whole fixed-array assignment from a fixed array of the same type is element-wise (ruling
+// 2026-12-16; value legs in Test/test_basic.cb, testWholeFixedArrayAssign).
 import "string.cb";
-expect_error("assignment to a whole fixed array 'int[3]' is not supported") {
-    void f() { int[3] a = default; int[3] b = default; b = a; }
-}
 
 // A fixed-array receiver must not decay to its element type during method lookup.
 expect_error("no overload of 'length' matches the given arguments") {
@@ -46,10 +40,101 @@ expect_error("no overload of 'area' matches the given arguments") {
     }
 }
 
-// A union's ARRAY ARM is still a whole fixed array, so the whole-array reject covers it.
-// The remedy must name the receiver AS WRITTEN ('u.a'), not the base variable 'u' - an
-// element write into a union array field is legal and is a value leg in test_basic.cb.
-union WholeArmUnion { int[3] a; char[12] b; };
-expect_error("assign its elements ('u.a[i] = ...')") {
-    void g() { WholeArmUnion u = default; WholeArmUnion v = default; u.a = v.a; }
+// A moved array is moved as a whole, like a moved struct: every later read is refused.
+struct WholeDt { int v = default; ~WholeDt() { } };
+expect_error("use of moved variable 'x'") {
+    void readAfterDeclMove() { int[2] x = default; int[2] y = move x; int r = x[1]; }
+}
+expect_error("use of moved variable 'x'") {
+    void readAfterAssignMove() { WholeDt[2] x = default; WholeDt[2] y = default; y = move x; int r = x[1].v; }
+}
+expect_error("use of moved variable 'x'") {
+    void copyAfterMove() { string[2] x = default; string[2] y = move x; y = x; }
+}
+expect_error("use of moved variable 'x'") {
+    void conditionalMove(bool c) { WholeDt[2] x = default; WholeDt[2] y = default; if (c) { y = move x; } int r = x[1].v; }
+}
+
+// The variable itself holds the elements, so a pointer or a view cannot take them over.
+expect_error("cannot 'move' the fixed array 'string[2]' into a pointer or an array view") {
+    void moveIntoView() { string[2] x = default; string[] v = move x; }
+}
+expect_error("cannot 'move' the fixed array 'WholeDt[2]' into a pointer or an array view") {
+    void moveIntoPointer() { WholeDt[2] x = default; WholeDt* p = nullptr; p = move x; }
+}
+expect_error("cannot 'move' the fixed array 'string[2]' into a pointer or an array view") {
+    void moveIntoAuto() { string[2] x = default; auto e = move x; }
+}
+
+// The refusals of a struct source hold for an array source.
+expect_error("cannot store an 'alias' value 'p' into an owning variable; it borrows storage it does not own") {
+    void copyFromAlias() { WholeDt[2] x = default; alias WholeDt[2] p = x; WholeDt[2] y = p; }
+}
+struct WholeHolder { WholeDt[2] h = default; };
+expect_error("cannot assign owning field 'WholeHolder.h' of borrowed parameter 'p'") {
+    void storeIntoBorrowed(WholeHolder p) { WholeDt[2] x = default; p.h = x; }
+}
+expect_error("cannot assign fixed array 'int[3]' from 'int[2]' - a fixed-array copy requires identical element type and extents") {
+    void otherExtent() { int[2] x = default; int[3] y = default; y = x; }
+}
+expect_error("cannot assign this value to the whole fixed array 'int[2]' - the right side must name another 'int[2]'") {
+    void joinSource(bool c) { int[2] x = default; int[2] w = default; int[2] y = default; y = c ? x : w; }
+}
+
+// Each element converts as `q[0] = p[0]` does: a const pointee never becomes a writable one.
+struct WholePointers { int*[2] h = default; };
+struct WholeConstPointers { const int*[2] c = default; };
+const int*[2] wholeConstGlobal = default;
+expect_error("cannot convert '(const int)*' to 'int*': the conversion discards const") {
+    void constElement() { const int*[2] p = default; int*[2] q = default; q[0] = p[0]; }
+}
+expect_error("cannot convert '(const int)*' to 'int*': the conversion discards const") {
+    void constDeclCopy() { const int*[2] p = default; int*[2] q = p; }
+}
+expect_error("cannot convert '(const int)*' to 'int*': the conversion discards const") {
+    void constBraceCopy() { const int*[2] p = default; WholePointers q = { h = p }; }
+}
+expect_error("cannot convert '(const int)*' to 'int*': the conversion discards const") {
+    void constFieldSource() { WholeConstPointers p = default; int*[2] q = default; q = p.c; }
+}
+expect_error("cannot convert '(const int)*' to 'int*': the conversion discards const") {
+    void constGlobalSource() { int*[2] q = default; q = wholeConstGlobal; }
+}
+expect_error("cannot convert '(const string)*' to 'string*': the conversion discards const") {
+    void constStringPointee() { const string*[2] p = default; string*[2] q = p; }
+}
+expect_error("cannot convert '(const char)*' to 'char*': the conversion discards const") {
+    void constCharPointee() { const char*[2] p = { "ab", "cd" }; char*[2] q = p; }
+}
+expect_error("cannot convert '(const int*)*' to 'int**': the conversion discards const") {
+    void constInnerLevel() { const int**[2] p = default; int**[2] q = p; }
+}
+expect_error("cannot convert '(const int)*' to 'int*': the conversion discards const") {
+    void constRows() { const int*[2][3] p = default; int*[2][3] q = p; }
+}
+void addsConst() { int*[2] q = default; const int*[2] c = q; WholeConstPointers w = { c = q }; }
+
+// `p?.h` is a value that may be null, as the scalar `p?.k` is.
+struct WholeMaybe { WholeDt[2] h = default; int[2] i = default; int k = default; };
+expect_error("Left side of assignment is not an addressable lvalue.") {
+    void maybeScalar(WholeMaybe* p) { p?.k = 3; }
+}
+expect_error("Left side of assignment is not an addressable lvalue.") {
+    void maybeCopy(WholeMaybe* p) { WholeDt[2] x = default; p?.h = x; }
+}
+expect_error("Left side of assignment is not an addressable lvalue.") {
+    void maybeMove(WholeMaybe* p) { WholeDt[2] x = default; p?.h = move x; }
+}
+expect_error("Left side of assignment is not an addressable lvalue.") {
+    void maybePlain(WholeMaybe* p) { int[2] x = default; (p?.i) = x; }
+}
+int maybeRead(WholeMaybe* p) { int[2] x = p?.i; x = p?.i; return x[1]; }
+
+// Reported when the loop closes, so the expectation is armed ahead of the function.
+expect_error("use of moved variable 'loopSource' (moved on an earlier loop iteration)");
+extern int main()
+{
+    WholeDt[2] loopSource = default; WholeDt[2] y = default;
+    for (int i = 0; i < 2; i++) { y = move loopSource; }
+    return 0;
 }

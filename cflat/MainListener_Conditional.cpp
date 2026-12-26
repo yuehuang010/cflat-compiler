@@ -4224,6 +4224,63 @@ static bool IsPlainAssignmentSource(antlr4::tree::ParseTree* node)
     return false;
 }
 
+// Where an owned-join source lands: 0 = not one; 1 = plain `=` to a whole variable;
+// 2 = plain `=` to a member/element; 3 = a named brace field (`{ f = join }`).
+static int OwnedJoinSourceKind(antlr4::tree::ParseTree* node,
+        const std::function<bool(CFlatParser::CastExpressionContext*)>& isSameTypeCast)
+{
+    auto* cur = node;
+    while (cur != nullptr && cur->parent != nullptr)
+    {
+        auto* parent = TreeAs<antlr4::ParserRuleContext>(cur->parent);
+        if (parent == nullptr) return 0;
+        if (auto* field = RuleAs<CFlatParser::FieldInitContext>(parent); field != nullptr)
+            return field->Identifier() != nullptr && field->Colon() == nullptr
+                && field->assignmentExpression().size() == 1 && field->assignmentExpression(0) == cur
+                ? 3 : 0;
+        if (auto* asg = RuleAs<CFlatParser::AssignmentExpressionContext>(parent);
+            asg != nullptr && asg->assignmentOperator() != nullptr)
+        {
+            if (asg->assignmentExpression() != cur || asg->assignmentOperator()->getStart()->getType()
+                    != CFlatParser::Assign || asg->unaryExpression() == nullptr)
+                return 0;
+            auto* postfix = asg->unaryExpression()->postfixExpression();
+            return postfix != nullptr && postfix->children.size() > 1 ? 2 : 1;
+        }
+        if (auto* cast = RuleAs<CFlatParser::CastExpressionContext>(parent);
+            cast != nullptr && cast->castTypeName() != nullptr && cast->castExpression() == cur
+            && isSameTypeCast(cast))
+        {
+            cur = parent;
+            continue;
+        }
+        if (RuleAs<CFlatParser::AssignmentExpressionContext>(parent) == nullptr
+            && RuleAs<CFlatParser::PrimaryExpressionContext>(parent) == nullptr)
+        {
+            if (parent->children.size() != 1) return 0;
+        }
+        cur = parent;
+    }
+    return 0;
+}
+
+// A tuple literal arm (`(N(5), 1)`, parentheses included) is a temporary: its elements own their values.
+static bool IsTupleLiteralArmTree(antlr4::tree::ParseTree* node)
+{
+    for (auto* cur = node; cur != nullptr;)
+    {
+        if (RuleAs<CFlatParser::TupleExpressionContext>(cur) != nullptr) return true;
+        auto* rule = TreeAs<antlr4::ParserRuleContext>(cur);
+        if (rule == nullptr) return false;
+        if (rule->children.size() == 1) { cur = rule->children.front(); continue; }
+        auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(rule);
+        if (primary == nullptr || primary->expression() == nullptr || primary->children.size() != 3)
+            return false;
+        cur = primary->expression();
+    }
+    return false;
+}
+
 // The outermost `?:` that ctx is an arm of, through parentheses and single-child rules (ctx itself
 // when it is no arm). A condition operand is no arm.
 static CFlatParser::ConditionalExpressionContext* OutermostArmJoin(
@@ -5027,6 +5084,15 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
         auto collectBondedSources = [&](bool bonded) {
             if (!bonded) return;
             for (const auto& source : compiler->lastCallBondedSources)
+                if (std::find(ternaryBondedSources.begin(), ternaryBondedSources.end(), source)
+                    == ternaryBondedSources.end())
+                    ternaryBondedSources.push_back(source);
+        };
+        auto collectBondedStorage = [&](bool& bonded, llvm::Value* storage) {
+            auto* named = compiler->FindStackVariableByStorage(storage);
+            if (named == nullptr || !named->IsBonded) return;
+            bonded = true;
+            for (const auto& source : named->RareFields.get().BondedSources)
                 if (std::find(ternaryBondedSources.begin(), ternaryBondedSources.end(), source)
                     == ternaryBondedSources.end())
                     ternaryBondedSources.push_back(source);
@@ -6524,6 +6590,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             armPostfix.Flush();
             trueEnd = compiler->builder->GetInsertBlock();
             trueBonded = compiler->lastCallIsBonded;
+            collectBondedStorage(trueBonded, trueStorage);
             collectBondedSources(trueBonded);
         };
         /*
@@ -6771,6 +6838,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             armPostfix.Flush();
             falseEnd = compiler->builder->GetInsertBlock();
             falseBonded = compiler->lastCallIsBonded;
+            collectBondedStorage(falseBonded, falseStorage);
             collectBondedSources(falseBonded);
         };
         try
@@ -8914,6 +8982,145 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
         }
         // Lowered CFlat struct join: one shared temp; move arms move fields in, copy arms copy,
         // fresh call arms build in place (clang prvalue conditional, no zeroed bitwise join).
+        // A plain `=` or named brace field of a struct join decides per ARM: a named non-move arm is
+        // copied inside its own block, a move or temporary arm transfers. One copy after the join
+        // would run on a moved-out source (leak) or copy the wrong bits for a mixed join.
+        auto decidedPerLeaf = [&](antlr4::tree::ParseTree* arm) {
+            auto* nested = SoleTernaryExpression(arm);
+            return nested != nullptr && std::find(perLeafOwnedJoins_.begin(), perLeafOwnedJoins_.end(),
+                static_cast<antlr4::ParserRuleContext*>(nested)) != perLeafOwnedJoins_.end();
+        };
+        auto isSameTypeJoinCast = [&](CFlatParser::CastExpressionContext* cast) {
+            if (cast == nullptr || cast->castTypeName() == nullptr) return false;
+            bool ownsLocalMemberOrBrace = false;
+            for (auto* parent = cast->parent; parent != nullptr; parent = parent->parent)
+            {
+                if (RuleAs<CFlatParser::FieldInitContext>(parent) != nullptr)
+                {
+                    ownsLocalMemberOrBrace = true;
+                    break;
+                }
+                if (auto* assignment = RuleAs<CFlatParser::AssignmentExpressionContext>(parent);
+                    assignment != nullptr && assignment->assignmentOperator() != nullptr)
+                {
+                    auto* postfix = assignment->unaryExpression() != nullptr
+                        ? assignment->unaryExpression()->postfixExpression() : nullptr;
+                    auto* primary = postfix != nullptr ? postfix->primaryExpression() : nullptr;
+                    auto* identifier = primary != nullptr && primary->genericIdentifier() != nullptr
+                        ? primary->genericIdentifier()->Identifier() : nullptr;
+                    if (postfix != nullptr && postfix->children.size() > 1
+                        && identifier != nullptr)
+                    {
+                        auto storage = compiler->FindVariableStorage(identifier->getText());
+                        ownsLocalMemberOrBrace = storage.Storage != nullptr
+                            && llvm::isa<llvm::AllocaInst>(storage.Storage)
+                            && !compiler->IsFunctionParameterStorage(storage.Storage);
+                    }
+                    break;
+                }
+            }
+            if (!ownsLocalMemberOrBrace) return false;
+            const auto castType = ParseCastTypeName(cast->castTypeName(), false, cast);
+            const auto armType = InferTernaryArmType(trueShape);
+            return !castType.Pointer && !castType.ElemPointer && !castType.IsArrayView
+                && compiler->ResolveTypeAlias(castType.TypeName)
+                    == compiler->ResolveTypeAlias(armType.TypeName);
+        };
+        const auto ownedSourceKind = OwnedJoinSourceKind(OutermostArmJoin(ctx), isSameTypeJoinCast);
+        const bool trueOwnedNested = decidedPerLeaf(expressionTrueCtx);
+        const bool falseOwnedNested = decidedPerLeaf(expressionFalseCtx);
+        // A re-walked nested join records itself afresh below; the outermost ends the nest.
+        if (OutermostArmJoin(ctx) == ctx) { perLeafOwnedJoins_.clear(); perArmOwnedTopJoins_.erase(ctx); }
+        else std::erase(perLeafOwnedJoins_, static_cast<antlr4::ParserRuleContext*>(ctx));
+        const int joinKind = trueValue != nullptr && falseValue != nullptr && !trueAlias && !falseAlias
+            && !closureJoinOwnsArms && use == ResultUse::Value
+            && trueValue->getType() == falseValue->getType() && trueValue->getType()->isStructTy()
+            // An owning arm beside a borrow (no explicit move) is the mixed-ownership diagnostic's case.
+            // A nested join arm that decided its own leaves is a fresh owned value.
+            && (trueExplicitMove || falseExplicitMove || trueOwnedNested || falseOwnedNested
+                || compiler->TernaryArmJoinsOwning(trueValue) == compiler->TernaryArmJoinsOwning(falseValue))
+            // Every join of a nest decides per leaf, keyed on where the outermost join lands.
+            ? ownedSourceKind : 0;
+        // A parameter arm keeps master's join (the plain store's rules), except a `move T` parameter
+        // into a brace field, which master double-frees: 0 = no parameter, 1 = by-value, 2 = move.
+        auto paramArmKind = [&](llvm::Value* storage) {
+            if (!compiler->IsFunctionParameterStorage(storage)) return 0;
+            const auto* param = compiler->FindVariableByStorage(storage);
+            return param != nullptr && param->TypeAndValue.IsMove ? 2 : 1;
+        };
+        const int trueParamArm = joinKind != 0 ? paramArmKind(trueStorage) : 0;
+        const int falseParamArm = joinKind != 0 ? paramArmKind(falseStorage) : 0;
+        const bool masterParamJoin = joinKind == 3 ? (trueParamArm == 1 || falseParamArm == 1)
+            : (trueParamArm != 0 || falseParamArm != 0);
+        const int ownedKind = masterParamJoin ? 0 : joinKind;
+        const std::string armType = ownedKind != 0 ? InferTernaryArmType(trueShape).TypeName : std::string();
+        // A whole core-unique variable arm into a brace field is refused like `{ u = x }`;
+        // a field arm keeps its implicit move.
+        if (ownedKind == 3 && compiler->IsCoreUniqueType(armType)
+            && armType == InferTernaryArmType(falseShape).TypeName)
+        {
+            auto refuseSlotArm = [&](llvm::Value* arm, llvm::Value* storage, bool explicitMove, bool rvalue,
+                                     const LLVMBackend::TypeAndValue& armTv) {
+                if (explicitMove || rvalue || !(llvm::isa_and_nonnull<llvm::AllocaInst>(storage)
+                        || llvm::isa_and_nonnull<llvm::GlobalVariable>(storage)))
+                    return false;
+                LLVMBackend::NamedVariable armNV;
+                armNV.TypeAndValue = armTv;
+                armNV.Storage = storage;
+                armNV.CallerName = armType;
+                bool outCopied = false;
+                return RejectOwningValueCopyIntoField(armNV, arm, false, outCopied, ctx);
+            };
+            if (!refuseSlotArm(trueValue, trueStorage, trueExplicitMove, trueShape.isRvalue,
+                    InferTernaryArmType(trueShape)))
+                refuseSlotArm(falseValue, falseStorage, falseExplicitMove, falseShape.isRvalue,
+                    InferTernaryArmType(falseShape));
+        }
+        if (ownedKind != 0 && !armType.empty() && armType != "string"
+            && armType == InferTernaryArmType(falseShape).TypeName
+            && !compiler->IsCxxRecord(armType) && compiler->IsOwningValueType(armType)
+            && !compiler->HasForeignNontrivialCxxField(armType)
+            // A non-copyable named arm is refused only at a member or brace field, where a copy
+            // would alias; a core unique field keeps its implicit move (as `x.u = y.u` does).
+            && (compiler->IsCopyableType(armType)
+                || (ownedKind >= 2 && !compiler->IsCoreUniqueType(armType))))
+        {
+            const bool copyable = compiler->IsCopyableType(armType);
+            // Only a named non-move arm copies or is refused; a move, call or tuple-literal arm owns its value.
+            // Either way the join is a fresh owned value, so it takes no storage.
+            auto ownArm = [&](llvm::Value*& arm, llvm::Value*& storage, bool explicitMove,
+                              bool rvalue, antlr4::tree::ParseTree* armCtx,
+                              const LLVMBackend::TypeAndValue& armTv) {
+                if (storage != nullptr && !explicitMove && !rvalue && !IsTupleLiteralArmTree(armCtx)
+                    && !(armCtx == expressionTrueCtx ? trueOwnedNested : falseOwnedNested))
+                {
+                    if (!copyable)
+                    {
+                        LLVMBackend::NamedVariable armNV;
+                        armNV.TypeAndValue = armTv;
+                        armNV.Storage = storage;
+                        armNV.CallerName = armType;
+                        bool outCopied = false;
+                        RejectOwningValueCopyIntoField(armNV, arm, false, outCopied, ctx);
+                    }
+                    else
+                    {
+                        AssignSourceKind kind;
+                        llvm::Value* owned = ClassifyOwningAssignSource(arm, armType, false, ctx, kind);
+                        if (kind == AssignSourceKind::Copy) arm = owned;
+                    }
+                }
+                storage = nullptr;
+            };
+            atTrue();
+            ownArm(trueValue, trueStorage, trueExplicitMove, trueShape.isRvalue, expressionTrueCtx,
+                InferTernaryArmType(trueShape));
+            atFalse();
+            ownArm(falseValue, falseStorage, falseExplicitMove, falseShape.isRvalue, expressionFalseCtx,
+                InferTernaryArmType(falseShape));
+            if (OutermostArmJoin(ctx) != ctx) perLeafOwnedJoins_.push_back(ctx);
+            else perArmOwnedTopJoins_.insert(ctx);
+        }
         const std::string loweredJoinName = trueValue != nullptr && falseValue != nullptr
             && trueValue->getType() == falseValue->getType()
             && trueValue->getType()->isStructTy()
@@ -8934,7 +9141,9 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             && (trueExplicitMove || falseExplicitMove || trueJoinSlot != nullptr
                 || falseJoinSlot != nullptr || trueLoweredRetTemp != nullptr
                 || falseLoweredRetTemp != nullptr || truePrvalueSubobject
-                || falsePrvalueSubobject) && !loweredJoinName.empty()
+                || falsePrvalueSubobject
+                // A brace field is copy-constructed (C++ `W{ k ? a : b }`): two lvalue arms copy into the temp.
+                || (use == ResultUse::Value && ownedSourceKind == 3)) && !loweredJoinName.empty()
             && compiler->NeedsCxxLoweringType(loweredJoinName)
             && (trueExplicitMove ? trueStorage != nullptr
                 : trueJoinSlot != nullptr || trueLoweredRetTemp != nullptr || trueStorage != nullptr)

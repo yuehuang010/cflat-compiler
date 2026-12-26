@@ -6988,6 +6988,21 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     // does not masquerade as the original owner.
                                     const auto* rootBinding = Compiler(ctx)->FindVariableByStorage(
                                         structVar.Storage);
+                                    // An `alias` local of the same frame shares an owning root's slot; the named
+                                    // root resolved in scope to that slot settles which binding is the root.
+                                    // A name with no stack binding that is a global is the owner itself: the
+                                    // `alias` sharing its slot is a borrow, not the root.
+                                    if (structVar.FieldPathRoot.empty() && structVar.Storage != nullptr)
+                                    {
+                                        const auto& rootName = structVar.TypeAndValue.VariableName;
+                                        const auto* named = Compiler(ctx)->FindInnermostNamedVariable(rootName);
+                                        if (named != nullptr && named->Storage == structVar.Storage)
+                                            rootBinding = named;
+                                        else if (named == nullptr && rootBinding != nullptr
+                                            && Compiler(ctx)->globalNamedVariable.count(rootName) != 0
+                                            && Compiler(ctx)->globalNamedVariable.at(rootName) == structVar.Storage)
+                                            rootBinding = nullptr;
+                                    }
                                     const bool rootIsAliasCall = structVar.TypeAndValue.IsAlias
                                         && !structVar.TypeAndValue.Pointer
                                         && !structVar.CallerName.empty();
@@ -8252,6 +8267,11 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             if (prevPrimary->expression() != nullptr)
                             {
                                 namedVar.Storage = lastParenExprStorage;
+                                // `(p?.h)` on a whole array stays a value that may be null.
+                                if (auto* ncArray = lastParenExprNamed.RarePtrs.get().NullConditionalBorrowStorage;
+                                    ncArray != nullptr && ncArray == lastParenExprStorage)
+                                    namedVar.RarePtrs.assign(
+                                        &LLVMBackend::NamedVariableRarePointers::NullConditionalBorrowStorage, ncArray);
                                 if (lastParenExprNamed.RarePtrs.engaged() || namedVar.RarePtrs.engaged()) namedVar.RarePtrs.mut().CxxRefValueType = lastParenExprNamed.RarePtrs.get().CxxRefValueType;
                                 namedVar.IsTopLevelConst = lastParenExprNamed.IsTopLevelConst;
                                 // Parentheses do not turn a temporary into an lvalue: keep the
@@ -12412,6 +12432,11 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
 
                             if (funcPtr != nullptr)
                             {
+                                if (namedVar.FieldName.empty() && !namedVar.IsElementAccess
+                                    && !namedVar.TypeAndValue.Pointer)
+                                    Compiler(ctx)->RecordPendingNullClosure(
+                                        LLVMBackend::NullSlotRole::ClosureCall, namedVar.CallerName, funcPtr,
+                                        namedVar.IdentifierLine, namedVar.IdentifierColumn);
                                 std::vector<llvm::Value*> callArgs;
                                 std::vector<LLVMBackend::NamedVariable> argNVs;
                                 // Parse context per argNVs slot (null for the thin COM receiver): diagnostics locate here.
@@ -13693,6 +13718,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     argVar.IsDirectMoveCall = argNV.IsDirectMoveCall;
                                     argVar.IsMoveCallResultJoin = argNV.IsMoveCallResultJoin;
                                     argVar.IsMovedArmCallResultJoin = argNV.IsMovedArmCallResultJoin;
+                                    argVar.RarePtrs.assign(
+                                        &LLVMBackend::NamedVariableRarePointers::SelfClosureValue,
+                                        argNV.RarePtrs.get().SelfClosureValue);
                                     argVar.ClosureEnvKnownFree = argNV.ClosureEnvKnownFree;
                                     argVar.ClosureEnvProvenanceTainted =
                                         argNV.ClosureEnvProvenanceTainted;
@@ -17256,6 +17284,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     argVar.IsDirectMoveCall = argNV.IsDirectMoveCall;
                                     argVar.IsMoveCallResultJoin = argNV.IsMoveCallResultJoin;
                                     argVar.IsMovedArmCallResultJoin = argNV.IsMovedArmCallResultJoin;
+                                    argVar.RarePtrs.assign(
+                                        &LLVMBackend::NamedVariableRarePointers::SelfClosureValue,
+                                        argNV.RarePtrs.get().SelfClosureValue);
                                     argVar.IsNormalizedCxxXvalue = argNV.IsNormalizedCxxXvalue;
                                     argVar.IsRvalue = argNV.IsRvalue;
                                     argVar.IsCxxAddressOfPointerValue = argNV.IsCxxAddressOfPointerValue;
@@ -20240,6 +20271,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                     namedVar.Storage = phi;
                     namedVar.Primary = nullptr;
                     namedVar.BaseType = arrType;
+                    // The null path is a zeroed copy: readable, never an assignment target.
+                    namedVar.RarePtrs.assign(
+                        &LLVMBackend::NamedVariableRarePointers::NullConditionalBorrowStorage, phi);
                 }
                 else
                 {
@@ -21050,10 +21084,371 @@ static bool LambdaLocallyBindsName(CFlatParser::LambdaExpressionContext* lambda,
     return false;
 }
 
+// The sole bare identifier an lvalue tree spells (`f`, `(f)`), else null. `global::f` is not one.
+static antlr4::tree::TerminalNode* SoleIdentifierOf(antlr4::tree::ParseTree* tree)
+{
+    auto* postfix = SolePostfixExpressionShape(tree);
+    auto* primary = postfix != nullptr && postfix->children.size() == 1 ? postfix->primaryExpression() : nullptr;
+    if (primary != nullptr && primary->expression() != nullptr && primary->NameOf() == nullptr
+        && primary->TypeOf() == nullptr)
+        return SoleIdentifierOf(primary->expression());
+    if (primary == nullptr || primary->DoubleColon() != nullptr || primary->genericIdentifier() == nullptr
+        || primary->genericIdentifier()->genericTypeParameters() != nullptr)
+        return nullptr;
+    return primary->genericIdentifier()->Identifier();
+}
+
+// Does the lambda body assign the variable `name` it sees from outside (`name = ...`)?
+static bool LambdaBodyAssignsName(CFlatParser::LambdaExpressionContext* lambda,
+                                  antlr4::tree::ParseTree* node, const std::string& name)
+{
+    if (node == nullptr) return false;
+    if (auto* assignment = RuleAs<CFlatParser::AssignmentExpressionContext>(node);
+        assignment != nullptr && assignment->assignmentOperator() != nullptr)
+        if (auto* target = SoleIdentifierOf(assignment->unaryExpression());
+            target != nullptr && target->getText() == name
+            && !LambdaLocallyBindsName(lambda, target->parent, name))
+            return true;
+    for (auto* child : node->children)
+        if (LambdaBodyAssignsName(lambda, child, name)) return true;
+    return false;
+}
+
+// A deep copy of a fat closure value: its env is cloned when owned, shared when borrowed.
+llvm::Value* MainListener::CloneClosureValue(LLVMBackend* compiler, llvm::Value* closure)
+{
+    LLVMBackend::NamedVariable source;
+    source.Primary = closure;
+    source.BaseType = closure->getType();
+    source.TypeAndValue.TypeName = "__closure_fat_ptr";
+    auto* copied = compiler->CreateOverloadedFunctionCall("copy", { source });
+    return copied != nullptr ? copied : closure;
+}
+
+// A lambda body's read of its own closure as a value. The env is not the body's to give away, so the
+// read is a fresh owned copy; a parameter that only borrows takes the closure itself (LendSelfClosure).
+LLVMBackend::NamedVariable MainListener::CopyOfSelfClosure(LLVMBackend* compiler,
+                                                          const LLVMBackend::NamedVariable& self)
+{
+    auto* borrowed = compiler->CreateLoad(self.BaseType, self.Storage);
+    LLVMBackend::NamedVariable result;
+    result.Primary = CloneClosureValue(compiler, borrowed);
+    result.TypeAndValue = self.TypeAndValue;
+    result.TypeAndValue.VariableName.clear();
+    result.BaseType = self.BaseType;
+    result.IsRvalue = true;
+    result.RarePtrs.mut().SelfClosureValue = borrowed;
+    compiler->RegisterOwnedClosureTemp(result.Primary);
+    if (self.IsBonded)
+    {
+        result.IsBonded = true;
+        result.BondByAddress = true;
+        result.RareFields.mut().BondedSources = self.RareFields.get().BondedSources;
+        compiler->lastCallIsBonded = true;
+        compiler->lastCallBondByAddress = true;
+        compiler->lastCallBondedSources = self.RareFields.get().BondedSources;
+    }
+    return result;
+}
+
+// Is the identifier the root of a postfix chain (`f(..)`, `f.copy()`), not a value on its own?
+static bool IsPostfixReceiver(antlr4::tree::ParseTree* identifier)
+{
+    antlr4::tree::ParseTree* node = identifier;
+    for (auto* parent = node->parent; parent != nullptr; node = parent, parent = parent->parent)
+    {
+        if (auto* postfix = RuleAs<CFlatParser::PostfixExpressionContext>(parent))
+        {
+            if (postfix->children.size() > 1) return postfix->primaryExpression() == node;
+            continue;
+        }
+        if (parent->children.size() != 1 && RuleAs<CFlatParser::PrimaryExpressionContext>(parent) == nullptr)
+            return false;
+    }
+    return false;
+}
+
+static bool IsDirectLambdaValuePath(antlr4::tree::ParseTree* lambda,
+                                    antlr4::tree::ParseTree* value)
+{
+    auto* node = lambda;
+    for (; node != nullptr && node != value; node = node->parent)
+    {
+        auto* parent = node->parent;
+        if (parent == nullptr) return false;
+        if (parent->children.size() == 1) continue;
+        if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(parent);
+            primary != nullptr && primary->expression() == node
+            && primary->NameOf() == nullptr && primary->TypeOf() == nullptr)
+            continue;
+        return false;
+    }
+    return node == value;
+}
+
+static bool ContainsArrowToken(antlr4::tree::ParseTree* tree)
+{
+    if (tree == nullptr) return false;
+    if (auto* terminal = TreeAs<antlr4::tree::TerminalNode>(tree);
+        terminal != nullptr && terminal->getSymbol()->getType() == CFlatParser::Arrow)
+        return true;
+    return std::ranges::any_of(tree->children, ContainsArrowToken);
+}
+
+static bool IsBorrowedParameterCapture(LLVMBackend* compiler, const std::string& name)
+{
+    const auto outer = compiler->GetScopedLocalOrArgument(name);
+    return compiler->IsFunctionParameterStorage(outer.Storage)
+        && !outer.IsOwning && !outer.IsOwningStruct;
+}
+
+// A literal inside another lambda or a loop never moves its captures: the capture may belong to
+// the enclosing frame, or be moved again on the next iteration. Master's refusal applies there.
+static bool LambdaLiteralInNestedOrLoop(CFlatParser::LambdaExpressionContext* lambda)
+{
+    for (auto* node = lambda->parent; node != nullptr; node = node->parent)
+        if (RuleAs<CFlatParser::LambdaExpressionContext>(node) != nullptr
+            || RuleAs<CFlatParser::IterationStatementContext>(node) != nullptr)
+            return true;
+    return false;
+}
+
+static bool LambdaLiteralIsLeaving(
+        CFlatParser::LambdaExpressionContext* lambda,
+        LLVMBackend* compiler,
+        const LLVMBackend::TypeAndValue& expected,
+        bool isCallArgument)
+{
+    if (isCallArgument && (expected.IsMove || expected.IsOwningSink))
+        for (auto* node = lambda->parent; node != nullptr; node = node->parent)
+            if (auto* arg = RuleAs<CFlatParser::ArgumentNamedExpressionContext>(node))
+                return IsDirectLambdaValuePath(lambda, arg->assignmentExpression());
+
+    for (auto* node = lambda->parent; node != nullptr; node = node->parent)
+    {
+        if (auto* jump = RuleAs<CFlatParser::JumpStatementContext>(node);
+            jump != nullptr && jump->Return() != nullptr && jump->expression() != nullptr)
+            return IsDirectLambdaValuePath(lambda, jump->expression());
+        if (auto* assignment = RuleAs<CFlatParser::AssignmentExpressionContext>(node);
+            assignment != nullptr && assignment->assignmentOperator() != nullptr
+            && assignment->assignmentExpression() != nullptr
+            && IsDirectLambdaValuePath(lambda, assignment->assignmentExpression()))
+        {
+            auto* target = SoleIdentifierOf(assignment->unaryExpression());
+            if (target != nullptr)
+            {
+                // A local of this name shadows a global: resolve locals first.
+                const std::string name = target->getText();
+                if (const auto* local = compiler->FindScopedLocalOrArgumentNV(name); local != nullptr)
+                {
+                    if (local->IsStaticLocal) return true;
+                }
+                else if (compiler->GetGlobalVariable(name) != nullptr) return true;
+            }
+            return ContainsArrowToken(assignment->unaryExpression());
+        }
+    }
+    return false;
+}
+
+// Is the identifier the whole left side of an assignment (`f = ..`, `(f) = ..`)?
+static bool IsAssignmentTarget(antlr4::tree::ParseTree* identifier)
+{
+    for (auto* node = identifier; node != nullptr; node = node->parent)
+        if (auto* assignment = RuleAs<CFlatParser::AssignmentExpressionContext>(node->parent);
+            assignment != nullptr && assignment->assignmentOperator() != nullptr)
+            return assignment->unaryExpression() == node && SoleIdentifierOf(node) == identifier;
+    return false;
+}
+
+// Is the identifier read and dropped (`f;`, `_ = f;`)?
+static bool IsDiscardedRead(antlr4::tree::ParseTree* identifier)
+{
+    antlr4::tree::ParseTree* node = identifier;
+    for (auto* parent = node->parent; parent != nullptr; node = parent, parent = parent->parent)
+    {
+        if (RuleAs<CFlatParser::ExpressionStatementContext>(parent)) return true;
+        if (auto* assignment = RuleAs<CFlatParser::AssignmentExpressionContext>(parent);
+            assignment != nullptr && assignment->assignmentOperator() != nullptr)
+        {
+            auto* target = SoleIdentifierOf(assignment->unaryExpression());
+            return node == assignment->assignmentExpression() && target != nullptr && target->getText() == "_";
+        }
+        auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(parent);
+        const bool parenthesized = primary != nullptr && primary->expression() == node
+            && primary->NameOf() == nullptr && primary->TypeOf() == nullptr;
+        if (parent->children.size() != 1 && !parenthesized) return false;
+    }
+    return false;
+}
+
+// `T x = () => { return x; }` where the lambda does not return a closure: the read is a mistake about
+// `x` itself, not recursion.
+bool MainListener::ReturnsNameFromNonClosureLambda(antlr4::tree::ParseTree* identifier, LLVMBackend* compiler)
+{
+    const auto& returned = compiler->currentFunctionReturnTV;
+    if (returned.IsFunctionPointer || compiler->GetEncodedClosureType(returned.TypeName) != nullptr) return false;
+    antlr4::tree::ParseTree* node = identifier;
+    for (auto* parent = node->parent; parent != nullptr; node = parent, parent = parent->parent)
+    {
+        if (auto* jump = RuleAs<CFlatParser::JumpStatementContext>(parent)) return jump->Return() != nullptr;
+        if (RuleAs<CFlatParser::LambdaBodyContext>(parent) != nullptr) return true;
+        if (parent->children.size() != 1) return false;
+    }
+    return false;
+}
+
+// Does the tree hold a branch, a loop or a jump of its own (a nested lambda's do not count)?
+static bool MayLeaveOrBranch(antlr4::tree::ParseTree* node)
+{
+    if (node == nullptr || RuleAs<CFlatParser::LambdaExpressionContext>(node) != nullptr) return false;
+    if (RuleAs<CFlatParser::SelectionStatementContext>(node) || RuleAs<CFlatParser::IterationStatementContext>(node)
+        || RuleAs<CFlatParser::JumpStatementContext>(node))
+        return true;
+    if (node->children.size() > 1 && (RuleAs<CFlatParser::ConditionalExpressionContext>(node)
+            || RuleAs<CFlatParser::LogicalAndExpressionContext>(node)
+            || RuleAs<CFlatParser::LogicalOrExpressionContext>(node)))
+        return true;
+    return std::ranges::any_of(node->children, MayLeaveOrBranch);
+}
+
+// Is the expression evaluated every time the lambda body runs?
+static bool RunsOnEveryCall(CFlatParser::LambdaExpressionContext* lambda, antlr4::tree::ParseTree* expression)
+{
+    antlr4::tree::ParseTree* node = expression;
+    for (auto* parent = node->parent; parent != nullptr; node = parent, parent = parent->parent)
+    {
+        if (parent == lambda) return true;
+        if (RuleAs<CFlatParser::LambdaExpressionContext>(parent) || RuleAs<CFlatParser::IterationStatementContext>(parent)
+            || RuleAs<CFlatParser::ExpectErrorStatementContext>(parent))
+            return false;
+        // The operand of sizeof / typeof / nameof is never evaluated.
+        if (auto* unary = RuleAs<CFlatParser::UnaryExpressionContext>(parent);
+            unary != nullptr && !unary->Sizeof().empty())
+            return false;
+        if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(parent);
+            primary != nullptr && (primary->TypeOf() != nullptr || primary->NameOf() != nullptr))
+            return false;
+        // A null receiver of `?.` skips the rest of the chain, call arguments included.
+        if (auto* postfix = RuleAs<CFlatParser::PostfixExpressionContext>(parent))
+            for (auto* earlier : postfix->children)
+            {
+                if (earlier == node) break;
+                if (auto* token = TreeAs<antlr4::tree::TerminalNode>(earlier);
+                    token != nullptr && token->getSymbol()->getType() == CFlatParser::QuestionDot)
+                    return false;
+            }
+        if (auto* selection = RuleAs<CFlatParser::SelectionStatementContext>(parent);
+            selection != nullptr && selection->expression() != node)
+            return false;
+        // Only the first operand of `?:`, `??`, `&&` and `||` always runs.
+        if ((RuleAs<CFlatParser::ConditionalExpressionContext>(parent)
+                || RuleAs<CFlatParser::LogicalAndExpressionContext>(parent)
+                || RuleAs<CFlatParser::LogicalOrExpressionContext>(parent)) && parent->children.front() != node)
+            return false;
+        if (RuleAs<CFlatParser::BlockItemListContext>(parent))
+            for (auto* earlier : parent->children)
+            {
+                if (earlier == node) break;
+                if (MayLeaveOrBranch(earlier)) return false;
+            }
+    }
+    return false;
+}
+
+// A use of the captured variable `name` that runs on every call of the lambda, when every use calls it
+// directly; null when one does anything else (a null test, a write), which a null capture may rely on.
+static antlr4::tree::TerminalNode* AlwaysCalledUseOf(CFlatParser::LambdaExpressionContext* lambda,
+                                                 LLVMBackend* compiler, const std::string& name)
+{
+    antlr4::tree::TerminalNode* first = nullptr;
+    bool onlyCalls = true;
+    std::function<void(antlr4::tree::ParseTree*, bool)> walk = [&](antlr4::tree::ParseTree* node, bool inSegment) {
+        if (node == nullptr || !onlyCalls) return;
+        if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node))
+        {
+            auto* generic = primary->genericIdentifier();
+            if (generic != nullptr && primary->DoubleColon() == nullptr && generic->Identifier() != nullptr
+                && generic->Identifier()->getText() == name
+                && (inSegment || !LambdaLocallyBindsName(lambda, primary, name)))
+            {
+                auto* postfix = RuleAs<CFlatParser::PostfixExpressionContext>(primary->parent);
+                auto* open = postfix != nullptr && postfix->children.size() > 1
+                    ? TreeAs<antlr4::tree::TerminalNode>(postfix->children[1]) : nullptr;
+                // An interpolated segment has no position of its own in the body: proves nothing.
+                if (inSegment || open == nullptr || open->getSymbol()->getType() != CFlatParser::LeftParen)
+                    onlyCalls = false;
+                else if (first == nullptr && RunsOnEveryCall(lambda, primary))
+                    first = generic->Identifier();
+            }
+            ForEachInterpolationSegmentTree(primary, compiler,
+                [&](antlr4::tree::ParseTree* segment) { walk(segment, true); });
+        }
+        for (auto* child : node->children) walk(child, inSegment);
+    };
+    walk(lambda->lambdaBody(), false);
+    return onlyCalls ? first : nullptr;
+}
+
+std::string MainListener::LambdaSelfName(CFlatParser::LambdaExpressionContext* lambda, LLVMBackend* compiler)
+{
+    auto isClosureType = [&](const LLVMBackend::TypeAndValue& type) {
+        return !type.Pointer && type.ConstArraySize == 0
+            && (type.IsFunctionPointer || compiler->GetEncodedClosureType(type.TypeName) != nullptr);
+    };
+    antlr4::tree::ParseTree* node = lambda;
+    for (auto* parent = node->parent; parent != nullptr; node = parent, parent = parent->parent)
+    {
+        if (auto* assignment = RuleAs<CFlatParser::AssignmentExpressionContext>(parent);
+            assignment != nullptr && assignment->assignmentOperator() != nullptr)
+        {
+            if (assignment->assignmentOperator()->Assign() == nullptr
+                || node != assignment->assignmentExpression())
+                return {};
+            auto* target = SoleIdentifierOf(assignment->unaryExpression());
+            if (target == nullptr) return {};
+            const std::string name = target->getText();
+            const auto binding = compiler->GetScopedLocalOrArgument(name);
+            const auto self = compiler->GetThisPointer();
+            return binding.Storage != nullptr && binding.Storage != self.Storage
+                && binding.Storage != self.Primary && isClosureType(binding.TypeAndValue)
+                ? name : std::string();
+        }
+        if (RuleAs<CFlatParser::InitializerContext>(parent) != nullptr)
+        {
+            auto* declarator = RuleAs<CFlatParser::InitDeclaratorContext>(parent->parent);
+            if (declarator == nullptr || declarator->declarator() == nullptr
+                || !isClosureType(declExpectedType))
+                return {};
+            auto* name = LexicalDirectDeclaratorIdentifier(declarator->declarator()->directDeclarator());
+            if (name == nullptr) return {};
+            // A file-scope global is reached by name from any body; only a local needs the closure itself.
+            for (auto* scope = declarator->parent; scope != nullptr; scope = scope->parent)
+                if (RuleAs<CFlatParser::BlockItemContext>(scope) != nullptr
+                    || RuleAs<CFlatParser::ForDeclarationContext>(scope) != nullptr)
+                    return name->getText();
+            return {};
+        }
+        if (auto* conditional = RuleAs<CFlatParser::ConditionalExpressionContext>(parent);
+            conditional != nullptr && conditional->Question() != nullptr)
+        {
+            if (node != conditional->expression() && node != conditional->conditionalExpression()) return {};
+            continue;
+        }
+        if (parent->children.size() == 1) continue;
+        if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(parent);
+            primary != nullptr && primary->expression() == node && primary->NameOf() == nullptr
+            && primary->TypeOf() == nullptr)
+            continue;
+        return {};
+    }
+    return {};
+}
+
 std::vector<MainListener::CaptureInfo> MainListener::CollectLambdaCaptures(
         antlr4::ParserRuleContext* bodyCtx,
         const std::set<std::string>& lambdaParamNames,
-        LLVMBackend* compiler) {
+        LLVMBackend* compiler, const std::string* selfName, bool* selfUsed) {
         std::set<std::string> seenNames;
         std::vector<CaptureInfo> captures;
 
@@ -21144,7 +21539,12 @@ std::vector<MainListener::CaptureInfo> MainListener::CollectLambdaCaptures(
                     // excluded either, for the same reason: a local shadows a same-named global
                     // (CFlat or C/C++-imported), and the body resolves the local first, so the
                     // capture must too. A plain global reference has no local/arg binding.
-                    if (!seenNames.count(name) && !localBinding)
+                    if (!seenNames.count(name) && !localBinding && selfName != nullptr && name == *selfName)
+                    {
+                        seenNames.insert(name);
+                        if (selfUsed != nullptr) *selfUsed = true;
+                    }
+                    else if (!seenNames.count(name) && !localBinding)
                     {
                         bool resolvedOuterBinding = false;
                         auto binding = compiler->GetScopedLocalOrArgument(name);
@@ -21171,12 +21571,15 @@ std::vector<MainListener::CaptureInfo> MainListener::CollectLambdaCaptures(
                                 // value: 'string' is a {i8*,i32} value whose methods take it by value,
                                 // and '__closure_fat_ptr' (a captured lambda) is env-cloned so a
                                 // returned outer closure keeps its inner closure alive.
-                                ci.ByReference = !ci.TV.Pointer
-                                    && !ci.TV.IsFunctionPointer
-                                    && !ci.TV.IsPrimitive()
-                                    && ci.TV.TypeName != "string"
-                                    && ci.TV.TypeName != "__closure_fat_ptr"
-                                    && compiler->dataStructures.count(ci.TV.TypeName);
+                                ci.OuterSelf = binding.IsSelfClosure && binding.IsAliasBorrow;
+                                // A bonded running closure cannot be copied into another env: lend its slot.
+                                ci.ByReference = (ci.OuterSelf && binding.IsBonded)
+                                    || (!ci.TV.Pointer
+                                        && !ci.TV.IsFunctionPointer
+                                        && !ci.TV.IsPrimitive()
+                                        && ci.TV.TypeName != "string"
+                                        && ci.TV.TypeName != "__closure_fat_ptr"
+                                        && compiler->dataStructures.count(ci.TV.TypeName));
                                 captures.push_back(ci);
                             }
                         }
@@ -21480,7 +21883,10 @@ LLVMBackend::NamedVariable MainListener::ParseLambdaExpression(CFlatParser::Lamb
             lambdaParamNames.insert(p.VariableName);
 
         // Scan body for captures from the enclosing function scope BEFORE saving builder state.
-        auto captures = CollectLambdaCaptures(ctx->lambdaBody(), lambdaParamNames, compiler);
+        const std::string selfName = LambdaSelfName(ctx, compiler);
+        bool selfUsed = false;
+        auto captures = CollectLambdaCaptures(ctx->lambdaBody(), lambdaParamNames, compiler,
+                                              selfName.empty() ? nullptr : &selfName, &selfUsed);
         // A by-value capture of a borrowed pointer (foreach element, borrowed parameter) stays a borrow in
         // the body: the env does not own it, so adopting it into a unique slot must be refused, not freed twice.
         for (auto& cap : captures)
@@ -21513,6 +21919,21 @@ LLVMBackend::NamedVariable MainListener::ParseLambdaExpression(CFlatParser::Lamb
             cap.OuterBorrowOrigin = (outer.IsRangeForBorrow || paramBorrow || outer.BorrowedOrigin.empty())
                 ? cap.Name : outer.BorrowedOrigin.get();
         }
+        const bool moveCaptures = compiler->GetFunction("__closure_env_new") != nullptr
+            && !LambdaLiteralInNestedOrLoop(ctx)
+            && LambdaLiteralIsLeaving(ctx, compiler, lambdaExpectedType, boundAsCallArgument);
+        if (moveCaptures)
+            for (auto& cap : captures)
+                // A borrowed by-value parameter (its caller owns it) stays refused, as on master. Only a
+                // `move` parameter (IsOwning, or IsOwningStruct for a struct with a destructor) may move.
+                if (!cap.IsThis && !cap.OuterBorrow
+                    && !IsBorrowedParameterCapture(compiler, cap.Name)
+                    && cap.TV.TypeName != "string" && cap.TV.TypeName != "__closure_fat_ptr"
+                    && cap.ByReference && !compiler->ClosureCaptureHasNoCopy(cap.TV.TypeName))
+                {
+                    cap.ByReference = false;
+                    cap.MoveIntoEnv = true;
+                }
         // A by-value capture of an owning value type is DEEP-COPIED into the env, which then OWNS
         // it (its cleanup fn frees it exactly once); the invoker's unpacked local only BORROWS it.
         // Both the deep-copy-at-store and the borrow-in-body decisions key off this one predicate.
@@ -21523,6 +21944,7 @@ LLVMBackend::NamedVariable MainListener::ParseLambdaExpression(CFlatParser::Lamb
         // does not leak onto the closure's call results.
         auto isOwningCap = [&](const CaptureInfo& cap) -> bool {
             if (cap.ByReference || cap.IsThis) return false;
+            if (cap.MoveIntoEnv) return true;
             if (cap.TV.Pointer) return false;
             if (cap.TV.ConstArraySize > 0)
                 return cap.TV.TypeName == "string"
@@ -21606,6 +22028,15 @@ LLVMBackend::NamedVariable MainListener::ParseLambdaExpression(CFlatParser::Lamb
                     // Store pointer to outer struct (alloca address) in closure field.
                     compiler->builder->CreateStore(captures[i].OuterStorage, fieldGEP);
                 }
+                else if (captures[i].MoveIntoEnv)
+                {
+                    auto* val = compiler->builder->CreateLoad(
+                        compiler->GetType(captures[i].TV), captures[i].OuterStorage);
+                    compiler->builder->CreateStore(val, fieldGEP);
+                    compiler->builder->CreateStore(
+                        llvm::Constant::getNullValue(val->getType()), captures[i].OuterStorage);
+                    compiler->MarkVariableMoved(captures[i].Name);
+                }
                 else if (heapEnv && isOwningCap(captures[i]))
                 {
                     // Deep-copy the owning value into the env so it has independent lifetime
@@ -21640,7 +22071,19 @@ LLVMBackend::NamedVariable MainListener::ParseLambdaExpression(CFlatParser::Lamb
                         srcNV.BaseType = compiler->GetType(captures[i].TV);
                         srcNV.TypeAndValue.TypeName = captures[i].TV.TypeName;
                         if (auto* copied = compiler->CreateOverloadedFunctionCall("copy", { srcNV }))
+                        {
                             compiler->builder->CreateStore(copied, fieldGEP);
+                            // The env keeps the null it copied: a body that always calls the name can
+                            // never see the closure assigned to it later.
+                            auto* copyCall = llvm::dyn_cast<llvm::CallInst>(copied);
+                            if (captures[i].TV.TypeName == "__closure_fat_ptr" && copyCall != nullptr
+                                && copyCall->arg_size() == 1)
+                                if (auto* use = AlwaysCalledUseOf(ctx, compiler, captures[i].Name); use != nullptr)
+                                    compiler->RecordPendingNullClosure(
+                                        LLVMBackend::NullSlotRole::ClosureCapture, captures[i].Name,
+                                        copyCall->getArgOperand(0), (int)use->getSymbol()->getLine(),
+                                        (int)use->getSymbol()->getCharPositionInLine());
+                        }
                     }
                 }
                 else
@@ -21756,6 +22199,82 @@ LLVMBackend::NamedVariable MainListener::ParseLambdaExpression(CFlatParser::Lamb
         ReturnFlagGuard functionReturnFlagGuard(&straightLineReturned_);
         straightLineReturned_ = false;
 
+        // Build user-visible function-pointer TypeAndValue (no __env param).
+        LLVMBackend::TypeAndValue tv;
+        tv.IsFunctionPointer = true;
+        // Tag the value with the closure backing type so the value-type ownership machinery
+        // (move-by-default, scope-exit/struct teardown, copy-clone) recognizes it (Option A).
+        // The call signature still rides FuncPtrReturnTypeName/FuncPtrParams; GetType keys off
+        // IsFunctionPointer before TypeName, so the closure fat type is still emitted.
+        tv.TypeName = "__closure_fat_ptr";
+        if (!slotReturnName.empty() || tv.Rare.engaged()) tv.Rare.mut().FuncPtrReturnTypeName = slotReturnName;
+        tv.FuncPtrReturnPointer  = returnType.Pointer;
+        tv.FuncPtrReturnOwned = returnType.IsMove;
+        tv.FuncPtrReturnAlias = returnType.IsAlias;
+        tv.FuncPtrReturnPointerDepth = returnType.ValuePointerDepth();
+        tv.FuncPtrReturnConstMask = returnType.FunctionReturnConstMask();
+        for (const auto& p : params)
+        {
+            LLVMBackend::TypeAndValue::FuncPtrParam fp;
+            fp.TypeName = p.IsFunctionPointer
+                ? MainListener::EncodeClosureFromSig(compiler, p) : p.TypeName;
+            if (p.IsFunctionPointer)
+                fp.FunctionTypeSignature = std::make_shared<LLVMBackend::TypeAndValue>(p);
+            fp.Pointer  = p.Pointer;
+            fp.IsArrayView = p.IsArrayView;
+            fp.PointerDepth = p.ValuePointerDepth();
+            fp.ConstMask = p.FunctionParamConstMask();
+            fp.IsCxxRefToPointer = p.IsCxxRefToPointer;
+            if (fp.IsCxxRefToPointer && p.CxxConstRef())
+                fp.ConstMask |= static_cast<int64_t>(LLVMBackend::TypeAndValue::ConstBitAt(fp.PointerDepth));
+            // Carry the inferred sink onto the TYPE so the indirect call site can null the
+            // caller's source; a declared Lambda<...> spelling never sets these.
+            fp.IsOwningSink = p.IsOwningSink;
+            fp.IsConsumeInferredSink = p.IsConsumeInferredSink;
+            fp.IsReturnInferredSink = p.IsReturnInferredSink;
+            fp.IsWriteInferredSink = p.IsWriteInferredSink;
+            // A SPELLED `move` param rides the type, exactly as a named function's does.
+            fp.IsMove = p.IsMove;
+            fp.IsPointeeConst = (fp.ConstMask & 1) != 0;
+            fp.IsAlias = compiler->ParameterIsAliasByPointer(p);
+            tv.Rare.mut().FuncPtrParams.push_back(fp);
+        }
+        // The literal as its slot sees it: missing parameters are the slot's own (ignored pads).
+        LLVMBackend::TypeAndValue paddedType = tv;
+        if (padSlotArgs)
+            for (size_t i = params.size(); i < slotSignature.Rare.get().FuncPtrParams.size(); i++)
+                paddedType.Rare.mut().FuncPtrParams.push_back(slotSignature.Rare.get().FuncPtrParams[i]);
+        // Build closure fat struct {invoker_as_i8ptr, env_as_i8ptr_or_null}. The env is the
+        // tagged heap-env pointer (Option A); null for a non-capturing lambda.
+        auto buildClosureValue = [&](llvm::Value* taggedEnv) -> llvm::Value* {
+            llvm::Value* codeForFat = compiler->builder->CreateBitCast(fn, i8PtrTy, "lambda_fn_i8");
+            llvm::Value* envForFat = taggedEnv != nullptr ? taggedEnv
+                : static_cast<llvm::Value*>(llvm::ConstantPointerNull::get(i8PtrTy));
+            if (taggedEnv == nullptr)
+            {
+                // A non-capturing literal is compile-time-known code, like a named function: with a
+                // LOWERED signature its fat form is the natural forwarder with the C-ABI reverse thunk
+                // of the body in env, so .toFunction() yields that C entry at run time.
+                LLVMBackend::TypeAndValue sigRet;
+                std::vector<LLVMBackend::TypeAndValue> sigParams;
+                compiler->UnpackFuncPtrSignature(paddedType, sigRet, sigParams);
+                LLVMBackend::AbiRecipe cAbi;
+                if (compiler->ThinFnPtrUsesCAbi(sigRet, sigParams, cAbi))
+                {
+                    LLVMBackend::CxxFunctionPointerAbiPlan plan{ sigRet, sigParams, cAbi };
+                    if (auto* cEntry = compiler->GetOrCreateReverseAbiFunctionThunk(fn, plan, {}, false, true))
+                    {
+                        codeForFat = compiler->builder->CreateBitCast(
+                            compiler->GetOrCreateThinToFatForwarder(sigRet, sigParams, cAbi), i8PtrTy, "lambda_fwd_i8");
+                        envForFat = compiler->builder->CreateBitCast(cEntry, i8PtrTy, "lambda_cabi_i8");
+                    }
+                }
+            }
+            llvm::Value* closure = llvm::UndefValue::get(compiler->GetClosureFatPtrType());
+            closure = compiler->builder->CreateInsertValue(closure, codeForFat, {0u});
+            return compiler->builder->CreateInsertValue(closure, envForFat, {1u});
+        };
+
         // The env is the last explicit param; an owned pointer return adds a hidden count after it.
         if (!captures.empty() && closureStructTy)
         {
@@ -21787,6 +22306,7 @@ LLVMBackend::NamedVariable MainListener::ParseLambdaExpression(CFlatParser::Lamb
                 auto& captureNV = compiler->GetOrCreateStackVariable(cap.Name);
                 compiler->RecordMoveGenBind(cap.Name); // fresh capture binding in the lambda body
                 captureNV.ConstFoldInt = cap.ConstFoldInt;
+                captureNV.IsSelfClosure = cap.OuterSelf;
 
                 if (cap.ByReference)
                 {
@@ -21861,6 +22381,60 @@ LLVMBackend::NamedVariable MainListener::ParseLambdaExpression(CFlatParser::Lamb
                     }
                 }
             }
+        }
+
+        if (selfUsed)
+        {
+            // The name the literal is assigned to is the running closure: own code, own env. The caller
+            // holds the env, so the slot starts as a borrow; an assignment in the body makes it an owner.
+            const bool rebound = LambdaBodyAssignsName(ctx, ctx->lambdaBody(), selfName);
+            llvm::Value* taggedEnv = nullptr;
+            if (!captures.empty() && closureStructTy)
+            {
+                const unsigned trailingReturnCount = compiler->ReturnCarriesRawArrayCount(returnType) ? 1u : 0u;
+                taggedEnv = fn->getArg(static_cast<unsigned>(fn->arg_size()) - 1u - trailingReturnCount);
+                // The caller strips the OWNED tag; put it back, so a copy clones the env.
+                if (closureAlloca == nullptr)
+                    taggedEnv = compiler->builder->CreateIntToPtr(compiler->builder->CreateOr(
+                        compiler->builder->CreatePtrToInt(taggedEnv, compiler->builder->getInt64Ty()),
+                        compiler->builder->getInt64(1)), i8PtrTy, "self_env");
+            }
+            const bool thinSelf = slotSignature.IsThinFnPtr() && taggedEnv == nullptr;
+            LLVMBackend::TypeAndValue selfType = thinSelf ? slotSignature : paddedType;
+            selfType.VariableName = selfName;
+            llvm::Value* selfValue = buildClosureValue(taggedEnv);
+            if (thinSelf)
+                selfValue = compiler->LowerClosureFatToThinFnPtr(
+                    selfValue, compiler->GetType(selfType), selfName, {});
+            auto* selfSlot = compiler->AllocaAtEntry(selfValue->getType(), nullptr, selfName);
+            compiler->builder->CreateStore(selfValue, selfSlot);
+
+            auto& selfNV = compiler->GetOrCreateStackVariable(selfName);
+            compiler->RecordMoveGenBind(selfName);
+            selfNV.Storage = selfSlot;
+            selfNV.TypeAndValue = selfType;
+            selfNV.BaseType = selfValue->getType();
+            selfNV.IsSelfClosure = true;
+            if (!thinSelf && (!rebound || taggedEnv != nullptr))
+            {
+                selfNV.IsAliasBorrow = true;
+                selfNV.IsClosureValueCapture = true;
+                RecordAliasBorrowDeclBlock(compiler, selfNV);
+                if (rebound)
+                {
+                    auto* owned = compiler->AllocaAtEntry(compiler->builder->getInt1Ty(), nullptr,
+                                                          selfName + ".dropflag");
+                    compiler->builder->CreateStore(compiler->builder->getInt1(false), owned);
+                    selfNV.RarePtrs.mut().ConditionalDropFlag = owned;
+                }
+            }
+            for (const auto& cap : captures)
+                if (cap.ByReference)
+                {
+                    selfNV.IsBonded = true;
+                    selfNV.BondByAddress = true;
+                    selfNV.RareFields.mut().BondedSources.push_back(cap.Name);
+                }
         }
 
         // If the lambda parameter was declared lock(this), seed currentLockSet with the
@@ -21985,88 +22559,15 @@ LLVMBackend::NamedVariable MainListener::ParseLambdaExpression(CFlatParser::Lamb
         savedState.restore();
         conditionalCallMoveSlotScope.Restore();
 
-        // Build user-visible function-pointer TypeAndValue (no __env param).
-        LLVMBackend::TypeAndValue tv;
-        tv.IsFunctionPointer = true;
-        // Tag the value with the closure backing type so the value-type ownership machinery
-        // (move-by-default, scope-exit/struct teardown, copy-clone) recognizes it (Option A).
-        // The call signature still rides FuncPtrReturnTypeName/FuncPtrParams; GetType keys off
-        // IsFunctionPointer before TypeName, so the closure fat type is still emitted.
-        tv.TypeName = "__closure_fat_ptr";
-        if (!slotReturnName.empty() || tv.Rare.engaged()) tv.Rare.mut().FuncPtrReturnTypeName = slotReturnName;
-        tv.FuncPtrReturnPointer  = returnType.Pointer;
-        tv.FuncPtrReturnOwned = returnType.IsMove;
-        tv.FuncPtrReturnAlias = returnType.IsAlias;
-        tv.FuncPtrReturnPointerDepth = returnType.ValuePointerDepth();
-        tv.FuncPtrReturnConstMask = returnType.FunctionReturnConstMask();
-        for (const auto& p : params)
-        {
-            LLVMBackend::TypeAndValue::FuncPtrParam fp;
-            fp.TypeName = p.IsFunctionPointer
-                ? MainListener::EncodeClosureFromSig(compiler, p) : p.TypeName;
-            if (p.IsFunctionPointer)
-                fp.FunctionTypeSignature = std::make_shared<LLVMBackend::TypeAndValue>(p);
-            fp.Pointer  = p.Pointer;
-            fp.IsArrayView = p.IsArrayView;
-            fp.PointerDepth = p.ValuePointerDepth();
-            fp.ConstMask = p.FunctionParamConstMask();
-            fp.IsCxxRefToPointer = p.IsCxxRefToPointer;
-            if (fp.IsCxxRefToPointer && p.CxxConstRef())
-                fp.ConstMask |= static_cast<int64_t>(LLVMBackend::TypeAndValue::ConstBitAt(fp.PointerDepth));
-            // Carry the inferred sink onto the TYPE so the indirect call site can null the
-            // caller's source; a declared Lambda<...> spelling never sets these.
-            fp.IsOwningSink = p.IsOwningSink;
-            fp.IsConsumeInferredSink = p.IsConsumeInferredSink;
-            fp.IsReturnInferredSink = p.IsReturnInferredSink;
-            fp.IsWriteInferredSink = p.IsWriteInferredSink;
-            // A SPELLED `move` param rides the type, exactly as a named function's does.
-            fp.IsMove = p.IsMove;
-            fp.IsPointeeConst = (fp.ConstMask & 1) != 0;
-            fp.IsAlias = Compiler(ctx)->ParameterIsAliasByPointer(p);
-            tv.Rare.mut().FuncPtrParams.push_back(fp);
-        }
         // Bound literals use the named-function bind rule on the user arity (fewer legal, more or
         // other types refused). Call arguments and IIFEs skip it; pads join tv after the check.
         if (slotSignature.IsFunctionPointer && !boundAsCallArgument)
             if (std::string why = compiler->DescribeLambdaBindMismatch(tv, slotSignature);
                 !why.empty())
                 compiler->LogRawError(why);
-        if (padSlotArgs)
-            for (size_t i = params.size(); i < slotSignature.Rare.get().FuncPtrParams.size(); i++)
-                tv.Rare.mut().FuncPtrParams.push_back(slotSignature.Rare.get().FuncPtrParams[i]);
+        tv = paddedType;
 
-        // Build closure fat struct {invoker_as_i8ptr, env_as_i8ptr_or_null}. The env is the
-        // tagged heap-env pointer (Option A); null for a non-capturing lambda.
-        auto* fnAsI8   = compiler->builder->CreateBitCast(fn, i8PtrTy, "lambda_fn_i8");
-        llvm::Value* codeForFat = fnAsI8;
-        llvm::Value* envForFat = envForFatTagged
-            ? envForFatTagged
-            : static_cast<llvm::Value*>(llvm::ConstantPointerNull::get(i8PtrTy));
-        if (!envForFatTagged)
-        {
-            // A non-capturing literal is compile-time-known code, like a named function: with a
-            // LOWERED signature its fat form is the natural forwarder with the C-ABI reverse thunk
-            // of the body in env, so .toFunction() yields that C entry at run time.
-            LLVMBackend::TypeAndValue sigRet;
-            std::vector<LLVMBackend::TypeAndValue> sigParams;
-            compiler->UnpackFuncPtrSignature(tv, sigRet, sigParams);
-            LLVMBackend::AbiRecipe cAbi;
-            if (compiler->ThinFnPtrUsesCAbi(sigRet, sigParams, cAbi))
-            {
-                LLVMBackend::CxxFunctionPointerAbiPlan plan{ sigRet, sigParams, cAbi };
-                if (auto* cEntry = compiler->GetOrCreateReverseAbiFunctionThunk(fn, plan, {}, false, true))
-                {
-                    codeForFat = compiler->builder->CreateBitCast(
-                        compiler->GetOrCreateThinToFatForwarder(sigRet, sigParams, cAbi), i8PtrTy, "lambda_fwd_i8");
-                    envForFat = compiler->builder->CreateBitCast(cEntry, i8PtrTy, "lambda_cabi_i8");
-                }
-            }
-        }
-
-        auto* closureFatTy = compiler->GetClosureFatPtrType();
-        llvm::Value* fat = llvm::UndefValue::get(closureFatTy);
-        fat = compiler->builder->CreateInsertValue(fat, codeForFat, {0u});
-        fat = compiler->builder->CreateInsertValue(fat, envForFat,  {1u});
+        llvm::Value* fat = buildClosureValue(envForFatTagged);
 
         lastLambdaType = tv;
         LLVMBackend::NamedVariable result;
@@ -22104,7 +22605,8 @@ LLVMBackend::NamedVariable MainListener::ParseLambdaExpression(CFlatParser::Lamb
             {
                 auto it = frame.namedVariable.find(cap.Name);
                 if (it == frame.namedVariable.end()) continue;
-                if (it->second.ContainsBondedClosure || it->second.IsBonded)
+                if ((it->second.ContainsBondedClosure || it->second.IsBonded)
+                    && !(cap.OuterSelf && cap.ByReference))
                     LogErrorContext(ctx, std::format(
                         "cannot capture '{}' in a lambda - it holds a bonded closure that would outlive its captured local",
                         cap.Name));
@@ -22175,10 +22677,14 @@ static TupleLiteralTargetUse ClassifyTupleLiteralTargetUse(
                 entry != nullptr)
             {
                 auto* enclosingTuple = RuleAs<CFlatParser::TupleExpressionContext>(entry->parent);
-                return enclosingTuple != nullptr
-                    && ClassifyTupleLiteralTargetUse(enclosingTuple)
-                        == TupleLiteralTargetUse::CallArgument
-                    ? TupleLiteralTargetUse::CallArgument : TupleLiteralTargetUse::Other;
+                if (enclosingTuple != nullptr)
+                {
+                    const auto enclosingUse = ClassifyTupleLiteralTargetUse(enclosingTuple);
+                    if (enclosingUse == TupleLiteralTargetUse::CallArgument
+                        || enclosingUse == TupleLiteralTargetUse::Return)
+                        return enclosingUse;
+                }
+                return TupleLiteralTargetUse::Other;
             }
             if (auto* conditional = RuleAs<CFlatParser::ConditionalExpressionContext>(parent);
                 conditional != nullptr && conditional->expression() != nullptr
@@ -22207,6 +22713,44 @@ static TupleLiteralTargetUse ClassifyTupleLiteralTargetUse(
 LLVMBackend::NamedVariable MainListener::ParseTupleExpression(CFlatParser::TupleExpressionContext* ctx) {
         auto* compiler = Compiler(ctx);
         auto entries = ctx->tupleConstructEntry();
+        const auto tupleTargetUse = ClassifyTupleLiteralTargetUse(ctx);
+        antlr4::tree::ParseTree* tupleRoot = ctx;
+        for (auto* parent = ctx->parent; parent != nullptr; parent = parent->parent)
+            if (RuleAs<CFlatParser::TupleExpressionContext>(parent) != nullptr)
+                tupleRoot = parent;
+        if (tupleTargetUse == TupleLiteralTargetUse::Return)
+        {
+            for (auto* parent = ctx->parent; parent != nullptr; parent = parent->parent)
+            {
+                auto* jump = RuleAs<CFlatParser::JumpStatementContext>(parent);
+                if (jump != nullptr && jump->Return() != nullptr)
+                {
+                    tupleRoot = jump;
+                    break;
+                }
+            }
+        }
+        auto hasSiblingReferenceToStorage = [&](antlr4::tree::ParseTree* node,
+                                                antlr4::tree::ParseTree* currentEntry,
+                                                llvm::Value* storage) {
+            auto scan = [&](auto&& self, antlr4::tree::ParseTree* current) -> bool {
+                if (current == nullptr || current == currentEntry) return false;
+                if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(current))
+                {
+                    auto* genericIdentifier = primary->genericIdentifier();
+                    if (genericIdentifier != nullptr && genericIdentifier->Identifier() != nullptr)
+                    {
+                        auto resolved = compiler->GetScopedLocalOrArgument(
+                            genericIdentifier->Identifier()->getText());
+                        if (resolved.Storage == storage) return true;
+                    }
+                }
+                for (auto* child : current->children)
+                    if (self(self, child)) return true;
+                return false;
+            };
+            return scan(scan, node);
+        };
 
         std::vector<LLVMBackend::DeclTypeAndValue> expectedFields;
         const bool tupleIsCallArgument = inCallArgument_
@@ -22324,7 +22868,6 @@ LLVMBackend::NamedVariable MainListener::ParseTupleExpression(CFlatParser::Tuple
         std::vector<bool> uniqueSourceTransfers;
         std::vector<llvm::Value*> tupleElementOwnerSlots;
         std::vector<std::string> tupleElementOwnerTypes;
-        const auto tupleTargetUse = ClassifyTupleLiteralTargetUse(ctx);
         // Tuple elements are evaluated left to right; key implicit transfers by resolved binding
         // and move path so one slot cannot be copied twice.
         const auto sameUniqueSource = [](const LLVMBackend::NamedVariable& left,
@@ -22419,7 +22962,9 @@ LLVMBackend::NamedVariable MainListener::ParseTupleExpression(CFlatParser::Tuple
                 tupleElementOwnerTypes.push_back({});
                 continue;
             }
-            auto nv = ParseAssignmentExpressionNamed(entry->assignmentExpression());
+            const ResultUse elementUse = tupleTargetUse == TupleLiteralTargetUse::Return
+                ? ResultUse::ReturnOperand : ResultUse::Value;
+            auto nv = ParseAssignmentExpressionNamed(entry->assignmentExpression(), elementUse);
             if (expectedFields.empty() && (tupleIsCallArgument || (inCallArgument_ && IsTernaryArmOfCallArgument(ctx)))
                 && nv.TypeAndValue.TypeName.empty()
                 && IsNullptrTypedExpressionTree(entry->assignmentExpression()))
@@ -22433,6 +22978,36 @@ LLVMBackend::NamedVariable MainListener::ParseTupleExpression(CFlatParser::Tuple
                 nv.IsNullptrLiteral = true;
             }
             auto* loaded = LoadNamedVariable(nv);
+            const bool closureElement = loaded != nullptr
+                && loaded->getType() == compiler->GetClosureFatPtrType();
+            if (closureElement)
+            {
+                const bool returnClosureElement = elementUse == ResultUse::ReturnOperand;
+                const bool borrowedParam = returnClosureElement
+                    && IsBorrowedByValueParamBinding(compiler, nv);
+                const bool namedSource = nv.Storage != nullptr && !nv.IsRvalue
+                    && !nv.IsExplicitMove;
+                const bool returnLocalTransfer = returnClosureElement && namedSource
+                    && llvm::isa<llvm::AllocaInst>(nv.Storage)
+                    && !nv.IsClosureValueCapture && !compiler->currentFunctionReturnTV.IsAlias
+                    && !hasSiblingReferenceToStorage(tupleRoot, entry, nv.Storage);
+                if (borrowedParam || (namedSource && !returnLocalTransfer
+                    && !nv.TypeAndValue.IsMove))
+                    loaded = CloneClosureFromNamedSource(nv, loaded,
+                        entry->assignmentExpression());
+                else if (returnLocalTransfer || (namedSource && nv.TypeAndValue.IsMove))
+                {
+                    compiler->builder->CreateStore(
+                        llvm::ConstantAggregateZero::get(loaded->getType()), nv.Storage);
+                    if (!returnLocalTransfer && !nv.CallerName.empty() && nv.FieldName.empty())
+                    {
+                        compiler->MarkVariableMoved(nv.CallerName);
+                        compiler->MarkVariableExplicitlyMovedNull(nv.CallerName);
+                    }
+                }
+                else if (!namedSource && !nv.IsExplicitMove)
+                    compiler->UnregisterOwnedClosureTemp(loaded);
+            }
             const bool expectedStringElement = !expectedFields.empty()
                 && !expectedFields[i].Pointer
                 && compiler->ResolveTypeAlias(expectedFields[i].TypeName) == "string";
@@ -24386,6 +24961,10 @@ LLVMBackend::NamedVariable MainListener::ParseIdentifier(antlr4::tree::TerminalN
                             return true;
                 return false;
             }();
+        // Inside the lambda a closure local is initialized with, its name is the closure itself.
+        if (pendingInitializerLocal != nullptr && compiler->GetScopedLocalOrArgument(name).IsSelfClosure
+            && !ReturnsNameFromNonClosureLambda(node, compiler))
+            pendingInitializerLocal = nullptr;
         if (pendingInitializerLocal != nullptr
             && !isDirectAddressOfOperand(&pendingInitializerLocal->Type)
             && !preserveUnknownAddressIndexDiagnostic)
@@ -24447,6 +25026,9 @@ LLVMBackend::NamedVariable MainListener::ParseIdentifier(antlr4::tree::TerminalN
             }
             namedVar.IdentifierLine = (int)node->getSymbol()->getLine();
             namedVar.IdentifierColumn = (int)node->getSymbol()->getCharPositionInLine();
+            if (namedVar.IsSelfClosure && namedVar.IsAliasBorrow && !IsPostfixReceiver(node)
+                && !IsAssignmentTarget(node) && !IsDiscardedRead(node))
+                return CopyOfSelfClosure(compiler, namedVar);
             return namedVar;
         }
 

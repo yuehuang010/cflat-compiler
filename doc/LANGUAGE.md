@@ -157,7 +157,8 @@ i64 bigNum = 200000;
 **128-bit integers.** `i128` and `u128` are ordinary fixed-width integers scaled to 128
 bits: the same arithmetic, comparison, bitwise, shift, and compound-assignment operators as
 `i64`/`u64`, the same implicit widening from every narrower integer, and the same rule that
-narrowing back needs an explicit cast. Casts between `i128` and `u128`, to and from `float`
+narrowing at a call argument needs an explicit cast. Initialization, assignment, and return
+narrow implicitly, keeping the low bits. Casts between `i128` and `u128`, to and from `float`
 and `double`, and to and from pointers follow the `i64` rules. `sizeof(i128)` is 16. They are
 legal generic type arguments (`list<i128>`).
 
@@ -927,6 +928,17 @@ offset = 99;    // does NOT change the captured copy
 addOffset(5);   // still 15
 ```
 
+**Recursion** - inside a lambda, the name of the local variable it initializes or is assigned to is the lambda itself, not a capture. It keeps working after the closure is returned, moved, stored, or the variable is rebound:
+
+```c
+Lambda<int(int)> fib = (int n) => { if (n < 2) return n; return fib(n - 1) + fib(n - 2); };
+fib(10);        // 55
+```
+
+The local's name also hides a struct field of the same name inside the lambda. Assigning the name in the body changes it for that call only.
+
+A `Lambda<T>` declared without an initializer is null. Calling a closure that is provably null is a compile error; any other call through a null `Lambda<T>` prints `call through a null Lambda<...>` to stderr and aborts. Because closures are captured by value, capturing one that is still null is also an error when the body always calls it.
+
 Pointer captures copy the pointer value - both the lambda and the outer code share the same pointed-to memory:
 
 ```c
@@ -1070,7 +1082,9 @@ T ExtGet<T>(Container<T> container)
 Use `where T : IInterface` to require that a type parameter implements an interface. The constraint is checked at the instantiation site:
 
 ```c
-T maxOf<T>(T a, T b) where T : IComparable<T>
+interface IMaxComparable<T> { int CompareTo(T other); };
+
+T maxOf<T>(T a, T b) where T : IMaxComparable<T>
 {
     return a.CompareTo(b) >= 0 ? a : b;
 }
@@ -2183,6 +2197,8 @@ instantiation that never calls `.copy()`.
 `construct_at` initializes one raw, uninitialized slot. An lvalue value is copy-constructed;
 `move value` and prvalues are move-constructed. The builtin is for raw storage only; `=` always
 assigns to an already-live object. `construct_at` is reserved and cannot be redeclared.
+Plain assignment is not a substitute: `h[1].name = h[0].name` releases the old value of `h[1].name` first, so on raw `malloc` memory it
+releases garbage.
 
 ### Ownership at Global and `static` Scope
 
@@ -2693,7 +2709,7 @@ Foo*  f    = (Bar*)b;          // pointer -> pointer (reinterpret, no runtime co
 
 | Conversion | Allowed | Behavior |
 |------------|---------|----------|
-| integer -> pointer | explicit cast | the integer bits become the address; a narrower integer is zero-extended to pointer width |
+| integer -> pointer | explicit cast | the integer is extended by its signedness, then its bits become the address |
 | pointer -> integer | explicit cast | the address becomes an integer; **truncated** if the target integer is narrower than a pointer |
 | pointer -> pointer | explicit cast | pure reinterpret, zero runtime cost |
 | literal `0` -> pointer | **implicit** | yields a null pointer (this is what `= default` / null-init does) |
@@ -3423,7 +3439,10 @@ on LLP64 and 64-bit on LP64); an `L` value too large for 32-bit `long` uses `i64
 
 - **Integers**: `5` is `i8`, `300` is `i16`, `100000` is `i32`, a value past `i32`
   is `i64`, and a value past `i64` (decimal, hex, or binary) is `i128`. Widening to a
-  larger type is implicit; narrowing is not.
+  larger type is implicit. Initialization, assignment, and return also allow narrowing (for
+  example, `i8 v = 300;` stores `44`); call arguments require an explicit cast to narrow.
+- **The smallest value keeps its type.** `-2147483648` is `i32`, so `-2147483648 - 1` is `i32`
+  arithmetic and wraps to `2147483647`. Cast to widen: `(i64)-2147483648 - 1`.
 - **Overload resolution sees the inferred type.** In a set that overloads on integer
   width, `f(5)` picks `f(i8)` over `f(i32)` because `5` is typed `i8` - unlike C, where
   an unsuffixed literal is always `int`. This is by design; use a suffix (`5u`, `123L`)
@@ -3449,7 +3468,7 @@ auto c = 1.5f;   // float  - explicit suffix
 
 > A `float` destination supplies float context to an unsuffixed literal: `float f = 0.1;` is
 > accepted and rounds to f32, while `auto x = 0.1;` has type `double`. Assigning a `double`
-> variable to a `float` is also accepted and rounds to f32.
+> variable to a `float` is also accepted and rounds to f32; neither conversion needs an explicit cast.
 
 ### Built-in Identifiers
 
@@ -3901,7 +3920,7 @@ table is a file index of what each library is for.
 | File | Purpose |
 |------|---------|
 | `runtime.cb` | Allocator hooks (`new`, `delete`); exit/abort - **auto-imported** |
-| `interfaces.cb` | `IString`, `IEnumerable<T>`, `IComparable<T>`, `IReflector`, `ITuple<T...>` |
+| `interfaces.cb` | `IString`, `IEnumerable<T>`, `IReflector`, `ITuple<T...>` |
 | `string.cb` | `string` - owned/borrowed UTF-8 value type; `IString` implementation |
 | `wstring.cb` | `wstring` - owned UTF-16 string for Win32 `...W` / WinRT APIs |
 | `array.cb` | `array<T>` - owning fixed-size heap array with destructor support - **auto-imported** via `runtime.cb` |

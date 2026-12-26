@@ -118,3 +118,30 @@ builds the by-value parameter in place. Still open: S3 std::string nested join w
 call argument "no common C++ type"; `takeW({mkBV(9)})` (brace argument to a by-value parameter); `return {..}` into a
 non-aggregate class (needs a ruling); a `?:` nested inside the mixed `?:` refused in every position (master-equal).
 Corpus scratch/repro_keep/mixres3/scratch/.
+
+## Ruling 2026-12-16 (`return {..}` into a non-aggregate C++ class)
+
+RULED 2026-12-16 (Fable, delegated by the maintainer; PARENT MEANING - C++ copy-list-initialization, clang's verdict - + the
+2026-09-04 ruling "return converts like assignment"; veto open): `return {args};` in a function returning a C++ class means the
+declaration `T tmp = {args};` built in the return slot: clang picks the constructor, an `explicit` constructor is refused with
+clang's text, aggregates keep today's path. Rejected: staying refused (the declaration form already works). Test consequence:
+`h9.P2 mk() { return {3, 4}; }` with `struct P2 { int s; P2(int a, int b) : s(a + b) {} };` prints 7 (clang 7); the `explicit`
+twin PE is an err_ leg on "clang: chosen constructor is explicit in copy-initialization". NOT decided: `return {..}` into a
+CFlat struct with positional values (named-field rules stay), a nested `?:` inside the braces.
+Measured 2026-12-16 on master f68c2f7cd: `return {3, 4};` into P2 and PE rc 1 "a return brace initializer requires a struct or
+C++ aggregate return"; `h9.P2 p = {3, 4}; return p;` and `h9.P2 p{3, 4};` print 7. Also seen, a BUG not a ruling: the same error
+for a real aggregate, `struct AG { int a; int b; };` in the same header, `h9.AG mk() { return {3, 4}; }` (clang accepts).
+LANDED box 22 (CXXLIST): `return {args};` into a C++ class builds `T tmp = {args};` in the return slot (P2 7, `explicit` refused with
+clang's text, aggregate AG 3 4, copy-only, move-only, std::string, nested, generic, method, lambda; counts match clang++ -std=c++20).
+`return {};` into a C++ class stays refused: `return {}` is the return-block form in CFlat's grammar; changing that is a separate decision.
+STILL OPEN after CXXLIST (review 2026-12-16, INCOMPLETE, not a regression): a call inside the return braces is moved, not built in place.
+`pb.P retcall() { return {plain()}; }` gives c1 cp0 mv1 d2 (clang c1 cp0 mv0 d1), and a class with neither copy nor move constructor is
+refused (`return {nm()};` "call to deleted constructor"; clang prints 6). The declaration form `T x = {f()};` builds in place through
+`emitBraceCallFallback` / the brace-call capture in MainListener_Declarations.cpp; the return branch in EmitReturnExpression calls
+TryEmitForeignCxxAggregateBraceInit directly. Fix: route the return through the same capture (and the MIXRES3 sole-`?:` path once ruled).
+Repro probes: scratch/repro_keep/cxxlist/rev/r1/.
+CXXLIST2 (box 22): `return {f()};` with a movable class now builds f's result in the return slot (direct and generic: c1 cp0 mv0 d1,
+clang equal). STILL OPEN: a class with neither copy nor move constructor (`return {nm()};`) stays refused with "call to deleted
+constructor" (clang accepts, prints 6); three attempts (scoped brace-call capture, declaration return-temp recovery, return-slot sret
+scope) did not reach it. Notes: scratch/repro_keep/cxxlist2/ (report + matrix).
+Also open (same as master): a call through a Lambda local inside the return braces (`return {fn(8)};`) is still moved (c1 mv1 d2; clang mv0 d1).

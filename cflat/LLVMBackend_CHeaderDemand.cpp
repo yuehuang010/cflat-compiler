@@ -5295,7 +5295,7 @@ bool LLVMBackend::EmitCxxBraceBacking(const CxxBraceArgument& brace, const TypeA
             {
                 if (have->isFloatingPointTy() && elementTy->isIntegerTy()
                     && !elementTy->isIntegerTy(1) && elementType.IsUnsignedInteger() != -1)
-                    value = builder->CreateFPToUI(value, elementTy);
+                    value = FreezeFloatToInt(builder->CreateFPToUI(value, elementTy), value);
                 else
                     value = CreateCast(value, elementTy, !have->isIntegerTy(1)
                         && source.TypeAndValue.IsUnsignedInteger() == -1);

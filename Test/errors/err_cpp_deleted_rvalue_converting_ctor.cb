@@ -5,32 +5,32 @@
 // The const& copies below stay legal.
 import cpp "cpp_cppfix_deleted.hpp";
 
-expect_error("invokes a deleted function") {
+expect_error("cannot return C++ class 'CfxDst' from this expression") {
     CfxDst returnLocal(CfxSrc s) { return s; }
 }
-expect_error("invokes a deleted function") {
+expect_error("cannot return C++ class 'CfxDst' from this expression") {
     CfxDst returnMoved(CfxSrc s) { return move s; }
 }
 
 extern int main()
 {
     CfxSrc src = default;
-    expect_error("invokes a deleted function") {
+    expect_error("cannot initialize C++ class 'CfxDst' from this expression") {
         CfxDst moved = move src;
     }
-    expect_error("invokes a deleted function") {
+    expect_error("cannot pass this expression to 'cfxTake'") {
         int taken = cfxTake(move src);
     }
-    expect_error("invokes a deleted function") {
+    expect_error("cannot pass this expression to 'cfxTake'") {
         int takenPrvalue = cfxTake(cfxMake());
     }
-    expect_error("invokes a deleted function") {
+    expect_error("cannot initialize C++ class 'CfxTmpl' from this expression") {
         CfxTmpl tmplCopied = src;
     }
-    expect_error("invokes a deleted function") {
+    expect_error("cannot initialize C++ class 'CfxTmpl' from this expression") {
         CfxTmpl tmplMoved = move src;
     }
-    expect_error("invokes a deleted function") {
+    expect_error("cannot initialize C++ class 'CfxConst' from this expression") {
         CfxConst constMoved = move src;
     }
     CfxDst copied = src;

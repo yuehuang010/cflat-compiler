@@ -38,3 +38,7 @@ compile reports the cold diagnostics. Not done, out of that run's scope:
   group was not attempted.
 Repros: scratch/repro_keep/cache3/.
 
+
+2026-12-16 (Fable ruling run): the "needs a ruling" line (re-resolve in a clean TU vs the cold = 1 parse budget) is a
+request-cache and compile-time budget question, governed by the 2026-09-22 budget ruling and the T397 build-stamp ruling; it
+was out of scope for that run (perf / cache items) and is NOT ruled here.

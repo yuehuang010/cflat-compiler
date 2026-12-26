@@ -6534,35 +6534,213 @@ void LLVMBackend::StampLiteralIdentity(NamedVariable& source, std::string_view t
         source.LiteralSigned = LiteralTextHasSign(text);
 }
 
+/*
+ * One lowering for a whole fixed array: a struct field `T[N] a` and a bare `T[N]` use the same element
+ * transfer, so `b = a` means for the array what it means for a one-field struct holding it. Plain
+ * elements are one memcpy; the others are a walk that becomes a loop above the unroll limit.
+ */
+void LLVMBackend::EmitFixedArrayBytes(llvm::Type* arrayType, llvm::Value* dest, llvm::Value* src,
+                                      bool clearSource)
+{
+        const uint64_t bytes = module->getDataLayout().getTypeAllocSize(arrayType);
+        if (bytes == 0) return;
+        builder->CreateMemCpy(dest, llvm::MaybeAlign(), src, llvm::MaybeAlign(), bytes);
+        if (clearSource) ZeroMovedSource(src, arrayType);
+}
+
+bool LLVMBackend::FixedArrayElementRunsCxx(const std::string& elemTypeName)
+{
+        return IsForeignNontrivialCxxClass(elemTypeName) || NeedsCxxLoweringType(elemTypeName)
+            || IsLoweredCFlatOnlyStruct(elemTypeName) || generatedCxxRecords_.count(elemTypeName) != 0;
+}
+
+bool LLVMBackend::FixedArrayElementIsPlain(const TypeAndValue& array)
+{
+        if (FixedArrayElementIsAddress(array)) return true;
+        return !IsOwningValueType(array.TypeName) && !FixedArrayElementRunsCxx(array.TypeName);
+}
+
+bool LLVMBackend::FixedArrayElementIsAddress(const TypeAndValue& array)
+{
+        return array.Pointer || array.ElemPointer || array.IsArrayView || array.IsSimd;
+}
+
+bool LLVMBackend::EmitFixedArrayPairWalk(const std::string& elemTypeName, llvm::Type* arrayType,
+        llvm::Value* dest, llvm::Value* src, bool construct,
+        const std::function<bool(llvm::Type*, llvm::Value*, llvm::Value*)>& emitElem)
+{
+        llvm::Type* elemType = nullptr;
+        const uint64_t count = PeelFixedArrayType(arrayType, elemType);
+        bool emitted = true;
+        EmitFixedArrayElementWalk(*builder, dest, elemType, count,
+            [&](llvm::Value* destElem, llvm::Value* index) {
+                auto* srcElem = builder->CreateInBoundsGEP(elemType, src, { index }, "arrsrc");
+                UnwindPartialScope builtElements(*this);
+                if (construct) NoteUnwindArrayPrefix(dest, elemType, index, elemTypeName);
+                emitted = emitElem(elemType, destElem, srcElem) && emitted;
+            });
+        return emitted;
+}
+
+bool LLVMBackend::EmitFixedArrayMoveConstruct(const std::string& elemTypeName, llvm::Type* arrayType,
+                                              llvm::Value* dest, llvm::Value* src, const char* context)
+{
+        // Every element without a C++ part is relocated: its bytes move and the source is zero-filled.
+        if (!FixedArrayElementRunsCxx(elemTypeName))
+        {
+            EmitFixedArrayBytes(arrayType, dest, src, /*clearSource*/ true);
+            return true;
+        }
+        return EmitFixedArrayPairWalk(elemTypeName, arrayType, dest, src, /*construct*/ true,
+            [&](llvm::Type* elemType, llvm::Value* destElem, llvm::Value* srcElem) {
+                return EmitLoweredMemberwiseMove(elemTypeName, elemType, destElem, srcElem, context);
+            });
+}
+
+// The fresh value the type's `copy` overload returns for the object in `src`; null after an error.
+llvm::Value* LLVMBackend::EmitCopyOverloadValue(const std::string& typeName, llvm::Type* valueType,
+                                                llvm::Value* src)
+{
+        NamedVariable source;
+        source.Storage = src;
+        source.BaseType = valueType;
+        source.TypeAndValue.TypeName = typeName;
+        // Element 0 of a global array folds to the global itself, whose own type is the whole array.
+        if (llvm::isa<llvm::GlobalVariable>(src))
+            source.Primary = builder->CreateLoad(valueType, src);
+        return CreateOverloadedFunctionCall("copy", { source });
+}
+
+bool LLVMBackend::EmitFixedArrayCopyConstruct(const std::string& elemTypeName, llvm::Type* arrayType,
+                                              llvm::Value* dest, llvm::Value* src, const char* context)
+{
+        const bool cxxClass = IsForeignNontrivialCxxClass(elemTypeName);
+        const bool hasCopy = HasCopyOverloadFor(elemTypeName);
+        const bool userCopy = !cxxClass && hasCopy && !memberwiseCopyCache_.contains(elemTypeName);
+        const bool lowered = IsLoweredCFlatOnlyStruct(elemTypeName);
+        if (!cxxClass && !lowered && !hasCopy && !IsOwningValueType(elemTypeName))
+        {
+            EmitFixedArrayBytes(arrayType, dest, src, /*clearSource*/ false);
+            return true;
+        }
+        return EmitFixedArrayPairWalk(elemTypeName, arrayType, dest, src, /*construct*/ true,
+            [&](llvm::Type* elemType, llvm::Value* destElem, llvm::Value* srcElem) {
+                if (cxxClass)
+                    return EmitCxxCopyOrMoveConstruct(elemTypeName, destElem, srcElem, false, context,
+                                                      {}, false, /*directInit*/ true);
+                if (lowered && !userCopy)
+                    return EmitLoweredMemberwiseCopy(elemTypeName, elemType, destElem, srcElem, context);
+                auto* copied = EmitCopyOverloadValue(elemTypeName, elemType, srcElem);
+                if (copied == nullptr) return false;
+                StoreCopiedValue(elemTypeName, copied, destElem);
+                return true;
+            });
+}
+
+// Stores a `copy` result into a raw slot. A lowered struct's result already sits in a call temporary,
+// which is rebuilt in the slot instead of being copied bytewise out of it.
+void LLVMBackend::StoreCopiedValue(const std::string& typeName, llvm::Value* copied, llvm::Value* dest)
+{
+        if (!IsLoweredCFlatOnlyStruct(typeName) || copied != lastLoweredRetValue_
+            || lastLoweredRetTemp_ == nullptr)
+        {
+            builder->CreateStore(copied, dest);
+            return;
+        }
+        auto* resultTemp = lastLoweredRetTemp_;
+        if (resultTemp != dest) resultTemp->replaceAllUsesWith(dest);
+        if (lastLoweredRetTemp_ == resultTemp) lastLoweredRetTemp_ = dest;
+        UnregisterOwnedStructTemp(resultTemp);
+}
+
+// One live slot (a field, or one element of a fixed array) takes the value in `src`: C++ classes run
+// operator=, lowered structs recurse, an owning CFlat value is copied or moved before the old one drops.
+bool LLVMBackend::EmitSlotAssign(const std::string& typeName, llvm::Type* slotType, llvm::Value* dest,
+                                 llvm::Value* src, bool useMove, const char* context)
+{
+        if ((IsCppStructName(typeName) && IsDataStructure(typeName))
+            || IsForeignNontrivialCxxClass(typeName) || IsLoweredCFlatOnlyStruct(typeName))
+            return EmitLoweredMemberwiseAssign(typeName, slotType, dest, src, useMove, context);
+        llvm::Function* dtor = slotType->isStructTy() && IsDataStructure(typeName)
+            ? GetOrCreateFullDestructor(typeName) : nullptr;
+        if (dtor == nullptr)
+        {
+            builder->CreateStore(builder->CreateLoad(slotType, src), dest);
+            return true;
+        }
+        llvm::Value* value = nullptr;
+        if (useMove)
+        {
+            value = builder->CreateLoad(slotType, src);
+            builder->CreateStore(llvm::Constant::getNullValue(slotType), src);
+        }
+        else
+        {
+            value = EmitCopyOverloadValue(typeName, slotType, src);
+            if (value == nullptr) return false;
+        }
+        builder->CreateCall(dtor->getFunctionType(), dtor, { dest });
+        builder->CreateStore(value, dest);
+        return true;
+}
+
+bool LLVMBackend::EmitFixedArrayAssign(const std::string& elemTypeName, llvm::Type* arrayType,
+        llvm::Value* dest, llvm::Value* src, bool useMove, const char* context)
+{
+        if (!FixedArrayElementRunsCxx(elemTypeName) && !IsOwningValueType(elemTypeName))
+        {
+            EmitFixedArrayBytes(arrayType, dest, src, /*clearSource*/ false);
+            return true;
+        }
+        return EmitFixedArrayPairWalk(elemTypeName, arrayType, dest, src, /*construct*/ false,
+            [&](llvm::Type* elemType, llvm::Value* destElem, llvm::Value* srcElem) {
+                return EmitSlotAssign(elemTypeName, elemType, destElem, srcElem, useMove, context);
+            });
+}
+
+bool LLVMBackend::EmitWholeFixedArrayStore(const TypeAndValue& array, llvm::Type* arrayType,
+        llvm::Value* dest, llvm::Value* src, bool assign, bool useMove, bool sameSlotSpelled,
+        const char* context)
+{
+        const bool plain = FixedArrayElementIsPlain(array);
+        // `a = a` leaves the array alone. A C++ element still runs operator= on itself, as in clang;
+        // a moved owning element hands its value to itself and drops the emptied slot. A copy that only
+        // turns out to be a self copy at runtime still copies each element before it drops the old one.
+        const bool selfGuard = assign && (plain ? useMove
+            : !useMove && sameSlotSpelled && !FixedArrayElementRunsCxx(array.TypeName));
+        llvm::BasicBlock* done = nullptr;
+        if (selfGuard)
+        {
+            auto* store = CreateBasicBlock("array.assign.store");
+            done = CreateBasicBlock("array.assign.done");
+            builder->CreateCondBr(builder->CreateICmpEQ(dest, src), done, store);
+            SwitchToBlock(store);
+        }
+        bool emitted = true;
+        if (plain)
+            EmitFixedArrayBytes(arrayType, dest, src, /*clearSource*/ useMove);
+        else if (assign)
+            emitted = EmitFixedArrayAssign(array.TypeName, arrayType, dest, src, useMove, context);
+        else if (useMove)
+            emitted = EmitFixedArrayMoveConstruct(array.TypeName, arrayType, dest, src, context);
+        else
+            emitted = EmitFixedArrayCopyConstruct(array.TypeName, arrayType, dest, src, context);
+        if (done != nullptr)
+        {
+            if (IsInsertBlockLive()) CreateJump(done);
+            SwitchToBlock(done);
+        }
+        return emitted;
+}
+
 bool LLVMBackend::EmitLoweredMemberwiseMove(const std::string& typeName, llvm::Type* valueType,
                                             llvm::Value* dest, llvm::Value* src,
                                             const char* context, uint64_t skipBefore,
                                             uint64_t skipAfter)
 {
+        if (valueType->isArrayTy())
+            return EmitFixedArrayMoveConstruct(typeName, valueType, dest, src, context);
         UnwindPartialScope movedFields(*this);
-        if (auto* arrayType = llvm::dyn_cast<llvm::ArrayType>(valueType))
-        {
-            const size_t arrayMark = unwindPartial_.size();
-            for (uint64_t i = 0; i < arrayType->getNumElements(); ++i)
-            {
-                unwindPartial_.resize(arrayMark);
-                NoteUnwindArrayPrefix(dest, arrayType->getElementType(), builder->getInt64(i),
-                                      typeName);
-                auto* index = builder->getInt64(i);
-                auto* dstElem = builder->CreateInBoundsGEP(arrayType, dest,
-                                                           { builder->getInt32(0), index });
-                auto* srcElem = builder->CreateInBoundsGEP(arrayType, src,
-                                                           { builder->getInt32(0), index });
-                if (!EmitLoweredMemberwiseMove(typeName, arrayType->getElementType(), dstElem,
-                                               srcElem, context))
-                    return false;
-                unwindPartial_.resize(arrayMark);
-                NoteUnwindArrayPrefix(dest, arrayType->getElementType(), builder->getInt64(i + 1),
-                                      typeName);
-            }
-            movedFields.Release();
-            return true;
-        }
         const bool generated = generatedCxxRecords_.count(typeName) != 0;
         const bool wholeWalk = skipBefore == 0 && skipAfter == UINT64_MAX;
         if (!generated && IsForeignNontrivialCxxClass(typeName))
@@ -6591,10 +6769,10 @@ bool LLVMBackend::EmitLoweredMemberwiseMove(const std::string& typeName, llvm::T
                         return false;
                     if (field.ConstArraySize > 0)
                     {
-                        auto* arrayType = llvm::dyn_cast<llvm::ArrayType>(fieldType);
-                        if (arrayType == nullptr) return false;
-                        NoteUnwindArrayPrefix(dstField, arrayType->getElementType(),
-                            builder->getInt64(arrayType->getNumElements()), field.TypeName);
+                        llvm::Type* elemType = nullptr;
+                        const uint64_t count = PeelFixedArrayType(fieldType, elemType);
+                        NoteUnwindArrayPrefix(dstField, elemType, builder->getInt64(count),
+                                              field.TypeName);
                     }
                     else
                         NoteUnwindPartial(UnwindPartialEntry::Kind::Slot, dstField,
@@ -6847,22 +7025,9 @@ bool LLVMBackend::EmitLoweredMemberwiseCopy(const std::string& typeName, llvm::T
         };
         auto copyWithUserMethod = [&](const std::string& fieldTypeName, llvm::Type* fieldType,
                                       llvm::Value* dst, llvm::Value* src) {
-            NamedVariable source;
-            source.Storage = src;
-            source.BaseType = fieldType;
-            source.TypeAndValue.TypeName = fieldTypeName;
-            auto* copied = CreateOverloadedFunctionCall("copy", { source });
+            auto* copied = EmitCopyOverloadValue(fieldTypeName, fieldType, src);
             if (copied == nullptr) return false;
-            if (IsLoweredCFlatOnlyStruct(fieldTypeName)
-                && copied == lastLoweredRetValue_ && lastLoweredRetTemp_ != nullptr)
-            {
-                auto* resultTemp = lastLoweredRetTemp_;
-                if (resultTemp != dst) resultTemp->replaceAllUsesWith(dst);
-                if (lastLoweredRetTemp_ == resultTemp) lastLoweredRetTemp_ = dst;
-                UnregisterOwnedStructTemp(resultTemp);
-            }
-            else
-                builder->CreateStore(copied, dst);
+            StoreCopiedValue(fieldTypeName, copied, dst);
             return true;
         };
 
@@ -6900,55 +7065,15 @@ bool LLVMBackend::EmitLoweredMemberwiseCopy(const std::string& typeName, llvm::T
             }
             if (field.ConstArraySize > 0)
             {
-                auto* arrayType = llvm::dyn_cast<llvm::ArrayType>(fieldType);
-                if (arrayType == nullptr) return false;
-                auto* elemType = arrayType->getElementType();
-                for (uint64_t n = 0; n < arrayType->getNumElements(); ++n)
-                {
-                    UnwindPartialScope builtElements(*this);
-                    NoteUnwindArrayPrefix(dstField, elemType, builder->getInt64(n),
-                                          field.TypeName);
-                    llvm::Value* indices[] = { builder->getInt32(0), builder->getInt64(n) };
-                    auto* dstElem = builder->CreateInBoundsGEP(arrayType, dstField, indices);
-                    auto* srcElem = builder->CreateInBoundsGEP(arrayType, srcField, indices);
-                    const std::string fieldContext = std::format(
-                        "in synthesized copy of struct '{}', field '{}'", typeName,
-                        field.VariableName);
-                    if (IsForeignNontrivialCxxClass(field.TypeName))
-                    {
-                        if (!EmitCxxCopyOrMoveConstruct(field.TypeName, dstElem, srcElem,
-                                                         false, fieldContext.c_str(), {}, false,
-                                                /*directInit*/ true))
-                            return false;
-                    }
-                    else if (hasExplicitCopy(field.TypeName))
-                    {
-                        if (!copyWithUserMethod(field.TypeName, elemType, dstElem, srcElem))
-                            return false;
-                    }
-                    else if (IsLoweredCFlatOnlyStruct(field.TypeName))
-                    {
-                        if (!EmitLoweredMemberwiseCopy(field.TypeName, elemType, dstElem,
-                                                       srcElem, fieldContext.c_str()))
-                            return false;
-                    }
-                    else if (HasCopyOverloadFor(field.TypeName)
-                             || IsOwningValueType(field.TypeName))
-                    {
-                        NamedVariable elem;
-                        elem.Storage = srcElem;
-                        elem.BaseType = elemType;
-                        elem.TypeAndValue.TypeName = field.TypeName;
-                        auto* copied = CreateOverloadedFunctionCall("copy", { elem });
-                        if (copied == nullptr) return false;
-                        builder->CreateStore(copied, dstElem);
-                    }
-                    else
-                        builder->CreateStore(builder->CreateLoad(elemType, srcElem), dstElem);
-                }
-                NoteUnwindArrayPrefix(dstField, elemType,
-                                      builder->getInt64(arrayType->getNumElements()),
-                                      field.TypeName);
+                const std::string fieldContext = std::format(
+                    "in synthesized copy of struct '{}', field '{}'", typeName,
+                    field.VariableName);
+                if (!EmitFixedArrayCopyConstruct(field.TypeName, fieldType, dstField, srcField,
+                                                 fieldContext.c_str()))
+                    return false;
+                llvm::Type* elemType = nullptr;
+                const uint64_t count = PeelFixedArrayType(fieldType, elemType);
+                NoteUnwindArrayPrefix(dstField, elemType, builder->getInt64(count), field.TypeName);
                 continue;
             }
 
@@ -7052,7 +7177,10 @@ bool LLVMBackend::EmitLoweredMemberwiseAssign(const std::string& typeName, llvm:
             }
             if (op == nullptr)
             {
-                LogError(std::format("cannot {}-assign struct '{}': field '{}' of C++ class '{}' "
+                if (fieldName.empty())
+                    LogError(std::format("cannot {}-assign '{}': the C++ class has no usable "
+                        "assignment operator", useMove ? "move" : "copy", DisplayCxxClassName(cxxType)));
+                else LogError(std::format("cannot {}-assign struct '{}': field '{}' of C++ class '{}' "
                     "has no usable assignment operator", useMove ? "move" : "copy", typeName,
                     fieldName, DisplayCxxClassName(cxxType)));
                 return false;
@@ -7089,42 +7217,12 @@ bool LLVMBackend::EmitLoweredMemberwiseAssign(const std::string& typeName, llvm:
             return true;
         }
 
-        // One slot of a field: a scalar field, or one element of a fixed-array field.
+        // A scalar field; a fixed-array field takes the shared element walk below.
         auto assignSlot = [&](const LLVMBackend::TypeAndValue& field, llvm::Type* slotType,
                               llvm::Value* dst, llvm::Value* from) -> bool {
-            if (IsCppStructName(field.TypeName) && IsDataStructure(field.TypeName))
-                return EmitLoweredMemberwiseAssign(field.TypeName, slotType, dst, from, useMove,
-                                                   context);
-            if (IsForeignNontrivialCxxClass(field.TypeName))
+            if (IsForeignNontrivialCxxClass(field.TypeName) && !IsCppStructName(field.TypeName))
                 return cxxAssign(field.TypeName, dst, from, field.VariableName);
-            if (IsLoweredCFlatOnlyStruct(field.TypeName))
-                return EmitLoweredMemberwiseAssign(field.TypeName, slotType, dst, from, useMove,
-                                                   context);
-            llvm::Function* dtor = slotType->isStructTy() && IsDataStructure(field.TypeName)
-                ? GetOrCreateFullDestructor(field.TypeName) : nullptr;
-            if (dtor == nullptr)
-            {
-                builder->CreateStore(builder->CreateLoad(slotType, from), dst);
-                return true;
-            }
-            llvm::Value* value = nullptr;
-            if (useMove)
-            {
-                value = builder->CreateLoad(slotType, from);
-                builder->CreateStore(llvm::Constant::getNullValue(slotType), from);
-            }
-            else
-            {
-                NamedVariable source;
-                source.Storage = from;
-                source.BaseType = slotType;
-                source.TypeAndValue.TypeName = field.TypeName;
-                value = CreateOverloadedFunctionCall("copy", { source });
-                if (value == nullptr) return false;
-            }
-            builder->CreateCall(dtor->getFunctionType(), dtor, { dst });
-            builder->CreateStore(value, dst);
-            return true;
+            return EmitSlotAssign(field.TypeName, slotType, dst, from, useMove, context);
         };
 
         // End of a base's own data: its named fields, anonymous members and unnamed bit-fields.
@@ -7201,17 +7299,11 @@ bool LLVMBackend::EmitLoweredMemberwiseAssign(const std::string& typeName, llvm:
                 builder->CreateStore(builder->CreateLoad(fieldType, srcField), dstField);
                 continue;
             }
-            if (auto* arrayType = llvm::dyn_cast<llvm::ArrayType>(fieldType);
-                arrayType != nullptr && field.ConstArraySize > 0)
+            if (fieldType->isArrayTy() && field.ConstArraySize > 0)
             {
-                for (uint64_t n = 0; n < arrayType->getNumElements(); ++n)
-                {
-                    llvm::Value* indices[] = { builder->getInt32(0), builder->getInt64(n) };
-                    if (!assignSlot(field, arrayType->getElementType(),
-                                    builder->CreateInBoundsGEP(arrayType, dstField, indices),
-                                    builder->CreateInBoundsGEP(arrayType, srcField, indices)))
-                        return false;
-                }
+                if (!EmitFixedArrayAssign(field.TypeName, fieldType, dstField, srcField, useMove,
+                                          context))
+                    return false;
                 continue;
             }
             if (!assignSlot(field, fieldType, dstField, srcField)) return false;

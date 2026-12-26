@@ -30,3 +30,8 @@ exit(). Probes match the -o exe (exit code, destructor output, order). Remaining
   in C++); C++ class types already pair. Target is ONE family, so C++ code allocates from a `program` thread's allocator:
   internal/plan/cpp-one-allocator-family.md. Test consequence: none now; one LANGUAGE.md C++-interop line owed.
 - PRE-EXISTING: cruntime.cb declares `extern int atexit(void*)`, so `atexit(fa)` with a CFlat function needs `(void*)fa`.
+
+2026-12-16 (Fable ruling run): the cross-language new / delete item is NOT open - RULED 2026-11-04 (maintainer) above, plan
+internal/plan/cpp-one-allocator-family.md (PLANNED; phases 2 and 3 carry their own "needs ruling before build" questions and
+are plan-bound). `delete[_]` on an opaque C++ pointee follows the same ruling (stays accepted, no diagnostic): see C1 in
+p3/cpp-crash-hunt-leftovers-after-cxxcrash.md, "Rulings 2026-12-16".

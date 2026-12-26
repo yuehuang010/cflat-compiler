@@ -757,6 +757,11 @@ void LLVMBackend::RunInterfaceReturnDangleCheck(llvm::Function* F)
         std::set<std::pair<int, int>> recheckLogged;
         for (const auto& rec : pending)
         {
+            if (rec.OwnerStillHolds && rec.OwnerStillHolds() && recheckLogged.insert({ rec.Line, rec.Col }).second)
+            {
+                SetSourceLocation(static_cast<size_t>(rec.Line), static_cast<size_t>(rec.Col));
+                LogError(rec.AliasMessage);
+            }
             if (rec.ReturnedLoad != nullptr || rec.Slot == nullptr || rec.Block == nullptr) continue;
             std::vector<llvm::Value*> reaching;
             if (!MainListener::ReachingPointerSlotStores(rec.Slot, rec.Block, rec.Before, reaching)) continue;
@@ -1190,9 +1195,21 @@ void LLVMBackend::RunInterfaceReturnDangleCheck(llvm::Function* F)
         }
     }
 
+void LLVMBackend::EraseLentSelfCopies(llvm::Function* F)
+{
+        std::erase_if(lentSelfCopies_, [&](const llvm::WeakVH& handle) {
+            auto* copy = llvm::dyn_cast_or_null<llvm::CallInst>(static_cast<llvm::Value*>(handle));
+            if (copy == nullptr || copy->getParent() == nullptr) return true;
+            if (copy->getFunction() != F) return false;
+            if (copy->use_empty()) copy->eraseFromParent();
+            return true;
+        });
+}
+
 void LLVMBackend::RunDeferredEndOfBodyChecks(llvm::Function* F)
 {
         if (F == nullptr) return;
+        EraseLentSelfCopies(F);
         RunNullDerefDataflow(F);
         RunInterfaceReturnDangleCheck(F);
         RunNullIfaceDispatchCheck(F);
@@ -1365,7 +1382,8 @@ bool LLVMBackend::InterfaceSlotIsFrameLocal(const llvm::Value* slot) const
                     if (const llvm::Function* f = call->getCalledFunction(); f != nullptr
                         && (f->getName().starts_with("llvm.dbg.")
                             || f->getName().starts_with("llvm.lifetime.")
-                            || f->getName().starts_with("_~"))) continue;
+                            || f->getName().starts_with("_~")
+                            || f->getName().starts_with("__closure_fat_ptr.dtor"))) continue;
                 return false;
             }
         }
@@ -1568,9 +1586,13 @@ static std::string SpellPendingNullIfaceName(const LLVMBackend& compiler,
 void LLVMBackend::ReportNullIfaceAccess(const PendingNullIfaceDispatch& rec)
 {
         SetSourceLocation(static_cast<size_t>(rec.Line), static_cast<size_t>(rec.Col));
+        if (rec.Role == NullSlotRole::ClosureCall)
+            LogError(std::format("call through '{}', which is null here", rec.VarName));
+        else if (rec.Role == NullSlotRole::ClosureCapture)
+            LogError(std::format("'{}' is captured before it is assigned", rec.VarName));
         // One wording per role. "last set to null" covers BOTH origins the proof accepts:
         // an `= default` / `= nullptr` initializer, and a reassignment to null.
-        if (rec.IsField)
+        else if (rec.IsField)
             LogError(std::format(
                 "member access on null interface value '{}' - '{}' has not been assigned an "
                 "implementation since it was last set to null, so '{}.{}' would resolve its "
@@ -1658,7 +1680,8 @@ void LLVMBackend::RunNullIfaceDispatchCheck(llvm::Function* F)
 
             // Never-initialised: the whole receiver (empty path) has no covering store anywhere
             // in the function. MUST-uninit: any store on any path already populated ByBlock.
-            if (uninitOn && rec.Path.empty() && facts[i].ByBlock.empty())
+            if (uninitOn && rec.Role == NullSlotRole::Interface && rec.Path.empty()
+                && facts[i].ByBlock.empty())
             {
                 // The declaration witness sits in the entry block, whose CD set is empty, so
                 // require the access itself to be control-dependent on nothing (i.e. reached
@@ -2901,17 +2924,46 @@ bool LLVMBackend::IsOwningValue(llvm::Value* value) const
         return false;
     }
 
+// Oldest declaration first: a binding's BindOrder is fixed at scope entry, and 0 (unset) sorts last.
+static uint64_t BindOrderKey(const LLVMBackend::NamedVariable& nv)
+{
+        return nv.BindOrder != 0 ? nv.BindOrder : ~uint64_t{0};
+    }
+
 const LLVMBackend::NamedVariable* LLVMBackend::FindVariableByStorage(const llvm::Value* slot) const
 {
+        // Every frame is scanned: an alias local and its owner share the slot, and the owner is the oldest.
         if (slot == nullptr) return nullptr;
+        const NamedVariable* found = nullptr;
+        auto consider = [&](const NamedVariable& nv) {
+            if (nv.Storage == slot && (found == nullptr || BindOrderKey(nv) < BindOrderKey(*found)))
+                found = &nv;
+        };
         for (const auto& frame : stackNamedVariable)
         {
-            for (const auto& [varName, nv] : frame.namedVariable)
-                if (nv.Storage == slot) return &nv;
-            for (const auto& [varName, nv] : frame.functionArgument)
-                if (nv.Storage == slot) return &nv;
+            for (const auto& [varName, nv] : frame.namedVariable) consider(nv);
+            for (const auto& [varName, nv] : frame.functionArgument) consider(nv);
         }
-        return nullptr;
+        return found;
+    }
+
+std::vector<const LLVMBackend::NamedVariable*> LLVMBackend::VariablesByStorage(const llvm::Value* slot) const
+{
+        // Kept in declaration order as they are met (a slot has one or two bindings in practice).
+        std::vector<const NamedVariable*> found;
+        if (slot == nullptr) return found;
+        auto add = [&](const NamedVariable& nv) {
+            if (nv.Storage != slot) return;
+            auto pos = found.end();
+            while (pos != found.begin() && BindOrderKey(**(pos - 1)) > BindOrderKey(nv)) --pos;
+            found.insert(pos, &nv);
+        };
+        for (const auto& frame : stackNamedVariable)
+        {
+            for (const auto& [varName, nv] : frame.namedVariable) add(nv);
+            for (const auto& [varName, nv] : frame.functionArgument) add(nv);
+        }
+        return found;
     }
 
 bool LLVMBackend::IsNativeConstObject(const TypeAndValue& tv) const
@@ -3893,15 +3945,23 @@ void LLVMBackend::ConsumeOwningLocalJoinArms(llvm::Value* joined, bool markMoved
 
 std::string LLVMBackend::FindVariableNameByStorage(const llvm::Value* slot) const
 {
+        // The oldest binding on the slot names it (same order as FindVariableByStorage).
         if (slot == nullptr) return {};
+        std::string name;
+        const NamedVariable* found = nullptr;
+        auto consider = [&](const std::string& varName, const NamedVariable& nv) {
+            if (nv.Storage == slot && (found == nullptr || BindOrderKey(nv) < BindOrderKey(*found)))
+            {
+                found = &nv;
+                name = varName;
+            }
+        };
         for (const auto& frame : stackNamedVariable)
         {
-            for (const auto& [varName, nv] : frame.namedVariable)
-                if (nv.Storage == slot) return varName;
-            for (const auto& [varName, nv] : frame.functionArgument)
-                if (nv.Storage == slot) return varName;
+            for (const auto& [varName, nv] : frame.namedVariable) consider(varName, nv);
+            for (const auto& [varName, nv] : frame.functionArgument) consider(varName, nv);
         }
-        return {};
+        return name;
     }
 
 bool LLVMBackend::IsProvablyNonOwningPointerLoad(llvm::Value* value) const

@@ -36,3 +36,29 @@ void rep(const char* name) { printf("%s made=%d live=%d\n", name, gC, gC - gD); 
 
 Verified on master e00e61cbb with `--run`: item 1 live=1, item 2 live=1, item 4 live=-1. Expected for 1-3, 5, 6: live 0. Expected for 4: one free (or a refusal of `delete` on the binding of a named local).
 Full probes: scratch/repro_keep/ifacetmp/scratch/ifacetmp/extra.cb and scratch/repro_keep/ifacetmp/scratch/briefs/ifacetmp_review_r2..r4.md.
+
+## Ruling 2026-12-16 (item 1, a temporary passed through a function value)
+
+RULED 2026-12-16 (Fable, delegated by the maintainer; PRECEDENT 2026-08-22 (maintainer) "a borrowed pointer a callee stores past
+its owner is the user's responsibility, as in C++" + the measured fact that `move` is part of the function-pointer type; veto
+open): an owned temporary passed to a NON-`move` parameter of a function value is released at the end of the full expression,
+like a C++ temporary; `fp(mk())` no longer leaks. No new function-type contract is needed: `function<int(IV)>` cannot hold a
+sink. Rejected: the guaranteed leak on every such call (a leak is the compiler's own act; a retained borrow is the user's).
+Test consequence: the `funcptr` line prints `made=1 live=0` (today live=1); the pointer twin the same. Changes a runtime
+result. NOT decided: a DIRECT call whose callee summary shows retention (`keep(mk())` below keeps today's deferred release).
+
+Measured 2026-12-16 on master f68c2f7cd (-o), with the declarations above plus
+`int sink(move IV v) { return v.val(); }  IV kept = default;  int keep(IV v) { kept = v; return 2; }`:
+`{ int x = use(mk()); } rep("direct");` -> `made=1 live=0`; `{ function<int(IV)> fp = use; int x = fp(mk()); } rep("funcptr");`
+-> `made=1 live=1`; `{ int x = keep(mk()); } rep("direct-keep");` -> `made=1 live=1`. `function<int(IV)> fp = sink;` rc 1
+"function 'sink' has no overload matching the 'move' modifiers of function pointer signature (IV) - 'move' is part of the
+function-pointer type and must agree on both sides"; `function<int(move IV)> fp2 = use;` is refused the same way.
+
+## Attempt 2026-12-16 (box 22 NATBATCH, Codex Luna; dropped at the three-attempt limit)
+
+1. Registering pointer temporaries passed through indirect calls: the pointer twin still reads 0 destructor calls (wanted 1).
+2. Releasing on the function signature's non-`move` flag alone: `test_move` aborts in `testTempUniqueFieldBorrowAccepts` (a result
+   borrowed out of the temporary's unique field is freed too early).
+3. Adding a pointer-derivation guard and an owning-field guard: the same fixture still fails.
+So the release needs the rule direct calls use for a result that borrows from a temporary argument; start from that code, not from the
+signature. Interface `function<>`, `Lambda<>` and the void / early-return paths were not reached.

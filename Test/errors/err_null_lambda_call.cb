@@ -1,0 +1,55 @@
+import "cruntime.cb";
+
+// A call through a Lambda<> that is null on every path to it is refused. A function<> shares the check.
+int nullLambdaPick(int value) { return value; }
+
+expect_error("call through 'bare', which is null here") {
+    int nullLambdaBare() { Lambda<int()> bare; return bare(); }
+}
+
+expect_error("call through 'dflt', which is null here") {
+    int nullLambdaDefault() { Lambda<int(int)> dflt = default; return dflt(1); }
+}
+
+expect_error("call through 'again', which is null here") {
+    int nullLambdaReset()
+    {
+        int base = 2;
+        Lambda<int(int)> again = (int n) => n + base;
+        int first = again(1);
+        again = nullptr;
+        return first + again(1);
+    }
+}
+
+expect_error("call through 'late', which is null here") {
+    int nullLambdaAfterBranch()
+    {
+        Lambda<void()> late = nullptr;
+        if (nullLambdaPick(1) == 1) printf("x");
+        late();
+        return 0;
+    }
+}
+
+expect_error("call through 'raw', which is null here") {
+    int nullFunctionDefault() { function<int()> raw = nullptr; return raw(); }
+}
+
+// The run-time check on a closure call does not hide later statements from the other null proofs.
+expect_error("call through 'second', which is null here") {
+    int nullLambdaAfterCall()
+    {
+        Lambda<int()> first = () => 1;
+        Lambda<int()> second = nullptr;
+        int seen = first();
+        return seen + second();
+    }
+}
+
+extern int main()
+{
+    Lambda<int()> set = default;
+    if (nullLambdaPick(1) == 1) set = () => 0;
+    return set();
+}

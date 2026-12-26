@@ -632,3 +632,78 @@ every `alias K key` container call with a narrower argument, blast radius needs 
 with RI(int) (item 20; no clang twin recorded); the native (RN, double) operator accepting an int rhs (item 22; conflicts with
 "int -> floating is not viable at a native call", the 48-cell matrix has to be re-read); native `hm(double)` + imported C++
 `hm(long)` as one overload set (item 22; a design item: cross-language overload sets).
+
+## Rulings 2026-12-16 (Fable, delegated by the maintainer; the six items "left open on purpose" above, each spiked on master f68c2f7cd)
+
+Probe header for C1, C4, C5, C6 (clang++ -std=c++20 twins define the same operators / functions in C++):
+```cpp
+namespace h8 {
+struct Opaque;
+inline Opaque* mkOpaque() { return (Opaque*)::operator new(16); }
+struct RI { int v; RI(int x) : v(x) {} operator int() const { return v; } };   // converting ctor + operator int
+struct RJ { int v; RJ(int x) : v(x) {} };                                      // converting ctor only
+struct RD { int v; explicit RD(int x) : v(x) {} operator int() const { return v; } };
+struct RE { int v; explicit RE(int x) : v(x) {} };
+}
+inline int hm(long x) { return 2; }
+inline int hq(long x) { return 2; }
+```
+
+C1 `delete[_]` on an opaque pointee. RULED 2026-12-16 (Fable, delegated by the maintainer; PRECEDENT 2026-11-04 (maintainer) "the
+two new / delete families must not be mixed - a documented error with no diagnostic"; veto open): STAYS ACCEPTED, no diagnostic.
+`delete[_]` is the storage-only release and waives exactly the destructor that makes `delete p` refuse an incomplete type; whether
+the block came from the C++ family is the user's contract until internal/plan/cpp-one-allocator-family.md phase 1 makes it one
+family. Rejected: refusing it like `delete p`. No leg moves. Measured: `h8.Opaque* p = h8.mkOpaque(); delete[_] p;` rc 0, runs
+(macOS); `delete p;` rc 1 "cannot 'delete' 'h8.Opaque': its type is incomplete here ..."; clang++ accepts `delete p` (warning).
+
+C2 `gen<T>` returning `CM(1, v)`. RULED 2026-12-16 (Fable, delegated by the maintainer; PRECEDENT 2026-08-22 (maintainer) "raw
+borrowed-pointer lifetimes are untracked" + 2026-09-04 "extern C calls follow CFlat rules"; veto open): a function-like header
+macro that yields a raw pointer is a C call result like any other - a plain borrow, NOT an `alias` value - so `return CM(1, v);`
+through a `T*` return is ACCEPTED, generic or not, exactly as `return cf(1, v);` is. The direct `return (1, v);` STAYS REFUSED:
+`(a, b)` is a tuple in CFlat, not C's comma operator, and clang is not the oracle for a native expression. Rejected: keeping the
+macro refusal (it tells the user to `.copy()` a `char*`). Test consequence: with `#define CM(a, v) ((a), (v))` and
+`static inline char* cf(int a, char* v) { return v; }`, `T gen<T>(T v) { return CM(1, v); }` prints `a 4` for `gen<char*>(s)`,
+`gen<int>(4)`. NOT decided: MACBOR's owning-argument case. Measured: `char* plain(char* v) { return CM(1, v); }` rc 1 "cannot
+return an 'alias' value 'char*' ..."; the same body with `cf(1, v)` rc 0 prints `a`; `int k = (2, 3);` rc 1 "... from unrelated
+struct type 'tuple<int, int>'"; clang++ accepts all three and prints `abc abc 4`.
+
+C3 ALIASDBL. RULED 2026-12-16 (Fable, delegated by the maintainer; PRECEDENT doc/LANGUAGE.md "`alias` Parameter": "a literal, a
+converted value or a call result has no storage to borrow, so the caller spills it into a slot ... like binding a C++ `const&` to a
+temporary"; veto open): an `int` lvalue passed to a lone `alias i64` STAYS ACCEPTED through a widened temporary; a write by the
+callee lands in the temporary, as documented. It is widening, not a hole. Rejected: refusing it (every `alias K key` container
+call with a narrower argument, e.g. `dictionary<i64, int>.add(intVar, v)`, would stop compiling). No leg moves. NOT decided:
+refusing only when the callee WRITES the parameter (needs a callee write summary). Measured: `void bump(alias i64 x) { x = x + 1; }`
+with `int n = 1; i64 w = 1; bump(n); bump(w);` leaves n = 1, w = 2; `d.add(k, 5)` with `int k` on `dictionary<i64, int>` rc 0.
+
+C4 RELOPS2 `5 - a` vs `a - 5`. RULED 2026-12-16 (Fable, delegated by the maintainer; PRECEDENT B11 2026-12-05 (maintainer)
+"operator arguments use converting constructors like any call, equal-rank candidates are ambiguous"; veto open): a free operator
+is SYMMETRIC - a scalar LEFT operand reaches it through a non-explicit converting constructor exactly as a right operand does -
+and when the built-in (through `operator int`) and the declared operator (through the converting constructor) each need one user
+conversion, BOTH orders are ambiguous, as in clang. Rejected: master's split (declared operator on the right, built-in on the
+left). Test consequence: with CFlat `int operator-(h8.RJ, h8.RJ) { return 200; }`, `5 - j` becomes 200 (today rc 1 "no operator
+'-' for type 'h8.RJ'", clang 200; `j - 5` is 200 already); with `operator-(h8.RI, h8.RI) { return 100; }`, `a - 5` (today 100) and
+`5 - a` (today 2) both become err_ legs (clang: "use of overloaded operator '-' is ambiguous" for both); `a - a` stays 100. Turns a
+compiling program into an error (the RI shape only).
+
+C5 native (class, double) operator with an int right operand. RULED 2026-12-16 (Fable, delegated by the maintainer; PRECEDENT
+q08 680d9e8a + the 2026-12-05 standing rule "a native operator follows CFlat's ranking, clang is not the oracle"; veto open): BY
+DESIGN, record only - int -> double is not a conversion at a native call, so the operator is not viable for an int operand; the
+expression takes the next viable candidate or is refused. The "accepts an int rhs" cell does not reproduce. No leg moves (legs
+300660 / 300661 already pin it). Measured: CFlat `int operator-(h8.RD, double) { return 11; }` gives `d - 5` = -2 (built-in
+through `operator int`), `d - 5.0` = 11; for h8.RE (no `operator int`) `e - 5` rc 1 "no overload of 'operator-' matches"; clang:
+`d - 5` ambiguous, `e - 5` 12. Native `int f(double)` called as `f(5)` is refused the same way.
+
+C6 native + imported C++ functions of one name. RULED 2026-12-16 (Fable, delegated by the maintainer; PRECEDENT 2026-09-30 late
+batch (maintainer) "C++ call arguments keep CFlat's strict conversions"; veto open): they ARE one overload set (master already
+resolves across both), every candidate is judged by CFlat's call conversions, so `hm(5)` over native `hm(double)` + C++ `hm(long)`
+picks `hm(long)`; clang's ambiguity is not adopted because int -> double is not a CFlat call conversion. No leg moves. Measured:
+`hm(5.0)` 1, `hm((long)5)` 2, `hm(5)` 2 (clang: 1, 2, ambiguous).
+Found by this spike, same family: a native function and an imported C++ function with the SAME signature (`int hq(long)` in both)
+resolve silently to the C++ one (prints 2). RULED 2026-12-16 (Fable, delegated by the maintainer; PRECEDENT B1 2026-12-05
+(maintainer) "CFlat owns its name" + 2026-09-30 "a user program may define a C library name and it must win"; veto open): the
+NATIVE definition wins in CFlat code; C++ code keeps calling its own. Rejected: a redefinition error (header-only libraries define
+common names). Test consequence: the `hq((long)5)` probe prints 1. Changes a runtime result.
+
+Attempt 2026-12-16 on C2 (box 22 CXXLIST, dropped): exempting a macro's pointer result from the alias-return check also accepts
+`return CM(1, &local)`, a frame pointer escape that is refused today. The macro wrapper's result has to carry the frame provenance of its pointer
+arguments first.

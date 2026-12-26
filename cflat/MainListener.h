@@ -5198,6 +5198,12 @@ public:
                                   const std::string& ifaceName, bool unproven = false);
     // T522: refuse a class-pointer value returned as an interface when its root is this frame or a
     // borrow of an owning local (a '?:' join takes its worst arm); returns the root kind it found.
+    // OWNRET: logs `message` at body end when an owning local (not `returned`) still holds the returned
+    // pointer `value` on some path here; every such return of a function is judged by one walk.
+    void DeferOwnerBorrowReturnCheck(antlr4::ParserRuleContext* ctx, llvm::Value* value, llvm::Value* returned,
+                                     const std::string& message);
+    struct OwnerBorrowReturns;
+    std::map<llvm::Function*, std::shared_ptr<OwnerBorrowReturns>> ownerBorrowReturns_;
     PointerValueRootKind RefuseInterfaceReturnPointerRoot(antlr4::ParserRuleContext* ctx, llvm::Value* value,
                                   const std::string& structName, const std::string& ifaceName,
                                   bool memberAddressOfOwner = false, bool splitJoinArms = false);
@@ -5540,6 +5546,8 @@ public:
      * rejection.
      */
     bool ProvablyDifferentSlots(llvm::Value* a, llvm::Value* b);
+    // True only when constant-root analysis proves both addresses name the same slot.
+    bool ProvablySameSlots(llvm::Value* a, llvm::Value* b);
 
     std::string DescribeUniqueFieldAccess(const LLVMBackend::NamedVariable& nv);
 
@@ -8188,22 +8196,64 @@ public:
     static std::string DescribeArrayShape(const std::string& typeName, int stars, uint64_t n,
                                           const std::vector<uint64_t>& innerDims);
 
-    // The one refusal for a whole-array copy or move (decl init, assignment, move) of a fixed
-    // array whose element type owns a resource. Offers no declaration-copy remedy: refused too.
+    // The refusal for a whole-array copy whose element type has no copy (`unique<T>`).
     std::string OwningWholeArrayCopyError(antlr4::ParserRuleContext* ctx,
                                           const LLVMBackend::TypeAndValue& tv);
 
     /*
-     * `T[N] b = a;` - copy one fixed array into another. The destination owns its storage, so
-     * this is a memcpy of sizeof(T) * N, not an alias. Only ever entered for an ARRAY-SHAPED
-     * source (a fixed array or a view); a scalar RHS keeps its own, better, diagnostic. Every
-     * shape this cannot prove safe gets a LogError naming both array types; the repo rule is
-     * that an unsupported construct produces a diagnostic, never an LLVM verifier dump.
+     * Whole fixed arrays (ruling 2026-12-16): `T[N] b = a;`, `b = a;`, `{ f = a }` and their `move`
+     * forms mean what they mean for a one-field struct holding the array. The three consumers arm
+     * WholeArrayMoveScope, evaluate the source once and hand it to StoreWholeFixedArray.
      */
-    void EmitFixedArrayValueCopy(antlr4::ParserRuleContext* ctx,
+    enum class WholeArrayStore { Local, Field, FieldReplace, Assign };
+    // The whole fixed array an lvalue names (`a`, `s.a`, a row `m[1]`): its array type and address.
+    bool NamesWholeFixedArray(const LLVMBackend::NamedVariable& nv, LLVMBackend::TypeAndValue& type,
+                              llvm::Value*& storage);
+    // False: a diagnostic was reported. `destNV` is the assigned lvalue, null for a fresh slot.
+    bool StoreWholeFixedArray(antlr4::ParserRuleContext* ctx, const LLVMBackend::TypeAndValue& destType,
+                              llvm::Value* dest, const LLVMBackend::NamedVariable& source,
+                              WholeArrayStore kind, const LLVMBackend::NamedVariable* destNV = nullptr);
+    // Gives a returned temporary's array field (a loaded value) a slot and takes it out of the temporary.
+    void SpillReturnedArrayField(LLVMBackend::NamedVariable& source);
+    // `lhs = source` for a whole fixed array lhs. Returns the destination address for a chained use.
+    llvm::Value* AssignWholeFixedArray(antlr4::ParserRuleContext* ctx, antlr4::ParserRuleContext* destCtx,
+        antlr4::ParserRuleContext* sourceCtx, LLVMBackend::NamedVariable& destNV,
+        const LLVMBackend::TypeAndValue& destType, llvm::Value* destStorage,
+        std::optional<LLVMBackend::NamedVariable> source, LLVMBackend::NamedVariable* assignmentResult);
+    // Reports an overwrite of collection storage a live range-for variable borrows.
+    void RefuseRangeCollectionOverwrite(antlr4::ParserRuleContext* ctx,
+                                        const LLVMBackend::NamedVariable& destNV);
+    // The `move` whose operand, when it is a whole fixed array, stays in place for the consumer.
+    CFlatParser::MoveExpressionContext* wholeArrayMoveSite_ = nullptr;
+    // The `move` whose result a pointer or a view keeps: it would free a variable's own array storage.
+    CFlatParser::MoveExpressionContext* arrayAddressMoveSite_ = nullptr;
+    bool arrayAddressSinkIsPointer_ = false;
+    struct WholeArrayMoveScope {
+        MainListener& listener;
+        CFlatParser::MoveExpressionContext* saved;
+        CFlatParser::MoveExpressionContext* savedAddress;
+        WholeArrayMoveScope(MainListener& owner, antlr4::tree::ParseTree* source, bool intoArray,
+                            bool intoAddress = false, bool sinkIsPointer = false)
+            : listener(owner), saved(owner.wholeArrayMoveSite_), savedAddress(owner.arrayAddressMoveSite_)
+        {
+            if (intoArray) listener.wholeArrayMoveSite_ = TopLevelMoveExpression(source);
+            if (!intoAddress) return;
+            listener.arrayAddressMoveSite_ = TopLevelMoveExpression(source);
+            listener.arrayAddressSinkIsPointer_ = sinkIsPointer;
+        }
+        ~WholeArrayMoveScope()
+        {
+            listener.wholeArrayMoveSite_ = saved;
+            listener.arrayAddressMoveSite_ = savedAddress;
+        }
+        WholeArrayMoveScope(const WholeArrayMoveScope&) = delete;
+        WholeArrayMoveScope& operator=(const WholeArrayMoveScope&) = delete;
+    };
+
+    // The refusal for an array-shaped source `T[N] b = v;` cannot copy: a view (no extent), another
+    // element type or extent, or an array value that names no storage.
+    void RefuseFixedArraySource(antlr4::ParserRuleContext* ctx,
                                  const LLVMBackend::TypeAndValue& destTV,
-                                 llvm::Value* destAlloc, llvm::ArrayType* destArrTy,
-                                 llvm::Value* srcPtr,
                                  const std::string& srcTypeName, bool srcPointer,
                                  bool srcElemPointer, int srcPointerDepth,
                                  uint64_t srcConstArraySize,
@@ -8342,6 +8392,10 @@ public:
     std::string SplitEnclosingStruct(const std::string& funcName, LLVMBackend* compiler) const;
 
     LLVMBackend::NamedVariable ParseDeleteExpression(CFlatParser::DeleteExpressionContext* ctx);
+    LLVMBackend::NamedVariable ParseDeleteOperand(
+        CFlatParser::DeleteExpressionContext* ctx, antlr4::ParserRuleContext* operand);
+    // Arm types of the `delete k ? a : b` / `delete p ?? q` being split; each leaf records its own.
+    std::vector<LLVMBackend::TypeAndValue>* deleteArmTypes_ = nullptr;
 
     // True when this 'move' expression sits DIRECTLY in a call-argument position. Walks up
     // through single-child pass-through expression nodes only, so 'f(move a)' matches while
@@ -8447,7 +8501,9 @@ public:
 
     // True when a store through an alias call result's slot may land in a shallow copy: the
     // slot's address derives from a borrowed by-value parameter or an alias-borrow binding.
-    bool AliasCallSlotMayBeBorrowCopy(LLVMBackend* compiler, llvm::Value* slot);
+    // `ownSlot` (the named owner's own slot) is exempt; every other slot the walk reaches is checked.
+    bool AliasCallSlotMayBeBorrowCopy(LLVMBackend* compiler, llvm::Value* slot,
+                                      const llvm::Value* ownSlot = nullptr);
 
     /*
      * Copy the OWNERSHIP PROVENANCE of a wrapped operand onto the wrapper's result. A
@@ -8585,6 +8641,12 @@ public:
     std::vector<antlr4::misc::Interval> discardedNestedArmLeaves_;
     // The nested `?:` arms themselves: two void branches there stay a discarded statement.
     std::vector<antlr4::ParserRuleContext*> discardedNestedArms_;
+    // Nested `?:` joins that decided per leaf (copy / transfer each arm): a fresh owned value the
+    // enclosing join must not copy again. Cleared by the outermost join of the nest.
+    std::vector<antlr4::ParserRuleContext*> perLeafOwnedJoins_;
+    // Outermost `?:` joins whose arms were copied / transferred per arm: the value is already owned,
+    // so a store through a pointer takes it over instead of copying it again.
+    std::unordered_set<antlr4::ParserRuleContext*> perArmOwnedTopJoins_;
     void DiagnoseVoidResultConsumed(antlr4::ParserRuleContext* ctx, const LLVMBackend::NamedVariable& nv,
                                     ResultUse use, const std::string& subject);
     bool IsConsumedVoidResult(antlr4::ParserRuleContext* ctx, const LLVMBackend::NamedVariable& nv,
@@ -8650,9 +8712,11 @@ public:
         std::string Name;
         LLVMBackend::TypeAndValue TV;
         bool ByReference;       // true for non-pointer struct types (capture by reference)
+        bool MoveIntoEnv = false;
         llvm::Value* OuterStorage;
         bool IsThis = false;    // the implicit method self pointer; capture by value, re-register as 'this'
         bool SourceIsStaticLocal = false;
+        bool OuterSelf = false;  // the outer binding is the enclosing lambda's own closure, borrowed
         std::optional<int64_t> ConstFoldInt;  // a folded const local stays foldable through the capture
         // The outer binding is a borrow (foreach element or borrowed parameter): the body's copy stays one.
         bool OuterBorrow = false;
@@ -8661,10 +8725,19 @@ public:
     };
 
     // Walk the lambda body AST and collect variables captured from the enclosing function scope.
+    // `selfName` (may be null) is the name the literal is assigned to: it is the closure itself, never a
+    // capture, and `*selfUsed` reports whether the body reaches it.
     std::vector<CaptureInfo> CollectLambdaCaptures(
         antlr4::ParserRuleContext* bodyCtx,
         const std::set<std::string>& lambdaParamNames,
-        LLVMBackend* compiler);
+        LLVMBackend* compiler, const std::string* selfName = nullptr, bool* selfUsed = nullptr);
+
+    // The local variable a lambda literal is assigned to or initializes; empty when there is none.
+    std::string LambdaSelfName(CFlatParser::LambdaExpressionContext* lambda, LLVMBackend* compiler);
+    static llvm::Value* CloneClosureValue(LLVMBackend* compiler, llvm::Value* closure);
+    static LLVMBackend::NamedVariable CopyOfSelfClosure(LLVMBackend* compiler,
+                                                        const LLVMBackend::NamedVariable& self);
+    static bool ReturnsNameFromNonClosureLambda(antlr4::tree::ParseTree* identifier, LLVMBackend* compiler);
 
     LLVMBackend::NamedVariable ParseLambdaExpression(CFlatParser::LambdaExpressionContext* ctx);
 

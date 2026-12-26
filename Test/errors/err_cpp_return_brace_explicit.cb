@@ -1,0 +1,5 @@
+import cpp "cpp_retelide.h";
+expect_error("chosen constructor is explicit in copy-initialization") {
+    retbrace.ExplicitPair make() { return {3, 4}; }
+}
+extern int main() { return 0; }

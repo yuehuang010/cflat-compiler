@@ -548,6 +548,9 @@ struct BridgeStringCopyFieldHolder
     std.string value = default;
 };
 
+// TERNFLD: a CFlat struct holding a C++ class, as the field of another, for the brace `?:` leg.
+struct TernfldStringFieldWrap { BridgeStringCopyFieldHolder h = default; };
+
 struct BridgeSharedCopyFieldHolder
 {
     std.shared_ptr<int> value = default;
@@ -4825,6 +4828,31 @@ retelide.RS retelide_movea()
     retelide.RS a = retelide.RS(2);
     return move a;
 }
+retbrace.Pair retbrace_pair() { return {3, 4}; }
+retbrace.Pair retbrace_call_source() { return {3, 3}; }
+retbrace.Pair retbrace_call() { return {retbrace_call_source()}; }
+T retbrace_generic_source<T>() { return {3, 3}; }
+retbrace.Pair retbrace_generic_call() { return {retbrace_generic_source<retbrace.Pair>()}; }
+retbrace.Aggregate retbrace_aggregate() { return {3, 4}; }
+retbrace.Pair retbrace_one() { return {9}; }
+retbrace.Outer retbrace_nested() { return {{5}}; }
+retbrace.Pair retbrace_early(int c)
+{
+    retbrace.Pair live = retbrace.Pair(90);
+    if (c != 0) return {3, 4};
+    return {5, 6};
+}
+retbrace.Pair retbrace_generic<T>(T a, T b) { return {a, b}; }
+struct RetbraceMethod { retbrace.Pair make(int n) { return {n, 1}; } };
+retbrace.CopyOnly retbrace_copy_only() { return {7}; }
+retbrace.MoveOnly retbrace_move_only() { return {8}; }
+retbrace.Text retbrace_text() { return {"abc"}; }
+retbrace.Throwing retbrace_throwing(int n) { return {n}; }
+retbrace.Pair retbrace_from_lambda(int n)
+{
+    Lambda<retbrace.Pair(int)> fn = (int x) => { return {x, 2}; };
+    return fn(n);
+}
 std.pair<i64, int> t177_pair_return() { return std.pair<int, int>(3, 4); }
 std.tuple<i64, int> t177_tuple_return() { return std.tuple<int, int>(3, 4); }
 std.complex<double> t177_complex_return() { return std.complex<float>(3.0f, 4.0f); }
@@ -4978,6 +5006,38 @@ extern int main(int argc, char** argv)
     { retelide.RS rtlX = retelide_same_local(); }
     if (retelide.RS_Stats.ctor != 1 || retelide.RS_Stats.copy != 0
         || retelide.RS_Stats.move != 0 || retelide.RS_Stats.dtor != 1) return 44617;
+    retbrace.Stats.reset();
+    { retbrace.Pair rb = retbrace_pair(); if (rb.value != 7) return 95700; }
+    if (retbrace.Stats.ctor != 1 || retbrace.Stats.copy != 0
+        || retbrace.Stats.move != 0 || retbrace.Stats.dtor != 1) return 95701;
+    retbrace.Stats.reset();
+    { retbrace.Pair rb = retbrace_call(); if (rb.value != 6) return 95716; }
+    if (retbrace.Stats.ctor != 1 || retbrace.Stats.copy != 0
+        || retbrace.Stats.move != 0 || retbrace.Stats.dtor != 1) return 95717;
+    retbrace.Stats.reset();
+    { retbrace.Pair rb = retbrace_generic_call(); if (rb.value != 6) return 95718; }
+    if (retbrace.Stats.ctor != 1 || retbrace.Stats.copy != 0
+        || retbrace.Stats.move != 0 || retbrace.Stats.dtor != 1) return 95719;
+    { retbrace.Aggregate rb = retbrace_aggregate();
+      if (rb.first != 3 || rb.second != 4) return 95702; }
+    retbrace.Stats.reset();
+    { retbrace.Pair rb = retbrace_one(); if (rb.value != 9) return 95703; }
+    if (retbrace.Stats.ctor != 1 || retbrace.Stats.copy != 0
+        || retbrace.Stats.move != 0 || retbrace.Stats.dtor != 1) return 95704;
+    { retbrace.Outer rb = retbrace_nested(); if (rb.value != 15) return 95707; }
+    retbrace.Pair rbGeneric = retbrace_generic<int>(2, 6);
+    if (rbGeneric.value != 8) return 95708;
+    RetbraceMethod rbMethod = default;
+    { retbrace.Pair rb = rbMethod.make(4); if (rb.value != 5) return 95709; }
+    { retbrace.CopyOnly rb = retbrace_copy_only(); if (rb.value != 7) return 95710; }
+    { retbrace.MoveOnly rb = retbrace_move_only(); if (rb.value != 8) return 95711; }
+    { retbrace.Text rb = retbrace_text(); if (rb.value.size() != 3) return 95714; }
+    { retbrace.Pair rb = retbrace_from_lambda(3); if (rb.value != 5) return 95715; }
+    retbrace.Stats.reset();
+    { retbrace.Pair rb = retbrace_early(1); if (rb.value != 7) return 95712; }
+    if (retbrace.Stats.ctor != 2 || retbrace.Stats.copy != 0
+        || retbrace.Stats.move != 0 || retbrace.Stats.dtor != 2) return 95713;
+    retbrace.Stats.reset();
     retelide.RS_Stats.reset();
     { retelide.RS rtlX = retelide_branch(1); }
     if (retelide.RS_Stats.ctor != 1 || retelide.RS_Stats.copy != 0
@@ -9786,6 +9846,20 @@ extern int main(int argc, char** argv)
         cvval.Hold cvZeroBrace = { p = 0 };
         bridge_check("CONVCTOR2 trivially copyable C++ class constant zero at store and brace",
             cvZero.p.v * 1000 + cvZeroBrace.p.v, 100100);
+    }
+    // TERNFLD: a `?:` of two named lvalues into a brace field copy-constructs the selected arm, as
+    // clang's `W{ k ? a : b }`. Pre-fix both arms bit-copied the heap std::string (double free).
+    {
+        int ternfldGot = 0;
+        {
+            TernfldStringFieldWrap tfP = default; TernfldStringFieldWrap tfQ = default;
+            tfP.h.value = std.string("ternfld-brace-arm-long-enough-to-live-on-the-heap");
+            TernfldStringFieldWrap tfR = { h = argc > 0 ? tfP.h : tfQ.h };
+            TernfldStringFieldWrap tfS = { h = argc > 5 ? tfP.h : tfQ.h };
+            ternfldGot = (int)tfR.h.value.size() * 10000 + (int)tfS.h.value.size() * 100
+                + (int)tfP.h.value.size();
+        }
+        bridge_check("TERNFLD brace field copy-constructs the selected C++-holding arm", ternfldGot, 490049);
     }
     return 0;
 }

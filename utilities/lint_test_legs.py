@@ -3,11 +3,15 @@
 
 Checks (rules: internal/fix-issue-lessons.md, "On tests"):
   1 arm-count     (fail)  PASS lines per err fixture == expect_error legs taken on this host
-  2 substring     (fail)  every expect_error substring lies in a cflat/ diagnostic format string
-                          ({} = any text), and is not the en.json rendering of a message whose
-                          wording differs from its format string (T110, copied from the console).
-                          Placeholders absorb any text, so plain prose can still pass the first
-                          half; the second half is the targeted guard.
+  2 substring     (fail)  every expect_error substring is text a cflat/ diagnostic format string can
+                          print: a {} at either end of it holds one value (number, name, quoted
+                          name, type), a {} inside it holds no quoted span with spaces, and some
+                          literal text with a letter is matched. Substrings refused when the rule
+                          came in are listed in lint_test_legs.baseline, which may only shrink: a
+                          refused substring outside the list fails, so does a listed one that no
+                          longer occurs (--phase static --write-baseline drops those).
+                          Nor may a substring be the en.json rendering of a message whose wording
+                          differs from its format string (T110, copied from the console).
   3 pinned-text   (fail)  no path separator, drive letter, or '$'-mangled name in a substring
   4 tautology     (fail)  Test("name", lit, lit) with equal literals, unless it is the direct
                           body of an if const arm
@@ -31,6 +35,7 @@ the leg that produced it (the diagnostic line printed before it); a leg with non
 
 import argparse
 import bisect
+import functools
 import glob
 import json
 import os
@@ -46,6 +51,44 @@ import extract_diagnostics as ediag  # the one diagnostic extractor; its parser 
 PASS_LINE = "PASS: expected error received"
 PRINTED_RUN = 12  # check 2: literal run that ties a substring to an en.json rendering
 PLACEHOLDER = None  # a template slot that absorbs any text
+BASELINE_PATH = os.path.join(HERE, "lint_test_legs.baseline")
+ATOM_NUMBER_RE = re.compile(r"-?(0[xX][0-9A-Fa-f]+|\d+(\.\d+)?([eE][-+]?\d+)?)[A-Za-z]*")
+ATOM_ARGS = r"<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>"  # generic arguments, nested up to three deep
+ATOM_IDENT_RE = re.compile(r"[A-Za-z_][\w:]*(?:\.[A-Za-z_]\w*)*(?:%s)?[*&]*(\[\d*\])*[*&]*" % ATOM_ARGS)
+TYPE_KEYWORDS = frozenset(("unsigned", "signed", "int", "long", "short", "char", "float", "double",
+                           "bool", "void", "const", "volatile", "wchar_t", "_Bool"))
+TYPE_TAG_RE = re.compile(r"(struct|class|union|enum) [A-Za-z_][\w:]*[*&]*")
+
+
+def is_type_spelling(text):
+    if TYPE_TAG_RE.fullmatch(text):
+        return True
+    words = text.split(" ")
+    return (any(word in TYPE_KEYWORDS for word in words)
+            and all(word in TYPE_KEYWORDS or re.fullmatch(r"[*&]+", word) for word in words))
+
+
+@functools.lru_cache(maxsize=8192)
+def is_value_atom(text):
+    if not text or text != text.strip():
+        return False
+    quoted = re.fullmatch(r"'([^']+)'", text)
+    if quoted:
+        return " " not in quoted.group(1) or is_type_spelling(quoted.group(1))
+    return bool(ATOM_NUMBER_RE.fullmatch(text) or ATOM_IDENT_RE.fullmatch(text) or is_type_spelling(text))
+
+
+def has_letter(text):
+    return any(ch.isalpha() for ch in text)
+
+
+def value_only(text):
+    """No space outside quotes: a value or type spelling (Box<Col>), not prose."""
+    return " " not in re.sub(r"'[^']*'", "", text)
+
+
+def fold_scope_ops(text):
+    return text.replace("::", ".").replace("->", ".")
 
 # Platform macros the err fixtures and Test/*.cb gate on. Anything else makes an arm unevaluable.
 def platform_macros(target):
@@ -540,6 +583,95 @@ def template_tokens(template):
     return out
 
 
+class RunIndex:
+    """Strict substring matcher over the literal runs of every template (check 2).
+
+    A template is runs R0 {} R1 {} ... Rm. Sub is matched run by run through hash lookups, so the
+    cost does not grow with the number of templates.
+    """
+
+    def __init__(self, templates):
+        self.single = set()  # every run: a sub inside one run needs no placeholder
+        self.after_suffix = {}  # nonempty suffix of a run -> {next run: {rest after next}}
+        self.after_run = {}  # nonempty run that follows a placeholder -> {rest after it}
+        self.inner_prefixes = set()  # proper prefixes of the runs that follow a placeholder
+        for toks in templates:
+            runs = [""]
+            for tok in toks:
+                if tok is PLACEHOLDER:
+                    runs.append("")
+                else:
+                    runs[-1] += tok
+            self.single.update(runs)
+            for a, run in enumerate(runs):
+                rest = tuple(runs[a + 1:])
+                if a > 0 and run:
+                    self.after_run.setdefault(run, set()).add(rest)
+                    self.inner_prefixes.update(run[:k] for k in range(1, len(run)))
+                if rest:
+                    for k in range(len(run)):
+                        self.after_suffix.setdefault(run[k:], {}).setdefault(rest[0], set()).add(rest[1:])
+        self.joined = "\0".join(sorted(self.single))
+
+    def matches(self, sub):
+        n = len(sub)
+        if sub in self.joined and has_letter(sub):
+            return True
+        # Runs found in sub, and the starts of a sub tail that is a proper prefix of some run.
+        found = {sub[i:j] for i in range(n) for j in range(i + 1, n + 1)} & self.after_run.keys()
+        tails = [q for q in range(1, n) if sub[q:] in self.inner_prefixes]
+        end_atom = [is_value_atom(sub[i:]) for i in range(n)]
+        failed = set()
+
+        def limit(i):
+            """Last q for which sub[i:q] may fill a placeholder inside sub."""
+            quote, space = sub.find("'", i), sub.find(" ", i)
+            return n - 1 if quote < 0 or space < 0 else max(quote, space)
+
+        def after_run(i, rest, letter):
+            """Sub is matched up to i, a run just ended, and rest holds the runs still to come."""
+            if i == n:
+                return letter
+            if not rest or (i, rest, letter) in failed:
+                return False
+            if letter and end_atom[i]:
+                return True
+            run, more, last = rest[0], rest[1:], limit(i)
+            if not run:
+                if any(after_run(q, more, letter) for q in range(i, last + 1)):
+                    return True
+            else:
+                q = sub.find(run, i)
+                while 0 <= q <= last:
+                    if after_run(q + len(run), more, letter or has_letter(run)):
+                        return True
+                    q = sub.find(run, q + 1)
+                for q in tails:
+                    if i <= q <= last and run.startswith(sub[q:]) and (letter or has_letter(sub[q:])):
+                        return True
+            failed.add((i, rest, letter))
+            return False
+
+        for k in range(1, n):
+            nexts = self.after_suffix.get(sub[:k])  # sub starts in literal text
+            if nexts:
+                letter = has_letter(sub[:k])
+                if letter and end_atom[k]:
+                    return True
+                reachable = nexts.keys() if tails else nexts.keys() & (found | {""})
+                for run in reachable:
+                    if any(after_run(k, (run,) + more, letter) for more in nexts[run]):
+                        return True
+            if is_value_atom(sub[:k]):  # sub starts in a value
+                if sub[k:] in self.inner_prefixes and has_letter(sub[k:]):
+                    return True
+                for run in found:
+                    if sub.startswith(run, k) and any(
+                            after_run(k + len(run), rest, has_letter(run)) for rest in self.after_run[run]):
+                        return True
+        return False
+
+
 class TemplateIndex:
     """Format-string literal runs from cflat/ sources, indexed for substring acceptance."""
 
@@ -586,10 +718,15 @@ class TemplateIndex:
                 else:
                     self.by_bigram.setdefault(tok + nxt, set()).add(index)
         self.cache = {}
+        self.strict_cache = {}
+        self.strict = None  # RunIndex, built on first use
+        self.literal_cache = {}
         self.runs = None
 
     def literal_holds(self, sub):
         """True when sub lies inside one literal run of some template."""
+        if sub in self.literal_cache:
+            return self.literal_cache[sub]
         if self.runs is None:
             self.runs = []
             for toks in self.templates:
@@ -601,7 +738,9 @@ class TemplateIndex:
                         run = []
                     else:
                         run.append(tok)
-        return any(sub in run for run in self.runs)
+        result = any(sub in run for run in self.runs)
+        self.literal_cache[sub] = result
+        return result
 
     def accepts(self, sub, need=0):
         """True when sub occurs in one expansion of some template (placeholders = any text).
@@ -631,6 +770,21 @@ class TemplateIndex:
                 break
         self.cache[(sub, need)] = result
         return result
+
+    def backs(self, sub, context):
+        """Check 2: True when sub is text a cflat/ diagnostic can print, under the placeholder rules.
+
+        A placeholder at either end of sub holds one value atom, one inside it holds no quoted span
+        with spaces, and sub must hold literal text with a letter. A value-only sub (no space
+        outside quotes) must lie in one literal run or occur in context, its fixture's own text.
+        """
+        if value_only(sub):
+            return self.literal_holds(sub) or fold_scope_ops(sub) in context
+        if sub not in self.strict_cache:
+            if self.strict is None:
+                self.strict = RunIndex(self.templates)
+            self.strict_cache[sub] = self.strict.matches(sub)
+        return self.strict_cache[sub]
 
     @staticmethod
     def _match(sub, toks, positions, need=0):
@@ -793,13 +947,21 @@ def read_text(path):
 
 # ---------------------------------------------------------------- static checks 2-5
 
-def static_checks(test_dir, cflat_dir, report, macros):
+def static_checks(test_dir, cflat_dir, report, macros, write_baseline=False, baseline_path=BASELINE_PATH):
     index = TemplateIndex(cflat_dir)
     printed = PrintedText(cflat_dir)
+    for label, passed in matcher_self_checks():
+        if not passed:
+            report.fail("substring-self-check", "utilities/lint_test_legs.py", 1,
+                        "matcher self-check failed: %s" % label)
+    baseline = read_baseline(baseline_path)
+    corpus = set()
+    refused = set()
     for path in test_cb_files(test_dir):
         rel = rel_of(path)
         text = read_text(path)
         info = analyze(text, macros)
+        context = fixture_context(test_dir, path, text, info)
         for leg in info["legs"]:
             spans = leg["args"]
             expr = text[spans[0]:spans[1]]
@@ -808,6 +970,7 @@ def static_checks(test_dir, cflat_dir, report, macros):
                 report.note("substring", rel, leg["line"], "expect_error argument is not a single string literal")
                 continue
             sub = value[1]
+            corpus.add(sub)
             # Check 3 - pinned text. Text a format-string literal itself carries ('set $SDKROOT',
             # '{}\\bin') is not a pin; a slash between spaces is prose (' / '), not a path.
             if not index.literal_holds(sub):
@@ -821,9 +984,12 @@ def static_checks(test_dir, cflat_dir, report, macros):
                     report.fail("pinned-text", rel, leg["line"],
                                 "mangled generic name ('$'-joined) in expect_error substring '%s'" % sub)
             # Check 2 - substring source.
-            if not index.accepts(sub):
-                report.fail("substring", rel, leg["line"],
-                            "expect_error substring '%s' is not in any cflat/ diagnostic format string" % sub)
+            if not index.backs(sub, context):
+                refused.add(sub)
+                if not write_baseline and sub not in baseline:
+                    report.fail("substring", rel, leg["line"],
+                                "new expect_error substring '%s' is not text a cflat/ diagnostic prints; copy it "
+                                "from the LogError format string, ending on literal text or on one whole value" % sub)
             else:
                 source = printed.copied_from(sub, index)
                 if source is not None:
@@ -855,6 +1021,63 @@ def static_checks(test_dir, cflat_dir, report, macros):
                         "Test leg with equal literals '%s' and '%s' can never fail" % (first, second))
         # Check 5 - LLP64 width (note only). Collected per file below.
         check_llp64(text, info, rel, report)
+    if write_baseline:
+        # The list only shrinks: a newly refused substring is dropped here and fails the next run.
+        kept = refused & baseline if os.path.isfile(baseline_path) else refused
+        with open(baseline_path, "w", encoding="utf-8", newline="\n") as handle:
+            for sub in sorted(kept):
+                handle.write(escape_line(sub) + "\n")
+    else:
+        for stale in sorted(baseline - corpus):
+            report.fail("substring-baseline", os.path.relpath(baseline_path, ROOT), 1,
+                        "no longer occurs in Test/, delete its line (or run --phase static --write-baseline): '%s'"
+                        % escape_line(stale))
+
+
+def fixture_context(test_dir, path, text, info):
+    chars = list(text)
+    for leg in info["legs"]:
+        for pos in range(leg["args"][0], leg["args"][1]):
+            chars[pos] = " "
+    parts = ["".join(chars)]
+    for name in re.findall(r'import\s+"([^"]+)"', text):
+        for base in (os.path.dirname(path), test_dir, os.path.join(test_dir, "library")):
+            imported = os.path.join(base, name)
+            if os.path.isfile(imported):
+                parts.append(read_text(imported))
+                break
+    return fold_scope_ops("\n".join(parts))
+
+
+def escape_line(sub):
+    return sub.replace("\\", "\\\\").replace("\n", "\\n")
+
+
+def read_baseline(path=BASELINE_PATH):
+    """Refused substrings check 2 tolerates, one per line, backslash and newline escaped."""
+    if not os.path.isfile(path):
+        return set()
+    with open(path, "r", encoding="utf-8", newline="") as handle:
+        lines = [line.rstrip("\r\n") for line in handle]
+    return {re.sub(r"\\(.)", lambda m: "\n" if m.group(1) == "n" else m.group(1), line) for line in lines if line}
+
+
+def matcher_self_checks():
+    cases = (
+        ("end value atom", "got 1", "got {}", True),
+        ("two empty placeholders", "zzqq wwvv kkjj", "{} {}", False),
+        ("comma placeholders", "x, y", "{}, {}", False),
+        ("dot placeholders", "Foo.Bar", "{}.{}", False),
+        ("end decimal", "got 3.5", "got {}", True),
+        ("end nested generic", "got list<list<int>>", "got {}", True),
+        ("end prose", "got it is declared", "got {}", False),
+        ("middle quoted prose", "expected ';' at 'string'", "OS returned '{}', expected '{}'", False),
+    )
+    outcomes = []
+    for label, sub, template, expected in cases:
+        actual = RunIndex([template_tokens(template)]).matches(sub)
+        outcomes.append((label, actual == expected))
+    return outcomes
 
 
 def check_llp64(text, info, rel, report):
@@ -1184,6 +1407,8 @@ def main():
     parser.add_argument("--results", default="", help="suite results dir (writes lint_*.result on failure)")
     parser.add_argument("--platform", choices=("windows", "macos", "linux"), default="")
     parser.add_argument("--skip", default="", help="err fixture stems this host's suite skips (space-separated)")
+    parser.add_argument("--write-baseline", action="store_true", help="drop check 2 baseline lines that are no longer needed")
+    parser.add_argument("--baseline", default=BASELINE_PATH, help="ratchet file (default: utilities baseline)")
     options = parser.parse_args()
 
     host = options.platform or host_target()
@@ -1196,7 +1421,8 @@ def main():
         os.makedirs(report.results_dir, exist_ok=True)
 
     if options.phase in ("static", "all"):
-        static_checks(test_dir, os.path.abspath(options.cflat_dir), report, platform_macros(host))
+        static_checks(test_dir, os.path.abspath(options.cflat_dir), report, platform_macros(host),
+                      write_baseline=options.write_baseline, baseline_path=os.path.abspath(options.baseline))
         check_enum_width(test_dir, report)
     if options.phase in ("outputs", "all"):
         if not report.results_dir:

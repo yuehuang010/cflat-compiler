@@ -16,7 +16,7 @@ Method-level API discovery is via the LSP (hover / completion / `--symbol`); thi
 | File | Exports |
 |------|---------|
 | `runtime.cb` | Allocator hooks (`new`, `delete`); exit/abort - **auto-imported** |
-| `interfaces.cb` | `IString`, `IEnumerable<T>`, `IComparable<T>`, `IReflector`, `ITuple<T...>` |
+| `interfaces.cb` | `IString`, `IEnumerable<T>`, `IReflector`, `ITuple<T...>` |
 | `string.cb` | `string` - owned/borrowed UTF-8 value type (`data()` read-only `(const char)*`; `data_mut()` `char*`, copies a borrowed string into an owned buffer first); `IString` implementation; `string_view` - borrowed `{ptr,len}` slice, built by `s.view()` / `s.span(a,b)` or directly as `string_view(ptr, len)`, with `.toString()` for an owning copy |
 | `wstring.cb` | `wstring` - owned UTF-16 string for Win32 `...W` / WinRT APIs |
 | `array.cb` | `array<T>` - owning fixed-size heap array with destructor support - **auto-imported** via `runtime.cb` |

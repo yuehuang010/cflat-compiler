@@ -127,6 +127,34 @@ std::string MainListener::BorrowedParameterCallName(
 // True when a `?:` arm is an imported macro constant, or a `?:` joining one, through any
 // parentheses. Each leaf is resolved by symbol (IsCxxMacroGlobalName), so a local of the same
 // name is no macro and nested joins compose from the arms, not from the text.
+// True when `&name` (or `&name.f` / `&name[i]`) appears anywhere in the function enclosing node,
+// lambda bodies included: such an alias may read name after a hand-over.
+static bool FunctionTakesAddressOf(antlr4::tree::ParseTree* node, const std::string& name)
+{
+    antlr4::tree::ParseTree* fn = node;
+    while (fn != nullptr && dynamic_cast<CFlatParser::FunctionDefinitionContext*>(fn) == nullptr)
+        fn = fn->parent;
+    if (fn == nullptr || name.empty()) return true;
+    std::vector<antlr4::tree::ParseTree*> work{ fn };
+    while (!work.empty())
+    {
+        auto* cur = work.back();
+        work.pop_back();
+        if (auto* unary = dynamic_cast<CFlatParser::UnaryExpressionContext*>(cur))
+            if (unary->unaryOperator() != nullptr && unary->unaryOperator()->getText() == "&"
+                && unary->castExpression() != nullptr)
+            {
+                std::string t = unary->castExpression()->getText();
+                while (t.size() > 2 && t.front() == '(' && t.back() == ')') t = t.substr(1, t.size() - 2);
+                if (t == name || t.starts_with(name + ".") || t.starts_with(name + "[")
+                    || t.starts_with(name + "->"))
+                    return true;
+            }
+        for (auto* child : cur->children) work.push_back(child);
+    }
+    return false;
+}
+
 static bool IsCxxMacroPrvalueArm(LLVMBackend* compiler, antlr4::tree::ParseTree* node)
 {
     if (node == nullptr) return false;
@@ -1055,6 +1083,13 @@ LLVMBackend::NamedVariable MainListener::ParseAssignmentExpressionNamedRest(
                     if (assignmentResult.TypeAndValue.IsAlias
                         && assignmentResult.Storage != nullptr)
                         result.Primary = nullptr;
+                    // `(y = x)` on a whole fixed array names y: the array lvalue, indexable as y is.
+                    if (assignmentResult.Storage != nullptr
+                        && llvm::isa_and_nonnull<llvm::ArrayType>(assignmentResult.BaseType))
+                    {
+                        result.Primary = nullptr;
+                        result.BaseType = assignmentResult.BaseType;
+                    }
                     if (assignmentResult.RarePtrs.engaged() || result.RarePtrs.engaged()) result.RarePtrs.mut().ChainedAssignSlot = assignmentResult.RarePtrs.get().ChainedAssignSlot;
                     if (assignmentResult.RareFields.engaged() || result.RareFields.engaged())
                         result.RareFields.mut().ChainedAssignName = assignmentResult.RareFields.get().ChainedAssignName;
@@ -4707,11 +4742,7 @@ static bool IsRawNewOrNullValue(llvm::Value* value)
 {
     value = value->stripPointerCasts();
     if (llvm::isa<llvm::ConstantPointerNull>(value)) return true;
-    auto* call = llvm::dyn_cast<llvm::CallBase>(value);
-    auto* callee = call != nullptr ? call->getCalledFunction() : nullptr;
-    if (callee == nullptr) return false;
-    llvm::StringRef name = callee->getName();
-    return name.starts_with("_operator new$") || name.starts_with("__cflat_opnew_");
+    return LLVMBackend::IsRawNewResult(value);
 }
 
 // T413: true when the defined callee only stores raw `new` results or null through parameter
@@ -5379,6 +5410,96 @@ llvm::Value* MainListener::ParseAssignmentExpression(
         return ParseAssignmentOperatorExpression(ctx, assignmentResult);
 }
 
+void MainListener::RefuseRangeCollectionOverwrite(antlr4::ParserRuleContext* ctx,
+                                                  const LLVMBackend::NamedVariable& destNV)
+{
+        if (!IsActiveRangeCollectionElement(destNV)) return;
+        for (auto it = rangeForStack_.rbegin(); it != rangeForStack_.rend(); ++it)
+        {
+            if (it->collectionStorage == nullptr && it->collectionValue == nullptr) continue;
+            LogErrorContext(ctx, std::format(
+                "cannot overwrite collection storage while range-for variable '{}' "
+                "borrows its element; mutate through '{}' instead",
+                it->variableName, it->variableName));
+        }
+}
+
+/*
+ * An array field of a returned temporary is a loaded value: give it a slot, and take an owning
+ * one out of the temporary that would destroy it.
+ */
+void MainListener::SpillReturnedArrayField(LLVMBackend::NamedVariable& source)
+{
+        auto* compiler = Compiler();
+        auto* value = source.Primary;
+        if (source.Storage != nullptr || value == nullptr || !value->getType()->isArrayTy()
+            || value->getType() != compiler->GetType(source.TypeAndValue))
+            return;
+        auto* slot = compiler->AllocaAtEntry(value->getType(), nullptr, "array.assign.temp");
+        compiler->builder->CreateStore(value, slot);
+        if (source.MovableTempField)
+            compiler->ClearMovableTempField(source.RarePtrs.get().MoveTempStructType,
+                source.RarePtrs.get().MoveTempStructAlloca, source.RarePtrs.get().MoveTempFieldIndex,
+                value->getType(), source.TernaryTempAlreadyRegistered);
+        source.Storage = slot;
+        source.BaseType = value->getType();
+        source.Primary = nullptr;
+}
+
+llvm::Value* MainListener::AssignWholeFixedArray(antlr4::ParserRuleContext* ctx,
+        antlr4::ParserRuleContext* destCtx, antlr4::ParserRuleContext* sourceCtx,
+        LLVMBackend::NamedVariable& destNV, const LLVMBackend::TypeAndValue& destType,
+        llvm::Value* destStorage, std::optional<LLVMBackend::NamedVariable> source,
+        LLVMBackend::NamedVariable* assignmentResult)
+{
+        auto* compiler = Compiler(ctx);
+        RefuseRangeCollectionOverwrite(destCtx, destNV);
+        CheckGuardedWrite(destCtx, destNV);
+        if (destNV.IsTempSpillStorage)
+            LogErrorContext(destCtx,
+                "cannot assign into an inline array field of a temporary value - the slot lives in "
+                "a copy that dies at the end of the expression, so the store is discarded. Bind the "
+                "call result to a local first, then assign into it.");
+        if (!source.has_value())
+        {
+            WholeArrayMoveScope arrayMove(*this, sourceCtx, true);
+            source = ParseAssignmentExpressionNamed(
+                RuleAs<CFlatParser::AssignmentExpressionContext>(sourceCtx));
+        }
+        SpillReturnedArrayField(*source);
+        LLVMBackend::TypeAndValue sourceType;
+        llvm::Value* sourceStorage = nullptr;
+        if (!NamesWholeFixedArray(*source, sourceType, sourceStorage))
+            LogErrorContext(destCtx, std::format(
+                "cannot assign this value to the whole fixed array '{}' - the right side must name "
+                "another '{}'. Assign its elements ('{}[i] = ...') instead.",
+                DescribeArrayShape(destType), DescribeArrayShape(destType), destCtx->getText()));
+        else if (StoreWholeFixedArray(ctx, destType, destStorage, *source, WholeArrayStore::Assign, &destNV))
+        {
+            // The store re-initializes a destination field or element path: its moved mark ends here.
+            const std::string movePath = LLVMBackend::FieldMoveKey(destNV);
+            if (!movePath.empty())
+            {
+                movedf::ReviveFieldPath(destNV.MovedFields.mut(), movePath);
+                if (!destNV.CallerName.empty())
+                    compiler->MarkVariableFieldUnmoved(destNV.CallerName, movePath);
+            }
+        }
+        if (assignmentResult == nullptr) return nullptr;
+        *assignmentResult = {};
+        assignmentResult->TypeAndValue = destNV.TypeAndValue;
+        assignmentResult->TypeAndValue.VariableName.clear();
+        assignmentResult->TypeAndValue.IsMove = false;
+        assignmentResult->Primary = destStorage;
+        assignmentResult->Storage = destStorage;
+        assignmentResult->BaseType = compiler->GetType(destType);
+        assignmentResult->CallerName = destNV.CallerName;
+        assignmentResult->FieldName = destNV.FieldName;
+        assignmentResult->MovePathKey = destNV.MovePathKey;
+        assignmentResult->MovePathHasDynamicIndex = destNV.MovePathHasDynamicIndex;
+        return destStorage;
+}
+
 llvm::Value* MainListener::ParseAssignmentOperatorExpression(
         CFlatParser::AssignmentExpressionContext* ctx,
         LLVMBackend::NamedVariable* assignmentResult) {
@@ -5976,6 +6097,24 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                     LogErrorContext(unaryCtx, std::format("cannot assign a whole '{}': field '{}' is const",
                         SpellDiagnosticType(*compiler, wholeType), constField));
                 }
+
+            // `p?.h` on an array field reads as a value that may be a zeroed copy, not as a slot.
+            if (namedVar.Storage != nullptr
+                && namedVar.RarePtrs.get().NullConditionalBorrowStorage == namedVar.Storage)
+                LogErrorContext(unaryCtx, "Left side of assignment is not an addressable lvalue.");
+
+            // A whole fixed array on the left: element-wise, ahead of the paths that assign one object.
+            if (LLVMBackend::TypeAndValue destArray; operatorText == "=" && assignCtx != nullptr
+                && FindActiveRangeForVariable(namedVar) == nullptr)
+                if (llvm::Value* destStorage = nullptr; NamesWholeFixedArray(namedVar, destArray, destStorage)
+                    && !IsDefaultOnlyExpression(assignCtx)
+                    && !StringLiteralExpressionValue(assignCtx).has_value())
+                    return AssignWholeFixedArray(ctx, unaryCtx, assignCtx, namedVar, destArray, destStorage,
+                                                 takeCastAssignmentRight(), assignmentResult);
+            WholeArrayMoveScope addressMove(*this, assignCtx, /*intoArray*/ false,
+                assignCtx != nullptr && operatorText == "=" && !namedVar.TypeAndValue.IsAlias
+                && (namedVar.TypeAndValue.Pointer || namedVar.TypeAndValue.IsArrayView),
+                !namedVar.TypeAndValue.IsArrayView);
 
             // `value = default` default-constructs a C++ temporary even when this class does not
             // enter the nontrivial special-member assignment path below.
@@ -7910,15 +8049,7 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                 }
                 else if (IsActiveRangeCollectionElement(namedVar))
                 {
-                    for (auto it = rangeForStack_.rbegin(); it != rangeForStack_.rend(); ++it)
-                    {
-                        if (it->collectionStorage == nullptr && it->collectionValue == nullptr)
-                            continue;
-                        LogErrorContext(unaryCtx, std::format(
-                            "cannot overwrite collection storage while range-for variable '{}' "
-                            "borrows its element; mutate through '{}' instead",
-                            it->variableName, it->variableName));
-                    }
+                    RefuseRangeCollectionOverwrite(unaryCtx, namedVar);
                 }
             }
 
@@ -7939,13 +8070,9 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
             }
 
             /*
-             * Assignment to a WHOLE fixed array (`b = ...` where b is `T[N]`, not `b[i] = ...`).
-             * Unsupported, and every spelling was already broken: a non-literal RHS reached an
-             * invalid `ptr` -> `[N x T]` bitcast and failed module verification, while a string
-             * literal folded that cast into a ConstantExpr the verifier does not check - which
-             * then miscompiled to garbage, or crashed the compiler in SelectionDAG on an indexed
-             * read. Rejected here rather than implemented: whole-array assignment is a feature
-             * with its own axes (compound operators, field arrays, globals).
+             * A WHOLE fixed array on the left (`b = ...`, not `b[i] = ...`) that AssignWholeFixedArray
+             * above did not take: a compound operator, a string literal or `default`.
+             * Storing that value would cast it to the `[N x T]` aggregate, so it is refused here.
              */
             if (namedVar.TypeAndValue.ConstArraySize > 0
                 && !namedVar.TypeAndValue.IsArrayView
@@ -7969,16 +8096,17 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                         "literal, 'string s = ...' for a managed string, or copy the bytes into "
                         "'{}' element by element.",
                         DescribeArrayShape(namedVar.TypeAndValue), lhsName));
-                else if (FixedArrayElementStars(namedVar.TypeAndValue) == 0
-                    && compiler->IsOwningValueType(namedVar.TypeAndValue.TypeName))
-                    LogErrorContext(unaryCtx, OwningWholeArrayCopyError(unaryCtx, namedVar.TypeAndValue));
+                else if (operatorText == "=")
+                    LogErrorContext(unaryCtx, std::format(
+                        "cannot assign this value to the whole fixed array '{}' - the right side must name "
+                        "another '{}'. Assign its elements ('{}[i] = ...') instead.",
+                        DescribeArrayShape(namedVar.TypeAndValue),
+                        DescribeArrayShape(namedVar.TypeAndValue), lhsName));
                 else
                     LogErrorContext(unaryCtx, std::format(
-                        "assignment to a whole fixed array '{}' is not supported - assign its "
-                        "elements ('{}[i] = ...'), or copy at the DECLARATION instead "
-                        "('{} dst = <source>;'), which is supported.",
-                        DescribeArrayShape(namedVar.TypeAndValue), lhsName,
-                        DescribeArrayShape(namedVar.TypeAndValue)));
+                        "compound assignment to a whole fixed array '{}' is not supported - apply it to "
+                        "each element ('{}[i] {} ...') instead.",
+                        DescribeArrayShape(namedVar.TypeAndValue), lhsName, operatorText));
             }
 
             // The left side must resolve to an addressable storage location. A null Storage
@@ -8098,7 +8226,7 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                 /*
                  * Storing a non-array value into `[N x T]` storage. The whole-VARIABLE spelling is
                  * rejected above with its own wording; this catches every other receiver, of which
-                 * a ROW of a multidimensional array (`b[0] = ...`) is the reachable one - indexing
+                 * a ROW of a multidimensional array (`b[0] = "text"`) is the reachable one - indexing
                  * strips the outer dimension, so the whole-array guard never sees it. A string
                  * literal source here folded the bad cast into a ConstantExpr, which miscompiled
                  * to garbage or crashed the compiler in SelectionDAG on a later indexed read.
@@ -8112,9 +8240,9 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                 {
                     std::string lhsText = unaryCtx != nullptr ? unaryCtx->getText() : std::string("<lhs>");
                     LogErrorContext(unaryCtx, std::format(
-                        "cannot assign to '{}' as a whole - it names {}, and CFlat has no "
-                        "whole-array assignment. Copy the elements ('{}[i] = ...'), or bind an "
-                        "array view ('T[] row = {};') and write through that.",
+                        "cannot assign to '{}' as a whole - it names {}, which takes only another "
+                        "array of the same element type and extents. Copy the elements ('{}[i] = ...'), "
+                        "or bind an array view ('T[] row = {};') and write through that.",
                         lhsText,
                         LLVMBackend::DescribeAggregateStorageShape(
                             rowDestTy, SpellType(*compiler, namedVar.TypeAndValue)),
@@ -8778,6 +8906,21 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                 && compiler->FindStackArgumentByStorage(rightNV.RarePtrs.get().ChainedAssignSlot) == nullptr
                 && chainedLocalOwner != nullptr && chainedLocalOwner->IsOwning
                 && IsChainedAssignmentShape(assignCtx);
+            // The slot and stored value of the chain's middle, read before the chain is re-read as a named binding.
+            llvm::Value* chainMiddleSlot = nullptr;
+            llvm::Value* chainMiddleValue = nullptr;
+            if (operatorText == "=" && rightNV.Primary != nullptr && namedVar.TypeAndValue.Pointer
+                && !namedVar.TypeAndValue.IsUnique
+                && !compiler->IsCoreUniqueType(namedVar.TypeAndValue.TypeName)
+                && IsChainedAssignmentShape(assignCtx))
+            {
+                chainMiddleValue = compiler->ChainStoredValue(rightNV.Primary);
+                // A field or global middle (`h = o.p = x = new T()`) still yields the innermost local's block.
+                const auto* chainRead = llvm::dyn_cast<llvm::LoadInst>(rightNV.Primary);
+                chainMiddleSlot = chainedRawNonlocalKeepsLocalOwner ? rightNV.RarePtrs.get().ChainedAssignSlot
+                    : chainRead != nullptr ? const_cast<llvm::Value*>(chainRead->getPointerOperand())
+                    : compiler->ChainMiddleSlot(rightNV.Primary);
+            }
             auto chainedRhsHasFreshOwner = [&](auto&& self, antlr4::tree::ParseTree* node) -> bool {
                 auto* nestedAssignment = RuleAs<CFlatParser::AssignmentExpressionContext>(node);
                 if (nestedAssignment != nullptr && HasAssignmentOperator(nestedAssignment))
@@ -9417,10 +9560,7 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                     const size_t joinDestinationDepth = existingDestination != nullptr
                         ? existingDestination->DeclarationScopeDepth : 0;
                     // Every arm that loads a local may escape it (phi or select); JoinArmValues is empty for a non-join.
-                    for (auto* arm : compiler->JoinArmValues(rightNV.Primary))
-                        if (auto* load = llvm::dyn_cast_or_null<llvm::LoadInst>(arm))
-                            compiler->WithholdEscapedOwner(load->getPointerOperand(), rightNV.Primary,
-                                joinDestinationDepth);
+                    compiler->WithholdJoinArmOwners(rightNV.Primary, destination, joinDestinationDepth);
                 }
             }
             // An assignment to an existing variable (not a declaration) does not transfer
@@ -10161,6 +10301,22 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                             "use 'new', a 'move' expression, or a move-returning call",
                             uniqueType, namedVar.CallerName, srcName));
                     return finishStore(right);
+                }
+                // A raw-pointer source (`x.u = new R()`, a call) resets the field here, never at the whole-value
+                // door below. Only a shallow copy is refused: an `alias T x` IS the owner's live slot.
+                if (destinationIsField && !nullSource && namedVar.RootIsAliasBorrowLocal)
+                {
+                    const auto* root = compiler->FindInnermostNamedVariable(FieldPathRootName(namedVar));
+                    auto* rebound = root != nullptr ? root->RarePtrs.get().ConditionalDropFlag : nullptr;
+                    // `x = mk();` on some path so far made x an owner there: its run-time flag decides, not this.
+                    const bool mayOwn = rebound != nullptr && std::ranges::any_of(rebound->users(), [](llvm::User* user) {
+                        auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
+                        auto* value = store != nullptr ? llvm::dyn_cast<llvm::ConstantInt>(store->getValueOperand()) : nullptr;
+                        return store != nullptr && (value == nullptr || !value->isZero());
+                    });
+                    if (root != nullptr && !mayOwn && !root->TypeAndValue.IsAlias && IsAliasBorrowLocalBinding(*root)
+                        && RejectStoreIntoBorrowedField(compiler, namedVar, ctx))
+                        return finishStore(right);
                 }
                 if (srcIsOwnedForCoreUnique || sourceIsUniqueField || nullSource || unprovenRawValue)
                 {
@@ -11831,6 +11987,22 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                 && RejectStoreIntoBorrowedField(compiler, namedVar, ctx))
                 return finishStore(right);
 
+            // Reassignment to a moved variable (or field) makes it live again.
+            auto reviveAssignedDestination = [&]() {
+                if (operatorText != "=" || namedVar.CallerName.empty()) return;
+                if (const std::string movePath = LLVMBackend::FieldMoveKey(namedVar);
+                    !movePath.empty())
+                    compiler->MarkVariableFieldUnmoved(namedVar.CallerName, movePath);
+                else if (!namedVar.IsElementAccess && namedVar.FieldName.empty()
+                    && namedVar.OwningStructName.empty())
+                {
+                    compiler->MarkVariableUnmoved(namedVar.CallerName);
+                    compiler->MarkVariableNotExplicitlyMovedNull(namedVar.CallerName);
+                    // --sanitize=ownership (M1): the local is live again - reset its origin slot.
+                    compiler->ClearOwnMoveOrigin(destination);
+                }
+            };
+
             // Closure store (Option A): closures are clone-safe, so named-source assignment auto-clones.
             // Old dest env freed for alloca/global only - skipped for struct-field GEP (slot may be uninitialized).
             // Keyed on the REPRESENTATION, not the spelling: a generic-substituted fat field
@@ -11839,6 +12011,16 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                 || (!namedVar.TypeAndValue.Pointer
                     && (namedVar.BaseType == compiler->GetClosureFatPtrType()
                         || compiler->IsFatEncodedClosureType(namedVar.TypeAndValue.TypeName)));
+            // `f = nullptr` on a local this body owns is a null closure: release its environment. Any other
+            // target (global, static, field, element, parameter, capture) may hold a running closure.
+            if (operatorText == "=" && destIsClosureFat && llvm::isa_and_nonnull<llvm::ConstantPointerNull>(right))
+                if (auto* slot = llvm::dyn_cast_or_null<llvm::AllocaInst>(destination);
+                    slot != nullptr && slot->getFunction() == compiler->builder->GetInsertBlock()->getParent())
+                    if (auto* local = compiler->FindStackVariableByStorage(slot);
+                        local != nullptr && local->Storage == namedVar.Storage && namedVar.FieldName.empty()
+                        && !namedVar.IsElementAccess && !local->IsBorrowed && !local->AddressEscaped
+                        && compiler->OwnsDroppableResource(*local))
+                        right = llvm::Constant::getNullValue(compiler->GetClosureFatPtrType());
             if (operatorText == "=" && right && right->getType()->isStructTy() && destIsClosureFat)
             {
                 right = CloneClosureFromNamedSource(rightNV, right, ctx);
@@ -11883,11 +12065,28 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                     destSlotInitialized = false;
                 if (destSlotInitialized)
                     if (auto* dtor = compiler->GetOrCreateFullDestructor("__closure_fat_ptr"))
-                        compiler->builder->CreateCall(dtor->getFunctionType(), dtor, { destination });
+                    {
+                        llvm::Value* released = destination;
+                        // A lambda body's own name owns its closure only once the body assigned it.
+                        if (auto* self = compiler->FindStackVariableByStorage(destination);
+                            self != nullptr && self->IsSelfClosure
+                            && self->RarePtrs.get().ConditionalDropFlag != nullptr)
+                        {
+                            auto* fatTy = compiler->GetClosureFatPtrType();
+                            auto* owned = compiler->CreateLoad(compiler->builder->getInt1Ty(),
+                                                               self->RarePtrs.get().ConditionalDropFlag);
+                            auto* old = compiler->builder->CreateSelect(owned,
+                                compiler->CreateLoad(fatTy, destination), llvm::Constant::getNullValue(fatTy));
+                            released = compiler->AllocaAtEntry(fatTy, nullptr, "self.old");
+                            compiler->builder->CreateStore(old, released);
+                        }
+                        compiler->builder->CreateCall(dtor->getFunctionType(), dtor, { released });
+                    }
                 derefAssign(right, rhsUnsigned);
                 // The destination now owns this closure env, so drop the stored value from the
                 // owned-closure temp-flush list to avoid a double-free (no-op for a clone result).
                 compiler->UnregisterOwnedClosureTemp(right);
+                reviveAssignedDestination();
                 return finishStore(right);
             }
 
@@ -11918,25 +12117,28 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
             bool srcIsStructField = (srcFieldGep && srcFieldGep->getNumIndices() == 2
                 && srcFieldGep->getSourceElementType()->isStructTy())
                 || rightNV.IsInterfaceField;
-            // Names cannot tell two receivers apart (an element's CallerName is the CONTAINER), so
-            // only this proof can. DIAGNOSTICS may use it as-is; anything that EMITS a copy or a
-            // destruct must use the -Initialized form, which also requires both slots to root in
-            // stack/global storage. A slot reached through a heap pointer may hold garbage, and
-            // deep-copying or destructing that is a SIGSEGV, so those paths keep the old no-op.
+            // Names cannot tell two receivers apart (an element's CallerName is the CONTAINER).
+            // Keep the conservative same-or-unknown result for diagnostics and unique-field rules;
+            // copyable stores skip only a proven same slot. Their copy must precede the drop so an
+            // unknown pair that aliases at run time remains a safe self-assignment.
             // Scope after the 2026-08-10 implicit-move ruling: this proof serves the OWNING-VALUE
             // field paths only. `unique` fields no longer ask it - they always move.
             bool provablyDifferentSlots = ProvablyDifferentSlots(destination, rightNV.Storage);
             bool provablyDifferentInitializedSlots = provablyDifferentSlots
                 && AddressRootIsStackOrGlobal(destination)
                 && AddressRootIsStackOrGlobal(rightNV.Storage);
+            bool matchingFieldNames = !namedVar.FieldName.empty()
+                && namedVar.FieldName == rightNV.FieldName
+                && namedVar.CallerName == rightNV.CallerName;
             bool selfFieldAssign = !namedVar.FieldName.empty()
                 && namedVar.FieldName == rightNV.FieldName
                 && namedVar.CallerName == rightNV.CallerName
                 && !provablyDifferentSlots;
-            // The store-side twin of selfFieldAssign, for the copy/destruct paths below.
-            bool sameFieldStore = !namedVar.FieldName.empty()
-                && namedVar.FieldName == rightNV.FieldName
-                && namedVar.CallerName == rightNV.CallerName
+            // Copyable stores skip only a proven same slot; unknown slots take the copy path.
+            bool sameFieldStore = matchingFieldNames
+                && ProvablySameSlots(destination, rightNV.Storage);
+            // Preserve the previous answer for non-copyable move/reject and drop handling.
+            bool sameNonCopyableFieldStore = matchingFieldNames
                 && !provablyDifferentInitializedSlots;
 
             // Self-assign of a `unique` field is one owner, not two, so the borrow/copy rejects
@@ -11949,7 +12151,7 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                     && !namedVar.TypeAndValue.VariableName.empty()
                     && namedVar.TypeAndValue.VariableName == rightNV.TypeAndValue.VariableName);
             // Store-side twin, for the one helper below that COPIES as well as rejects.
-            bool selfUniqueFieldStore = selfUniqueFieldAssign || sameFieldStore;
+            bool selfUniqueFieldStore = selfUniqueFieldAssign || sameNonCopyableFieldStore;
 
             // A desugared unique local/parameter is a move-only wrapper. Assigning it to a
             // desugared unique field transfers the wrapper and zeros the source slot.
@@ -12105,6 +12307,45 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
             // (no copy - copying would leak the old buffer the self-store never frees). `rejectCopied`
             // records whether it produced the copy, so the field-to-field block below does not copy again.
             bool rejectCopied = false;
+            // A last-use owned lvalue can transfer directly into an owning field.
+            // Clear its source slot so its scope-exit destructor becomes a no-op.
+            const std::string ownedParamName = rightNV.CallerName.empty()
+                ? rightNV.TypeAndValue.VariableName : rightNV.CallerName.get();
+            if (operatorText == "=" && right && right->getType()->isStructTy()
+                && (destIsStructField || destIsFixedArrayElem) && rightNV.Storage != nullptr
+                && rightNV.FieldName.empty() && !rightNV.TypeAndValue.Pointer
+                && !namedVar.TypeAndValue.IsInterface && !namedVar.TypeAndValue.Pointer
+                && (rightNV.IsOwning || rightNV.IsOwningStruct || rightNV.TypeAndValue.IsMove)
+                && !rightNV.IsBorrowed && !rightNV.IsAliasBorrow
+                && !rightNV.IsAliasReturnBorrow
+                && !SourceIsDanglingAliasBorrow(compiler, rightNV)
+                && assignedExpr != nullptr
+                && IsLastBareUseInScope(assignedExpr, ownedParamName, nullptr, true)
+                && compiler->ResolveTypeAlias(rightNV.TypeAndValue.TypeName)
+                    == compiler->ResolveTypeAlias(namedVar.TypeAndValue.TypeName)
+                && compiler->IsOwningValueType(namedVar.TypeAndValue.TypeName)
+                // An escaped `&x` may read x after the store; a lowered struct must not move bitwise.
+                && [&] { auto* src = compiler->FindScopedLocalOrArgumentNV(ownedParamName);
+                         return src == nullptr || !src->AddressEscaped; }()
+                && !FunctionTakesAddressOf(assignedExpr, ownedParamName)
+                && !compiler->IsLoweredCFlatOnlyStruct(namedVar.TypeAndValue.TypeName))
+            {
+                if (RejectImplicitConsumeOfOutlivingOwner(
+                        compiler, rightNV, rightNV.TypeAndValue.IsMove, ctx))
+                    return finishStore(right);
+                if (destIsStructField)
+                    emitOwningDestinationDrop();
+                else if (auto* dtor = compiler->GetOrCreateFullDestructor(
+                             namedVar.TypeAndValue.TypeName))
+                    compiler->builder->CreateCall(dtor->getFunctionType(), dtor, { destination });
+                compiler->builder->CreateStore(right, destination);
+                compiler->builder->CreateStore(
+                    llvm::ConstantAggregateZero::get(right->getType()), rightNV.Storage);
+                compiler->MarkVariableMoved(ownedParamName);
+                compiler->RearmConditionalDropFlag(namedVar);
+                RetireAliasBorrowOnRebind(compiler, namedVar, assignmentBlock);
+                return finishStore(right);
+            }
             // A lowered struct is never stored as a value: assignment runs operator= member-wise
             // from the source ADDRESS; a non-copyable owner moves, a user copy() result moves in.
             if (operatorText == "=" && right && right->getType()->isStructTy()
@@ -12242,6 +12483,14 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
             if (operatorText == "=" && destIsStructField
                 && RejectOwningValueCopyIntoField(rightNV, right, selfUniqueFieldStore, rejectCopied, ctx))
                 return finishStore(right);
+            if (rejectCopied)
+            {
+                emitOwningDestinationDrop();
+                compiler->builder->CreateStore(right, destination);
+                compiler->RearmConditionalDropFlag(namedVar);
+                RetireAliasBorrowOnRebind(compiler, namedVar, assignmentBlock);
+                return finishStore(right);
+            }
 
             // A PROVABLE stack address into a scalar `unique` field: the shape gate keeps the
             // pointer-worded message off whole-array and interface fields, where it would be untrue.
@@ -12666,7 +12915,8 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
             // copy()) stays REJECTED - it has no safe generic duplicate.
             if (operatorText == "=" && right && right->getType()->isStructTy()
                 && destIsStructField && srcIsStructField
-                && !sameFieldStore
+                && !(compiler->IsCopyableType(namedVar.TypeAndValue.TypeName)
+                    ? sameFieldStore : sameNonCopyableFieldStore)
                 && !rightNV.TypeAndValue.IsMove
                 && rightNV.TypeAndValue.TypeName == namedVar.TypeAndValue.TypeName
                 && compiler->IsOwningValueType(namedVar.TypeAndValue.TypeName)
@@ -13033,9 +13283,13 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                 // original, which has no other owner and nothing ever frees (a leak).
                 // `string` only: an owning STRUCT temp is already destructed by the statement's
                 // owned-temp cleanup, so copy-then-drop is leak-free there and stays as it is.
-                const bool srcHandsOverOwnedBuffer = NamedVarIsString(namedVar)
+                // A `?:` that copied or transferred per arm is already owned: copying it again leaks it.
+                auto* rightJoin = SoleTernaryExpression(assignedExpr);
+                const bool srcIsPerArmOwnedJoin = rightNV.Storage == nullptr && rightJoin != nullptr
+                    && perArmOwnedTopJoins_.count(rightJoin) != 0;
+                const bool srcHandsOverOwnedBuffer = srcIsPerArmOwnedJoin || (NamedVarIsString(namedVar)
                     && (rightStringImplicitCopied
-                        || (rightNV.Storage == nullptr && compiler->IsProducedTempValue(right)));
+                        || (rightNV.Storage == nullptr && compiler->IsProducedTempValue(right))));
                 AssignSourceKind kind = AssignSourceKind::Move;
                 llvm::Value* toStore = right;
                 if (!srcHandsOverOwnedBuffer)
@@ -13104,10 +13358,8 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                 && !namedVar.TypeAndValue.Pointer
                 && !namedVar.TypeAndValue.IsInterface
                 && !namedVar.TypeAndValue.IsArrayView;
-            // sameFieldStore, not selfFieldAssign: this EMITS a destruct, so it may only treat two
-            // elements as distinct when both root in known-initialized stack/global storage.
-            // A pointer-subscript source is a borrow: copy it before this destination drop can
-            // free the buffer being read.
+            // Copyable unknown-slot stores copy before this drop; non-copyable stores keep the old
+            // initialized-slot distinction. A pointer-subscript borrow is copied before the drop.
             if (operatorText == "=" && right
                 && NamedVarIsString(namedVar)
                 && namedVar.FieldName.empty()
@@ -13126,7 +13378,8 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                 && (destIsStructField || destIsLocalOwningVar || destIsByRefClosureValue || destIsDropOldElem
                     || destIsAliasResultLvalue)
                 && destination != rightNV.Storage
-                && !sameFieldStore
+                && !(compiler->IsCopyableType(namedVar.TypeAndValue.TypeName)
+                    ? sameFieldStore : sameNonCopyableFieldStore)
                 && compiler->IsOwningValueType(namedVar.TypeAndValue.TypeName))
             {
                 // NOTE: closes the reassignment LEAK but does NOT fix aliasing of an owning-value RHS -
@@ -13644,12 +13897,23 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                             compiler->EnsureAdoptingParamOwnFlag(*param,
                                 assignmentAdoptsOwnedSource || srcIsOwnedPtrRhs || rightNV.IsOwning);
                     }
+                    // `t = t->next`: a raw field read out of the block this slot owns is a borrow of it.
+                    const bool rawFieldWalk = viewLocal != nullptr && !rightNV.TypeAndValue.IsUnique
+                        && !rightNV.FieldName.empty() && [&] {
+                            auto* field = llvm::dyn_cast_or_null<llvm::GetElementPtrInst>(rightNV.Storage);
+                            auto* base = field != nullptr ? llvm::dyn_cast<llvm::LoadInst>(field->getPointerOperand()) : nullptr;
+                            return base != nullptr && base->getPointerOperand() == namedVar.Storage;
+                        }();
+                    // A destructor may free the field's pointee: such a block leaks instead of being released.
+                    if (auto* walk = rawFieldWalk ? llvm::dyn_cast<llvm::Instruction>(right) : nullptr;
+                        walk != nullptr && !compiler->TypeHasDestructor(namedVar.TypeAndValue.TypeName))
+                        walk->setMetadata("cflat.own-walk", llvm::MDNode::get(*compiler->context, {}));
                     if (viewLocal != nullptr)
                         compiler->EmitOwnedPtrRelease(
                             *viewLocal, right,
                             rightNV.BorrowsOwningLocal ? rightNV.RarePtrs.get().OwningLocalStorage : nullptr,
-                            rightNV.IsBorrowed && !rightNV.IsOwning && !rightNV.BorrowsOwningLocal
-                                && !rightNV.TypeAndValue.IsMove);
+                            (rightNV.IsBorrowed && !rightNV.IsOwning && !rightNV.BorrowsOwningLocal
+                                && !rightNV.TypeAndValue.IsMove) || rawFieldWalk);
                 }
                 auto* asgNewArr = assignCtx ? AsDirectNew(assignCtx) : nullptr;
                 const bool rhsIsWholeRawArrayBinding = rightNV.FieldName.empty()
@@ -13912,8 +14176,23 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
             if (operatorText == "=" && destination != nullptr)
                 compiler->WithholdCallRelayedOwners(rightNV.Primary, compiler->StorageOwnerDepth(destination),
                     rightNV.TypeAndValue);
-            // A plain alias of a local stored into a global or field escapes the owner it borrows.
-            // A chained raw store into a global keeps the chain's local owner (ruled), so it is not an escape.
+            if (chainMiddleValue != nullptr && chainMiddleValue != rightNV.Primary && destination != nullptr)
+            {
+                const auto chainTarget = compiler->ChainDestination(destination);
+                compiler->WithholdCallRelayedOwners(chainMiddleValue, chainTarget, namedVar.TypeAndValue);
+                compiler->WithholdJoinArmOwners(chainMiddleValue, destination, chainTarget);
+            }
+            // A chained store escapes the middle's local when the destination outlives it. A chain into a global
+            // pointer variable itself keeps the local as owner (ruled: one destructor at the local's scope exit).
+            const auto* chainDestinationVariable = chainMiddleSlot != nullptr
+                && llvm::isa_and_nonnull<llvm::GlobalVariable>(destination)
+                ? compiler->FindVariableByStorage(destination) : nullptr;
+            const bool chainIntoGlobalVariable = llvm::isa_and_nonnull<llvm::GlobalVariable>(destination)
+                && namedVar.FieldName.empty() && !namedVar.IsElementAccess
+                && !(chainDestinationVariable != nullptr && chainDestinationVariable->IsStaticLocal);
+            if (chainMiddleSlot != nullptr && destination != nullptr && !chainIntoGlobalVariable)
+                compiler->WithholdEscapedOwner(chainMiddleSlot, nullptr, compiler->ChainDestination(destination));
+            // A plain alias of a local stored into a global or field escapes the owner it borrows; chains are above.
             if (operatorText == "=" && destination != nullptr && !llvm::isa<llvm::AllocaInst>(destination)
                 && !chainedRawNonlocalKeepsLocalOwner)
             {
@@ -13928,10 +14207,8 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
             // A '?:' join stored into a global, field or out-param escapes each local arm its slot outlives.
             if (operatorText == "=" && destination != nullptr && rightNV.Primary != nullptr
                 && !llvm::isa<llvm::AllocaInst>(destination))
-                for (auto* arm : compiler->JoinArmValues(rightNV.Primary))
-                    if (auto* load = llvm::dyn_cast_or_null<llvm::LoadInst>(arm))
-                        compiler->WithholdEscapedOwner(load->getPointerOperand(), rightNV.Primary,
-                            compiler->StorageOwnerDepth(destination));
+                compiler->WithholdJoinArmOwners(rightNV.Primary, destination,
+                    compiler->StorageOwnerDepth(destination));
             bool storeNulledSource = false;
             if (operatorText == "=" && !consumedUniqueFieldSource
                 && !chainedRawNonlocalKeepsLocalOwner)
@@ -14049,7 +14326,7 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                     // load, so it cannot re-arm the runtime flag from this phi value.
                     if (!compiler->JoinArmValues(rightNV.Primary).empty()
                         && adopter->OwnFlagActive && adopter->OwnFlag != nullptr)
-                        compiler->builder->CreateStore(compiler->builder->getInt1(true), adopter->OwnFlag);
+                        compiler->MarkSlotOwned(*adopter);
                 }
             }
             // An owned store that another block's borrow still stands in front of (not retired, so
@@ -14076,7 +14353,7 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                     // The suppressed-owner path also needs the selected join's runtime owner bit.
                     if (!compiler->JoinArmValues(rightNV.Primary).empty()
                         && adopter->OwnFlagActive && adopter->OwnFlag != nullptr)
-                        compiler->builder->CreateStore(compiler->builder->getInt1(true), adopter->OwnFlag);
+                        compiler->MarkSlotOwned(*adopter);
                 }
             }
             // A view local's field provenance follows its value. `r = move p->v` sets it, as the
@@ -14157,21 +14434,7 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
             // after the value has been moved to persistent storage (e.g. list::add).
             if (operatorText == "=")
                 TransferMoveStringOwnershipOnStore(rightNV, ctx);
-            // Reassignment to a moved variable (or field) makes it live again.
-            if (operatorText == "=" && !namedVar.CallerName.empty())
-            {
-                if (const std::string movePath = LLVMBackend::FieldMoveKey(namedVar);
-                    !movePath.empty())
-                    compiler->MarkVariableFieldUnmoved(namedVar.CallerName, movePath);
-                else if (!namedVar.IsElementAccess && namedVar.FieldName.empty()
-                    && namedVar.OwningStructName.empty())
-                {
-                    compiler->MarkVariableUnmoved(namedVar.CallerName);
-                    compiler->MarkVariableNotExplicitlyMovedNull(namedVar.CallerName);
-                    // --sanitize=ownership (M1): the local is live again - reset its origin slot.
-                    compiler->ClearOwnMoveOrigin(destination);
-                }
-            }
+            reviveAssignedDestination();
             /*
              * The three refreshes below RETIRE a fact, and '??=' stores CONDITIONALLY - the old
              * referent survives when the arm is not taken - so a '??=' takes the JOIN: the fact is

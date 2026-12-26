@@ -818,5 +818,14 @@ extern int main()
         JaErrJoinHostLast host = default;
         int r = jaErrJoinIdentity(host.take(c ? p : v));
     }
+    // `delete k ? a : b` / `delete p ?? q` split per arm (DELRES) keep the join's pointee check.
+    expect_error("cannot join 'NS*' and 'NY*' in a '?:'") {
+        NS* a = new NS(); NY* y = new NY(); int k = 1;
+        delete k ? a : y;
+    }
+    expect_error("cannot join 'NS*' and 'NY*' in a '??'") {
+        NS* a = nullptr; NY* y = new NY();
+        delete a ?? y;
+    }
     return 0;
 }

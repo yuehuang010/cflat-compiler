@@ -58,3 +58,11 @@ void __closure_env_free(i8* env)
     i8* base = (i8*)(((i64)env & ~(i64)1) - (i64)16);     // captures -> allocation base
     delete[] base;
 }
+
+// A call through a null `Lambda<...>`: a program bug with no value to return in its place. Reached from
+// the compiler-emitted check on every closure call; `type` is the closure type as written.
+void __closure_null_call(const char* type)
+{
+    fprintf(__std_iob(2), "call through a null %s\n", type);
+    abort();
+}

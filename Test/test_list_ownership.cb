@@ -2032,6 +2032,139 @@ int testIndexedElementOwningFieldStore()
     return passed;
 }
 
+// Owner-side stores made while an `alias` borrow of the same container is live. The store goes
+// through the owner, so it is legal; the borrow side stays refused (Test/errors/err_move.cb).
+// Tripwires, already accepted before the fix: at() on owner, list get, global owner, this field,
+// alias in inner scope.
+struct AoV { int id = 0; string s = default; };
+struct AoBox { array<AoV> items = default; alias AoV at(int i) { return this->items[i]; } };
+struct AoOuter { AoBox inner = default; };
+array<AoV> g_aoOwner = default;
+
+struct AoHolder
+{
+    array<AoV> items = default;
+    int run()
+    {
+        this->items[0].s = "seed";
+        alias array<AoV> view = this->items;
+        this->items[0].s = "this";
+        return view[0].s.length();
+    }
+};
+
+int aoFill(move array<AoV> own)
+{
+    own[0].s = "seed";
+    alias array<AoV> view = own;
+    own[0].s = "moved";
+    return view[0].s.length();
+}
+
+int testAliasOwnerStoreAccepted()
+{
+    int passed = 0;
+
+    array<AoV> arr = new AoV[2];
+    arr[0].s = "seed";
+    alias array<AoV> arrView = arr;
+    arr[0].s = "arr";
+    passed += Test("alias owner store: array local", arr[0].s == "arr", true);
+    passed += Test("alias owner store: alias reads array write", arrView[0].s == "arr", true);
+
+    AoBox box = default;
+    box.items = new AoV[2];
+    box.items[0].s = "seed";
+    alias AoBox boxView = box;
+    box.items[0].s = "box";
+    passed += Test("alias owner store: struct field array", boxView.items[0].s == "box", true);
+
+    box.at(0).s = "at";
+    passed += Test("alias owner store: at() on owner", box.items[0].s == "at", true);
+
+    list<AoV> lst = default;
+    AoV row = default;
+    row.s = "seed";
+    lst.add(row);
+    alias list<AoV> lstView = lst;
+    lst.get(0).s = "lst";
+    passed += Test("alias owner store: list get", lst.get(0).s == "lst", true);
+    passed += Test("alias owner store: alias reads list write", lstView.get(0).s == "lst", true);
+
+    AoOuter outer = default;
+    outer.inner.items = new AoV[2];
+    outer.inner.items[0].s = "seed";
+    alias AoOuter outerView = outer;
+    outer.inner.items[0].s = "nest";
+    passed += Test("alias owner store: nested field path", outerView.inner.items[0].s == "nest", true);
+
+    g_aoOwner = new AoV[2];
+    g_aoOwner[0].s = "seed";
+    {
+        alias array<AoV> gView = g_aoOwner;
+        g_aoOwner[0].s = "glob";
+        passed += Test("alias owner store: global owner", gView[0].s == "glob", true);
+    }
+    g_aoOwner = default;
+
+    array<AoV> src = new AoV[2];
+    passed += Test("alias owner store: move parameter", aoFill(move src), 5);
+
+    AoHolder holder = default;
+    holder.items = new AoV[2];
+    passed += Test("alias owner store: this field", holder.run(), 4);
+
+    AoV direct = default;
+    direct.s = "seed";
+    alias AoV directView = direct;
+    direct.s = "direct";
+    passed += Test("alias owner store: direct struct field", directView.s == "direct", true);
+
+    { int sh = 0; }
+    array<AoV> sown = new AoV[2];
+    sown[0].s = "seed";
+    alias array<AoV> sh = sown;
+    sown[0].s = "shadow";
+    passed += Test("alias owner store: owner after closed shadow name", sh[0].s == "shadow", true);
+
+    alias array<AoV> aa = sown;
+    alias array<AoV> aaa = aa;
+    sown[0].s = "chain";
+    passed += Test("alias owner store: alias of alias", aaa[0].s == "chain", true);
+
+    {
+        alias array<AoV> inner = sown;
+        sown[0].s = "inner";
+    }
+    passed += Test("alias owner store: alias in inner scope", sown[0].s == "inner", true);
+
+    return passed;
+}
+
+struct AoGB { array<AoV> items = default; };
+AoGB g_aoGb = default;
+namespace AoNs { AoGB g_aoNs = default; }
+
+// An owner stored through a global (or namespace-global) is not refused by an `alias` sharing its slot.
+int testAliasOwnerGlobalStore()
+{
+    int passed = 0;
+    g_aoGb.items = new AoV[2];
+    g_aoGb.items[0].s = "seed";
+    alias AoGB gk = g_aoGb;
+    g_aoGb.items[0].s = "global";
+    passed += Test("alias owner store: global owner", gk.items[0].s == "global", true);
+    g_aoGb.items = default;
+
+    AoNs.g_aoNs.items = new AoV[2];
+    AoNs.g_aoNs.items[0].s = "seed";
+    alias AoGB nk = AoNs.g_aoNs;
+    AoNs.g_aoNs.items[0].s = "namespace";
+    passed += Test("alias owner store: namespace global owner", nk.items[0].s == "namespace", true);
+    AoNs.g_aoNs.items = default;
+    return passed;
+}
+
 extern int main()
 {
     HeapAudit.enable();
@@ -2042,6 +2175,8 @@ extern int main()
     total += 8;  passed += testPrimitives();
     total += 5;  passed += testElementNamedLikeUniqueAlias();
     total += 9;  passed += testAliasLvalueSemantics();
+    total += 14; passed += testAliasOwnerStoreAccepted();
+    total += 2;  passed += testAliasOwnerGlobalStore();
     total += 30; passed += testAliasParameterBorrows();
     total += 12; passed += testAliasParameterTempsDestruct();
     total += 7;  passed += testAliasLvalueAssignDropsOldOwner();

@@ -5010,7 +5010,7 @@ void LLVMBackend::ConvertCxxCtorThunkArguments(const std::string& wrapperName,
             // bool converts as 0/1, and a floating source into an unsigned integer is fptoui.
             if (have->isFloatingPointTy() && want->isIntegerTy() && !want->isIntegerTy(1)
                 && scalar.IsUnsignedInteger() != -1)
-                arg.Primary = builder->CreateFPToUI(arg.Primary, want);
+                arg.Primary = FreezeFloatToInt(builder->CreateFPToUI(arg.Primary, want), arg.Primary);
             else
                 arg.Primary = CreateCast(arg.Primary, want, !have->isIntegerTy(1)
                     && arg.TypeAndValue.IsUnsignedInteger() == -1);

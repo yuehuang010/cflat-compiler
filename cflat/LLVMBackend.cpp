@@ -3726,6 +3726,8 @@ bool LLVMBackend::Compile(const ArgParser& args, const std::string& inputOverrid
         ResolveDeferredReturnKeepGates();
     }
 
+    InsertClosureNullChecks();
+
     // Clang's own initializers are in llvm.global_ctors only after the link above, so the
     // single-driver rewrite that fixes construction order has to run here, not earlier.
     InsertThreadLocalLazyInits();
@@ -6147,6 +6149,7 @@ void LLVMBackend::ResetForReanalysis()
     suppressFileScopeExpectationMatch_ = false;
     activeExpectScope_ = 0;
     fallbackOwnerGates_.clear();
+    chainKeptReleases_.clear();
     fallbackDeletedRoots_.clear();
     cxxThisEscapeGates_.clear();
     deferredCallReleaseGates_.clear();
@@ -9982,6 +9985,7 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
     applicationLine_ = 0;
     namespaceTable.clear();
     typeAliases.clear();
+    typeAliasConstMasks.clear();
     typeAliasLeafNames_.clear();
     cxxNullptrTAliases_.clear();
     cxxImportedTypeAliases_.clear();

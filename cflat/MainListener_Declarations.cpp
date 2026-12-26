@@ -16154,6 +16154,23 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                             && compiler->IsInterfaceType(MangledGenericArgument(
                                 *compiler, typeAndValue.TypeName)))
                             coreUniqueExpectedScope.emplace(&declExpectedType, typeAndValue);
+                        // `T[N] y = x;` / `= move x;`: built in place from the source array.
+                        const bool wholeArrayLocal = !global_scope && typeAndValue.ConstArraySize > 0
+                            && !typeAndValue.IsAlias && !typeAndValue.IsArrayView;
+                        const auto buildWholeArrayLocal = [&](const LLVMBackend::NamedVariable& source) {
+                            LLVMBackend::TypeAndValue sourceArray;
+                            llvm::Value* sourceStorage = nullptr;
+                            if (!wholeArrayLocal || !NamesWholeFixedArray(source, sourceArray, sourceStorage))
+                                return false;
+                            auto* slot = compiler->CreateLocalVariable(typeAndValue, nullptr, arraySize,
+                                                                       line, typeAndValue.UserAlignValue);
+                            allocList.push_back(std::pair(name, isStaticLocal ? nullptr
+                                : llvm::dyn_cast_or_null<llvm::AllocaInst>(slot)));
+                            if (!typeAndValue.Pointer && compiler->IsCoreUniqueType(typeAndValue.TypeName))
+                                compiler->GetOrCreateStackVariable(name).IsOwning = true;
+                            StoreWholeFixedArray(direct, typeAndValue, slot, source, WholeArrayStore::Local);
+                            return true;
+                        };
                         if (typeAndValue.IsFatInterfaceValue())
                         {
                             // An interface declaration is a destination too: an immediately-
@@ -16162,7 +16179,9 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                             DeclExpectedTypeScope declExpectedScope(&declExpectedType, typeAndValue);
                             // For interface declarations, preserve NamedVariable type info
                             // so we can do the class->interface fat-struct upcast when needed.
+                            WholeArrayMoveScope arrayMove(*this, assignmentExpression, wholeArrayLocal);
                             auto rightNV = ParseAssignmentExpressionNamed(assignmentExpression);
+                            if (buildWholeArrayLocal(rightNV)) continue;
                             captureThisFieldSource(rightNV);
                             ApplyCallResultBorrowProvenance(compiler, rightNV);
                             interfaceSourceNV = rightNV;
@@ -16503,7 +16522,13 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                         compiler->pendingCxxSretDest_ = immovableCallSlot;
                                         compiler->pendingCxxSretTypeName_ = typeAndValue.TypeName;
                                     }
+                                    WholeArrayMoveScope arrayMove(*this, assignmentExpression, wholeArrayLocal,
+                                        !global_scope && !typeAndValue.IsAlias && (typeAndValue.Pointer
+                                            || typeAndValue.IsArrayView || typeAndValue.TypeName == "auto")
+                                            && typeAndValue.ConstArraySize == 0,
+                                        typeAndValue.Pointer && !typeAndValue.IsArrayView);
                                     rightNV = ParseAssignmentExpressionNamed(assignmentExpression);
+                                    if (buildWholeArrayLocal(rightNV)) continue;
                                     initializerDataNullCast = rightNV.IsDataNullCast;
                                     if (typeAndValue.TypeName == "auto" && global_scope)
                                         LogErrorContext(assignmentExpression,
@@ -18234,7 +18259,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                             // mismatch here rather than emitting an invalid pointer->struct bitcast.
                             // A fixed-array destination with an ARRAY-SHAPED source
                             // (`Foo[3] b = a;`) is exempt - its RHS is a decayed array pointer,
-                            // handled by EmitFixedArrayValueCopy below. `Foo[3] b = new Foo();`
+                            // refused by RefuseFixedArraySource below. `Foo[3] b = new Foo();`
                             // is NOT exempt: the RHS is a scalar `Foo*` and this message is the
                             // accurate one for it.
                             // A file-scope `T g = std.move(src);` is a call result, not a
@@ -18475,7 +18500,9 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                         // Auto-initialize using the default constructor when available. A global
                         // takes the constant value of that same construction when it has one; the
                         // note below is reserved for the cases that genuinely stay zeroed.
-                        if (!global_scope && compiler->GetFunction(typeAndValue.TypeName))
+                        if (!global_scope && typeAndValue.TypeName == "__closure_fat_ptr")
+                            right = llvm::Constant::getNullValue(structData.StructType);
+                        else if (!global_scope && compiler->GetFunction(typeAndValue.TypeName))
                         {
                             validateDefaultCxxFields(typeAndValue, direct);
                             compiler->lastLoweredRetTemp_ = nullptr;
@@ -19657,7 +19684,6 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                         if (right->getType()->isStructTy()
                             && srcStorage != nullptr
                             && !llvm::isa<llvm::AllocaInst>(srcStorage)
-                            && !llvm::isa<llvm::GlobalVariable>(srcStorage)
                             && !srcIsMove
                             && (srcInferredTypeName == "__closure_fat_ptr"
                                 || compiler->IsFatEncodedClosureType(srcInferredTypeName))
@@ -20058,7 +20084,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                         }
                         else if (destIsFixedArray && srcIsArrayShaped)
                         {
-                            EmitFixedArrayValueCopy(direct, typeAndValue, alloc, destArrTy, right,
+                            RefuseFixedArraySource(direct, typeAndValue,
                                                     srcInferredTypeName, srcInferredPointer,
                                                     srcInferredElemPointer, srcInferredPointerDepth,
                                                     srcConstArraySize,
@@ -20069,8 +20095,8 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                             /*
                              * Pointer-shaped initializer that is neither a string literal, a null,
                              * nor an array-shaped source: a plain `T*` expression, or a '?:' / '??'
-                             * join. Neither carries an array length for EmitFixedArrayValueCopy to
-                             * size a copy from, and the store below would cast it to '[N x T]'.
+                             * join. Neither carries an array length to size a copy from, and the
+                             * store below would cast it to '[N x T]'.
                              */
                             std::string srcText = initializer != nullptr ? initializer->getText()
                                                                          : std::string();
@@ -20086,10 +20112,6 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                        : "",
                                 name, name));
                         }
-                        else if (!bindAliasReference && typeAndValue.ConstArraySize > 0
-                            && srcIsArrayShaped && FixedArrayElementStars(typeAndValue) == 0
-                            && compiler->IsOwningValueType(typeAndValue.TypeName))
-                            LogErrorContext(direct, OwningWholeArrayCopyError(direct, typeAndValue));
                         else if (!bindAliasReference)
                         {
                             bool movedCxxReturn = elideCxxReturn || loweredSretResultRetargeted;
@@ -21128,6 +21150,22 @@ bool MainListener::ProvablyDifferentSlots(llvm::Value* a, llvm::Value* b) {
         return offA != offB;
     }
 
+bool MainListener::ProvablySameSlots(llvm::Value* a, llvm::Value* b) {
+        if (a == nullptr || b == nullptr) return false;
+        if (a == b) return true;
+        if (compilerLLVM == nullptr || compilerLLVM->module == nullptr) return false;
+        const llvm::DataLayout& dl = compilerLLVM->module->getDataLayout();
+        if (!a->getType()->isPointerTy() || !b->getType()->isPointerTy()) return false;
+        unsigned bits = dl.getIndexTypeSizeInBits(a->getType());
+        if (bits != dl.getIndexTypeSizeInBits(b->getType())) return false;
+        llvm::APInt offA(bits, 0), offB(bits, 0);
+        bool okA = false, okB = false;
+        llvm::Value* rootA = ResolveConstantOffsetRoot(a, dl, offA, okA);
+        llvm::Value* rootB = ResolveConstantOffsetRoot(b, dl, offB, okB);
+        if (!okA || !okB || rootA == nullptr || offA != offB) return false;
+        return rootA == rootB || SameLoadedPointer(rootA, rootB);
+    }
+
 std::string MainListener::DescribeUniqueFieldAccess(const LLVMBackend::NamedVariable& nv) {
         return LLVMBackend::DescribeUniqueFieldAccess(nv);
     }
@@ -21968,6 +22006,14 @@ bool MainListener::TransferPointerOwnershipOnStore(
                 srcStorage = ref.Storage;
                 srcBaseTy  = ref.BaseType;
             }
+            // `t = t->next` reads a raw field of the block the destination owns: a walk, not a move.
+            // The field keeps its pointer; the destination stops owning it (EmitOwnedPtrRelease).
+            if (auto* fieldGep = llvm::dyn_cast_or_null<llvm::GetElementPtrInst>(srcStorage);
+                fieldGep != nullptr && !rightNV.TypeAndValue.IsUnique
+                && destination != nullptr && llvm::isa<llvm::AllocaInst>(destination))
+                if (auto* base = llvm::dyn_cast<llvm::LoadInst>(fieldGep->getPointerOperand());
+                    base != nullptr && base->getPointerOperand() == destination)
+                    return false;
             // Self-assign (`a = a`): source slot == destination slot. The value was already
             // stored back into the same slot, so nulling it would zero the live pointer and
             // segfault on the next deref. Skip the transfer - the slot still owns its pointee.
@@ -23163,6 +23209,14 @@ bool MainListener::RejectOwningValueCopyIntoField(
         if (rightNV.IsRvalue && !rightNV.TypeAndValue.Pointer
             && compiler->IsImmovableCFlatStruct(rightNV.TypeAndValue.TypeName))
             return false;
+        // `*(k ? pa : pb)` / `*(p ?? q)`: a pointee reached through a loaded, unnamed pointer is
+        // storage the destination does not own. Native structs only (C++ classes copy elsewhere).
+        const bool unnamedDerefLvalue = !rightNV.IsRvalue && rightNV.CallerName.empty()
+            && llvm::isa_and_nonnull<llvm::LoadInst>(rightNV.Storage)
+            && rightNV.Storage->getType()->isPointerTy()
+            && compiler->dataStructures.count(rightNV.TypeAndValue.TypeName) != 0
+            && !compiler->IsCxxRecord(rightNV.TypeAndValue.TypeName)
+            && !compiler->HasForeignNontrivialCxxField(rightNV.TypeAndValue.TypeName);
         if (!(right && right->getType()->isStructTy()
             && !rightNV.TypeAndValue.Pointer
             && !rightNV.TypeAndValue.IsArrayView
@@ -23176,7 +23230,7 @@ bool MainListener::RejectOwningValueCopyIntoField(
             // recommended fix, so it must NOT be flagged. (Call results carry the callee name in
             // CallerName, so CallerName alone cannot distinguish them.)
             && rightNV.Storage != nullptr
-            && !rightNV.CallerName.empty()
+            && (!rightNV.CallerName.empty() || unnamedDerefLvalue)
             && compiler->GetOrCreateFullDestructor(rightNV.TypeAndValue.TypeName) != nullptr))
             return false;
 

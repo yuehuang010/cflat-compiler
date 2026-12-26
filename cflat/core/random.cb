@@ -3,8 +3,7 @@ import "math.cb";
 //
 // Uses the splitmix64 algorithm: state advances by a fixed golden-ratio-derived
 // increment, then the output is scrambled through three avalanche passes.
-// The constants are written as their signed i64 equivalents (two's-complement
-// multiplication produces the same bit pattern as unsigned multiplication).
+// The mixing steps use u64 so right shifts are logical, as required by splitmix64.
 //
 // Usage:
 //   import "random.cb";
@@ -39,12 +38,12 @@ struct Random
     {
         // +0x9e3779b97f4a7c15 (golden-ratio derived increment, written as signed i64)
         _state += -7046029254386353131;
-        i64 z = _state;
+        u64 z = (u64)_state;
         // *0xbf58476d1ce4e5b9
-        z = (z ^ (z >> 30)) * -4658895347498068487;
+        z = (z ^ (z >> 30)) * -4658895280553007687;
         // *0x94d049bb133111eb
-        z = (z ^ (z >> 27)) * -7769279635992552469;
-        return z ^ (z >> 31);
+        z = (z ^ (z >> 27)) * -7723592293110705685;
+        return (i64)(z ^ (z >> 31));
     }
 
     // Non-negative pseudo-random i64 in [0, INT64_MAX].

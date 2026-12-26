@@ -65,9 +65,11 @@ concurrent runs on the same function). Line numbers in old rows predate the 2026
 
 ## Ship gate (p1 + p2)
 
-p1 = 0. p2 = 5 open: two are fix-ready since the 2026-11-23 sweep, one waits on a confirm, two are accepted / measured work.
+p1 = 0. p2 = 3 open.
 
-- p2/expect-error-substring-source-check-loose - RULED 2026-12-05: end placeholder absorbs one value atom; buildable.
+
+
+- p2/raw-new-local-escaped-to-outer-local-freed-at-scope-exit - narrowed by CHAINESC; the global pointer target waits for the maintainer.
 - p2/cold-cpp-interop-compile-peaks-23-27-gb - 9.51 GB cold since the regroup (e1c9f2121; was 20.33 GB); accepted until plan P10 lands (RULED 2026-11-18).
 - p2/test-suite-over-time-budget - run G7: phase timing first; a fixture split needs the maintainer's OK.
 
@@ -75,7 +77,19 @@ Run the Windows gate on the master tip once per box.
 
 ## In flight
 
-Box 19 (opened 2026-11-28 22:00, deadline 11-29 22:00, land-only from 21:00; log scratch/resume_box19.md): DBGSWEEP (Luna: Debug-build asserts; the macOS Debug stack-overflow item is parked after two failed rounds), CONSTCTOR (Luna: const scalar lvalue into a C++ `T&` through brace init / `new` / aggregate), CXXCRASH (Luna: C++ interop compiler crashes; paused for the one-Codex-implementer limit). Landed: TERNARY4, VIEWESC3, CXXCALL7, AGGELIDE4, NRAWSW, CRASHHUNT.
+Box 22 (opened 2026-12-16 14:55, deadline 12-17 14:55, land-only from 13:55; log scratch/resume_box22.md): INPLACE (round 1), LAMMOVE3 (lambda phase 3, next), BRACEVAL (brace value expression phases 1-2, round 1), ALIASC02 (alias-return element stores, in review), ALIASC03 (alias null / compound stores, round 1). VIEWRET parked (notes in its issue file).
+
+## Ruled 2026-12-16 (Fable, delegated by the maintainer; veto open on every row, text in each issue file)
+
+| Run | Issue(s) | Work | State |
+|-----|----------|------|-------|
+| (open) | p3/move-interface-temporary-leak-residue-after-ifacetmp item 1 | release temporaries passed through function values; attempt notes in the file (NATBATCH) | ready, needs the direct call's borrow rule |
+| VIEWRET | p3/borrowed-view-fields-passed-through-retaining-calls | per-parameter retention summary | ready |
+| (held) | internal/plan/assignment-evaluation-order.md (all targets; a C++-only attempt was dropped 2026-12-16); cpp-crash-hunt C4 (`a - 5` becomes ambiguous) and C6 (native wins over a same-signature C++ function); p3/json-list-element-residue items 1, 3 | changes the result of, or refuses, a program that works today | waits for the maintainer |
+| INPLACE | p3/self-pointer-struct-return-not-in-place | constructors build in the final slot; wrong values at -O1 / -O2 today (2026-12-16 note), plan first | ready |
+| LAMMOVE | internal/plan/lambda-capture-ownership.md phase 3 (phase 2 landed 4fc514ddf) | captures move when the closure leaves | in flight |
+| (held) | internal/plan/lambda-capture-ownership.md phases 4, 5 | string captures stop being copied; `g = f` moves a closure | waits for the maintainer |
+| (open) | p3/cpp-ternary-move-join-leftovers items 2, 3 | each narrows a maintainer ruling; recommendation in the file | waits for the maintainer |
 
 ## State of the 110 open files (2026-11-23)
 
@@ -107,14 +121,9 @@ self-pointer-struct-return-not-in-place + ctor-lambda-this-closure-relocation + 
 cpp-signature-registration-projects-records, header-cache-residual-growth,
 generated-code-is-roughly-twice-the-size-msvc-emits, lsp-slow-after-aborted-interop-compile, clang-tidy-performance-backlog.
 
-## Ready to start (ruled, nothing open - schedule from here first)
+## Ready to start
 
-Each ruling is in the issue file, which is the brief's source. One run = one worktree. Pick top down. The 2026-11-23
-rulings are main-session, precedent-backed, veto open; a veto before the run starts costs nothing.
-
-| Run | Issue(s) | Type | Work | Not concurrent with |
-|-----|----------|------|------|---------------------|
-| VIEWRET | p3/borrowed-view-fields-passed-through-retaining-calls | N | the retaining-call half left after VIEWMOVE 98b1f320e / VIEWTERN 98b1f320e; needs a design pick in the file (per-parameter retention summary vs refusal at the call) before a run | native ownership runs |
+The `ready` rows of the table "Ruled 2026-12-16" above. One run = one worktree; the issue file is the brief's source.
 
 Closed by ruling 2026-11-23 with no code (sections kept as records inside files that have other open items):
 alias-return-byvalue-param-leftovers-after-b21 item 3, cpp-ternary-move-join-leftovers conversion-operator return,
@@ -128,7 +137,7 @@ the IFERES leg flip.
 | Issue | RULED 2026-12-05 | State |
 |-------|------------------|-------|
 | p3/relational-call-args-parsed-as-generic-args | RELGEN scope-lookup half ratified | lands with stack131 (fix/relgen 20cc76726), no change |
-| p2/expect-error-substring-source-check-loose | end placeholder absorbs one atom | buildable |
+| p2/expect-error-substring-source-check-loose | end placeholder absorbs one atom | run LINTRATCH (2026-12-16) |
 | p3/function-slot-null-zero-spellings (`T{...}` value expression) | brace value expression accepted | plan first: internal/plan/brace-value-expression.md |
 | p3/cpp-forwarded-closure-refusals-after-t525 + p3/cpp-capturing-closure-to-std-function | refusals stay; lambda returns inferred; globals initialize dynamically | plan first: lambda-return-type-inference.md, global-dynamic-initializers.md |
 | p3/cpp-class-converting-ctor-global-init-and-interface-copy (item 1) | dynamic global initializers before main | plan first: global-dynamic-initializers.md |
@@ -139,16 +148,9 @@ p4/runtime-sized-arrays-vla (2026-11-18), p4/owning-nullable-string (2026-11-18)
 
 ## Waits on the maintainer
 
-Nothing with a one-click question. Left open by the 2026-12-05 run because each needs a build or a measured twin (listed at the
-end of the batch in p3/cpp-crash-hunt-leftovers-after-cxxcrash.md): `delete[_]` on an opaque pointee, `gen<T>` returning `CM(1,
-v)`, ALIASDBL (int lvalue into a lone `alias i64`), RELOPS2 `5 - a` vs `a - 5`, the native (RN, double) operator with an int
-rhs, native + imported C++ functions of one name as one overload set. Older design questions not reached by that run (each is
-marked in its file): p3/self-pointer-struct-return-not-in-place (native return ABI), p3/alias-return-byvalue-param-leftovers-after-b21
-c02, p3/iface-return-call-borrow-precision (`T* q = o; return q;`), p3/cpp-ternary-move-join-leftovers (three items),
-p3/cpp-wrapper-request-group-omits-type-dependencies, p3/cpp-unbound-wrapper-later-write-overloaded-byvalue,
-p3/cpp-mixed-class-conditional-value-return-argument-refused, p3/run-cxx-runtime-link-and-exit-gaps (cross-language new /
-delete), p2/cold-cpp-interop-compile-peaks-23-27-gb (budget meaning, candidate-group skipping), VIEWRET (design pick in
-p3/borrowed-view-fields-passed-through-retaining-calls).
+The held and open rows of the table "Ruled 2026-12-16". The questions listed here before were answered by that run; not reached:
+p3/self-pointer-struct-return-not-in-place (native return ABI), p3/cpp-wrapper-request-group-omits-type-dependencies and
+p2/cold-cpp-interop-compile-peaks-23-27-gb (cache and budget meaning), p3/chained-assign-raw-inner-into-unique-refused (design).
 
 Log-only box 16 questions with no issue file (not filed, by the p3 filing rule; raise if they matter): CPPCOPY4 item 3
 (copy of a unique_ptr-field holder at its last use stays refused, pinned by err_cpp_struct_copy_move_only_field - follows
@@ -239,7 +241,6 @@ ruling); STRJOIN bare all-move join statement keeps both arms.
 | Run | Issue(s) | Notes |
 |-----|----------|-------|
 | N-MOVESINK | p3/unique-field-assign-source-not-marked-moved | indirect-root consumes landed c6d973843 (MOVESINK; move-sink-leftovers file closed); residue (items 1 + 5 LANDED 2c0221a2b NUFIELD; open: 2 static q11 diag, 3 may-reinit family, 4 operator re-init): sink-path false refusals through pointer roots, global/static implicit consume error, conservative misses, operator-call re-init, do-while condition |
-| N-FOREACH | p3/unique-foreach-element-adoption-leftovers | items 1, 4 + pointer-collection / global-pointer ranges landed c5c01f6e0 (FOREACHADOPT); item 5: pointer-element binding bug -> run FOREACHPTR, `unique` over C++ containers refused (Box 19 UNIQFE 9e1e9910c); item 6 `sink2(c ? p : nullptr, p->id)` crash = shared conditional-transfer ordering |
 | N-RAWOWN | p3/raw-local-owner-bit-leftovers + p3/owning-pointer-release-withheld-when-alias-may-reach + p3/runtime-null-coalesce-new-into-local-leaks | raw owner bit: counter-dependent first-iteration sink, alias-withheld release (leak only), `g ?? new T` leak |
 | N-JOIN | p3/moved-raw-heap-array-ternary-destroys-one-element | OBJOIN c5c01f6e0 + CONSTJOIN 8de9bcd37 landed the join; residue waits on the raw-array-count desugar ruling |
 | N-VIEW | p3/borrowed-view-fields-passed-through-retaining-calls + p3/move-borrowed-view-field-refused | run VIEWMOVE (Ready): non-move parameter and local assignment RULED 2026-11-23 (copy) |

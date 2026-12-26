@@ -492,13 +492,13 @@ LLVMBackend::NamedVariable& LLVMBackend::GetOrCreateStackVariable(const std::str
         auto& variables = stackNamedVariable.back().namedVariable;
         auto [it, inserted] = variables.try_emplace(name);
         if (inserted)
-            it->second.DeclSequence = nextDeclSequence++;
+            it->second.DeclSequence = it->second.BindOrder = nextDeclSequence++;
         return it->second;
     }
 
 void LLVMBackend::RegisterFunctionArgument(const std::string& name, NamedVariable namedVar)
 {
-        namedVar.DeclSequence = nextDeclSequence++;
+        namedVar.DeclSequence = namedVar.BindOrder = nextDeclSequence++;
         namedVar.DeclarationScopeDepth = stackNamedVariable.size();
         namedVar.DeclarationBlock = builder != nullptr ? builder->GetInsertBlock() : nullptr;
         stackNamedVariable.back().functionArgument[name] = std::move(namedVar);
@@ -508,8 +508,10 @@ void LLVMBackend::SetStackVariable(const std::string& name, NamedVariable namedV
 {
         auto& slot = GetOrCreateStackVariable(name);
         const uint64_t sequence = slot.DeclSequence;
+        const uint64_t bindOrder = slot.BindOrder;
         slot = std::move(namedVar);
         slot.DeclSequence = sequence;
+        slot.BindOrder = bindOrder;
         if (slot.DeclarationBlock == nullptr)
         {
             slot.DeclarationScopeDepth = stackNamedVariable.size();
@@ -1454,6 +1456,19 @@ void LLVMBackend::RefuseNarrowingBraceConstant(llvm::Value* value, bool srcUnsig
                              std::string(digits.str()), IntegerTypeSpelling(bits, destUnsigned)));
 }
 
+// An out-of-range operand makes fptosi / fptoui poison; frozen, the result is some value of its type.
+// Constants stay unfrozen, so the located out-of-range error still sees them.
+llvm::Value* LLVMBackend::FreezeFloatToInt(llvm::Value* value, llvm::Value* source)
+{
+        if (value == nullptr || llvm::isa<llvm::Constant>(source)) return value;
+        if (auto* load = llvm::dyn_cast_or_null<llvm::LoadInst>(source))
+            if (auto* global = llvm::dyn_cast<llvm::GlobalVariable>(load->getPointerOperand());
+                global != nullptr && global->isConstant() && global->hasInitializer()
+                && llvm::isa<llvm::ConstantFP>(global->getInitializer()))
+                return value;
+        return builder->CreateFreeze(value, "fp.to.int.freeze");
+}
+
 llvm::Value* LLVMBackend::CreateCast(llvm::Value* value, llvm::Type* destType, bool isSigned, bool destUnsigned)
 {
         auto srcType = value->getType();
@@ -1506,7 +1521,9 @@ llvm::Value* LLVMBackend::CreateCast(llvm::Value* value, llvm::Type* destType, b
         // Float -> Integer
         if (srcType->isFloatingPointTy() && destType->isIntegerTy())
         {
-            return destUnsigned ? builder->CreateFPToUI(value, destType) : builder->CreateFPToSI(value, destType);
+            llvm::Value* converted = destUnsigned
+                ? builder->CreateFPToUI(value, destType) : builder->CreateFPToSI(value, destType);
+            return FreezeFloatToInt(converted, value);
         }
 
         // Pointer -> Integer

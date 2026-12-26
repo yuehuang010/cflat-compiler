@@ -371,3 +371,22 @@ expect_error("cannot read 'x' after 'pp->inner.u' was reassigned") {
         for (int i = 0; i < 3; i++) { s += aroUseR(x.inner.u); pp->inner.u = aroNew(i); pp = &a; }
         return s; }
 }
+
+// OWNRET: an owning store INTO the shallow copy drops a value 'a' still owns. A raw-pointer source (a call,
+// 'new', a 'move' call, a join) resets the unique field directly and used to skip this refusal.
+move AroR* aroMoveNew(int v) { AroR* r = new AroR(); r->v = v; return r; }
+expect_error("cannot assign owning field 'AroT.u' through 'alias' borrow 'x'") {
+    int aroStoreCallIntoCopy() { AroT a = aroMk(1); AroT x = aroPass(a); x.u = aroNew(9); return a.u->v; }
+}
+expect_error("cannot assign owning field 'AroT.u' through 'alias' borrow 'x'") {
+    int aroStoreNewIntoCopy() { AroT a = aroMk(1); AroT x = aroPass(a); x.u = new AroR(); return a.u->v; }
+}
+expect_error("cannot assign owning field 'AroT.u' through 'alias' borrow 'x'") {
+    int aroStoreMoveCallIntoCopy() { AroT a = aroMk(1); AroT x = aroPass(a); x.u = aroMoveNew(9); return a.u->v; }
+}
+expect_error("cannot assign owning field 'AroT.u' through 'alias' borrow 'x'") {
+    int aroStoreJoinIntoCopy() { AroT a = aroMk(1); AroT x = aroPass(a); x.u = aroFlag() ? aroNew(9) : new AroR(); return a.u->v; }
+}
+expect_error("through 'alias' borrow 'x'") {
+    int aroStoreIntoNestedCopy() { AroH h = default; h.t = aroMk(1); AroH x = aroGeneric<AroH>(h); x.t.u = aroNew(9); return h.t.u->v; }
+}

@@ -1150,6 +1150,61 @@ bool testIntToPtrCast()
     return result;
 }
 
+int testForEmptyCondition()
+{
+    int n = 0;
+    for (;;) { n++; if (n == 3) break; }
+    for (int i = 0; ; i++) { if (i == 2) break; n++; }
+    return n;
+}
+
+int forEmptyConditionNeverReturns()
+{
+    for (;;) { }
+}
+
+// The for-init scope of a loop without a condition ends once: an outer break leaves the outer loop.
+int testForEmptyConditionOuterBreak()
+{
+    int n = 0;
+    for (int o = 0; o < 5; o++) { for (;;) { n++; break; } if (o == 2) break; }
+    return n;
+}
+
+int testForEmptyConditionScope()
+{
+    int sum = 0;
+    for (int i = 0; ; i++) { if (i == 3) break; sum += i; }
+    int i = 7;
+    return sum + i;
+}
+
+int forEmptyDtors = 0;
+struct ForEmptyOwner
+{
+    int v = 0;
+    ForEmptyOwner(int x) { v = x; }
+    ~ForEmptyOwner() { forEmptyDtors++; }
+};
+
+int testForEmptyConditionDtorOnce()
+{
+    forEmptyDtors = 0;
+    int seen = 0;
+    for (ForEmptyOwner r = ForEmptyOwner(4); ; ) { seen = r.v; break; }
+    return seen * 10 + forEmptyDtors;
+}
+
+// Any value is right as long as a u8 can hold it (a poison result printed 300 under --run and -O2).
+const float[2][2] runtimeFloatTable = { { 300.0, 1.0 }, { 2.0, 3.0 } };
+bool testRuntimeFloatToInt(int argc)
+{
+    double d = 1e10 + (double)(argc - 1);
+    int byteValue = (int)(u8)(d * 0.0 + 300.0);
+    int tableValue = (int)(u8)runtimeFloatTable[0][0];
+    return byteValue >= 0 && byteValue <= 255 && tableValue >= 0 && tableValue <= 255;
+}
+
 extern int main(int argc, char** argv)
 {
     bool result = true;
@@ -1164,6 +1219,11 @@ extern int main(int argc, char** argv)
     result &= Test("myWhileLoopNotEnter", myWhileLoopNotEnter(), 0);
     result &= Test("myWhileLoopDecrement", myWhileLoopDecrement(), 0);
     result &= Test("myWhileLoopBreak", myWhileLoopBreak(), 5);
+    result &= Test("for_empty_condition", testForEmptyCondition(), 5);
+    result &= Test("for_empty_condition_outer_break", testForEmptyConditionOuterBreak(), 3);
+    result &= Test("for_empty_condition_scope_ends", testForEmptyConditionScope(), 10);
+    result &= Test("for_empty_condition_dtor_once", testForEmptyConditionDtorOnce(), 41);
+    result &= Test("runtime_float_to_int_freezes", testRuntimeFloatToInt(argc), true);
     result &= Test("mySimpleFunction", myFunctionArgument(11), 11);
     result &= Test("testMultipleBreaks", testMultipleBreaks(), 20);
     result &= Test("testForLoop", testForLoop(), 435);

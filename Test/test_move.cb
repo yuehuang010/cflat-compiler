@@ -4397,6 +4397,43 @@ struct MPPStringBox { string value = default; };
 struct MPPUniqueBox { unique<MPPD> value = default; };
 struct MPPStoreHolder { string value = default; };
 struct MPPDB { int value = 0; ~MPPDB() { mppDtorCount = mppDtorCount + 1; } };
+int pfMade = 0;
+int pfGone = 0;
+int pfCopies = 0;
+struct PFValue
+{
+    int value = 0;
+    int* owned = nullptr;
+    PFValue() { owned = new int(0); pfMade = pfMade + 1; }
+    ~PFValue() { if (owned != nullptr) pfGone = pfGone + 1; delete owned; }
+    PFValue copy() { PFValue result = PFValue(); result.value = value; pfCopies = pfCopies + 1; return result; }
+};
+struct PFHolder { PFValue value = default; };
+struct PFNested { PFHolder holder = default; };
+struct PFPair { PFValue first = default; PFValue second = default; };
+struct PFNoCopy
+{
+    int value = 0;
+    int* owned = nullptr;
+    PFNoCopy() { owned = new int(0); pfMade = pfMade + 1; }
+    ~PFNoCopy() { if (owned != nullptr) pfGone = pfGone + 1; delete owned; }
+};
+struct PFNoCopyHolder { PFNoCopy value = default; };
+int pfObserved = 0;
+PFValue pfMake(int value) { PFValue result = PFValue(); result.value = value; return result; }
+void pfStoreMove(PFHolder* holder, move PFValue value) { holder.value = value; }
+void pfStoreByValue(PFHolder* holder, PFValue value) { holder.value = value; }
+void pfStoreNested(PFNested* holder, move PFValue value) { holder.holder.value = value; }
+void pfStoreArrow(PFHolder* holder, move PFValue value) { holder->value = value; }
+void pfStoreElement(PFHolder* holders, move PFValue value) { holders[0].value = value; }
+void pfStoreTwice(PFPair* holder, PFValue value) { holder.first = value; holder.second = value; }
+void pfStoreLocal(PFHolder* holder) { PFValue value = pfMake(40); holder.value = value; }
+void pfStoreThenRead(PFHolder* holder, move PFValue value)
+{
+    holder.value = value;
+    pfObserved = value.value;
+}
+void pfStoreNoCopy(PFNoCopyHolder* holder, move PFNoCopy value) { holder.value = value; }
 int mpcastDtorCount = 0;
 struct MPCastD { int value = 0; ~MPCastD() { if (value != 0) mpcastDtorCount = mpcastDtorCount + 1; } };
 struct MPCastSB { string value = default; };
@@ -8154,10 +8191,11 @@ struct ElemOuter { ElemHolder[2] arr = default; };
 // A COPYABLE owning value with a counting destructor: the element-to-element store copies it
 // rather than being rejected, so the reassignment-destruct of the OLD value is observable.
 int elemBufDtor = 0;
+int elemBufCopy = 0;
 struct ElemBuf
 {
     string b = default;
-    ElemBuf copy() { ElemBuf r = default; r.b = b.copy(); return r; }
+    ElemBuf copy() { elemBufCopy = elemBufCopy + 1; ElemBuf r = default; r.b = b.copy(); return r; }
     ~ElemBuf() { elemBufDtor = elemBufDtor + 1; }
 };
 struct ElemBufHolder { ElemBuf f = default; };
@@ -14129,13 +14167,98 @@ int testUniqueArrayElementFieldStore()
         x.f = y.f;
         passed += Test("uae_local_reassign_destructs_old", elemBufDtor, 1);
     }
-    // LIMIT (owning VALUE fields only): a receiver reached through a POINTER or an array VIEW
-    // re-loads its base, so the storage cannot be proven initialized and the copy/destruct is NOT
-    // emitted for it (doing so SIGSEGVs on a raw-malloc'd block). Those shapes keep the pre-fix
-    // aliasing and cannot be asserted here - they abort at teardown. `unique` POINTER fields are
-    // unaffected: their drop-old was never gated on that proof, so the implicit move below reaches
-    // every receiver shape.
+    // A receiver reached through a pointer or a view copies and drops too (testOwningArrayElementFieldCopy).
+    // Raw malloc'd memory holds no value to drop: fill it with construct_at, not with `=`.
 
+    return passed;
+}
+
+int testOwningArrayElementFieldCopy()
+{
+    int passed = 0;
+    elemBufCopy = 0;
+    elemBufDtor = 0;
+    {
+        ElemBufHolder[3] m = default;
+        m[0].f.b = "aa" + "00"; m[1].f.b = "bb" + "11"; m[2].f.b = "cc" + "22";
+        for (int k = 0; k < 2; k++) m[k].f = m[k + 1].f;
+        passed += Test("efc_shift_copies", elemBufCopy, 2);
+        passed += Test("efc_shift_drops_old", elemBufDtor, 2);
+        passed += Test("efc_shift_value", m[0].f.b == "bb11" && m[1].f.b == "cc22" ? 1 : 0, 1);
+        passed += Test("efc_shift_source_live", m[2].f.b == "cc22" ? 1 : 0, 1);
+    }
+    passed += Test("efc_shift_final_dtors", elemBufDtor, 5);
+
+    elemBufCopy = 0;
+    elemBufDtor = 0;
+    {
+        ElemBufHolder[2] m = default;
+        m[1].f.b = "same" + "-runtime";
+        int i = 1; int j = 1;
+        m[i].f = m[j].f;
+        passed += Test("efc_equal_rt_self_value", m[i].f.b == "same-runtime" ? 1 : 0, 1);
+        passed += Test("efc_equal_rt_self_copy_then_drop", elemBufCopy, 1);
+        passed += Test("efc_equal_rt_self_drop_old", elemBufDtor, 1);
+    }
+    passed += Test("efc_equal_rt_self_final_dtors", elemBufDtor, 3);
+
+    elemBufCopy = 0;
+    elemBufDtor = 0;
+    {
+        ElemBufHolder* q = new ElemBufHolder[3];
+        q[1].f.b = "heap" + "-source";
+        q[2].f.b = "heap" + "-old";
+        int i = 2; int j = 1;
+        q[i].f = q[j].f;
+        passed += Test("efc_heap_value", q[i].f.b == "heap-source" ? 1 : 0, 1);
+        passed += Test("efc_heap_source_live", q[j].f.b == "heap-source" ? 1 : 0, 1);
+        passed += Test("efc_heap_independent", q[i].f.b.data() != q[j].f.b.data(), true);
+        passed += Test("efc_heap_copy_drop", elemBufCopy == 1 && elemBufDtor == 1 ? 1 : 0, 1);
+        delete[_] q;
+    }
+
+    elemBufCopy = 0;
+    elemBufDtor = 0;
+    {
+        ElemBufHolder[2][2] grid = default;
+        grid[0][0].f.b = "two" + "-old";
+        grid[1][1].f.b = "two" + "-source";
+        int i = 0; int j = 0;
+        grid[i][j].f = grid[1][1].f;
+        passed += Test("efc_2d_value", grid[i][j].f.b == "two-source" ? 1 : 0, 1);
+        passed += Test("efc_2d_counts", elemBufCopy == 1 && elemBufDtor == 1 ? 1 : 0, 1);
+    }
+
+    elemBufCopy = 0;
+    elemBufDtor = 0;
+    {
+        ElemBufHolder[2] base = default;
+        base[0].f.b = "view" + "-old";
+        base[1].f.b = "view" + "-source";
+        ElemBufHolder[] view = base;
+        int i = 0;
+        view[i].f = view[1].f;
+        passed += Test("efc_view_value", view[0].f.b == "view-source" ? 1 : 0, 1);
+        passed += Test("efc_view_counts", elemBufCopy == 1 && elemBufDtor == 1 ? 1 : 0, 1);
+    }
+
+    elemBufCopy = 0;
+    elemBufDtor = 0;
+    {
+        ElemBufHolder[3] m = default;
+        m[2].f.b = "constant" + "-old";
+        m[1].f.b = "constant" + "-source";
+        m[2].f = m[1].f;
+        passed += Test("efc_constant_counts_unchanged", elemBufCopy == 1 && elemBufDtor == 1 ? 1 : 0, 1);
+    }
+    elemBufCopy = 0;
+    elemBufDtor = 0;
+    {
+        ElemBufHolder x = default; ElemBufHolder y = default;
+        x.f.b = "locals" + "-old"; y.f.b = "locals" + "-source";
+        x.f = y.f;
+        passed += Test("efc_locals_counts_unchanged", elemBufCopy == 1 && elemBufDtor == 1 ? 1 : 0, 1);
+    }
     return passed;
 }
 
@@ -22111,6 +22234,9 @@ extern int main()
     passed += testUniqueArrayElementFieldStore();
     total += 24;
 
+    passed += testOwningArrayElementFieldCopy();
+    total += 19;
+
     passed += testUniqueFieldImplicitMove();
     total += 68;
 
@@ -22602,6 +22728,13 @@ extern int main()
     total += 15;
 
     passed += testT364NativeOperatorReturnFacts();
+    total += 2; // TERNFLD legs in it
+    passed += ternfldArmLegs();
+    total += 4; // TERNFLD arm legs (ternfldArmLegs)
+    passed += ternfldR5Legs();
+    total += 9; // TERNFLD deref and nested-join legs (ternfldR5Legs)
+    passed += terncastR1Legs();
+    total += 5; // TERNCAST casted local and brace field joins
     passed += testMix9ReleaseReturn();
     passed += uqrawAcceptLegs();
     total += 155; // UQRAW, TUPSAFE and MVSINKSLOT accept-set legs (uqrawAcceptLegs)
@@ -22985,13 +23118,13 @@ extern int main()
     passed += testAliasDfAcceptSet();
     total += 30;
     passed += testNborrowAcceptSet();
-    total += 156;
+    total += 162;
     passed += testAliasReturnOriginAndRebind();
     total += 29;
     passed += testViewEscapeCopyAliasAcceptSet();
     total += 30;
     passed += testViewEscape3AcceptSet();
-    total += 129;
+    total += 155;
     passed += testOwnhuntMoveCoalesceDeclaration();
     total += 4;
     passed += testReinitptPointeeStore();
@@ -30362,6 +30495,73 @@ T364FreeFieldOperator t364OperatorMakeFreeFieldReceiver()
 string t364OperatorRelay(T364FieldOperator* value) { return *value + t364OperatorMake(); }
 int t364OperatorReadFirst(string value) { return (int)value.data()[0]; }
 
+// TERNFLD r4 legs: a named arm copies, a move or temporary arm transfers, in a local, field or brace destination.
+int ternfldMade = 0;
+int ternfldGone = 0;
+int ternfldCopies = 0;
+struct TernfldD { int v = 0; int* p = nullptr; TernfldD() { p = new int(0); ternfldMade++; } ~TernfldD() { if (p != nullptr) { ternfldGone++; } delete p; } TernfldD copy() { TernfldD r = TernfldD(); r.v = v; ternfldCopies++; return r; } };
+struct TernfldW { TernfldD d = default; };
+struct TerncastM { TernfldD d = default; TernfldW w = default; };
+struct TernfldPair { (TernfldD, int) t; };
+TernfldD ternfldMk(int v) { TernfldD r = TernfldD(); r.v = v; return r; }
+
+int ternfldArmLegs()
+{
+    int passed = 0;
+    int i = 2; int j = 1;
+    { TernfldW a = default; a.d.v = 5; TernfldD x = ternfldMk(7); TernfldD z = default; z = j == 1 ? move x : a.d; passed += Test("ternfld_local_move_arm_taken", z.v * 10 + ternfldCopies, 70); }
+    ternfldCopies = 0;
+    { TernfldW a = default; TernfldW c = default; a.d.v = 5; TernfldD x = ternfldMk(7); c.d = j == 2 ? move x : a.d; passed += Test("ternfld_field_mixed_named_arm_copies", c.d.v * 10 + ternfldCopies, 51); }
+    ternfldCopies = 0;
+    { TernfldW a = default; a.d.v = 5; TernfldD x = ternfldMk(7); TernfldW w = { d = j == 2 ? move x : a.d }; passed += Test("ternfld_brace_mixed_named_arm_copies", w.d.v * 10 + ternfldCopies, 51); }
+    ternfldCopies = 0;
+    { TernfldPair z = { t = j == 1 ? (ternfldMk(5), 1) : (ternfldMk(6), 2) }; passed += Test("ternfld_brace_temp_tuple_arms", ternfldCopies, 0); }
+    return passed;
+}
+
+// TERNFLD r5 legs: a deref of a joined pointer copies into a field / brace; every leaf of a nested
+// join decides on its own (copy a named arm, transfer a move). Each leg also checks made == gone.
+int ternfldR5Legs()
+{
+    int passed = 0;
+    int i = 2; int j = 1;
+    int base = ternfldMade - ternfldGone;
+    ternfldCopies = 0;
+    { TernfldW a = default; TernfldW b = default; TernfldW c = default; a.d.v = 5; b.d.v = 6; TernfldD* pa = &a.d; TernfldD* pb = &b.d; c.d = *(j == 1 ? pa : pb); a.d.v = 9; passed += Test("ternfld_field_deref_join_copies", c.d.v * 100 + a.d.v * 10 + ternfldCopies, 591); }
+    passed += Test("ternfld_field_deref_join_balanced", ternfldMade - ternfldGone - base, 0);
+    ternfldCopies = 0;
+    { TernfldW a = default; a.d.v = 5; TernfldD* pa = &a.d; TernfldD* pn = nullptr; TernfldW w = { d = *(pn ?? pa) }; passed += Test("ternfld_brace_deref_coalesce_copies", w.d.v * 10 + ternfldCopies, 51); }
+    ternfldCopies = 0;
+    { TernfldW a = default; TernfldW b = default; TernfldW c = default; a.d.v = 5; b.d.v = 6; TernfldD x = ternfldMk(7); c.d = j == 1 ? a.d : (i == 2 ? move x : b.d); passed += Test("ternfld_field_nested_named_leaf_copies", c.d.v * 10 + ternfldCopies, 51); }
+    ternfldCopies = 0;
+    { TernfldW a = default; TernfldW b = default; TernfldW c = default; a.d.v = 5; b.d.v = 6; TernfldD x = ternfldMk(7); c.d = j == 2 ? a.d : (i == 2 ? move x : b.d); passed += Test("ternfld_field_nested_move_leaf_transfers", c.d.v * 10 + ternfldCopies, 70); }
+    ternfldCopies = 0;
+    { TernfldW a = default; TernfldW b = default; a.d.v = 5; b.d.v = 6; TernfldD x = ternfldMk(7); TernfldW w = { d = ((j == 1) ? ((i == 3) ? move x : a.d) : b.d) }; passed += Test("ternfld_brace_nested_named_leaf_copies", w.d.v * 10 + ternfldCopies, 51); }
+    ternfldCopies = 0;
+    { TernfldW a = default; TernfldW b = default; a.d.v = 5; b.d.v = 6; TernfldD x = ternfldMk(7); TernfldD z = default; z = j == 2 ? a.d : (i == 2 ? move x : b.d); passed += Test("ternfld_local_nested_move_leaf_transfers", z.v * 10 + ternfldCopies, 70); }
+    ternfldCopies = 0;
+    { TernfldW a = default; TernfldW b = default; TernfldW c = default; a.d.v = 5; b.d.v = 6; TernfldD* pd = &c.d; *pd = j == 1 ? a.d : b.d; passed += Test("ternfld_deref_dest_join_copies_once", c.d.v * 10 + ternfldCopies, 51); }
+    passed += Test("ternfld_r5_legs_balanced", ternfldMade - ternfldGone - base, 0);
+    return passed;
+}
+
+int terncastR1Legs()
+{
+    int passed = 0;
+    int base = ternfldMade - ternfldGone;
+    int j = 1;
+    ternfldCopies = 0;
+    { TerncastM a = default; TerncastM b = default; TerncastM c = default; a.w.d.v = 5; b.w.d.v = 6; c.w = (TernfldW)(j == 1 ? a.w : b.w); passed += Test("terncast_local_cast_join_copies_once", c.w.d.v * 10 + ternfldCopies, 51); }
+    ternfldCopies = 0;
+    { TerncastM a = default; TerncastM b = default; TerncastM c = default; a.w.d.v = 5; b.w.d.v = 6; j = 2; c.w = (TernfldW)(j == 1 ? a.w : b.w); passed += Test("terncast_local_cast_join_second_arm", c.w.d.v * 10 + ternfldCopies, 61); }
+    ternfldCopies = 0;
+    { TerncastM a = default; TerncastM b = default; a.w.d.v = 5; b.w.d.v = 6; TerncastM c = { w = (TernfldW)(j == 1 ? a.w : b.w) }; passed += Test("terncast_brace_cast_join_second_arm", c.w.d.v * 10 + ternfldCopies, 61); }
+    ternfldCopies = 0;
+    { TerncastM a = default; TerncastM b = default; a.w.d.v = 5; b.w.d.v = 6; j = 1; TerncastM c = { w = (TernfldW)(j == 1 ? a.w : b.w) }; passed += Test("terncast_brace_cast_join_first_arm", c.w.d.v * 10 + ternfldCopies, 51); }
+    passed += Test("terncast_cast_join_balanced", ternfldMade - ternfldGone - base, 0);
+    return passed;
+}
+
 int testT364NativeOperatorReturnFacts()
 {
     int passed = 0;
@@ -31220,6 +31420,26 @@ int testT364NativeOperatorReturnFacts()
     { T490NullableCopyOuter box = default; T490NullableCopyOuter* pb = &box; box.mid = t490MakeNullableCopyOwner(7); T490NullableCopyOwner copy = default; T490NullableCopyOwner* q = &copy; *q = pb?.mid; t490Value = copy.value; live = (i64)t490EscapedPayloadLive - mvfieldEscapeBase; }
     after = (i64)t490EscapedPayloadLive - mvfieldEscapeBase;
     passed += Test("mvfield_nullable_owner_deref_store", t490Value * 1000 + t490NullableCopyCount * 100 + (int)live * 10 + (int)after, 7120);
+
+    t490NullableCopyCount = 0;
+    {
+        T490NullableCopyOuter a = default; T490NullableCopyOuter b = default;
+        T490NullableCopyHolder box = default;
+        a.mid = t490MakeNullableCopyOwner(7); b.mid = t490MakeNullableCopyOwner(9);
+        box.item = 1 == 1 ? a.mid : b.mid;
+        t490Value = box.item.value * 100 + t490NullableCopyCount;
+    }
+    passed += Test("ternfld_field_named_arms_copy", t490Value, 701);
+
+    t490NullableCopyCount = 0;
+    {
+        T490NullableCopyOwner a = t490MakeNullableCopyOwner(7);
+        T490NullableCopyOwner b = t490MakeNullableCopyOwner(9);
+        T490NullableCopyOwner value = default;
+        value = 1 == 1 ? a : b;
+        t490Value = value.value * 100 + t490NullableCopyCount;
+    }
+    passed += Test("ternfld_local_named_arms_copy_parity", t490Value, 701);
 
     t490NullableCopyCount = 0;
     mvfieldEscapeBase = (i64)t490EscapedPayloadLive;
@@ -33768,6 +33988,20 @@ int testAliasReturnOriginAndRebind()
     { ArfT a = arfMk(1); a.n = 7; ArfT x = arfPass(a); a.u = arfNew(9); v = x.n + a.u->id; }
     passed += Test("arf_scalar_field_after_field_store", v, 16);
     passed += Test("arf_scalar_field_after_field_store_freed", dtorCount, 2);
+    // C02: an owning store through an alias local is refused; its scalar field stays local.
+    dtorCount = 0;
+    { ArfT a = arfMk(1); ArfT x = arfPass(a); x.n = 4; v = a.u->id * 10 + a.n; }
+    passed += Test("arf_c02_scalar_store_local_value", v, 10);
+    passed += Test("arf_c02_scalar_store_local_freed", dtorCount, 1);
+    // OWNRET: an 'alias' binding is the owner's live slot, and a copy re-bound on a path may own there.
+    dtorCount = 0;
+    { ArfT a = arfMk(1); alias ArfT x = a; x.u = arfNew(9); v = a.u->id; }
+    passed += Test("arf_alias_slot_call_store_value", v, 9);
+    passed += Test("arf_alias_slot_call_store_freed", dtorCount, 2);
+    dtorCount = 0;
+    { ArfT a = arfMk(1); ArfT x = arfPass(a); if (arfTaken()) { x = arfMk(3); } x.u = arfNew(9); v = a.u->id * 10 + x.u->id; }
+    passed += Test("arf_rebound_copy_call_store_value", v, 19);
+    passed += Test("arf_rebound_copy_call_store_freed", dtorCount, 3);
     dtorCount = 0;
     { ArfT a = arfMk(1); a.n = 2; ArfT x = arfPass(a); a = arfMk(5); v = x.n; }
     passed += Test("arf_scalar_field_after_whole_store", v, 2);
@@ -35054,5 +35288,78 @@ int testOwnhuntMoveCoalesceDeclaration()
     bodyrel.pass();
     passed += Test("released_body_return_still_owned", bodyRelSeen, 1);
     passed += Test("released_body_method_still_read_only", bodyRelReadsThrough(), 110);
+    pfMade = 0; pfGone = 0; pfCopies = 0;
+    {
+        PFHolder holder = default;
+        pfStoreMove(&holder, pfMake(31));
+        passed += Test("param_field_move_value", holder.value.value, 31);
+    }
+    passed += Test("param_field_move_copy_count", pfCopies, 0);
+    passed += Test("param_field_move_resources_balanced", pfMade, pfGone);
+    pfMade = 0; pfGone = 0; pfCopies = 0;
+    {
+        PFHolder holder = default;
+        pfStoreByValue(&holder, pfMake(32));
+        passed += Test("param_field_byvalue_value", holder.value.value, 32);
+    }
+    passed += Test("param_field_byvalue_copy_count", pfCopies, 1);
+    passed += Test("param_field_byvalue_resources_balanced", pfMade, pfGone);
+    pfMade = 0; pfGone = 0; pfCopies = 0;
+    {
+        PFNested holder = default;
+        pfStoreNested(&holder, pfMake(33));
+        passed += Test("param_field_nested_value", holder.holder.value.value, 33);
+    }
+    passed += Test("param_field_nested_copy_count", pfCopies, 0);
+    passed += Test("param_field_nested_resources_balanced", pfMade, pfGone);
+    pfMade = 0; pfGone = 0; pfCopies = 0;
+    {
+        PFHolder holder = default;
+        pfStoreArrow(&holder, pfMake(34));
+        passed += Test("param_field_arrow_value", holder.value.value, 34);
+    }
+    passed += Test("param_field_arrow_copy_count", pfCopies, 0);
+    passed += Test("param_field_arrow_resources_balanced", pfMade, pfGone);
+    pfMade = 0; pfGone = 0; pfCopies = 0;
+    {
+        PFHolder[1] holders = default;
+        pfStoreElement(holders, pfMake(35));
+        passed += Test("param_field_element_value", holders[0].value.value, 35);
+    }
+    passed += Test("param_field_element_copy_count", pfCopies, 0);
+    passed += Test("param_field_element_resources_balanced", pfMade, pfGone);
+    pfMade = 0; pfGone = 0; pfCopies = 0;
+    {
+        PFPair holder = default;
+        pfStoreTwice(&holder, pfMake(37));
+        passed += Test("param_field_twice_values", holder.first.value * 10 + holder.second.value, 407);
+    }
+    passed += Test("param_field_twice_copy_count", pfCopies, 2);
+    passed += Test("param_field_twice_resources_balanced", pfMade, pfGone);
+    pfMade = 0; pfGone = 0; pfCopies = 0; pfObserved = 0;
+    {
+        PFHolder holder = default;
+        pfStoreThenRead(&holder, pfMake(38));
+        passed += Test("param_field_read_after_value", holder.value.value * 10 + pfObserved, 418);
+    }
+    passed += Test("param_field_read_after_copy_count", pfCopies, 1);
+    passed += Test("param_field_read_after_resources_balanced", pfMade, pfGone);
+    pfMade = 0; pfGone = 0;
+    {
+        PFNoCopyHolder holder = default;
+        PFNoCopy seed = PFNoCopy();
+        seed.value = 39;
+        pfStoreNoCopy(&holder, move seed);
+        passed += Test("param_field_nocopy_value", holder.value.value, 39);
+    }
+    passed += Test("param_field_nocopy_resources_balanced", pfMade, pfGone);
+    pfMade = 0; pfGone = 0; pfCopies = 0;
+    {
+        PFHolder holder = default;
+        pfStoreLocal(&holder);
+        passed += Test("param_field_local_value", holder.value.value, 40);
+    }
+    passed += Test("param_field_local_copy_count", pfCopies, 1);
+    passed += Test("param_field_local_resources_balanced", pfMade, pfGone);
     return passed;
 }

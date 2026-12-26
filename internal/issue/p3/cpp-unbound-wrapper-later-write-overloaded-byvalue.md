@@ -55,3 +55,16 @@ CLOSED (Box 19 UNBRES e00e61cbb, landed 2026-12-06): `ld` and `mx` - a trailing 
 COPYCOUNT (2026-11-24): o1 / ld / mx are refused "'default' needs a known target type" (clang 100 / 104 / 70;
 o2 is ambiguous in clang). Accepting them needs a ruling on `default` against an overloaded by-value target, which
 this file does not give - OUT until ruled.
+
+RULED 2026-12-16 (Fable, delegated by the maintainer; PARENT MEANING - clang's verdict for an imported callee - + bridge
+transparency 2026-09-17 "a use site does not know bound from unbound"; veto open): a trailing `default` against an OVERLOADED
+by-value target means clang's `{}` there, as UNBRES already does for `ld` / `mx`: `rv2.o1(1, default)` over `o1(int, int)` +
+`o1(int, C)` is ACCEPTED and returns 100 (clang `o1(1, {})` = 100, the bound twin = 100); a set clang calls ambiguous (`o2`)
+relays clang's located diagnostic. Rejected: keeping "'default' needs a known target type" for the unbound form only. Test
+consequence: the `o1` cell becomes a value leg (100); `o2` stays an err_ leg on clang's text. NOT decided: `default` in a
+non-trailing position of an overloaded unbound call. Measured 2026-12-16 (master f68c2f7cd): bound `h9.o1(1, default)` with
+`inline int o1(int a, int b) { return 100 + b; } inline int o1(int a, C b) { return 200 + b.v; }` prints 100; clang `o1(1, {})` 100.
+
+Attempt 2026-12-16 (box 22 CXXLIST, dropped): retrying the whole call with a direct `{}` behind a proxy gives o1 = 100 and keeps ld / mx; preferring
+the braced retry's diagnostic at equal scope rank gives o2 clang's ambiguity text. But the same-arity template `o1m(1, default)`, which the ruling
+holds out, is then accepted too. Missing: a way to tell that the winning candidate is a template (or a ruling that o1m may follow clang).

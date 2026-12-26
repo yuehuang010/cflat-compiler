@@ -2381,6 +2381,9 @@ public:
         llvm::ConstantInt* CxxConstantValue = nullptr;
         llvm::StoreInst* CxxEarlyCopyDecision = nullptr;
         llvm::AllocaInst* CxxEarlyCopySlot = nullptr;
+        // A lambda body's read of its own closure is an owned copy; this is the borrowed closure
+        // value itself, which a non-consuming parameter takes instead (LendSelfClosure).
+        llvm::Value* SelfClosureValue = nullptr;
         llvm::PHINode* CxxEarlyCopyJoin = nullptr;
         llvm::Type* CxxRefValueType = nullptr;
         llvm::BasicBlock* ReboundBlock = nullptr;
@@ -2517,6 +2520,8 @@ public:
         ColdField<LLVMBackend::TypeAndValue> OriginalArgumentType;
         // Monotonic local declaration order used for lifetime checks and cleanup order.
         uint64_t DeclSequence = 0;
+        // Declaration order of this binding, fixed when it enters a scope frame (0 = unset, sorts last).
+        uint64_t BindOrder = 0;
         llvm::Type* BaseType = nullptr;  // The type of the value, even if it is a pointer.
         llvm::Value* Primary = nullptr;  // The value or result
         llvm::Value* Storage = nullptr;  // The container holding the value, used to load or store.
@@ -2848,6 +2853,9 @@ public:
         // type. The closure ENV owns the buffer; this local only borrows it, so handing it to a
         // caller (a `return`) must hand over an independent copy, not the env's storage.
         bool IsClosureValueCapture : 1 = false;
+        // compile-time: this local is the running closure itself, bound in a lambda body under the name
+        // the literal is assigned to. The env belongs to whoever holds the closure, never to the body.
+        bool IsSelfClosure : 1 = false;
         // compile-time: this local is a lambda body's by-value capture of a borrowed pointer (foreach element or
         // borrowed parameter). Adopting it into a unique slot or a move sink is refused: the owner still holds it.
         bool IsClosureBorrowCapture : 1 = false;
@@ -4314,6 +4322,8 @@ private:
         std::string AliasMessage;
         llvm::Value* BoxFatValue = nullptr;
         bool RawPointerReturn = false;
+        // OWNRET recheck: whether a local owner still holds the returned pointer; logs AliasMessage.
+        std::function<bool()> OwnerStillHolds;
     };
     EmptyFastMap<llvm::Function*, std::vector<PendingReturnDangleCheck>> pendingReturnDangleChecks_;
 
@@ -4358,6 +4368,9 @@ private:
         int Col = 0;
     };
 
+    // Closure records (`f()` through a null `f`, a sibling captured while null) share the proof.
+    enum class NullSlotRole { Interface, ClosureCall, ClosureCapture };
+
     struct PendingNullIfaceDispatch
     {
         llvm::AllocaInst* Base = nullptr;      // frame-local alloca the receiver lives in
@@ -4369,6 +4382,7 @@ private:
         bool IsField = false;
         int Line = 0;
         int Col = 0;
+        NullSlotRole Role = NullSlotRole::Interface;
     };
     EmptyFastMap<llvm::Function*, std::vector<PendingNullIfaceDispatch>> pendingNullIfaceDispatch_;
 
@@ -4479,6 +4493,10 @@ private:
 
     // Same rationale as DiscardPendingReturnDangleChecks: an aborted body's blocks are partial.
     void DiscardPendingNullIfaceDispatch(llvm::Function* F);
+    // `load` reads the closure (or thin function pointer) local `name`: refuse at the end of the body
+    // when it is provably null there. Only a whole frame-local slot is recorded.
+    void RecordPendingNullClosure(NullSlotRole role, const std::string& name, llvm::Value* load,
+                                  int line, int col);
 
     // Pointer SSA values detached by a `move` expression, keyed by value identity. A move nulls its
     // source, so nobody owns the value until a receiver adopts it - but it is not a `new` result and
@@ -4647,6 +4665,8 @@ private:
     // True when the value is a unique<T>::release() call result. A unique never holds a heap
     // array, so the count its count-carrying `move T*` return reports is not an array count.
     bool IsCoreUniqueReleaseResult(const llvm::Value* value) const;
+    // The method of a core unique<T> a call resolves to; null for any other call.
+    const FunctionSymbol* CoreUniqueMethod(const llvm::CallBase* call) const;
 
     // A direct call whose owning-local argument must wait for a callee body emitted below it.
     // The answer is resolved after all direct bodies are complete.
@@ -7271,13 +7291,67 @@ private:
     // A pointer/view local stored into a field no longer owns its block alone: it is never
     // released at reassignment, and scope exit (refcount-gated) keeps its pre-existing behaviour.
     void ClearOwnFlag(const std::string& varName);
-    // An escape of the owner behind `slot` (itself, or the local it borrows) into a slot of depth destinationDepth:
+    // What the escape rule needs to know of a local a chain's destination was traced through, kept past its scope.
+    struct ChainBinding
+    {
+        size_t Depth = 0;         // the variable's own scope
+        size_t ObjectDepth = 0;   // its storage (FrameObjectDepth)
+        bool Unknown = false;
+        bool Named = false;       // a live variable, not a compiler temporary
+        bool OwnsBlock = false;
+        bool OwnsArgument = false;
+        const llvm::Value* OwnFlag = nullptr;
+    };
+    using ChainBindings = std::unordered_map<const llvm::AllocaInst*, ChainBinding>;
+    // Scope depth of the slot a pointer escapes into; a chain also keeps how the depth was found.
+    struct EscapeTarget
+    {
+        EscapeTarget(size_t depth) : Depth(depth) {}
+        size_t Depth;
+        llvm::WeakTrackingVH Destination;
+        ChainBindings Bindings;
+    };
+    // An escape of the owner behind `slot` (itself, or the local it borrows) into a slot of the target's depth:
     // withholds its OwnFlag, unconditionally (joined null) or only where the joined value is the alias's block.
-    void WithholdEscapedOwner(llvm::Value* slot, llvm::Value* joined, size_t destinationDepth);
+    void WithholdEscapedOwner(llvm::Value* slot, llvm::Value* joined, const EscapeTarget& target);
+    // Scope depth of a frame object; 0 for the object a constructor is building (it outlives the body).
+    size_t FrameObjectDepth(const llvm::AllocaInst* storage) const;
     size_t StorageOwnerDepth(const llvm::Value* destination) const;
-    // A call whose pointer result is stored into a slot of depth destinationDepth may return any same-typed
+    // Every return of the emitted body is one of its own pointer arguments (or inside its object), never read from memory.
+    bool ReturnsOnlyItsArguments(const llvm::Function* fn, std::set<unsigned>& indexes, int depth = 0) const;
+    // A core container accessor handing out an element the receiver stores by value (`list<H>[i]`).
+    bool ReturnsElementStoredByValue(const llvm::Function* fn) const;
+    // A value whose pointers are all null: a constant, or a default value built by a visible constructor.
+    bool HoldsNoAddress(const llvm::Value* value, int depth = 0) const;
+    // Scope depth of the object a chained store writes into; 0 unless it provably dies with a local.
+    size_t ChainDestinationDepth(const llvm::Value* destination, ChainBindings& bindings, const llvm::Instruction* site,
+                                 bool anyOrder = false) const;
+    EscapeTarget ChainDestination(llvm::Value* destination) const;
+    // Chained stores whose release was kept: judged again at the end of the walk, when later writes in a loop are known.
+    struct ChainKeptRelease
+    {
+        EscapeTarget Target;
+        llvm::WeakVH OwnFlag;
+        size_t OwnerDepth = 0;
+        llvm::WeakVH Slot;
+        llvm::Type* SlotType = nullptr;
+        llvm::WeakTrackingVH Joined;
+        bool IsJoin = false;
+        llvm::WeakVH Site;
+    };
+    std::vector<ChainKeptRelease> chainKeptReleases_;
+    void ResolveChainKeptReleases();
+    void EmitWithheldRelease(llvm::IRBuilderBase& at, llvm::Value* ownFlag, llvm::Value* slot,
+                             llvm::Type* slotType, llvm::Value* joined);
+    // The named local's slot a chain middle (`x = <value>`) stored `value` into, or null.
+    llvm::Value* ChainMiddleSlot(const llvm::Value* value) const;
+    // `value` traced back through reads of locals stored earlier in the same block (the middles of a chain).
+    llvm::Value* ChainStoredValue(llvm::Value* value) const;
+    // Every arm of `joined` that reads a local, or is a chain middle's store into one, escapes into `destination`.
+    void WithholdJoinArmOwners(llvm::Value* joined, llvm::Value* destination, const EscapeTarget& target);
+    // A call whose pointer result is stored into a slot of the target's depth may return any same-typed
     // owning (or aliasing) local passed to it: each such argument escapes (its release is withheld).
-    void WithholdCallRelayedOwners(llvm::Value* result, size_t destinationDepth, const TypeAndValue& resultType);
+    void WithholdCallRelayedOwners(llvm::Value* result, const EscapeTarget& target, const TypeAndValue& resultType);
     NamedVariable* FindStackVariableByStorage(const llvm::Value* storage);
     // The same lookup over the function-argument frames (a parameter's own slot).
     NamedVariable* FindStackArgumentByStorage(const llvm::Value* storage);
@@ -7292,6 +7366,8 @@ private:
     // An owned value stored into such a parameter is adopted exactly as a local adopts it: the
     // entry borrow retires, the owner bit is set and a runtime OwnFlag (false at entry) arms.
     void AdoptOwnedStoreIntoParam(NamedVariable& nv);
+    void MarkSlotOwned(const NamedVariable& nv);
+    void StoreSlotOwnFlag(const NamedVariable& nv, llvm::Value* owns);
     // Gives such a parameter its runtime OwnFlag (false at entry, active) before a store reads it.
     void EnsureAdoptingParamOwnFlag(NamedVariable& nv, bool ownedStore);
     // A by-value lambda capture of an adopted parameter gives the adoption up (it stays a borrow).
@@ -8795,6 +8871,7 @@ private:
     // AND has no raw pointer/view field (the synth shallow-shares those while T's dtor frees
     // them -> double-free; such a type needs a hand-written copy() to be capturable).
     bool ClosureCaptureDeepCopyable(const std::string& typeName);
+    bool ClosureCaptureHasNoCopy(const std::string& typeName);
 
     // True when a user destructor and a raw pointer/view make the memberwise synth unsafe. A raw
     // pointer without a destructor is a borrow and remains safely shallow-copied by design.
@@ -8830,6 +8907,14 @@ private:
     // once. Returns null when there are no owning fields (the scalar-only fast path).
     // `i8* __closure_env_move(i8** slot)`: move an owned env out of *slot like a C++ lambda move.
     llvm::Function* GetOrCreateClosureEnvMove();
+    // Marks a closure call's code pointer for a run-time null check: a null one prints `call through a
+    // null <type>` and aborts. No check when core's abort helper is not compiled yet.
+    llvm::Value* CheckedClosureCode(llvm::Value* code, const TypeAndValue& closureType);
+
+    // Emits the marked checks once every body is complete: the escape, move and null analyses read the
+    // bodies before that and must see a closure call's code pointer used as a callee only.
+    void InsertClosureNullChecks();
+
     llvm::Function* GenerateClosureCaptureCleanup(const std::string& name, llvm::StructType* capTy,
         const std::vector<std::pair<unsigned, std::string>>& owningFields);
 
@@ -11456,6 +11541,15 @@ public:
     bool TypeCanCarryBorrow(const TypeAndValue& type, int depth = 0) const;
     // True for a mangled instantiation of the core `array<T>` (array$<T>).
     bool IsCoreArrayType(const std::string& typeName) const;
+    // True for the core containers whose raw pointer field is always their own heap buffer.
+    bool IsCoreBufferOwnerType(const std::string& typeName) const;
+    // What a call does to the object whose address is its first argument, known from the callee's identity
+    // (its body may not be emitted yet): a core unique<T> observer, or a method / destructor that only
+    // rewrites the object itself. None of them keeps the address.
+    struct ReceiverEffect { llvm::Type* Object = nullptr; bool Writes = false; }; // Object null = unknown
+    ReceiverEffect CallReceiverEffect(const llvm::CallBase* call) const;
+    // unique<T>::valid() / operator!: true / false = the call answers "holds an object" / "holds none".
+    std::optional<bool> CoreUniqueNullTest(const llvm::CallBase* call) const;
     // Answers whether this parameter/return consumes ownership: explicit move, or a by-value core unique<T>.
     bool IsMoveOrCoreUniqueValue(const TypeAndValue& t) const;
     // Interface by-value ownership: explicit move/unique, or a non-copyable value type.
@@ -12109,6 +12203,13 @@ public:
     llvm::Value* LowerClosureFatToThinFnPtr(llvm::Value* val, llvm::Type* targetTy,
         const std::string& paramName, const std::vector<std::string>& captureNames);
 
+    // A closure read through its own name inside its body is an owned copy; a parameter that only borrows
+    // gets the running closure itself, so captured state stays shared.
+    llvm::Value* LendSelfClosure(llvm::Value* value, const TypeAndValue& param, const NamedVariable& arg);
+    // The copies LendSelfClosure made unnecessary; the end of the body erases the calls.
+    std::vector<llvm::WeakVH> lentSelfCopies_;
+    void EraseLentSelfCopies(llvm::Function* F);
+
     // Lower a by-value argument to match a declared (non-variadic) by-value parameter:
     // implicit char*/literal -> string coercion, scalar/struct upconvert, and the
     // non-owning-string -> move-param heap-copy. Shared by the normal call path
@@ -12383,6 +12484,7 @@ public:
 
     // destUnsigned: destination is an unsigned integer; a float source then lowers to fptoui.
     llvm::Value* CreateCast(llvm::Value* value, llvm::Type* destType, bool isSigned = false, bool destUnsigned = false);
+    llvm::Value* FreezeFloatToInt(llvm::Value* value, llvm::Value* source);
 
     // T151: refuses an IMPLICIT floating -> integer store (any -> bool stays legal). Explicit
     // casts never reach it; every implicit store site calls this one predicate.
@@ -14317,6 +14419,34 @@ public:
     CppMirrorField ClassifyCppMirrorStruct(const std::string& typeName, int depth) const;
     bool EmitLoweredMemberwiseCopy(const std::string& typeName, llvm::Type* valueType,
                                    llvm::Value* dest, llvm::Value* src, const char* context);
+    // Whole fixed arrays: the one element transfer shared by struct array fields and bare arrays.
+    // `elemTypeName` names a by-value element; the LLVM array type may be multi-dimensional.
+    void EmitFixedArrayBytes(llvm::Type* arrayType, llvm::Value* dest, llvm::Value* src,
+                             bool clearSource);
+    // The element (or a field of it) is a C++ object: each element runs its own C++ operation.
+    bool FixedArrayElementRunsCxx(const std::string& elemTypeName);
+    // The element is a pointer, view or vector: copied as bits whatever its named type owns.
+    static bool FixedArrayElementIsAddress(const TypeAndValue& array);
+    // No element operation beyond its bytes.
+    bool FixedArrayElementIsPlain(const TypeAndValue& array);
+    bool EmitFixedArrayPairWalk(const std::string& elemTypeName, llvm::Type* arrayType,
+        llvm::Value* dest, llvm::Value* src, bool construct,
+        const std::function<bool(llvm::Type*, llvm::Value*, llvm::Value*)>& emitElem);
+    bool EmitFixedArrayMoveConstruct(const std::string& elemTypeName, llvm::Type* arrayType,
+                                     llvm::Value* dest, llvm::Value* src, const char* context);
+    bool EmitFixedArrayCopyConstruct(const std::string& elemTypeName, llvm::Type* arrayType,
+                                     llvm::Value* dest, llvm::Value* src, const char* context);
+    bool EmitFixedArrayAssign(const std::string& elemTypeName, llvm::Type* arrayType,
+                              llvm::Value* dest, llvm::Value* src, bool useMove, const char* context);
+    llvm::Value* EmitCopyOverloadValue(const std::string& typeName, llvm::Type* valueType,
+                                       llvm::Value* src);
+    void StoreCopiedValue(const std::string& typeName, llvm::Value* copied, llvm::Value* dest);
+    bool EmitSlotAssign(const std::string& typeName, llvm::Type* slotType, llvm::Value* dest,
+                        llvm::Value* src, bool useMove, const char* context);
+    // `T[N] b = a` / `= move a` (assign false: raw slot) and `b = a` / `b = move a` (assign true) of a
+    // bare array, with the copies, destructors and source state of a one-field struct holding it.
+    bool EmitWholeFixedArrayStore(const TypeAndValue& array, llvm::Type* arrayType, llvm::Value* dest,
+                                  llvm::Value* src, bool assign, bool useMove, bool sameSlotSpelled, const char* context);
     llvm::AllocaInst* LoweredSretTempOf(llvm::Value* value, llvm::Type* type) const;
     bool EmitLoweredMemberwiseAssign(const std::string& typeName, llvm::Type* valueType,
                                      llvm::Value* dest, llvm::Value* src, bool useMove,
@@ -16450,8 +16580,11 @@ public:
     // The live binding whose Storage is `slot`, or empty. Recovers the NAME from the VALUE, so a
     // spelling that erased the binding can still reach the name-keyed move bookkeeping.
     // The binding behind a slot, for guards that need its ownership flags and not just its name.
-    // Same search order as FindVariableNameByStorage; null when the slot is not a live binding.
+    // Oldest declaration on the slot wins (BindOrder), so an owner precedes its aliases; null if none is live.
     const NamedVariable* FindVariableByStorage(const llvm::Value* slot) const;
+    // Every live binding whose Storage is `slot`: an `alias` local shares its owner's slot, so a guard
+    // asking "is any binding here a borrow" must see all of them, not the one the search meets first.
+    std::vector<const NamedVariable*> VariablesByStorage(const llvm::Value* slot) const;
     // The local a moved interface value was loaded from (the load's slot); null if none.
     const NamedVariable* FindMovedIfaceOwner(const llvm::Value* fatValue, std::string* nameOut) const;
 
@@ -16914,6 +17047,8 @@ public:
     bool IsOwningStructField(const std::string& structName, unsigned index) const;
     // The callee's own ReturnsOwned fact, public for provenance queries (see CalleeReturnsOwned).
     bool CalleeOwnsReturnFact(const llvm::Function* fn) const { return CalleeReturnsOwned(fn); }
+    // The result of a CFlat `new` (the allocation call itself).
+    static bool IsRawNewResult(const llvm::Value* value);
     /*
      * T522 lifetime elision: what a non-owning pointer result of `fn` may borrow, as (argument
      * index, dereference count) pairs: {1, 0} is argument 1 itself, {0, 1} a pointer read
@@ -17789,7 +17924,8 @@ public:
     // importer-independently.
     // 444: constructor-template default-argument and constraint-kind metadata (KTBRACE).
     // 445: request markers are named "<owner hash>-<disk key>.rq" so a prune opens only its owner's files.
-    static constexpr int kCHeaderCacheVersion = 445;
+    // 446: in-scope header paths resolve SDK symlinks before comparing Clang source locations.
+    static constexpr int kCHeaderCacheVersion = 446;
     static std::string CompilerBuildStamp();
     static std::string EffectiveBuildStamp();
     // THE switch for "the compiler build is part of cache entry validity": header/request

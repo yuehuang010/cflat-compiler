@@ -1280,6 +1280,7 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
         auto* fnPtrI8 = builder->CreateExtractValue(funcPtr, {0u}, "fn_i8");
         auto* envPtr  = builder->CreateExtractValue(funcPtr, {1u}, "env_ptr");
 
+        fnPtrI8 = CheckedClosureCode(fnPtrI8, funcPtrType);
         // Strip the OWNED tag (low bit) off the env - an owning heap env carries the tag (lambda
         // Option A) but the invoker expects a clean pointer. Borrowed/null env is unchanged.
         {

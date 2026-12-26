@@ -1585,6 +1585,8 @@ LLVMBackend::NamedVariable MainListener::ParseNewExpression(CFlatParser::NewExpr
                     argVar.CastOccurrenceId = thisCastOcc;
                     argVar.OwnedStructTempEnd = compiler->pendingOwnedStructTemps.size();
                     argVar.HasOwnedStructTempRange = true;
+                    argVar.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::SelfClosureValue,
+                                           argNV.RarePtrs.get().SelfClosureValue);
                     ctorArgs.push_back(argVar);
                 }
             }
@@ -1853,10 +1855,130 @@ std::string MainListener::SplitEnclosingStruct(const std::string& funcName, LLVM
     }
 
 LLVMBackend::NamedVariable MainListener::ParseDeleteExpression(CFlatParser::DeleteExpressionContext* ctx) {
+        return ParseDeleteOperand(ctx, ctx->expression());
+    }
+
+LLVMBackend::NamedVariable MainListener::ParseDeleteOperand(
+        CFlatParser::DeleteExpressionContext* ctx, antlr4::ParserRuleContext* operand) {
+        // Split joins keep master's join rule: arms whose pointee types differ are refused.
+        auto checkArmTypes = [&, compiler = Compiler(ctx)](std::vector<LLVMBackend::TypeAndValue>& arms,
+                                 std::vector<LLVMBackend::TypeAndValue>* parent, const char* op) {
+            for (size_t i = 1; i < arms.size(); i++)
+                if (compiler->ResolveTypeAlias(arms[i].TypeName) != compiler->ResolveTypeAlias(arms[0].TypeName)
+                    || arms[i].ValuePointerDepth() != arms[0].ValuePointerDepth())
+                {
+                    LogErrorContext(ctx, std::format("cannot join '{}' and '{}' in a '{}': the pointee types differ; "
+                        "use an explicit cast on one arm", SpellDiagnosticType(*compiler, arms[0]),
+                        SpellDiagnosticType(*compiler, arms[i]), op));
+                    break;
+                }
+            if (parent != nullptr && !arms.empty()) parent->push_back(arms[0]);
+        };
         auto* compiler = Compiler(ctx);
         DeclExpectedTypeScope deleteExpectedScope(&declExpectedType, {});
+        auto* joinNode = operand;
+        while (joinNode != nullptr)
+        {
+            if (auto* join = RuleAs<CFlatParser::ConditionalExpressionContext>(joinNode))
+            {
+                if (join->Question() != nullptr && join->expression() != nullptr
+                    && join->conditionalExpression() != nullptr)
+                {
+                    auto condition = ParseOperatorLevel(join->logicalOrExpression(), ResultUse::Value);
+                    auto* conditionValue = condition.value;
+                    auto* fn = compiler->builder->GetInsertBlock()->getParent();
+                    auto* trueBlock = llvm::BasicBlock::Create(*compiler->context, "delete.ternary.true", fn);
+                    auto* falseBlock = llvm::BasicBlock::Create(*compiler->context, "delete.ternary.false", fn);
+                    auto* doneBlock = llvm::BasicBlock::Create(*compiler->context, "delete.ternary.done", fn);
+                    std::vector<LLVMBackend::TypeAndValue> arms;
+                    auto* parentArms = std::exchange(deleteArmTypes_, &arms);
+                    compiler->CreateConditionJump(conditionValue, trueBlock, falseBlock);
+                    compiler->SwitchToBlock(trueBlock);
+                    ParseDeleteOperand(ctx, join->expression());
+                    compiler->CreateJump(doneBlock);
+                    compiler->SwitchToBlock(falseBlock);
+                    ParseDeleteOperand(ctx, join->conditionalExpression());
+                    compiler->CreateJump(doneBlock);
+                    compiler->SwitchToBlock(doneBlock);
+                    deleteArmTypes_ = parentArms;
+                    checkArmTypes(arms, parentArms, "?:");
+                    return {};
+                }
+                if (join->QuestionQuestion() != nullptr && join->conditionalExpression() != nullptr)
+                {
+                    // Only a plain identifier left operand: its slot is loaded for the test and re-read
+                    // by the left arm's whole-variable delete, so nothing is evaluated twice.
+                    auto* leftUnary = tryGetUnaryExpression(join->logicalOrExpression());
+                    auto* leftPostfix = leftUnary != nullptr ? tryGetPostfixExpression(leftUnary) : nullptr;
+                    if (leftPostfix == nullptr || leftPostfix->children.size() != 1
+                        || leftPostfix->primaryExpression() == nullptr
+                        || leftPostfix->primaryExpression()->genericIdentifier() == nullptr
+                        || leftPostfix->primaryExpression()->genericIdentifier()->genericTypeParameters() != nullptr)
+                        break;
+                    auto leftNamed = ParseUnaryExpression(leftUnary);
+                    if (leftNamed.Storage == nullptr)
+                        break;
+                    auto* left = compiler->CreateLoad(leftNamed.Storage);
+                    if (!left->getType()->isPointerTy())
+                        break;
+                    auto* nullValue = llvm::ConstantPointerNull::get(
+                        llvm::cast<llvm::PointerType>(left->getType()));
+                    auto* hasValue = compiler->builder->CreateICmpNE(left, nullValue, "delete.coalesce.has_value");
+                    auto* fn = compiler->builder->GetInsertBlock()->getParent();
+                    auto* leftBlock = llvm::BasicBlock::Create(*compiler->context, "delete.coalesce.left", fn);
+                    auto* rightBlock = llvm::BasicBlock::Create(*compiler->context, "delete.coalesce.right", fn);
+                    auto* doneBlock = llvm::BasicBlock::Create(*compiler->context, "delete.coalesce.done", fn);
+                    std::vector<LLVMBackend::TypeAndValue> arms;
+                    auto* parentArms = std::exchange(deleteArmTypes_, &arms);
+                    compiler->CreateConditionJump(hasValue, leftBlock, rightBlock);
+                    compiler->SwitchToBlock(leftBlock);
+                    ParseDeleteOperand(ctx, leftUnary);
+                    compiler->CreateJump(doneBlock);
+                    compiler->SwitchToBlock(rightBlock);
+                    ParseDeleteOperand(ctx, join->conditionalExpression());
+                    compiler->CreateJump(doneBlock);
+                    compiler->SwitchToBlock(doneBlock);
+                    deleteArmTypes_ = parentArms;
+                    checkArmTypes(arms, parentArms, "??");
+                    return {};
+                }
+                if (join->Question() != nullptr || join->QuestionQuestion() != nullptr)
+                    break;
+            }
+            if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(joinNode);
+                primary != nullptr && primary->expression() != nullptr)
+            {
+                joinNode = primary->expression();
+                continue;
+            }
+            if (joinNode->children.size() == 1)
+            {
+                joinNode = TreeAs<antlr4::ParserRuleContext>(joinNode->children.front());
+                continue;
+            }
+            break;
+        }
         bool isArray      = ctx->LeftBracket() != nullptr;
         bool hasSizeExpr  = ctx->deleteArraySize() != nullptr;
+        std::function<bool(antlr4::RuleContext*)> isWholeVariableOperand = [&](antlr4::RuleContext* node) {
+            auto* unary = tryGetUnaryExpression(node);
+            if (unary == nullptr) return false;
+            if (unary->moveExpression() != nullptr)
+                return isWholeVariableOperand(unary->moveExpression()->unaryExpression());
+            // `*pp` keeps master's count: after `pp = &a` the slot holds a's count (review r1).
+            if (unary->unaryOperator() != nullptr && unary->unaryOperator()->getText() == "*"
+                && unary->castExpression() != nullptr)
+                return isWholeVariableOperand(unary->castExpression());
+            auto* postfix = tryGetPostfixExpression(unary);
+            if (postfix == nullptr || postfix->children.size() != 1) return false;
+            auto* primary = postfix->primaryExpression();
+            if (primary == nullptr) return false;
+            if (primary->expression() != nullptr)
+                return isWholeVariableOperand(primary->expression());
+            return primary->genericIdentifier() != nullptr
+                && primary->genericIdentifier()->genericTypeParameters() == nullptr;
+        };
+        const bool wholeVariableOperand = isWholeVariableOperand(operand);
         // delete[_] ptr - free backing buffer only, no destructor calls.
         bool isRawFree    = hasSizeExpr && ctx->deleteArraySize()->expression()->getText() == "_";
         if (hasSizeExpr && ctx->deleteArraySize()->expression()->getText() == "0")
@@ -1880,13 +2002,13 @@ LLVMBackend::NamedVariable MainListener::ParseDeleteExpression(CFlatParser::Dele
 
         // Peel leading casts so 'delete[_] (T*)p' recovers the underlying owning local and its alloca;
         // without this, a cast target drops storage/ownership info and double-frees at scope exit.
-        CFlatParser::UnaryExpressionContext* ue = tryGetUnaryExpression(ctx->expression());
+        CFlatParser::UnaryExpressionContext* ue = tryGetUnaryExpression(operand);
         std::string castTypeName;
         bool castElemPtr = false;
         bool sawCast     = false;
         if (ue == nullptr)
         {
-            auto* castCtx = tryGetCastExpression(ctx->expression());
+            auto* castCtx = tryGetCastExpression(operand);
             while (castCtx != nullptr
                    && castCtx->castTypeName() != nullptr
                    && castCtx->castExpression() != nullptr && !CastIsCallSpelling(castCtx))
@@ -1905,10 +2027,19 @@ LLVMBackend::NamedVariable MainListener::ParseDeleteExpression(CFlatParser::Dele
             }
         }
 
+        // A `nullptr` arm of a split `?:` / `??` deletes nothing.
+        if (deleteArmTypes_ != nullptr && ue != nullptr && ue->getText() == "nullptr")
+            return {};
         if (ue != nullptr)
         {
             auto namedVar = ParseUnaryExpression(ue);
             operandNamedVar = namedVar;
+            if (deleteArmTypes_ != nullptr)
+            {
+                auto armType = namedVar.TypeAndValue;
+                if (sawCast) { armType.TypeName = castTypeName; }
+                deleteArmTypes_->push_back(armType);
+            }
             // `delete w->get();` - an unbound call result, so nothing classified it as a borrow.
             ApplyCallResultBorrowProvenance(compiler, namedVar);
             typeName  = namedVar.TypeAndValue.TypeName;
@@ -2350,9 +2481,13 @@ LLVMBackend::NamedVariable MainListener::ParseDeleteExpression(CFlatParser::Dele
                 ptrVal = namedVar.Primary;
             }
         }
+        else if (auto* expr = RuleAs<CFlatParser::ExpressionContext>(operand))
+        {
+            ptrVal = ParseExpression(expr);
+        }
         else
         {
-            ptrVal = ParseExpression(ctx->expression());
+            ptrVal = ParseConditionalExpression(RuleAs<CFlatParser::ConditionalExpressionContext>(operand)).value;
         }
         if (!ptrVal) return {};
 
@@ -2407,13 +2542,15 @@ LLVMBackend::NamedVariable MainListener::ParseDeleteExpression(CFlatParser::Dele
         // A C++ class block's element count, when this operand carries one: it decides between
         // the single-object and the array deallocation function below.
         const bool cxxAllocator = !elemIsPtr && compiler->CxxClassUsesCxxAllocator(typeName);
+        const bool fieldOperand = !operandNamedVar.FieldName.empty();
         const bool viewOperand = !sawCast && operandNamedVar.TypeAndValue.IsArrayView;
         llvm::Value* cxxArrayCount = nullptr;
         if (cxxAllocator && !isArray)
         {
             cxxArrayCount = compiler->RawArrayCountOf(ptrVal);
-            if (cxxArrayCount == nullptr && (operandNamedVar.RawArrayLengthStorage != nullptr
-                                             || operandNamedVar.RarePtrs.get().RawArrayLength != nullptr))
+            if (cxxArrayCount == nullptr && (wholeVariableOperand || fieldOperand)
+                && (operandNamedVar.RawArrayLengthStorage != nullptr
+                    || operandNamedVar.RarePtrs.get().RawArrayLength != nullptr))
                 cxxArrayCount = compiler->LoadRawArrayLength(operandNamedVar);
         }
         // A `new T[n]` block is never released through the deleting destructor of element 0.
@@ -2529,8 +2666,16 @@ LLVMBackend::NamedVariable MainListener::ParseDeleteExpression(CFlatParser::Dele
                 auto* contBB  = compiler->CreateBasicBlock("del_dtor_cont");
                 compiler->builder->CreateCondBr(isNull, contBB, dtorBB);
                 compiler->builder->SetInsertPoint(dtorBB);
+                auto dtorOperand = operandNamedVar;
+                if (!wholeVariableOperand && !fieldOperand)
+                {
+                    dtorOperand.RawArrayLengthStorage = nullptr;
+                    if (dtorOperand.RarePtrs.engaged())
+                        dtorOperand.RarePtrs.mut().RawArrayLength = nullptr;
+                }
                 compiler->EmitOwningPtrDestructor(
-                    operandNamedVar, ptrVal, typeName, compiler->RawArrayCountOf(ptrVal));
+                    dtorOperand, ptrVal, typeName,
+                    compiler->RawArrayCountOf(ptrVal));
                 compiler->builder->CreateBr(contBB);
                 compiler->builder->SetInsertPoint(contBB);
             }
@@ -2613,8 +2758,9 @@ LLVMBackend::NamedVariable MainListener::ParseDeleteExpression(CFlatParser::Dele
         {
             llvm::Value* n = sizeExprCount;
             if (n == nullptr) n = compiler->RawArrayCountOf(ptrVal);
-            if (n == nullptr && (operandNamedVar.RawArrayLengthStorage != nullptr
-                                 || operandNamedVar.RarePtrs.get().RawArrayLength != nullptr))
+            if (n == nullptr && (wholeVariableOperand || fieldOperand)
+                && (operandNamedVar.RawArrayLengthStorage != nullptr
+                    || operandNamedVar.RarePtrs.get().RawArrayLength != nullptr))
                 n = compiler->LoadRawArrayLength(operandNamedVar);
             if (!compiler->EmitCxxHeapFreeArray(typeName, voidPtr, n, operandAllocAlign))
                 LogErrorContext(ctx, std::format(
@@ -3050,12 +3196,17 @@ bool MainListener::RejectStoreIntoBorrowedField(
         if (!destNV.RootIsBorrowedByValueParam && !destNV.RootIsAliasBorrowLocal) return false;
         // An alias call result is the live slot the callee handed out, so the drop-old frees exactly
         // the value being replaced (as `+=` does) - unless that slot was reached through a borrow copy.
-        // `alias T r = a` shares a's slot, so the storage walk cannot tell `r[0]` from `a[0]` (its
-        // lookup picks whichever binding hashes first); the NAMED root settles it.
+        // `alias T r = a` shares a's slot, so the storage walk alone cannot tell `r[0]` from `a[0]`;
+        // the NAMED root settles it.
         const auto* namedRoot = compiler->FindInnermostNamedVariable(FieldPathRootName(destNV));
+        // A named plain-local root is the owner: its OWN slot is exempt from the walk (an `alias` local
+        // sharing it is not a copy). Every other slot the call reaches, arguments included, is still walked.
+        const bool namedOwnerRoot = namedRoot != nullptr && !namedRoot->IsAliasBorrow
+            && !namedRoot->PointsToBorrowedByValueParam && !IsBorrowedByValueParamBinding(compiler, *namedRoot);
+        const llvm::Value* ownSlot = namedOwnerRoot ? namedRoot->Storage : nullptr;
         if (!destNV.RootIsBorrowedByValueParam && destNV.RootIsAliasCallResult
             && !(namedRoot != nullptr && IsAliasBorrowLocalBinding(*namedRoot))
-            && !AliasCallSlotMayBeBorrowCopy(compiler, destNV.Storage))
+            && !AliasCallSlotMayBeBorrowCopy(compiler, destNV.Storage, ownSlot))
             return false;
         const bool ownsValue = compiler->IsOwningValueType(destNV.TypeAndValue.TypeName)
             || IsOwningUniquePointerField(destNV.TypeAndValue)
@@ -3083,7 +3234,8 @@ bool MainListener::RejectStoreIntoBorrowedField(
         return true;
     }
 
-bool MainListener::AliasCallSlotMayBeBorrowCopy(LLVMBackend* compiler, llvm::Value* slot) {
+bool MainListener::AliasCallSlotMayBeBorrowCopy(LLVMBackend* compiler, llvm::Value* slot,
+                                                const llvm::Value* ownSlot) {
         /*
          * An alias return points into storage that outlives the callee: memory reachable from its
          * arguments (receiver included), a global or the heap. Walk the slot's address back through
@@ -3099,13 +3251,14 @@ bool MainListener::AliasCallSlotMayBeBorrowCopy(LLVMBackend* compiler, llvm::Val
             if (value == nullptr || seen.size() > 64) return true;
             value = value->stripPointerCasts();
             if (!seen.insert(value).second) continue;
-            if (const auto* binding = compiler->FindVariableByStorage(value))
-            {
+            if (ownSlot != nullptr && value == ownSlot) continue;
+            // Every binding on the slot, not the first one the search meets: an alias local and its owner
+            // share it, and the answer must not depend on which the map yields.
+            for (const auto* binding : compiler->VariablesByStorage(value))
                 if (IsBorrowedByValueParamBinding(compiler, *binding)
                     || IsAliasBorrowLocalBinding(*binding)
                     || binding->PointsToBorrowedByValueParam)
                     return true;
-            }
             if (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(value))
                 work.push_back(gep->getPointerOperand());
             else if (llvm::isa<llvm::Constant>(value))
@@ -3370,6 +3523,14 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
         movedFieldOwnsRead_ = {};
         // An explicit move is an xvalue: a constructed temp's prvalue flag must not let it be elided.
         argNV.IsCxxPrvalueTemp = false;
+        // The consumer of a whole fixed array (wholeArrayMoveSite_) moves it element by element from its
+        // own storage; every other sink would take the decayed pointer and keeps the refusals below.
+        LLVMBackend::TypeAndValue movedArrayType;
+        llvm::Value* movedArrayStorage = nullptr;
+        const bool wholeArrayMove = ctx == wholeArrayMoveSite_
+            && NamesWholeFixedArray(argNV, movedArrayType, movedArrayStorage);
+        const bool addressArrayMove = wholeArrayMove
+            && LLVMBackend::FixedArrayElementIsAddress(movedArrayType);
         // `move mk().arr[i]`: the element is a CFlat temporary's own slot, refused as the spilled form
         // was; a C++ holder and a `?:` join never take that slot, so they move as on master.
         if (argNV.IsTempArrayElementSlot)
@@ -3395,7 +3556,7 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
             && compiler->HasMemberVariable(moveOperandText)
             && compiler->FunctionArgumentValue("this") != nullptr;
         // Implicit-this `data` names the same member as `this->data`: same refusal, decided before the copy path.
-        if (namesImplicitThisField && (argNV.TypeAndValue.ConstArraySize > 0
+        if (!wholeArrayMove && namesImplicitThisField && (argNV.TypeAndValue.ConstArraySize > 0
                 || argNV.TypeAndValue.IsFlexibleArrayMember || argNV.TypeAndValue.IsZeroLengthArrayMember))
         {
             LogErrorContext(ctx,
@@ -3420,12 +3581,27 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
             const std::string op = kids[kids.size() - 2]->getText();
             operandEndsInMember = op == "." || op == "->" || op == "?.";
         }
-        if (operandEndsInMember && !argNV.FieldName.empty()
+        if (!wholeArrayMove && operandEndsInMember && !argNV.FieldName.empty()
             && (argNV.TypeAndValue.ConstArraySize > 0
                 || argNV.TypeAndValue.IsFlexibleArrayMember))
         {
             LogErrorContext(ctx,
                 "cannot move an array member; take its address or copy the elements");
+            return {};
+        }
+        // A pointer declared from a plain element array frees nothing, and a `unique` element array into
+        // a pointer has its own refusal at the sink.
+        if (ctx == arrayAddressMoveSite_ && NamesWholeFixedArray(argNV, movedArrayType, movedArrayStorage)
+            && (movedArrayType.Pointer || !arrayAddressSinkIsPointer_
+                || !compiler->IsCoreUniqueType(movedArrayType.TypeName))
+            && (!MoveIsLocalDeclInitializer(ctx) || movedArrayType.Pointer
+                || !compiler->FixedArrayElementIsPlain(movedArrayType)))
+        {
+            const std::string arrayText = DescribeArrayShape(movedArrayType);
+            LogErrorContext(ctx, std::format(
+                "cannot 'move' the fixed array '{}' into a pointer or an array view - the variable itself "
+                "holds the elements, so the new owner would free storage that is not on the heap. Move it "
+                "into another '{}', or drop the 'move' to borrow it.", arrayText, arrayText));
             return {};
         }
         // Into a C++ parameter the move binds `const T&&` / `const T&` (C++ rule) and nulls nothing.
@@ -3481,7 +3657,7 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
 
         // Moving a foreign C++ object moves its value, not its ownership. Its real owner still
         // destroys the moved-from object, so alias-owner checks for pointer transfers do not apply.
-        if (!argNV.TypeAndValue.Pointer && argNV.Storage != nullptr
+        if (!wholeArrayMove && !argNV.TypeAndValue.Pointer && argNV.Storage != nullptr
             && !argNV.IsTempSpillStorage
             && compiler->IsForeignNontrivialCxxReturnClass(argNV.TypeAndValue.TypeName))
         {
@@ -3503,7 +3679,7 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
         }
 
         // A const C++ object becomes `const T&&`; keep its referent, including for trivial records.
-        if (!argNV.TypeAndValue.Pointer && argNV.Storage != nullptr
+        if (!wholeArrayMove && !argNV.TypeAndValue.Pointer && argNV.Storage != nullptr
             && !argNV.IsTempSpillStorage
             && compiler->IsCxxRecord(argNV.TypeAndValue.TypeName)
             && !compiler->IsCppStructName(argNV.TypeAndValue.TypeName)
@@ -3535,7 +3711,7 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
 
         // A trivially copyable C++ class whose std::move(x) pick is not the byte copy keeps its
         // source like any other C++ object: the sink runs that pick, nothing zeroes the slot first.
-        if (!argNV.TypeAndValue.Pointer && argNV.Storage != nullptr
+        if (!wholeArrayMove && !argNV.TypeAndValue.Pointer && argNV.Storage != nullptr
             && !argNV.IsTempSpillStorage && ctx != trivialCxxMoveSite_ && ctx != discardMoveSite_
             && !(IsDirectCallArgument(ctx) && !argNV.IsElementAccess)
             && compiler->IsCxxRecord(argNV.TypeAndValue.TypeName)
@@ -3646,7 +3822,7 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
             && argNV.IsBorrowed
             && !argNV.BorrowedOrigin.empty()
             && !argNV.IsElementAccess
-            && argNV.TypeAndValue.Pointer
+            && argNV.TypeAndValue.Pointer && !wholeArrayMove
             && !BorrowOriginIsMethodReceiver(compiler, argNV.BorrowedOrigin))
         {
             LogErrorContext(ctx, std::format(
@@ -3715,7 +3891,7 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
          * non-adoption at the destination instead, because rejecting it destination-agnostically
          * false-rejects core/hpc/btree.cb's `_rebalanceFrom` and six ratified join legs.
          */
-        if (argNV.TypeAndValue.Pointer && argNV.FieldName.empty() && !argNV.IsElementAccess
+        if (!wholeArrayMove && argNV.TypeAndValue.Pointer && argNV.FieldName.empty() && !argNV.IsElementAccess
             && llvm::isa_and_nonnull<llvm::AllocaInst>(argNV.Storage))
         {
             const auto* srcBind = compiler->FindVariableByStorage(argNV.Storage);
@@ -3772,7 +3948,7 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
 
         // 'move' of a whole borrow zeroes only the borrow's OWN slot, so the receiver destroys
         // storage the real owner still frees. Rejected at the argument so it can name the local.
-        if (argNV.FieldName.empty() && !argNV.IsElementAccess
+        if (argNV.FieldName.empty() && !argNV.IsElementAccess && !addressArrayMove
             && BorrowAdoptionIsUnsound(compiler, argNV))
         {
             const std::string aliasName = argNV.CallerName.empty()
@@ -3790,6 +3966,27 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
                     "holds. '{}' cannot be copied, so 'move' the value it borrows from instead.",
                     aliasName, SpellType(*compiler, argNV.TypeAndValue)));
             return {};
+        }
+
+        if (wholeArrayMove)
+        {
+            // The checks and marks of a moved struct variable; the consumer empties the source.
+            CheckMovedValueRead(argNV, movedArrayStorage);
+            // `move p?.h` empties the field of a live p (or a zeroed copy): p itself is not moved.
+            const bool nullConditional = argNV.Storage != nullptr
+                && argNV.RarePtrs.get().NullConditionalBorrowStorage == argNV.Storage;
+            if (!nullConditional && !argNV.IsElementAccess && argNV.FieldName.empty() && !argNV.CallerName.empty())
+            {
+                // A moved-from C++ element is a live object, destroyed and assignable as such.
+                if (addressArrayMove || !compiler->FixedArrayElementRunsCxx(argNV.TypeAndValue.TypeName))
+                    compiler->MarkVariableExplicitlyMovedNull(argNV.CallerName, movedPointee);
+                if (!argNV.IsBorrowed)
+                    compiler->MarkVariableMoved(argNV.CallerName, movedPointee);
+            }
+            if (!nullConditional) markMovedPath();
+            argNV.IsExplicitMove = true;
+            argNV.IsRvalue = true;
+            return argNV;
         }
 
         argNV.IsExplicitMove = true;

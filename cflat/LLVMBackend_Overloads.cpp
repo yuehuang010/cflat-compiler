@@ -1553,9 +1553,9 @@ llvm::Value* LLVMBackend::ConvertCxxOperatorFloatOperand(llvm::Value* value, con
                 builder->CreateFCmpUNE(value, llvm::ConstantFP::get(value->getType(), 0.0)), targetType);
         if (target.TypeName == "float")
             return builder->CreateFPTrunc(value, targetType);
-        return target.IsUnsignedInteger() != -1
+        return FreezeFloatToInt(target.IsUnsignedInteger() != -1
             ? builder->CreateFPToUI(value, targetType)
-            : builder->CreateFPToSI(value, targetType);
+            : builder->CreateFPToSI(value, targetType), value);
 }
 
 void LLVMBackend::DropUnnamedEnumMacroIdentity(std::vector<NamedVariable>& arguments) const
@@ -15600,7 +15600,8 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                      && !ParameterIsAliasByPointer(*candParamItr))
             {
                 // function<T> parameter - dispatch depends on whether the callee is extern C.
-                llvm::Value* val = arg.Primary ? arg.Primary : LoadArgStorage(arg);
+                llvm::Value* val = LendSelfClosure(arg.Primary ? arg.Primary : LoadArgStorage(arg),
+                                                   *candParamItr, arg);
                 // Inspect the actual LLVM param type to distinguish fat struct vs C fn ptr.
                 unsigned llvmParamIndex = (unsigned)argList.size();
                 if (!candidate.External)
@@ -18517,6 +18518,13 @@ bool LLVMBackend::IsCoreArrayType(const std::string& typeName) const
         if (base == typeName || base != "array" || typeName.size() <= base.size() + 1)
             return false;
         return gts.coreGenericTemplates.count("array") != 0;
+}
+
+bool LLVMBackend::IsCoreBufferOwnerType(const std::string& typeName) const
+{
+        std::string_view base = MangledBase(typeName);
+        return (base == "list" || base == "array") && base.size() + 1 < typeName.size()
+            && gts.coreGenericTemplates.count(std::string(base)) != 0;
 }
 
 bool LLVMBackend::IsMoveOrCoreUniqueValue(const TypeAndValue& t) const

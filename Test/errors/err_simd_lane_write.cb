@@ -9,13 +9,16 @@ extern int main()
     }
 
     // An ARRAY of vectors is real array storage since fix/simdptr, so `a[i]` selects a whole
-    // vector element (writable) and the lane rule above does not apply to it. What IS rejected
-    // is assigning the array as a whole, exactly like any other fixed array. The message must
-    // name the SIMD element spelling, not the bare lane type 'float'.
+    // vector element (writable) and the lane rule above does not apply to it. The array as a whole is
+    // assignable like any other fixed array (ruling 2026-12-16); a compound operator is not, and the
+    // message must name the SIMD element spelling, not the bare lane type 'float'.
     simd<float, 4>[2] a = default;
     simd<float, 4>[2] b = default;
     a[0] = 3.0;                     // legal: element store, not a lane write
-expect_error("assignment to a whole fixed array 'simd<float,4>[2]' is not supported") {
-        a = b;
+    a = b;
+    if (a[0][1] != 0.0) return 1;
+    expect_error("assignment to a whole fixed array 'simd<float,4>[2]' is not supported") {
+        a += b;
     }
+    return 0;
 }

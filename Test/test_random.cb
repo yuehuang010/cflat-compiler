@@ -21,6 +21,15 @@ int testRandom()
     }
     passed += Test("random next() non-negative", neg, 0);
 
+    Random splitmixReference;
+    splitmixReference.seed(0);
+    i64 draw0 = splitmixReference._advance();
+    i64 draw1 = splitmixReference._advance();
+    i64 draw2 = splitmixReference._advance();
+    bool splitmixReferenceOk = draw0 == -2152535657050944081
+        && draw1 == 7960286522194355700 && draw2 == 487617019471545679;
+    passed += Test("splitmix64 seed zero reference draws", splitmixReferenceOk, true);
+
     // nextInt(min, max) stays in range
     rng.seed(1);
     int outOfRange = 0;
@@ -140,26 +149,26 @@ int testRandom()
     {
         int v = pinned.nextInt(1, 6);
         int expected = 0;
-        if (i == 0) expected = 3;
-        else if (i == 1) expected = 3;
-        else if (i == 2) expected = 2;
-        else if (i == 3) expected = 6;
+        if (i == 0) expected = 6;
+        else if (i == 1) expected = 6;
+        else if (i == 2) expected = 1;
+        else if (i == 3) expected = 4;
         else if (i == 4) expected = 4;
-        else if (i == 5) expected = 5;
-        else if (i == 6) expected = 3;
-        else if (i == 7) expected = 4;
-        else if (i == 8) expected = 1;
-        else if (i == 9) expected = 1;
-        else if (i == 10) expected = 6;
-        else if (i == 11) expected = 1;
-        else if (i == 12) expected = 6;
-        else if (i == 13) expected = 6;
-        else if (i == 14) expected = 4;
+        else if (i == 5) expected = 3;
+        else if (i == 6) expected = 5;
+        else if (i == 7) expected = 6;
+        else if (i == 8) expected = 5;
+        else if (i == 9) expected = 2;
+        else if (i == 10) expected = 5;
+        else if (i == 11) expected = 3;
+        else if (i == 12) expected = 3;
+        else if (i == 13) expected = 3;
+        else if (i == 14) expected = 3;
         else if (i == 15) expected = 2;
-        else if (i == 16) expected = 5;
+        else if (i == 16) expected = 6;
         else if (i == 17) expected = 3;
-        else if (i == 18) expected = 5;
-        else if (i == 19) expected = 6;
+        else if (i == 18) expected = 6;
+        else if (i == 19) expected = 5;
         if (v != expected) pinnedOk = false;
         i++;
     }
@@ -309,7 +318,7 @@ extern int main()
 
     int r;
 
-    r = testRandom();      passed += r; total += 10;
+    r = testRandom();      passed += r; total += 11;
     r = testSubstreams();  passed += r; total += 3;
     r = testSort();        passed += r; total += 16;
 

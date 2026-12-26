@@ -1,0 +1,40 @@
+import "cruntime.cb";
+
+// A by-value capture copies the closure now: one that is still null can never see the later assignment.
+// Refused only when the body calls it every time; a call under a condition gets the run-time message.
+int lateCapturePick(int value) { return value; }
+
+expect_error("'odd' is captured before it is assigned") {
+    int lateCaptureMutual()
+    {
+        Lambda<int(int)> even = default;
+        Lambda<int(int)> odd = default;
+        even = (int n) => { int rest = odd(n - 1); return n == 0 ? 1 : rest; };
+        odd = (int n) => { int rest = even(n - 1); return n == 0 ? 0 : rest; };
+        return even(4);
+    }
+}
+
+expect_error("'tail' is captured before it is assigned") {
+    int lateCaptureBare()
+    {
+        Lambda<int()> tail;
+        Lambda<int()> head = () => tail() + 1;
+        tail = () => 1;
+        return head();
+    }
+}
+
+extern int main()
+{
+    // Assigned before the capture, possibly assigned, or tested for null in the body: accepted.
+    Lambda<int()> ready = default;
+    ready = () => 1;
+    Lambda<int()> a = () => ready() - 1;
+    Lambda<int()> maybe = default;
+    if (lateCapturePick(1) == 1) maybe = () => 2;
+    Lambda<int()> b = () => maybe() - 2;
+    Lambda<int()> never = default;
+    Lambda<int()> c = () => { if (never != nullptr) return never(); return 0; };
+    return a() + b() + c();
+}

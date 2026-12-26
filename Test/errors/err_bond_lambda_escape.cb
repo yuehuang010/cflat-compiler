@@ -26,6 +26,35 @@ Lambda<void()> escapeThroughIdentityReturn() {
     return id(inc);
 }
 
+Lambda<void()> escapeConditionalReturn() {
+    expect_error("bonded value whose source 'c' is not a 'bond' parameter");
+    Counter c;
+    Lambda<void()> inc = () => { c.value = c.value + 1; };
+    return true ? inc : id(inc);
+}
+
+Lambda<void()> escapeNestedConditionalReturn() {
+    expect_error("bonded value whose source 'c' is not a 'bond' parameter");
+    Counter c;
+    Lambda<void()> inc = () => { c.value = c.value + 1; };
+    return true ? (false ? id(inc) : inc) : id(inc);
+}
+
+(Lambda<void()>, int) escapeTupleReturn() {
+    expect_error("bonded value whose source 'c' is not a 'bond' parameter");
+    Counter c;
+    Lambda<void()> inc = () => { c.value = c.value + 1; };
+    return (inc, 1);
+}
+
+struct BondedClosureHolder { Lambda<void()> fn = default; };
+BondedClosureHolder escapeBraceReturn() {
+    expect_error("bonded value cannot be stored in a struct field or through a pointer");
+    Counter c;
+    Lambda<void()> inc = () => { c.value = c.value + 1; };
+    return { fn = inc };
+}
+
 void escapeThroughIdentityStore() {
     expect_error("bonded value cannot be stored in a struct field or through a pointer");
     Counter c;
@@ -335,12 +364,6 @@ ListHolder returnBondedHolderPlain() {
 
 // A global has program lifetime, so the closure would outlive the captured stack frame.
 Lambda<void()> gEscapedListLambda = default;
-void escapeListIntoGlobal() {
-    expect_error("cannot store a lambda with a by-reference capture of non-static local 'xs' into program-lifetime storage");
-    list<int> xs = default;
-    gEscapedListLambda = () => { xs.add(1); };
-}
-
 Lambda<void()> returnExtractedBondedField() {
     expect_error("returning bonded value whose source 'xs' is not a 'bond' parameter");
     list<int> xs = default;
@@ -446,43 +469,7 @@ void escapeOuterHolder() {
     }
 }
 
-// Heap and pointer-reached holders are not statically lifetime-bounded by the source frame.
-void escapeHeapHolder() {
-    expect_error("bonded value cannot be stored in a struct field or through a pointer");
-    list<int> xs = default;
-    ListHolder* h = new ListHolder;
-    h->f = () => { xs.add(1); };
-    delete h;
-}
-
-void escapePointerHolder() {
-    expect_error("bonded value cannot be stored in a struct field or through a pointer");
-    list<int> xs = default;
-    ListHolder h = default;
-    ListHolder* p = &h;
-    p->f = () => { xs.add(1); };
-}
-
-// Parenthesized pointer field path: the wrapper must retain the pointer-crossing provenance.
-void escapeParenthesizedPointerHolder() {
-    expect_error("bonded value cannot be stored in a struct field or through a pointer");
-    list<int> xs = default;
-    ListHolder h = default;
-    ListHolder* p = &h;
-    (p->f) = () => { xs.add(1); };
-}
-
 struct OwnerBondedHolder { unique ListHolder* holder = nullptr; };
-
-void escapeUniqueHolderField() {
-    expect_error("bonded value cannot be stored in a struct field or through a pointer");
-    list<int> xs = default;
-    OwnerBondedHolder owner = default;
-    owner.holder = new ListHolder;
-    owner.holder->f = () => { xs.add(1); };
-    delete owner.holder;
-    owner.holder = nullptr;
-}
 
 struct ReturnBondedHolder { Lambda<void()> f = default; };
 
@@ -703,4 +690,24 @@ expect_error("a closure that may own non-trivial captures") {
         std.function<int(int)> copied = f;
         return copied(2);
     }
+}
+
+// LAMR5: a borrowed by-value struct parameter, a leaving literal inside a loop, and a literal returned
+// from a non-leaving outer lambda keep master's refusal (no move).
+struct LamR5T { int id = 0; ~LamR5T() { } };
+Lambda<int()> lamr5ParamRet(LamR5T x) {
+    expect_error("returning bonded value whose source 'x' is not a 'bond' parameter");
+    return () => { return x.id; };
+}
+Lambda<int()> lamr5LoopGlobal = default;
+void lamr5LoopStore() {
+    expect_error("cannot store a lambda with a by-reference capture of non-static local 'x' into program-lifetime storage");
+    LamR5T x = default;
+    for (int i = 0; i < 2; i++) { lamr5LoopGlobal = () => { return x.id; }; }
+}
+void lamr5NestedRet() {
+    expect_error("returning bonded value whose source 'x' is not a 'bond' parameter");
+    LamR5T x = default;
+    Lambda<Lambda<int()>()> mk = () => { return () => { return x.id; }; };
+    Lambda<int()> a = mk();
 }

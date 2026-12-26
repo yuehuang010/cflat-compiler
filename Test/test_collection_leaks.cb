@@ -29,6 +29,11 @@ import "spsc_queue.cb";
 import "diagnostic/heap_audit.cb";
 import "test_helper.cb";
 
+int delelemR1DtorCount = 0;
+struct DelelemR1Tracked { int v = 0; ~DelelemR1Tracked() { delelemR1DtorCount++; } };
+int delresR1DtorCount = 0;
+struct DelresR1Tracked { int v = 0; ~DelresR1Tracked() { delresR1DtorCount++; } };
+
 struct T451ConstFieldValue
 {
     const int id = 0;
@@ -1350,6 +1355,378 @@ int _rawEscFactoryLocalNoRelay() {
     delete h;
     return got;
 }
+// CHAINESC: a chained store (`d = x = new T()`) into storage that outlives x's scope escapes x, as `d = x;` does.
+struct ChainEscHolder { int pad = 0; RawEscNode* p = nullptr; };
+ChainEscHolder _chainEscGlobalHolder = default;
+bool _chainEscYes = true;
+int _chainEscField() {
+    ChainEscHolder o = default;
+    { RawEscNode* x = nullptr; o.p = x = new RawEscNode(); x->v = 11; }
+    int got = _rawEscProbeAfter(o.p);
+    RawEscNode* h = o.p;
+    o.p = nullptr;
+    while (h != nullptr) { RawEscNode* nx = h->next; delete h; h = nx; }
+    return got;
+}
+int _chainEscIf() {
+    ChainEscHolder o = default;
+    if (_chainEscYes) { RawEscNode* x = nullptr; o.p = x = new RawEscNode(); x->v = 12; }
+    int got = _rawEscProbeAfter(o.p);
+    RawEscNode* h = o.p;
+    o.p = nullptr;
+    while (h != nullptr) { RawEscNode* nx = h->next; delete h; h = nx; }
+    return got;
+}
+int _chainEscCase() {
+    ChainEscHolder o = default;
+    switch (o.pad) { case 0: { RawEscNode* x = nullptr; o.p = x = new RawEscNode(); x->v = 13; break; } default: { } }
+    int got = _rawEscProbeAfter(o.p);
+    RawEscNode* h = o.p;
+    o.p = nullptr;
+    while (h != nullptr) { RawEscNode* nx = h->next; delete h; h = nx; }
+    return got;
+}
+int _chainEscLoop() {
+    ChainEscHolder o = default;
+    for (int i = 0; i < 2; i++) { RawEscNode* x = nullptr; RawEscNode* prev = o.p; o.p = x = new RawEscNode(); x->v = 14 + i; x->next = prev; }
+    int got = _rawEscProbeAfter(o.p);
+    RawEscNode* h = o.p;
+    o.p = nullptr;
+    while (h != nullptr) { RawEscNode* nx = h->next; delete h; h = nx; }
+    return got;
+}
+void _chainEscIntoParam(ChainEscHolder* o) { RawEscNode* x = nullptr; o->p = x = new RawEscNode(); x->v = 16; }
+int _chainEscParam() {
+    ChainEscHolder o = default;
+    _chainEscIntoParam(&o);
+    int got = _rawEscProbeAfter(o.p);
+    RawEscNode* h = o.p;
+    o.p = nullptr;
+    while (h != nullptr) { RawEscNode* nx = h->next; delete h; h = nx; }
+    return got;
+}
+int _chainEscAliasPtr() {
+    ChainEscHolder o = default;
+    { ChainEscHolder* op = &o; RawEscNode* x = nullptr; op->p = x = new RawEscNode(); x->v = 17; }
+    int got = _rawEscProbeAfter(o.p);
+    RawEscNode* h = o.p;
+    o.p = nullptr;
+    while (h != nullptr) { RawEscNode* nx = h->next; delete h; h = nx; }
+    return got;
+}
+int _chainEscGlobalField() {
+    { RawEscNode* x = nullptr; _chainEscGlobalHolder.p = x = new RawEscNode(); x->v = 18; }
+    int got = _rawEscProbeAfter(_chainEscGlobalHolder.p);
+    RawEscNode* h = _chainEscGlobalHolder.p;
+    _chainEscGlobalHolder.p = nullptr;
+    while (h != nullptr) { RawEscNode* nx = h->next; delete h; h = nx; }
+    return got;
+}
+int _chainEscElement() {
+    RawEscNode* a[2] = default; int k = 1;
+    { RawEscNode* x = nullptr; a[k] = x = new RawEscNode(); x->v = 19; }
+    int got = _rawEscProbeAfter(a[1]);
+    RawEscNode* h = a[1];
+    a[1] = nullptr;
+    while (h != nullptr) { RawEscNode* nx = h->next; delete h; h = nx; }
+    return got;
+}
+int _chainEscView() {
+    RawEscNode*[] a = new RawEscNode*[2];
+    { RawEscNode* x = nullptr; a[1] = x = new RawEscNode(); x->v = 20; }
+    int got = _rawEscProbeAfter(a[1]);
+    RawEscNode* h = a[1];
+    a[1] = nullptr;
+    while (h != nullptr) { RawEscNode* nx = h->next; delete h; h = nx; }
+    return got;
+}
+int _chainEscStatic() {
+    static RawEscNode* s = nullptr;
+    { RawEscNode* x = nullptr; s = x = new RawEscNode(); x->v = 21; }
+    int got = _rawEscProbeAfter(s);
+    RawEscNode* h = s;
+    s = nullptr;
+    while (h != nullptr) { RawEscNode* nx = h->next; delete h; h = nx; }
+    return got;
+}
+int _chainEscLambda() {
+    ChainEscHolder o = default; ChainEscHolder* op = &o;
+    Lambda<void()> f = () => { RawEscNode* x = nullptr; op->p = x = new RawEscNode(); x->v = 22; };
+    f();
+    int got = _rawEscProbeAfter(o.p);
+    RawEscNode* h = o.p;
+    o.p = nullptr;
+    while (h != nullptr) { RawEscNode* nx = h->next; delete h; h = nx; }
+    return got;
+}
+int _chainEscTernaryArm() {
+    RawEscNode* g = nullptr;
+    { RawEscNode* x = nullptr; g = _chainEscYes ? (x = new RawEscNode()) : nullptr; x->v = 23; }
+    int got = _rawEscProbeAfter(g);
+    RawEscNode* h = g;
+    g = nullptr;
+    while (h != nullptr) { RawEscNode* nx = h->next; delete h; h = nx; }
+    return got;
+}
+int _chainEscCoalesceArm() {
+    RawEscNode* g = nullptr; RawEscNode* e = nullptr;
+    { RawEscNode* x = nullptr; g = e ?? (x = new RawEscNode()); x->v = 24; }
+    int got = _rawEscProbeAfter(g);
+    RawEscNode* h = g;
+    g = nullptr;
+    while (h != nullptr) { RawEscNode* nx = h->next; delete h; h = nx; }
+    return got;
+}
+int _chainEscCall() {
+    RawEscNode* g = nullptr;
+    { RawEscNode* t = new RawEscNode(); t->v = 25; RawEscNode* x = nullptr; g = x = _rawEscId(t); }
+    int got = _rawEscProbeAfter(g);
+    RawEscNode* h = g;
+    g = nullptr;
+    while (h != nullptr) { RawEscNode* nx = h->next; delete h; h = nx; }
+    return got;
+}
+int _chainEscTernaryOwners() {
+    RawEscNode* g = nullptr;
+    { RawEscNode* a = new RawEscNode(); RawEscNode* b = new RawEscNode(); a->v = 26; RawEscNode* x = nullptr; g = x = _chainEscYes ? a : b; }
+    int got = _rawEscProbeAfter(g);
+    RawEscNode* h = g;
+    g = nullptr;
+    while (h != nullptr) { RawEscNode* nx = h->next; delete h; h = nx; }
+    return got;
+}
+int _chainEscFieldMiddle() {
+    RawEscNode* g = nullptr;
+    { ChainEscHolder o = default; RawEscNode* x = nullptr; g = o.p = x = new RawEscNode(); x->v = 27; }
+    int got = _rawEscProbeAfter(g);
+    RawEscNode* h = g;
+    g = nullptr;
+    while (h != nullptr) { RawEscNode* nx = h->next; delete h; h = nx; }
+    return got;
+}
+int _chainEscArray() {
+    RawEscNode* a[1] = default;
+    { RawEscNode* x = nullptr; a[0] = x = new RawEscNode[1]; x->v = 28; }
+    int got = _rawEscProbeAfter(a[0]);
+    RawEscNode* h = a[0];
+    a[0] = nullptr;
+    delete[1] h;
+    return got;
+}
+// CHAINESC controls: the destination dies with the local, so the local still frees its block exactly once.
+struct ChainEscProbeHolder { int pad = 0; NewTempProbe* p = nullptr; };
+struct ChainEscOuterHolder { int pad = 0; ChainEscProbeHolder* h = nullptr; };
+void _chainEscSameField() { ChainEscProbeHolder o = default; NewTempProbe* x = nullptr; o.p = x = new NewTempProbe(1); }
+void _chainEscSamePointer() { ChainEscProbeHolder o = default; ChainEscProbeHolder* op = &o; NewTempProbe* x = nullptr; op->p = x = new NewTempProbe(1); }
+void _chainEscSameHeapObject() { ChainEscProbeHolder* o = new ChainEscProbeHolder(); NewTempProbe* x = nullptr; o->p = x = new NewTempProbe(1); }
+void _chainEscSameHolder() { ChainEscOuterHolder k = default; { ChainEscProbeHolder o = default; k.h = &o; NewTempProbe* x = nullptr; k.h->p = x = new NewTempProbe(1); k.h = nullptr; } }
+void _chainEscSameView() { NewTempProbe* b[2] = default; NewTempProbe*[] a = b; NewTempProbe* x = nullptr; a[0] = x = new NewTempProbe(1); }
+void _chainEscSameTernaryArm() { ChainEscProbeHolder o = default; NewTempProbe* x = nullptr; o.p = _chainEscYes ? (x = new NewTempProbe(1)) : nullptr; }
+void _chainEscArmNotTaken() { NewTempProbe* g = nullptr; { NewTempProbe* x = new NewTempProbe(1); g = !_chainEscYes ? (x = new NewTempProbe(2)) : nullptr; } }
+void _chainEscInnerDestination() { NewTempProbe* x = nullptr; { ChainEscProbeHolder o = default; o.p = x = new NewTempProbe(1); } }
+// CHAINESC r2: a constructor builds its object in its own frame, yet the object outlives the body.
+struct ChainEscCtor { int pad = 0; RawEscNode* p = nullptr; ChainEscCtor() { RawEscNode* x = nullptr; p = x = new RawEscNode(); x->v = 31; } };
+struct ChainEscCtorArg { int pad = 0; RawEscNode* p = nullptr; ChainEscCtorArg(int v) { RawEscNode* x = nullptr; this->p = x = new RawEscNode(); x->v = v; } };
+struct ChainEscCtorArm { int pad = 0; RawEscNode* p = nullptr; ChainEscCtorArm() { RawEscNode* x = nullptr; p = _chainEscYes ? (x = new RawEscNode()) : nullptr; x->v = 33; } };
+struct ChainEscCtorSplitArm { int pad = 0; RawEscNode* p = nullptr; ChainEscCtorSplitArm() { RawEscNode* x = new RawEscNode(); x->v = 34; p = _chainEscYes ? x : nullptr; } };
+struct ChainEscCtorMember { int pad = 0; ChainEscCtor m = default; };
+struct ChainEscCtorGeneric<T> { int pad = 0; T* p = nullptr; ChainEscCtorGeneric() { T* x = nullptr; p = x = new T(); x->v = 36; } };
+struct ChainEscCtorCounted { int pad = 0; NewTempProbe* p = nullptr; ChainEscCtorCounted() { NewTempProbe* x = nullptr; p = x = new NewTempProbe(1); } ~ChainEscCtorCounted() { delete p; } };
+int _chainEscCtorValue() {
+    ChainEscCtor o = default;
+    int got = _rawEscProbeAfter(o.p);
+    RawEscNode* h = o.p;
+    o.p = nullptr;
+    while (h != nullptr) { RawEscNode* nx = h->next; delete h; h = nx; }
+    return got;
+}
+int _chainEscCtorArg() {
+    ChainEscCtorArg o = ChainEscCtorArg(32);
+    int got = _rawEscProbeAfter(o.p);
+    RawEscNode* h = o.p;
+    o.p = nullptr;
+    while (h != nullptr) { RawEscNode* nx = h->next; delete h; h = nx; }
+    return got;
+}
+int _chainEscCtorArm() {
+    ChainEscCtorArm o = default;
+    int got = _rawEscProbeAfter(o.p);
+    RawEscNode* h = o.p;
+    o.p = nullptr;
+    while (h != nullptr) { RawEscNode* nx = h->next; delete h; h = nx; }
+    return got;
+}
+int _chainEscCtorSplitArm() {
+    ChainEscCtorSplitArm o = default;
+    int got = _rawEscProbeAfter(o.p);
+    RawEscNode* h = o.p;
+    o.p = nullptr;
+    while (h != nullptr) { RawEscNode* nx = h->next; delete h; h = nx; }
+    return got;
+}
+int _chainEscCtorMember() {
+    ChainEscCtorMember o = default;
+    int got = _rawEscProbeAfter(o.m.p);
+    RawEscNode* h = o.m.p;
+    o.m.p = nullptr;
+    while (h != nullptr) { RawEscNode* nx = h->next; delete h; h = nx; }
+    return got;
+}
+int _chainEscCtorGeneric() {
+    ChainEscCtorGeneric<RawEscNode> o = default;
+    int got = _rawEscProbeAfter(o.p);
+    RawEscNode* h = o.p;
+    o.p = nullptr;
+    while (h != nullptr) { RawEscNode* nx = h->next; delete h; h = nx; }
+    return got;
+}
+int _chainEscCtorNew() {
+    ChainEscCtorArg* o = new ChainEscCtorArg(35);
+    int got = _rawEscProbeAfter(o->p);
+    RawEscNode* h = o->p;
+    o->p = nullptr;
+    while (h != nullptr) { RawEscNode* nx = h->next; delete h; h = nx; }
+    delete o;
+    return got;
+}
+// CHAINESC r2: a destination reached through a call lives as long as what the call may return.
+ChainEscProbeHolder* _chainEscSelf(ChainEscProbeHolder* h) { return h; }
+ChainEscProbeHolder* _chainEscPick(ChainEscProbeHolder* a, ChainEscProbeHolder* b, bool first) { return first ? a : b; }
+struct ChainEscGetter { int pad = 0; ChainEscProbeHolder* h = nullptr; ChainEscProbeHolder* get() { return h; } };
+void _chainEscSameCall() { ChainEscProbeHolder o = default; NewTempProbe* x = nullptr; _chainEscSelf(&o)->p = x = new NewTempProbe(1); }
+void _chainEscSameCallPointer() { ChainEscProbeHolder o = default; ChainEscProbeHolder* q = _chainEscSelf(&o); NewTempProbe* x = nullptr; q->p = x = new NewTempProbe(1); }
+void _chainEscSamePick() { ChainEscProbeHolder o = default; ChainEscProbeHolder i = default; NewTempProbe* x = nullptr; _chainEscPick(&o, &i, _chainEscYes)->p = x = new NewTempProbe(1); }
+void _chainEscSameDuplicate() { ChainEscProbeHolder o = default; ChainEscProbeHolder* q = &o; ChainEscProbeHolder* w = &o; NewTempProbe* x = nullptr; _chainEscPick(q, w, _chainEscYes)->p = x = new NewTempProbe(1); }
+void _chainEscSameList() { list<ChainEscProbeHolder> l = default; ChainEscProbeHolder e = default; l.add(e); NewTempProbe* x = nullptr; l[0].p = x = new NewTempProbe(1); }
+void _chainEscSameDictionary() { dictionary<string, ChainEscProbeHolder> l = default; ChainEscProbeHolder e = default; l.add("a", e); NewTempProbe* x = nullptr; l["a"].p = x = new NewTempProbe(1); }
+// The destination still outlives x through the same calls: no destructor runs at x's scope exit.
+int _chainEscOuterCalls() {
+    ChainEscProbeHolder[4] o = default;
+    list<ChainEscProbeHolder*> l = default;
+    ChainEscProbeHolder e = default;
+    int atExit = 0;
+    {
+        ChainEscProbeHolder i = default;
+        ChainEscGetter k = default;
+        k.h = &o[2];
+        l.add(&e);
+        NewTempProbe* a = nullptr; _chainEscSelf(&o[0])->p = a = new NewTempProbe(1);
+        NewTempProbe* b = nullptr; _chainEscPick(&i, &o[1], !_chainEscYes)->p = b = new NewTempProbe(2);
+        NewTempProbe* c = nullptr; k.get()->p = c = new NewTempProbe(3);
+        NewTempProbe* d = nullptr; l[0]->p = d = new NewTempProbe(4);
+        atExit = _newTempProbeDtors;
+    }
+    atExit = _newTempProbeDtors - atExit;
+    NewTempProbe* a = o[0].p; NewTempProbe* b = o[1].p; NewTempProbe* c = o[2].p; NewTempProbe* d = e.p;
+    if (atExit == 0) { delete a; delete b; delete c; delete d; }
+    return atExit;
+}
+// CHAINESC r3: x is released only when the destination provably dies with it; a pointer read out of an object
+// filled out of sight, a callee that may hand out something else or a block given away is no proof.
+struct ChainEscFilled { int pad = 0; ChainEscProbeHolder* h = nullptr; ChainEscFilled(ChainEscProbeHolder* q) { h = q; } ChainEscProbeHolder* get() { return h; } };
+struct ChainEscSettable { int pad = 0; ChainEscProbeHolder* h = nullptr; ChainEscProbeHolder* get() { return h; } void set(ChainEscProbeHolder* q) { h = q; } };
+ChainEscProbeHolder* _chainEscElsewhere = nullptr;
+ChainEscProbeHolder* _chainEscMaybeElsewhere(ChainEscProbeHolder* k) { if (_chainEscYes) return _chainEscElsewhere; return k; }
+ChainEscProbeHolder* _chainEscReseated(ChainEscProbeHolder* k) { k = _chainEscElsewhere; return k; }
+int _chainEscOuterUnproven() {
+    ChainEscProbeHolder[7] o = default;
+    int atExit = 0;
+    {
+        ChainEscProbeHolder i = default;
+        ChainEscFilled made = ChainEscFilled(&o[0]);
+        NewTempProbe* a = nullptr; made.get()->p = a = new NewTempProbe(1);
+        ChainEscSettable one = default; one.set(&o[1]);
+        ChainEscSettable two = one;
+        NewTempProbe* b = nullptr; two.get()->p = b = new NewTempProbe(2);
+        list<ChainEscSettable> l = default; one.h = &o[2]; l.add(one);
+        NewTempProbe* c = nullptr; l[0].h->p = c = new NewTempProbe(3);
+        _chainEscElsewhere = &o[3];
+        NewTempProbe* d = nullptr; _chainEscMaybeElsewhere(&i)->p = d = new NewTempProbe(4);
+        _chainEscElsewhere = &o[4];
+        NewTempProbe* e = nullptr; _chainEscReseated(&i)->p = e = new NewTempProbe(5);
+        ChainEscSettable set = default; set.set(&o[5]);
+        NewTempProbe* f = nullptr; set.h->p = f = new NewTempProbe(6);
+        ChainEscSettable* heap = new ChainEscSettable(); heap->h = &o[6];
+        NewTempProbe* g = nullptr; heap->h->p = g = new NewTempProbe(7);
+        atExit = _newTempProbeDtors;
+    }
+    atExit = _newTempProbeDtors - atExit;
+    if (atExit == 0)
+        for (int n = 0; n < 7; n++) { NewTempProbe* p = o[n].p; delete p; }
+    return atExit;
+}
+// The block stored into was itself handed to an outer object first, by a chain or by a move past an alias.
+int _chainEscGivenAway() {
+    RawEscHolder o = default;
+    RawEscHolder q = default;
+    {
+        RawEscNode* a = nullptr; o.p = a = new RawEscNode();
+        RawEscNode* b = nullptr; a->next = b = new RawEscNode(); b->v = 37;
+        RawEscNode* c = new RawEscNode();
+        RawEscNode* t = c;
+        q.p = move c;
+        RawEscNode* d = nullptr; t->next = d = new RawEscNode(); d->v = 37;
+    }
+    int got = _rawEscProbeAfter(o.p->next);
+    if (got == 37) got = _rawEscProbeAfter(q.p->next);
+    RawEscNode* h = o.p; o.p = nullptr;
+    while (h != nullptr) { RawEscNode* nx = h->next; delete h; h = nx; }
+    h = q.p; q.p = nullptr;
+    while (h != nullptr) { RawEscNode* nx = h->next; delete h; h = nx; }
+    return got;
+}
+// CHAINESC r4: an owning local pointed at something else is no proof (through a global, a list element, one branch).
+int _chainEscRepointedOwner() {
+    ChainEscProbeHolder[3] o = default;
+    int atExit = 0;
+    {
+        _chainEscElsewhere = &o[0];
+        ChainEscProbeHolder* h = new ChainEscProbeHolder(); h = _chainEscElsewhere;
+        NewTempProbe* a = nullptr; h->p = a = new NewTempProbe(1);
+        list<ChainEscProbeHolder*> l = default; l.add(&o[1]);
+        ChainEscProbeHolder* k = new ChainEscProbeHolder(); k = l[0];
+        NewTempProbe* b = nullptr; k->p = b = new NewTempProbe(2);
+        _chainEscElsewhere = &o[2];
+        ChainEscProbeHolder* m = new ChainEscProbeHolder(); if (_chainEscYes) m = _chainEscElsewhere;
+        NewTempProbe* c = nullptr; m->p = c = new NewTempProbe(3);
+        atExit = _newTempProbeDtors;
+    }
+    atExit = _newTempProbeDtors - atExit;
+    if (atExit == 0)
+        for (int n = 0; n < 3; n++) { NewTempProbe* p = o[n].p; delete p; }
+    return atExit;
+}
+// A repoint further down a loop body reaches the chained store on the next pass.
+int _chainEscLoopRepoint() {
+    RawEscHolder o = default;
+    {
+        RawEscHolder i = default;
+        RawEscHolder* q = &i;
+        RawEscNode* x = nullptr;
+        for (int n = 0; n < 2; n++) { q->p = x = new RawEscNode(); x->v = 38; q = &o; }
+        RawEscNode* first = i.p; i.p = nullptr; delete first;
+    }
+    int got = _rawEscProbeAfter(o.p);
+    RawEscNode* h = o.p; o.p = nullptr; delete h;
+    return got;
+}
+// The repoint comes through a second pointer that the same loop body resets.
+int _chainEscLoopRelay() {
+    RawEscHolder o = default;
+    RawEscHolder* outer = &o;
+    {
+        RawEscHolder i = default;
+        RawEscHolder* t = &i;
+        RawEscHolder* q = t;
+        RawEscNode* x = nullptr;
+        for (int n = 0; n < 2; n++) { q->p = x = new RawEscNode(); x->v = 39; t = outer; q = t; t = &i; }
+        RawEscNode* first = i.p; i.p = nullptr; delete first;
+    }
+    int got = _rawEscProbeAfter(o.p);
+    RawEscNode* h = o.p; o.p = nullptr; delete h;
+    return got;
+}
+void _chainEscLoopSame() { ChainEscProbeHolder o = default; ChainEscProbeHolder* q = &o; NewTempProbe* x = nullptr; for (int n = 0; n < 1; n++) { q->p = x = new NewTempProbe(1); q = &o; } }
 // NRAWOWN: `q = g ?? new T(x);` into an existing local. The hidden owner lives in q's frame, is nulled
 // where q is declared, frees the fallback a store replaces, and the last one at q's scope exit.
 int _nrawAssign(NewTempProbe* g) { NewTempProbe* q = nullptr; q = g ?? new NewTempProbe(71); return q->v; }
@@ -2402,6 +2779,79 @@ struct CollsetCounted
         return move result;
     }
 };
+
+// OWNWALK: `t = t->next` on an owning local steps to a node t does not own.
+struct OwnWalkNode { int v = 7; OwnWalkNode* next = nullptr; };
+OwnWalkNode* _ownWalkNext(OwnWalkNode* n) { return n->next; }
+// Both heap nodes are freed by the rebinds: the walked block has no destructor, so its release is safe.
+int _ownWalkStraight() {
+    OwnWalkNode b = default; b.v = 3;
+    OwnWalkNode m = default; m.v = 2; m.next = &b;
+    OwnWalkNode* t = new OwnWalkNode(); t->next = &m;
+    int sum = 0;
+    while (t != nullptr) { sum = sum * 10 + t->v; t = t->next; }
+    return sum;
+}
+// The destructor frees `next`, so the walked block must not be released; the nodes free themselves below.
+struct OwnWalkOwner { int v = 7; OwnWalkOwner* next = nullptr; ~OwnWalkOwner() { delete next; } };
+int _ownWalkOwner(OwnWalkOwner* head) {
+    OwnWalkOwner* t = head;
+    int v = 0;
+    { OwnWalkOwner* u = new OwnWalkOwner(); u->next = new OwnWalkOwner(); u->next->v = 4; head->next = u; u = u->next; v = u->v; }
+    return v * 10 + t->next->next->v;
+}
+int _ownWalkOwnerStep() { OwnWalkOwner h = default; return _ownWalkOwner(&h); }
+// A slot that keeps an aliased old block never owns the replacement.
+int _ownWalkShapes() {
+    OwnWalkNode b = default; b.v = 2; b.next = nullptr;
+    OwnWalkNode* t = new OwnWalkNode(); t->next = &b;
+    OwnWalkNode* keep = t;
+    t = t->next;
+    int r = keep->next == &b ? t->v : 0;
+    delete keep;
+    OwnWalkNode* g = new OwnWalkNode(); g->next = &b;
+    OwnWalkNode* keepG = g;
+    g = _ownWalkNext(g);
+    r = r * 10 + g->v;
+    delete keepG;
+    OwnWalkNode* c = new OwnWalkNode(); c->next = &b;
+    OwnWalkNode* keepC = c;
+    c = r == 22 ? c->next : c;
+    r = r * 10 + c->v;
+    delete keepC;
+    return r;
+}
+// A fresh block that replaces one escaped into a field is owned by the slot again (direct and heap holder).
+struct OwnWalkHolder { OwnWalkNode* n = nullptr; };
+bool _ownWalkFreshAfterEscape() {
+    u64 before = HeapAudit.reportLeaks();
+    int v = 0;
+    {
+        OwnWalkHolder h = default;
+        OwnWalkNode* t = new OwnWalkNode(); h.n = t;
+        t = new OwnWalkNode(); t->v = 4; v = t->v;
+        OwnWalkNode* p = move h.n; delete p;
+        OwnWalkHolder* hp = new OwnWalkHolder();
+        OwnWalkNode* w = new OwnWalkNode(); hp->n = w;
+        w = new OwnWalkNode(); v = v * 10 + w->v;
+        OwnWalkNode* q = move hp->n; delete q; delete hp;
+    }
+    return v == 47 && HeapAudit.reportLeaks() == before;
+}
+// A call result that replaces an aliased block is a borrow: scope exit must not free the shared node.
+OwnWalkNode* _ownWalkShared = nullptr;
+OwnWalkNode* _ownWalkSharedGet() { return _ownWalkShared; }
+OwnWalkNode* _ownWalkMake(int v) { OwnWalkNode* n = new OwnWalkNode(); n->v = v; return n; }
+bool _ownWalkBorrowedResult() {
+    _ownWalkShared = _ownWalkMake(5);
+    u64 before = HeapAudit.reportLeaks();
+    int v = 0;
+    { OwnWalkNode* t = new OwnWalkNode(); OwnWalkNode* u = t; t = _ownWalkSharedGet(); delete u; v = t->v; }
+    bool kept = HeapAudit.reportLeaks() == before;
+    if (kept) { delete _ownWalkShared; }
+    _ownWalkShared = nullptr;
+    return kept && v == 5;
+}
 
 extern int main()
 {
@@ -7920,6 +8370,79 @@ extern int main()
         total++; passed += Test("RAWESC r4 factory new-local no-relay value", rawEscFactoryLocalValue, 10);
         total++; passed += Test("RAWESC r4 factory new-local no-relay frees once each", _newTempProbeNews * 10 + _newTempProbeDtors, 22);
 
+        // CHAINESC: each chained store keeps the block its longer-lived destination holds.
+        total++; passed += Test("CHAINESC block to field value", _chainEscField(), 11);
+        total++; passed += Test("CHAINESC if to field value", _chainEscIf(), 12);
+        total++; passed += Test("CHAINESC switch case to field value", _chainEscCase(), 13);
+        total++; passed += Test("CHAINESC loop body to field value", _chainEscLoop(), 15);
+        total++; passed += Test("CHAINESC parameter field value", _chainEscParam(), 16);
+        total++; passed += Test("CHAINESC field through an inner pointer value", _chainEscAliasPtr(), 17);
+        total++; passed += Test("CHAINESC global field value", _chainEscGlobalField(), 18);
+        total++; passed += Test("CHAINESC array element value", _chainEscElement(), 19);
+        total++; passed += Test("CHAINESC view element value", _chainEscView(), 20);
+        total++; passed += Test("CHAINESC static local value", _chainEscStatic(), 21);
+        total++; passed += Test("CHAINESC lambda body to a captured pointer value", _chainEscLambda(), 22);
+        total++; passed += Test("CHAINESC chain inside a ?: arm value", _chainEscTernaryArm(), 23);
+        total++; passed += Test("CHAINESC chain inside a ?? arm value", _chainEscCoalesceArm(), 24);
+        total++; passed += Test("CHAINESC chain over a relaying call value", _chainEscCall(), 25);
+        total++; passed += Test("CHAINESC chain over a ?: of owners value", _chainEscTernaryOwners(), 26);
+        total++; passed += Test("CHAINESC field middle value", _chainEscFieldMiddle(), 27);
+        total++; passed += Test("CHAINESC new[] chain value", _chainEscArray(), 28);
+        _newTempProbeNews = 0; _newTempProbeDtors = 0;
+        _chainEscSameField();
+        total++; passed += Test("CHAINESC control same-scope field frees once", _newTempProbeNews * 10 + _newTempProbeDtors, 11);
+        _chainEscSamePointer();
+        total++; passed += Test("CHAINESC control same-scope object through a pointer frees once", _newTempProbeNews * 10 + _newTempProbeDtors, 22);
+        _chainEscSameHeapObject();
+        total++; passed += Test("CHAINESC control same-scope heap object frees once", _newTempProbeNews * 10 + _newTempProbeDtors, 33);
+        _chainEscSameHolder();
+        total++; passed += Test("CHAINESC control same-scope object through an outer holder frees once", _newTempProbeNews * 10 + _newTempProbeDtors, 44);
+        _chainEscSameView();
+        total++; passed += Test("CHAINESC control same-scope view frees once", _newTempProbeNews * 10 + _newTempProbeDtors, 55);
+        _chainEscSameTernaryArm();
+        total++; passed += Test("CHAINESC control same-scope ?: arm frees once", _newTempProbeNews * 10 + _newTempProbeDtors, 66);
+        _chainEscArmNotTaken();
+        total++; passed += Test("CHAINESC control arm not taken frees once", _newTempProbeNews * 10 + _newTempProbeDtors, 77);
+        _chainEscInnerDestination();
+        total++; passed += Test("CHAINESC control destination narrower than the local frees once", _newTempProbeNews * 10 + _newTempProbeDtors, 88);
+        total++; passed += Test("CHAINESC r2 constructor body value", _chainEscCtorValue(), 31);
+        total++; passed += Test("CHAINESC r2 constructor body through this value", _chainEscCtorArg(), 32);
+        total++; passed += Test("CHAINESC r2 constructor ?: arm chain value", _chainEscCtorArm(), 33);
+        total++; passed += Test("CHAINESC r2 constructor ?: over a local value", _chainEscCtorSplitArm(), 34);
+        total++; passed += Test("CHAINESC r2 constructor of a member value", _chainEscCtorMember(), 31);
+        total++; passed += Test("CHAINESC r2 generic struct constructor value", _chainEscCtorGeneric(), 36);
+        total++; passed += Test("CHAINESC r2 constructor under new value", _chainEscCtorNew(), 35);
+        _newTempProbeNews = 0; _newTempProbeDtors = 0;
+        { ChainEscCtorCounted o = default; total++; passed += Test("CHAINESC r2 constructor body frees nothing", _newTempProbeNews * 10 + _newTempProbeDtors, 10); }
+        total++; passed += Test("CHAINESC r2 constructed object frees once", _newTempProbeNews * 10 + _newTempProbeDtors, 11);
+        _newTempProbeNews = 0; _newTempProbeDtors = 0;
+        _chainEscSameCall();
+        total++; passed += Test("CHAINESC r2 same-scope object through a call frees once", _newTempProbeNews * 10 + _newTempProbeDtors, 11);
+        _chainEscSameCallPointer();
+        total++; passed += Test("CHAINESC r2 same-scope object through a stored call result frees once", _newTempProbeNews * 10 + _newTempProbeDtors, 22);
+        _chainEscSamePick();
+        total++; passed += Test("CHAINESC r2 same-scope object through a two-way call frees once", _newTempProbeNews * 10 + _newTempProbeDtors, 33);
+        _chainEscSameDuplicate();
+        total++; passed += Test("CHAINESC r3 one object through two pointers frees once", _newTempProbeNews * 10 + _newTempProbeDtors, 44);
+        _chainEscSameList();
+        total++; passed += Test("CHAINESC r2 same-scope list element frees once", _newTempProbeNews * 10 + _newTempProbeDtors, 55);
+        _chainEscSameDictionary();
+        total++; passed += Test("CHAINESC r2 same-scope dictionary element frees once", _newTempProbeNews * 10 + _newTempProbeDtors, 66);
+        total++; passed += Test("CHAINESC r2 outer objects through calls keep their blocks", _chainEscOuterCalls(), 0);
+        total++; passed += Test("CHAINESC r3 destinations without proof keep their blocks", _chainEscOuterUnproven(), 0);
+        total++; passed += Test("CHAINESC r3 block given away keeps what is stored into it", _chainEscGivenAway(), 37);
+        total++; passed += Test("CHAINESC r4 repointed owning locals keep the blocks stored through them", _chainEscRepointedOwner(), 0);
+        total++; passed += Test("CHAINESC r4 destination repointed later in a loop body value", _chainEscLoopRepoint(), 38);
+        total++; passed += Test("CHAINESC destination repointed through a second pointer in a loop body value", _chainEscLoopRelay(), 39);
+        total++; passed += Test("OWNWALK loop over borrowed nodes", _ownWalkStraight(), 723);
+        total++; passed += Test("OWNWALK node whose destructor frees next", _ownWalkOwnerStep(), 44);
+        total++; passed += Test("OWNWALK alias, getter and conditional steps", _ownWalkShapes(), 222);
+        total++; passed += Test("OWNWALK fresh block after a field escape is owned", _ownWalkFreshAfterEscape(), true);
+        total++; passed += Test("OWNWALK call result over an aliased block stays a borrow", _ownWalkBorrowedResult(), true);
+        _newTempProbeNews = 0; _newTempProbeDtors = 0;
+        _chainEscLoopSame();
+        total++; passed += Test("CHAINESC r4 same-scope destination in a loop body frees once", _newTempProbeNews * 10 + _newTempProbeDtors, 11);
+
         // T222: `?.` chains on owned temps. The count legs fail on the pre-T222 build (the receiver leaked);
         // a pointer result into the receiver stays a leak like `->`, so those legs pin the value only.
         _chainNews = 0; _chainDtors = 0;
@@ -8269,6 +8792,139 @@ extern int main()
             ok = t392AuditAllocations == 1u && t392AuditFrees == 1u && m[0] == "moved-in-element-long-enough-for-heap";
         }
         total++; passed += Test("collset_set_move_no_copy", ok && HeapAudit.reportLeaks() == before, true);
+    }
+
+    {
+        u64 before = HeapAudit.reportLeaks();
+        delelemR1DtorCount = 0;
+        DelelemR1Tracked*[] a = new DelelemR1Tracked*[3];
+        a[0] = new DelelemR1Tracked();
+        delete a[0];
+        delete[_] a;
+        bool ok = delelemR1DtorCount == 1 && HeapAudit.reportLeaks() == before;
+        total++; passed += Test("delete_pointer_array_index_scalar", ok, true);
+    }
+
+    {
+        u64 before = HeapAudit.reportLeaks();
+        delelemR1DtorCount = 0;
+        DelelemR1Tracked*[] a = new DelelemR1Tracked*[3];
+        int i = 0;
+        while (i < 3) { a[i] = new DelelemR1Tracked(); i++; }
+        i = 0;
+        while (i < 3) { delete a[i]; i++; }
+        delete[_] a;
+        bool ok = delelemR1DtorCount == 3 && HeapAudit.reportLeaks() == before;
+        total++; passed += Test("delete_pointer_array_loop_scalar", ok, true);
+    }
+
+    {
+        u64 before = HeapAudit.reportLeaks();
+        delelemR1DtorCount = 0;
+        DelelemR1Tracked*[] a = new DelelemR1Tracked*[3];
+        a[0] = new DelelemR1Tracked();
+        DelelemR1Tracked** pp = &a[0];
+        delete *pp;
+        delete[_] a;
+        bool ok = delelemR1DtorCount == 1 && HeapAudit.reportLeaks() == before;
+        total++; passed += Test("delete_pointer_array_deref_scalar", ok, true);
+    }
+
+    {
+        u64 before = HeapAudit.reportLeaks();
+        delelemR1DtorCount = 0;
+        DelelemR1Tracked[] a = new DelelemR1Tracked[3];
+        delete a;
+        bool ok = delelemR1DtorCount == 3 && HeapAudit.reportLeaks() == before;
+        total++; passed += Test("delete_raw_array_keeps_count", ok, true);
+    }
+
+    {
+        u64 before = HeapAudit.reportLeaks();
+        delresR1DtorCount = 0;
+        bool selectedOnce = false;
+        {
+            int k = 1;
+            DelresR1Tracked* a = new DelresR1Tracked();
+            DelresR1Tracked* b = new DelresR1Tracked();
+            delete k ? a : b;
+            selectedOnce = delresR1DtorCount == 1;
+        }
+        bool ok = selectedOnce && delresR1DtorCount == 2 && HeapAudit.reportLeaks() == before;
+        total++; passed += Test("delete_ternary_scalar_selected_owner", ok, true);
+    }
+
+    {
+        u64 before = HeapAudit.reportLeaks();
+        delresR1DtorCount = 0;
+        bool selectedOnce = false;
+        {
+            int k = 0;
+            DelresR1Tracked* a = new DelresR1Tracked();
+            DelresR1Tracked* b = new DelresR1Tracked();
+            delete (k ? a : b);
+            selectedOnce = delresR1DtorCount == 1;
+        }
+        bool ok = selectedOnce && delresR1DtorCount == 2 && HeapAudit.reportLeaks() == before;
+        total++; passed += Test("delete_parenthesized_ternary_scalar", ok, true);
+    }
+
+    {
+        u64 before = HeapAudit.reportLeaks();
+        delresR1DtorCount = 0;
+        bool selectedCount = false;
+        {
+            int k = 1;
+            DelresR1Tracked[] a = new DelresR1Tracked[3];
+            DelresR1Tracked[] b = new DelresR1Tracked[2];
+            delete k ? a : b;
+            selectedCount = delresR1DtorCount == 3;
+        }
+        bool ok = selectedCount && delresR1DtorCount == 5 && HeapAudit.reportLeaks() == before;
+        total++; passed += Test("delete_ternary_array_uses_selected_count", ok, true);
+    }
+
+    {
+        u64 before = HeapAudit.reportLeaks();
+        delresR1DtorCount = 0;
+        bool selectedCount = false;
+        {
+            int k = 0;
+            DelresR1Tracked[] a = new DelresR1Tracked[3];
+            DelresR1Tracked[] b = new DelresR1Tracked[2];
+            delete k ? a : b;
+            selectedCount = delresR1DtorCount == 2;
+        }
+        bool ok = selectedCount && delresR1DtorCount == 5 && HeapAudit.reportLeaks() == before;
+        total++; passed += Test("delete_ternary_array_false_arm_count", ok, true);
+    }
+
+    {
+        u64 before = HeapAudit.reportLeaks();
+        delresR1DtorCount = 0;
+        bool selectedOnce = false;
+        {
+            DelresR1Tracked* p = nullptr;
+            DelresR1Tracked* q = new DelresR1Tracked();
+            delete p ?? q;
+            selectedOnce = delresR1DtorCount == 1;
+        }
+        bool ok = selectedOnce && delresR1DtorCount == 1 && HeapAudit.reportLeaks() == before;
+        total++; passed += Test("delete_null_coalesce_selected_owner", ok, true);
+    }
+
+    {
+        u64 before = HeapAudit.reportLeaks();
+        delresR1DtorCount = 0;
+        bool selectedOnce = false;
+        {
+            DelresR1Tracked* p = new DelresR1Tracked();
+            DelresR1Tracked* q = new DelresR1Tracked();
+            delete p ?? q;
+            selectedOnce = delresR1DtorCount == 1;
+        }
+        bool ok = selectedOnce && delresR1DtorCount == 2 && HeapAudit.reportLeaks() == before;
+        total++; passed += Test("delete_nonnull_coalesce_left_owner", ok, true);
     }
 
     if (passed == total)

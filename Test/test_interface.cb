@@ -6437,6 +6437,230 @@ Square* nbRawParamResetBeforeReturn(Square* p) { Square* keep = p; Square x = de
 Square* nbRawParamToGlobal(Square* p) { p = &t91GArr[0]; return p; }
 Square* nbRawLocalAliasOfParam(Square* p) { Square x = default; Square* q = &x; q->s = 2; q = p; return q; }
 
+int ownretAcceptDtorCount = 0;
+struct OwnretAcceptThing
+{
+    int value = 3;
+    ~OwnretAcceptThing() { ownretAcceptDtorCount++; }
+};
+OwnretAcceptThing ownretAcceptGlobal = default;
+OwnretAcceptThing* ownretRebindParam(OwnretAcceptThing* p)
+{
+    unique OwnretAcceptThing* o = new OwnretAcceptThing();
+    OwnretAcceptThing* q = o;
+    q = p;
+    return q;
+}
+OwnretAcceptThing* ownretRebindGlobal()
+{
+    unique OwnretAcceptThing* o = new OwnretAcceptThing();
+    OwnretAcceptThing* q = o;
+    q = &ownretAcceptGlobal;
+    return q;
+}
+OwnretAcceptThing* ownretRebindFresh()
+{
+    unique OwnretAcceptThing* o = new OwnretAcceptThing();
+    OwnretAcceptThing* q = o;
+    q = new OwnretAcceptThing();
+    return q;
+}
+OwnretAcceptThing* ownretMoveOwnerToQ()
+{
+    unique OwnretAcceptThing* o = new OwnretAcceptThing();
+    OwnretAcceptThing* q = move o;
+    return q;
+}
+OwnretAcceptThing* ownretRebindBothBranches(OwnretAcceptThing* p, bool b)
+{
+    unique OwnretAcceptThing* o = new OwnretAcceptThing();
+    OwnretAcceptThing* q = o;
+    if (b) { q = p; } else { q = p; }
+    return q;
+}
+OwnretAcceptThing* ownretRebindLoop(OwnretAcceptThing* p)
+{
+    unique OwnretAcceptThing* o = new OwnretAcceptThing();
+    OwnretAcceptThing* q = o;
+    while (true) { q = p; break; }
+    return q;
+}
+
+bool testOwnretPointerReturnAcceptSet()
+{
+    OwnretAcceptThing p = default;
+    p.value = 7;
+    ownretAcceptDtorCount = 0;
+    OwnretAcceptThing* fromParam = ownretRebindParam(&p);
+    bool ok = true;
+    ok &= Test("ownret_rebind_param_value", fromParam->value, 7);
+    ok &= Test("ownret_rebind_param_local_owner_dropped", ownretAcceptDtorCount, 1);
+    ownretAcceptDtorCount = 0;
+    OwnretAcceptThing* fromGlobal = ownretRebindGlobal();
+    ok &= Test("ownret_rebind_global_value", fromGlobal->value, 3);
+    ok &= Test("ownret_rebind_global_local_owner_dropped", ownretAcceptDtorCount, 1);
+    ownretAcceptDtorCount = 0;
+    OwnretAcceptThing* fromFresh = ownretRebindFresh();
+    ok &= Test("ownret_rebind_fresh_value", fromFresh->value, 3);
+    ok &= Test("ownret_rebind_fresh_local_owner_dropped", ownretAcceptDtorCount, 1);
+    delete fromFresh;
+    ok &= Test("ownret_rebind_fresh_result_dropped", ownretAcceptDtorCount, 2);
+    ownretAcceptDtorCount = 0;
+    OwnretAcceptThing* moved = ownretMoveOwnerToQ();
+    ok &= Test("ownret_move_owner_to_q_value", moved->value, 3);
+    delete moved;
+    ok &= Test("ownret_move_owner_to_q_result_dropped", ownretAcceptDtorCount, 1);
+    ownretAcceptDtorCount = 0;
+    OwnretAcceptThing* fromBranches = ownretRebindBothBranches(&p, true);
+    ok &= Test("ownret_rebind_both_branches_value", fromBranches->value, 7);
+    ok &= Test("ownret_rebind_both_branches_local_owner_dropped", ownretAcceptDtorCount, 1);
+    ownretAcceptDtorCount = 0;
+    OwnretAcceptThing* fromLoop = ownretRebindLoop(&p);
+    ok &= Test("ownret_rebind_loop_value", fromLoop->value, 7);
+    ok &= Test("ownret_rebind_loop_local_owner_dropped", ownretAcceptDtorCount, 1);
+    return ok;
+}
+
+/*
+ * OWNRET accept set, part 2: the owner let go of the object before the return, or never owned it for
+ * certain (a raw field of a struct with a destructor, a string that may hold a literal).
+ */
+interface IOwnretVal { int val(); };
+class OwnretObj : IOwnretVal { int v = 0; ~OwnretObj() { v = -1; } int val() { return v; } };
+struct OwnretRawHolder { OwnretObj* p = nullptr; ~OwnretRawHolder() { if (p != nullptr) delete p; } };
+struct OwnretRawBorrower { OwnretObj* p = nullptr; ~OwnretRawBorrower() { p = nullptr; } };
+struct OwnretField { unique OwnretObj* u = nullptr; OwnretObj* raw = nullptr; };
+OwnretObj* ownretKeep = nullptr;
+OwnretObj* ownretShared = nullptr;
+OwnretRawHolder ownretHolderKeep = default;
+OwnretField ownretFieldKeep = default;
+OwnretObj* ownretMake(int v) { OwnretObj* r = new OwnretObj(); r->v = v; return r; }
+void ownretStash(move OwnretObj* p) { ownretKeep = move p; }
+void ownretStashField(move OwnretField f) { ownretFieldKeep = move f; }
+void ownretTakeOut(OwnretRawHolder* h) { ownretKeep = h->p; h->p = nullptr; }
+void ownretSwapHolders(OwnretRawHolder* a, OwnretRawHolder* b) { OwnretObj* t = a->p; a->p = b->p; b->p = t; }
+
+OwnretObj* ownretReleaseIdiom() { OwnretRawHolder h = default; h.p = ownretMake(5); OwnretObj* q = h.p; h.p = nullptr; return q; }
+IOwnretVal ownretReleaseIdiomIface() { OwnretRawHolder h = default; h.p = ownretMake(5); OwnretObj* q = h.p; h.p = nullptr; return q; }
+OwnretObj* ownretReleaseOutParam() { OwnretRawHolder h = default; h.p = ownretMake(6); OwnretObj* q = h.p; ownretTakeOut(&h); return q; }
+OwnretObj* ownretReleaseSwap() { OwnretRawHolder h = default; h.p = ownretMake(7); OwnretObj* q = h.p; ownretSwapHolders(&h, &ownretHolderKeep); return q; }
+OwnretObj* ownretReleaseThroughAlias() { OwnretRawHolder h = default; OwnretRawHolder* a = &h; h.p = ownretMake(8); OwnretObj* q = h.p; a->p = nullptr; return q; }
+OwnretObj* ownretBorrowedRawField() { OwnretRawBorrower h = default; h.p = ownretShared; OwnretObj* q = h.p; return q; }
+OwnretObj* ownretRawBesideUnique() { OwnretField f = default; f.u = ownretMake(1); f.raw = ownretShared; OwnretObj* q = f.raw; return q; }
+OwnretObj* ownretMoveToGlobal() { unique OwnretObj* o = new OwnretObj(); o->v = 3; OwnretObj* q = o; ownretKeep = move o; return q; }
+IOwnretVal ownretMoveToGlobalIface() { unique OwnretObj* o = new OwnretObj(); o->v = 3; OwnretObj* q = o; ownretKeep = move o; return q; }
+OwnretObj* ownretMoveToCall() { unique OwnretObj* o = new OwnretObj(); o->v = 4; OwnretObj* q = o; ownretStash(move o); return q; }
+OwnretObj* ownretMoveToField() { unique OwnretObj* o = new OwnretObj(); o->v = 5; OwnretObj* q = o; ownretFieldKeep.u = move o; return q; }
+OwnretObj* ownretMoveWholeStruct() { OwnretField f = default; f.u = ownretMake(6); OwnretObj* q = f.u; ownretStashField(move f); return q; }
+OwnretObj* ownretMoveThenRebind() { unique OwnretObj* o = new OwnretObj(); o->v = 7; OwnretObj* q = o; ownretKeep = move o; o = new OwnretObj(); return q; }
+OwnretObj* ownretMoveInnerOwner() { OwnretObj* q = nullptr; { unique OwnretObj* o = new OwnretObj(); o->v = 8; q = o; ownretKeep = move o; } return q; }
+OwnretObj* ownretMoveUnderFlag(bool c)
+{
+    unique OwnretObj* o = new OwnretObj(); o->v = 9; OwnretObj* q = o; bool took = false;
+    if (c) { ownretKeep = move o; took = true; }
+    if (!took) return nullptr;
+    return q;
+}
+OwnretObj* ownretMoveUnderSameTest(bool c)
+{
+    unique OwnretObj* o = new OwnretObj(); o->v = 10; OwnretObj* q = o;
+    if (c) { ownretKeep = move o; }
+    if (c) return q;
+    return nullptr;
+}
+// A switch knows its case as an if-chain on the same value would: the moving case is the returning one.
+OwnretObj* ownretMoveUnderSwitch(int k)
+{
+    unique OwnretObj* o = new OwnretObj(); o->v = 15; OwnretObj* q = o;
+    switch (k) { case 0: ownretKeep = move o; break; default: break; }
+    if (k == 0) return q;
+    return nullptr;
+}
+OwnretObj* ownretMoveInLoop()
+{
+    for (int i = 0; i < 3; i++)
+    {
+        unique OwnretObj* o = new OwnretObj(); o->v = i; OwnretObj* q = o;
+        if (i == 1) { ownretKeep = move o; return q; }
+    }
+    return nullptr;
+}
+// The return of the second pass: the first pass moved the owner.
+OwnretObj* ownretMoveInEarlierPass()
+{
+    unique OwnretObj* o = new OwnretObj(); o->v = 14; OwnretObj* q = o;
+    for (int k = 0; k < 3; k++) { if (k >= 1) { return q; } ownretKeep = move o; }
+    return nullptr;
+}
+OwnretObj* ownretNullReturnsNull() { unique OwnretObj* o = nullptr; OwnretObj* q = o; if (q == nullptr) return q; ownretKeep = move o; return q; }
+OwnretObj* ownretMoveGeneric<T>(T v) { unique OwnretObj* o = new OwnretObj(); o->v = (int)v; OwnretObj* q = o; ownretKeep = move o; return q; }
+OwnretObj* ownretMoveInLambda()
+{
+    Lambda<OwnretObj*()> l = () => { unique OwnretObj* o = new OwnretObj(); o->v = 12; OwnretObj* q = o; ownretKeep = move o; return q; };
+    return l();
+}
+int* ownretListRelease() { list<int> l = default; l.add(13); int* q = l._data; l._data = nullptr; return q; }
+char* ownretStringRelease() { string s = "q"; s = s + "r"; char* q = (char*)s._ptr; s._ptr = nullptr; return q; }
+char* ownretStringLiteral() { string s = "lit"; char* q = (char*)s._ptr; return q; }
+
+bool testOwnretReleasedOwnerReturns()
+{
+    ownretShared = ownretMake(77);
+    OwnretObj* r = ownretReleaseIdiom();
+    bool ok = Test("ownret_release_idiom", r->v, 5) == 1;
+    delete r;
+    ok = Test("ownret_release_idiom_iface", ownretReleaseIdiomIface().val(), 5) == 1 && ok;
+    r = ownretReleaseOutParam();
+    ok = Test("ownret_release_out_param", r->v, 6) == 1 && ok;
+    delete ownretKeep;
+    ok = Test("ownret_release_swap", ownretReleaseSwap()->v, 7) == 1 && ok;
+    r = ownretReleaseThroughAlias();
+    ok = Test("ownret_release_through_alias", r->v, 8) == 1 && ok;
+    delete r;
+    ok = Test("ownret_borrowed_raw_field", ownretBorrowedRawField()->v, 77) == 1 && ok;
+    ok = Test("ownret_raw_beside_unique", ownretRawBesideUnique()->v, 77) == 1 && ok;
+    ok = Test("ownret_move_to_global", ownretMoveToGlobal()->v, 3) == 1 && ok;
+    delete ownretKeep;
+    ok = Test("ownret_move_to_global_iface", ownretMoveToGlobalIface().val(), 3) == 1 && ok;
+    delete ownretKeep;
+    ok = Test("ownret_move_to_call", ownretMoveToCall()->v, 4) == 1 && ok;
+    delete ownretKeep;
+    ok = Test("ownret_move_to_field", ownretMoveToField()->v, 5) == 1 && ok;
+    ok = Test("ownret_move_whole_struct", ownretMoveWholeStruct()->v, 6) == 1 && ok;
+    ok = Test("ownret_move_then_rebind", ownretMoveThenRebind()->v, 7) == 1 && ok;
+    delete ownretKeep;
+    ok = Test("ownret_move_inner_owner", ownretMoveInnerOwner()->v, 8) == 1 && ok;
+    delete ownretKeep;
+    ok = Test("ownret_move_under_flag", ownretMoveUnderFlag(true)->v, 9) == 1 && ok;
+    delete ownretKeep;
+    ok = Test("ownret_move_under_same_test", ownretMoveUnderSameTest(true)->v, 10) == 1 && ok;
+    delete ownretKeep;
+    ok = Test("ownret_move_under_switch", ownretMoveUnderSwitch(0)->v, 15) == 1 && ok;
+    delete ownretKeep;
+    ok = Test("ownret_move_under_switch_other", ownretMoveUnderSwitch(2) == nullptr, true) == 1 && ok;
+    ok = Test("ownret_move_in_loop", ownretMoveInLoop()->v, 1) == 1 && ok;
+    delete ownretKeep;
+    ok = Test("ownret_move_in_earlier_pass", ownretMoveInEarlierPass()->v, 14) == 1 && ok;
+    delete ownretKeep;
+    ok = Test("ownret_null_returns_null", ownretNullReturnsNull() == nullptr, true) == 1 && ok;
+    ok = Test("ownret_move_generic", ownretMoveGeneric<int>(11)->v, 11) == 1 && ok;
+    delete ownretKeep;
+    ok = Test("ownret_move_in_lambda", ownretMoveInLambda()->v, 12) == 1 && ok;
+    delete ownretKeep;
+    int* buffer = ownretListRelease();
+    ok = Test("ownret_list_release", buffer[0], 13) == 1 && ok;
+    free((void*)buffer);
+    char* text = ownretStringRelease();
+    ok = Test("ownret_string_release", (int)text[1], (int)'r') == 1 && ok;
+    free((void*)text);
+    ok = Test("ownret_string_literal", (int)ownretStringLiteral()[0], (int)'l') == 1 && ok;
+    ownretKeep = nullptr;
+    ownretFieldKeep = default;
+    delete ownretShared;
+    ownretShared = nullptr;
+    return ok;
+}
+
 bool testInterfaceReturnCallBorrowAcceptSet()
 {
     t91GArr[0].s = 5;
@@ -6510,7 +6734,8 @@ bool testInterfaceReturnCallBorrowAcceptSet()
         && nbParamResetBeforeReturn(&sq).area() == 9 && nbParamDefaulted(nullptr).area() == 16
         && nbParamDefaulted(up).area() == 36 && nbRawParamResetBeforeReturn(&sq)->s == 3
         && nbRawParamToGlobal(&sq)->s == 5 && nbRawLocalAliasOfParam(up)->s == 6
-        && testFrameOverwrittenInterfaceReturns();
+        && testFrameOverwrittenInterfaceReturns() && testOwnretPointerReturnAcceptSet()
+        && testOwnretReleasedOwnerReturns();
     printf("%s: interface return call-borrow accept set\n", ok ? "PASS" : "FAIL");
     return ok;
 }

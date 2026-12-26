@@ -483,8 +483,11 @@ run_cxx_request_cache_consistency() {
     '    v.push_back(40.0);' '    v.push_back(2.0);' '    return (int)(v[0] + v[1]) == 42 ? 0 : 1;' '}' \
     >"$cc_dir/b.cb"
   cc_compile() {
+    local rc=0
     CFLAT_CACHE_DIR="$cc_dir/cache" $TIMEOUT "$CFLAT" "$cc_dir/$1.cb" -B -o "$cc_dir/$2.bin" "${@:3}" \
-      >"$cc_dir/$2.log" 2>&1 && "$cc_dir/$2.bin"
+      >"$cc_dir/$2.log" 2>"$cc_dir/$2.err" || rc=$?
+    cat "$cc_dir/$2.err" >>"$cc_dir/$2.log"
+    [ "$rc" -eq 0 ] && "$cc_dir/$2.bin"
   }
   cc_fail=""
   if ! cc_compile a a_cold || ! cc_compile a a_ctl -v; then cc_fail="compile of a failed"
@@ -1540,7 +1543,9 @@ XREOF
           xl_verbose() {   # tag cache source expected_rc expected_value -> replay lines in $xl/$tag.replays
             local rc=0 out=""
             CFLAT_CACHE_DIR="$xl/$2" $TIMEOUT "$CFLAT" "$xl/$3" -i "$xl" -i "$LIB" -B \
-              -o "$xl/$1.bin" -v >"$xl/$1.log" 2>&1 || rc=$?
+              -o "$xl/$1.bin" -v >"$xl/$1.log" 2>"$xl/$1.err" || rc=$?
+            # stdout is block buffered, stderr is not: one shared file splits lines mid-word.
+            cat "$xl/$1.err" >>"$xl/$1.log"
             if [ "$rc" -eq 0 ]; then out="$("$xl/$1.bin" 2>&1 | tr -d '\r\n')"; fi
             grep -F "replayed into its live TU" "$xl/$1.log" >"$xl/$1.replays" || true
             if [ "$rc" -ne "$4" ] || { [ "$rc" -eq 0 ] && [ "$out" != "$5" ]; }; then
@@ -1647,6 +1652,32 @@ run_parser_tables_damage() {
   else write_result "$pt_name" "FAIL: $pt_fail" "$pt_t0"; fi
 }
 
+# macOS: clang spells an SDK header through a symlinked SDK path (MacOSX.sdk) while the importer resolves
+# it; both name the same file. A name that is no file (<built-in>) must not resolve against the cwd.
+run_macos_header_scope() {
+  hs_name="macos_header_scope"
+  hs_dir="$RES/$hs_name.d"
+  hs_log="$RES/$hs_name.log"
+  hs_t0=$(now_ms)
+  hs_fail=""
+  hs_sdk="${SDKROOT:-$(xcrun --show-sdk-path 2>/dev/null)}"
+  [ -d "$hs_sdk/usr/include" ] || return 0   # no SDK installed: nothing to link to
+  rm -rf "$hs_dir"; mkdir -p "$hs_dir/proj" "$hs_dir/cache"
+  ln -s "$(cd "$hs_sdk" && pwd -P)" "$hs_dir/Linked.sdk"
+  printf '%s\n' 'import "time.h";' 'import "stdlib.h";' 'extern int main()' '{' \
+    '    qsort(nullptr, (size_t)0, (size_t)1, nullptr);' '    return time(nullptr) > 0 ? 0 : 1;' '}' >"$hs_dir/sdk.cb"
+  printf '%s\n' '#define HS_ONE 1' 'static inline int hs_f(void) { return HS_ONE; }' >"$hs_dir/proj/hs.h"
+  printf '%s\n' 'import "hs.h";' 'int _LP64 = 7;' 'extern int main() { return hs_f() + _LP64 - 8; }' >"$hs_dir/proj/cwd.cb"
+  if ! SDKROOT="$hs_dir/Linked.sdk" CFLAT_CACHE_DIR="$hs_dir/cache" $TIMEOUT "$CFLAT" "$hs_dir/sdk.cb" --check \
+      >"$hs_log" 2>&1; then
+    hs_fail="C functions lost through a symlinked SDK"
+  elif ! (cd "$hs_dir/proj" && CFLAT_CACHE_DIR="$hs_dir/cache" $TIMEOUT "$CFLAT" cwd.cb --check >>"$hs_log" 2>&1); then
+    hs_fail="a predefined macro bound as a header macro from the header's own directory"
+  fi
+  if [ -z "$hs_fail" ]; then write_result "$hs_name" "PASS" "$hs_t0"
+  else write_result "$hs_name" "FAIL: $hs_fail" "$hs_t0"; fi
+}
+
 # Warm/cold parity of global default-construction folding. A core constructor arrives LAZY from
 # the bitcode cache, so a fold that reads its body must materialize it; when it does not, a global
 # silently drops to zero-init and warns only under a warm cache. Compare the warning count of the
@@ -1709,6 +1740,9 @@ fi
 wait "$leg_lint_pid"
 if [ "$RUN_MODE" -eq 0 ]; then
   run_leg_lint outputs
+fi
+if [ "$RUN_MODE" -eq 0 ] && [ "$(uname -s)" = "Darwin" ]; then
+  run_macos_header_scope
 fi
 
 # Tooling regression: compile the existing function-pointer fixture with the ownership

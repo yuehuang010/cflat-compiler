@@ -249,8 +249,8 @@ The recurring failure mode of this whole family, stated once:
   hit it on 2026-10-11. Confirm with one standalone compile under gtimeout 900 (cold, then warm
   = 0 s) and its run exit before landing; never weaken the leg or the limit to get green.
 - **`expect_error` matches the `LogError*` format-string text, not the printed `en.json` text** (T110). Copy the
-  substring from the code. `lint_test_legs.py` check 2 catches en.json copies only; its source match is loose
-  (p2/expect-error-substring-source-check-loose).
+  substring from the code. `lint_test_legs.py` check 2 catches en.json copies and, since LINTRATCH (box 22),
+  any new substring no format string can print (older ones are listed in `lint_test_legs.baseline`).
 - **A Mac-green leg that leans on `long` width or a non-fixed enum's width is Windows-red.** LLP64: `long` is 32-bit
   (so `long*` converts like `int*`), and MSVC keeps a non-fixed enum `int`. Fix box 2026-10-15 shipped three such legs
   (T276 header twin, T296 and T298 `long` pointees), all red only at the close gate. Spell the 64-bit case `long long`,

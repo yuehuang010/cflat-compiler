@@ -79,3 +79,48 @@ copy-assign the proxy temporary in `proxyInts[0] = proxyInts[1] = 3` (slot 0 sta
 keeping the old prvalue path. Test consequence: the first leg of Test/errors/err_cpp_proxy_assign_refused.cb becomes a value leg,
 Test/test_cpp_interop.cb leg 3531 takes clang's value (slot 0 stays 0 - a runtime result change), `(mkRQ2() = b).v` is 104; an
 `&`-qualified operator= on a prvalue stays refused. NOT decided: item 7 (evaluation order of `=`), which stays open.
+
+## Rulings 2026-12-16 (item 7, evaluation order of `=`)
+
+RULED 2026-12-16 (Fable, delegated by the maintainer; PRECEDENT the 2026-12-05 standing rule (maintainer) "an imported C++
+callee or class follows clang's verdict and counts"; veto open), C++ TARGETS - CONFIRMED: an assignment whose destination is a
+C++ class object or a C++ reference result evaluates the RIGHT operand first, then the destination, as clang does for C++17 and
+later; compound assignment the same. The run in flight on that basis stands. Test consequence: `rv.refI(1) = rv.sideI(2)` and
+`(mkO(1) = mkO(2))` trace 21 (today 12); `carr[f()] = g()` on a CFlat array of a C++ class traces 21.
+
+RULED 2026-12-16 (Fable, delegated by the maintainer; PARENT MEANING - C leaves the order unsequenced, C++17 fixes right first,
+and where C and C++ disagree C++ wins - + bridge transparency 2026-09-17 "a use site does not know CFlat from C++"; veto open),
+NATIVE targets: the SAME order. Every assignment operator (`=`, `+=` and the rest) evaluates its right operand completely, then
+the destination expression (index, receiver, call), then drops the old value and stores. Rejected: left first (C#, Java, and
+master today) - `a[f()] = g()` would then order differently when the element type is a C++ class. Rust agrees with the pick for
+`=`. Binary operators and call arguments stay left to right. Test consequence: the native probe below prints
+`idx=21 fld=21 cmp=21 add=12 call=12 ptr=21 a0=9 a1=1`; the fix run lists every Test/ leg whose value changes before landing.
+Changes a runtime result. NOT decided: the order between a destination's sub-expressions, `x = move x`, chained `a = b = c`
+beyond "right operand first" applied at each level.
+
+Measured 2026-12-16 on master f68c2f7cd (-o):
+```cflat
+extern int printf(const char* fmt, ...);
+struct P { int x = 0; };
+int[4] arr;
+P gp;
+int trace = 0;
+int f() { trace = trace * 10 + 1; return 1; }
+int g() { trace = trace * 10 + 2; return 5; }
+P* fp() { trace = trace * 10 + 1; return &gp; }
+int h(int a, int b) { return a - b; }
+extern int main() {
+    trace = 0; arr[f()] = g(); int t1 = trace;
+    trace = 0; fp()->x = g(); int t2 = trace;
+    trace = 0; arr[f()] += g(); int t3 = trace;
+    trace = 0; int s = f() + g(); int t4 = trace;
+    trace = 0; int c = h(f(), g()); int t5 = trace;
+    trace = 0; int* p = &arr[0]; *(p + f()) = g(); int t6 = trace;
+    int i = 0; arr[0] = 9; arr[1] = 9; arr[i] = i = 1;
+    printf("idx=%d fld=%d cmp=%d add=%d call=%d ptr=%d a0=%d a1=%d\n", t1, t2, t3, t4, t5, t6, arr[0], arr[1]);
+    return 0;
+}
+```
+master: `idx=12 fld=12 cmp=12 add=12 call=12 ptr=12 a0=1 a1=9`. clang++ -std=c++20 on the C++ twin: `idx=21 fld=21 cmp=21 add=12`,
+and for a class with a user `operator=` (`carr[f()] = gC()`, `ref() = gC()`): `cidx=21 cref=21`; master on those two: 12, 12.
+Plan stub: internal/plan/assignment-evaluation-order.md.

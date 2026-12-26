@@ -11391,6 +11391,242 @@ int arrAcceptIfConstSel() { int[ArrAcceptSel] a = default; a[2] = 7; return (int
 int arrAcceptField() { ArrAcceptFields s = default; s.d[3] = 7; return (int)sizeof(s) * 10 + s.d[3]; }
 int arrAcceptGenericValue() { ArrAcceptBuf<2> b = default; b.d[1] = 7; return (int)sizeof(b.d) * 10 + b.d[1]; }
 
+// Whole fixed-array copy, move and assignment (ruling 2026-12-16): each leg runs the same statement on
+// `WaDt[2]` and on the one-field struct WaWrap, and compares both values, the copies and the destructors.
+int waDtors = 0;
+int waCopies = 0;
+struct WaDt
+{
+    int v = default;
+    ~WaDt() { waDtors = waDtors + 1; }
+    WaDt copy() { waCopies = waCopies + 1; WaDt r = default; r.v = v + 100; return move r; }
+};
+struct WaWrap { WaDt[2] a; };
+struct WaHold { WaDt[2] h = default; int t = default; };
+struct WaHoldW { WaWrap h = default; int t = default; };
+WaHold waMake() { WaHold r = default; r.h[0].v = 5; r.h[1].v = 6; return move r; }
+WaHoldW waMakeW() { WaHoldW r = default; r.h.a[0].v = 5; r.h.a[1].v = 6; return move r; }
+int waArrayLeg(int leg)
+{
+    int out = 0;
+    WaDt[2] x = default; x[0].v = 1; x[1].v = 2;
+    if (leg == 0) { WaDt[2] y = x; out = y[1].v * 1000 + x[0].v; return out; }
+    if (leg == 1) { WaDt[2] y = move x; out = y[1].v * 1000 + y[0].v; return out; }
+    if (leg == 2) { WaDt[2] y = default; y[1].v = 9; y = x; out = y[1].v * 1000 + x[0].v; return out; }
+    if (leg == 3) { WaDt[2] y = default; y[1].v = 9; y = move x; out = y[1].v * 1000 + y[0].v; return out; }
+    if (leg == 4) { x = x; out = x[1].v * 1000 + x[0].v; return out; }
+    if (leg == 5) { WaDt[2] y = default; WaDt[2] z = default; z = y = x; out = y[1].v * 1000 + z[0].v; return out; }
+    if (leg == 6) { WaHold q = { h = x, t = 3 }; out = q.h[1].v * 1000 + q.h[0].v; return out; }
+    if (leg == 7) { WaHold q = { h = move x, t = 3 }; out = q.h[1].v * 1000 + q.h[0].v; return out; }
+    if (leg == 8) { WaHold q = default; WaHold p = default; q.h = x; p.h = move q.h; WaDt[2] y = p.h; out = y[1].v * 1000 + y[0].v; return out; }
+    if (leg == 9) { x = waMake().h; out = x[1].v * 1000 + x[0].v; return out; }
+    if (leg == 10) { for (int i = 0; i < 3; i++) { WaDt[2] y = x; x = move y; } out = x[1].v * 1000 + x[0].v; return out; }
+    if (leg == 11) { WaHold q = { h = waMake().h, t = 3 }; out = q.h[1].v * 1000 + q.h[0].v; return out; }
+    if (leg == 12) { WaDt[2] y = default; out = (y = x)[1].v * 1000; (y = move x)[0].v = 9; out = out + y[0].v; return out; }
+    return out;
+}
+int waWrapLeg(int leg)
+{
+    int out = 0;
+    WaWrap x = default; x.a[0].v = 1; x.a[1].v = 2;
+    if (leg == 0) { WaWrap y = x; out = y.a[1].v * 1000 + x.a[0].v; return out; }
+    if (leg == 1) { WaWrap y = move x; out = y.a[1].v * 1000 + y.a[0].v; return out; }
+    if (leg == 2) { WaWrap y = default; y.a[1].v = 9; y = x; out = y.a[1].v * 1000 + x.a[0].v; return out; }
+    if (leg == 3) { WaWrap y = default; y.a[1].v = 9; y = move x; out = y.a[1].v * 1000 + y.a[0].v; return out; }
+    if (leg == 4) { x = x; out = x.a[1].v * 1000 + x.a[0].v; return out; }
+    if (leg == 5) { WaWrap y = default; WaWrap z = default; z = y = x; out = y.a[1].v * 1000 + z.a[0].v; return out; }
+    if (leg == 6) { WaHoldW q = { h = x, t = 3 }; out = q.h.a[1].v * 1000 + q.h.a[0].v; return out; }
+    if (leg == 7) { WaHoldW q = { h = move x, t = 3 }; out = q.h.a[1].v * 1000 + q.h.a[0].v; return out; }
+    if (leg == 8) { WaHoldW q = default; WaHoldW p = default; q.h = x; p.h = move q.h; WaWrap y = p.h; out = y.a[1].v * 1000 + y.a[0].v; return out; }
+    if (leg == 9) { x = waMakeW().h; out = x.a[1].v * 1000 + x.a[0].v; return out; }
+    if (leg == 10) { for (int i = 0; i < 3; i++) { WaWrap y = x; x = move y; } out = x.a[1].v * 1000 + x.a[0].v; return out; }
+    if (leg == 11) { WaHoldW q = { h = waMakeW().h, t = 3 }; out = q.h.a[1].v * 1000 + q.h.a[0].v; return out; }
+    if (leg == 12) { WaWrap y = default; out = (y = x).a[1].v * 1000; (y = move x).a[0].v = 9; out = out + y.a[0].v; return out; }
+    return out;
+}
+
+int waAllocs = 0;
+int waFrees = 0;
+void waAuditAlloc(void* p, u64 size) { if (p != nullptr) waAllocs = waAllocs + 1; }
+void waAuditFree(void* p) { if (p != nullptr) waFrees = waFrees + 1; }
+struct WaOwner { string s = default; };
+struct WaRows { string[2][2] m = default; };
+struct WaRowHold { string[2] r = default; };
+WaRows waRows() { WaRows w = default; w.m[1][1] = "r-long-enough-for-heap-allocation".copy(); return move w; }
+struct WaStep { int[3] a = default; int[6] pad = default; };
+union WaArmUnion { int[3] a; char[12] b; };
+interface WaShape { int area(); };
+class WaSquare : WaShape { int side = default; int area() { return side * side; } };
+int waAddOne(int a) { return a + 1; }
+int waAddTwo(int a) { return a + 2; }
+int[40] waBigSource = default;
+int[40] waBigDest = default;
+
+// Every string copy is freed once and a move allocates nothing.
+bool waStringLegs()
+{
+    bool result = true;
+    waAllocs = 0; waFrees = 0;
+    __alloc_audit_hook = waAuditAlloc; __free_audit_hook = waAuditFree;
+    {
+        string[2] sa = default;
+        sa[0] = "x-long-enough-for-heap-allocation".copy(); sa[1] = "y-long-enough-for-heap-allocation".copy();
+        const int seeded = waAllocs;
+        string[2] sDecl = sa;
+        result &= Test("whole_arr_str_decl_copy_allocs", waAllocs - seeded, 2);
+        result &= Test("whole_arr_str_decl_copy", sDecl[1].data(), "y-long-enough-for-heap-allocation");
+        result &= Test("whole_arr_str_decl_copy_src", sa[1].data(), "y-long-enough-for-heap-allocation");
+        const int copied = waAllocs;
+        string[2] sMove = move sa;
+        string[2] sAsgMove = default;
+        sAsgMove = move sMove;
+        result &= Test("whole_arr_str_move_allocs", waAllocs - copied, 0);
+        result &= Test("whole_arr_str_move", sAsgMove[1].data(), "y-long-enough-for-heap-allocation");
+        string[2] sAsg = default;
+        sAsg[1] = "old-long-enough-for-heap-allocation".copy();
+        sAsg = sAsgMove;
+        result &= Test("whole_arr_str_asg_copy0", sAsg[0].data(), "x-long-enough-for-heap-allocation");
+        result &= Test("whole_arr_str_asg_copy1", sAsg[1].data(), "y-long-enough-for-heap-allocation");
+
+        string[2][2] nest = default;
+        nest[0] = sAsg;
+        nest[1] = nest[0];
+        string[2][2] nestCopy = default;
+        nestCopy = nest;
+        string[2] row = nestCopy[1];
+        result &= Test("whole_arr_str_row", row[1].data(), "y-long-enough-for-heap-allocation");
+
+        WaOwner[2] oa = default; oa[0].s = "n".copy(); oa[1].s = "o-long-enough-for-heap-allocation".copy();
+        const int owners = waAllocs;
+        WaOwner[2] ob = oa;
+        result &= Test("whole_arr_owner_copy_allocs", waAllocs - owners, 2);
+        result &= Test("whole_arr_owner_decl_copy", ob[1].s.data(), "o-long-enough-for-heap-allocation");
+
+        // A row of a returned temporary's field has one owner afterwards: the temporary frees none of it.
+        int rowIndex = 1;
+        WaRowHold rh = { r = waRows().m[1] };
+        string[2] rd = waRows().m[rowIndex];
+        string[2] ra = default;
+        ra = waRows().m[1];
+        rh.r = waRows().m[rowIndex];
+        result &= Test("whole_arr_temp_row", rh.r[1].data(), "r-long-enough-for-heap-allocation");
+        result &= Test("whole_arr_temp_row_decl", rd[1].data(), "r-long-enough-for-heap-allocation");
+        result &= Test("whole_arr_temp_row_asg", ra[1].data(), "r-long-enough-for-heap-allocation");
+    }
+    __alloc_audit_hook = nullptr; __free_audit_hook = nullptr;
+    result &= Test("whole_arr_str_balance", waAllocs - waFrees, 0);
+    return result;
+}
+
+bool testWholeFixedArrayAssign()
+{
+    bool result = true;
+    string[13] legs = { "declcopy", "declmove", "asgcopy", "asgmove", "self", "chain", "brace_copy", "brace_move", "field", "temp_field", "loop", "brace_temp", "indexed" };
+    for (int leg = 0; leg < 13; leg++)
+    {
+        waDtors = 0; waCopies = 0;
+        const int wrapValue = waWrapLeg(leg);
+        const int wrapDtors = waDtors; const int wrapCopies = waCopies;
+        waDtors = 0; waCopies = 0;
+        const int value = waArrayLeg(leg);
+        result &= Test(legs[leg].data(), value, wrapValue);
+        result &= Test(legs[leg].data(), waDtors * 1000 + waCopies, wrapDtors * 1000 + wrapCopies);
+    }
+    // Pinned, so a defect shared with the struct form shows too: 2 copies and 4 destructors, plus 2 inside copy().
+    waDtors = 0; waCopies = 0;
+    result &= Test("whole_arr_dt_copy_value", waArrayLeg(0), 102001);
+    result &= Test("whole_arr_dt_copy_counts", waDtors * 1000 + waCopies, 6002);
+    waDtors = 0; waCopies = 0;
+    result &= Test("whole_arr_dt_move_value", waArrayLeg(1), 2001);
+    result &= Test("whole_arr_dt_move_counts", waDtors * 1000 + waCopies, 4000);
+    waDtors = 0; waCopies = 0;
+    result &= Test("whole_arr_dt_self_value", waArrayLeg(4), 2001);
+    result &= Test("whole_arr_dt_self_counts", waDtors * 1000 + waCopies, 2000);
+
+    result &= waStringLegs();
+
+    // Pointer elements: the pointers are copied, never the pointees.
+    waDtors = 0; waCopies = 0;
+    {
+        WaDt d = default; d.v = 4;
+        string s = "p";
+        WaDt*[2] pa = default; pa[1] = &d;
+        WaDt*[2] pb = pa;
+        WaDt*[2] pc = default; pc = pb;
+        WaDt*[2] pd = default; pd = move pb;
+        string*[2] sp = default; sp[1] = &s;
+        string*[2] sq = sp;
+        result &= Test("whole_arr_ptr_elem", (int)(pd[1] == &d) * 10 + (int)(pc[1] == &d), 11);
+        result &= Test("whole_arr_ptr_elem_str", (int)(sq[1] == &s), 1);
+    }
+    result &= Test("whole_arr_ptr_elem_counts", waDtors * 1000 + waCopies, 1000);
+    unique WaDt*[2] ua0 = default; ua0[1] = new WaDt(); ua0[1]->v = 8;
+    unique WaDt*[2] ub0 = move ua0;
+    result &= Test("whole_arr_unique_move", ub0[1]->v, 8);
+
+    int[3] ia = { 1, 2, 3 };
+    int[3] ib = default;
+    ib = ia;
+    result &= Test("whole_arr_int_asg_copy", ib[0] + ib[1] * 10 + ib[2] * 100, 321);
+    ib[2] = 9;
+    result &= Test("whole_arr_int_asg_copy_independent", ia[2], 3);
+    int[2][3] im = default;
+    im[1] = ia;
+    ib = im[1];
+    result &= Test("whole_arr_int_row", im[1][2] * 10 + ib[2] + im[0][2], 33);
+    // `(y = x)` is the array y: each subscript steps by one element, also through a field and a row.
+    WaStep st = default;
+    const int stepRead = (st.a = ia)[2];
+    (st.a = ia)[1] = 8;
+    result &= Test("whole_arr_assign_result_read", stepRead, 3);
+    result &= Test("whole_arr_assign_result_write", st.a[1] * 100 + st.a[2] * 10 + st.pad[1], 830);
+    const int rowRead = (im[0] = ia)[1];
+    result &= Test("whole_arr_assign_result_row", rowRead, 2);
+    char[2][8] cm = default;
+    char[8] cs = "abc";
+    cm[1] = cs;
+    result &= Test("whole_arr_char_row", &cm[1][0], "abc");
+    waBigSource[39] = 5;
+    waBigDest = waBigSource;
+    result &= Test("whole_arr_global_last", waBigDest[39], 5);
+
+    // `move p?.h` empties the field of a live p and leaves p usable; a null p yields zeroed elements.
+    waDtors = 0;
+    {
+        WaHold held = default; held.h[1].v = 4;
+        WaHold* hp = &held;
+        WaDt[2] taken = move hp?.h;
+        hp.t = 7;
+        WaHold* np = nullptr;
+        WaDt[2] none = move np?.h;
+        result &= Test("whole_arr_nc_move", taken[1].v * 100 + held.h[1].v * 10 + held.t, 407);
+        result &= Test("whole_arr_nc_move_null", none[1].v + none[0].v, 0);
+    }
+    result &= Test("whole_arr_nc_move_dtors", waDtors, 6);
+
+    WaArmUnion ua = default; ua.a[2] = 7;
+    WaArmUnion ub = default;
+    ub.a = ua.a;
+    result &= Test("whole_arr_union_arm_asg", ub.a[2], 7);
+
+    simd<float, 4>[2] va = default; va[1] = 3.0;
+    simd<float, 4>[2] vb = default;
+    vb = va;
+    result &= Test("whole_arr_simd_asg", (int)vb[1][3], 3);
+
+    function<int(int)>[2] fa = { waAddOne, waAddTwo };
+    function<int(int)>[2] fb = default;
+    fb = move fa;
+    result &= Test("whole_arr_fn_asg_move", fb[0](1) * 10 + fb[1](1), 23);
+
+    WaSquare sq1 = default; sq1.side = 2;
+    WaSquare sq2 = default; sq2.side = 3;
+    WaShape[2] shapes = { sq1, sq2 };
+    WaShape[2] shapesCopy = shapes;
+    result &= Test("whole_arr_iface_copy", shapesCopy[0].area() * 10 + shapesCopy[1].area(), 49);
+    return result;
+}
+
 bool testArrBoundAccept()
 {
     bool result = true;
@@ -11573,6 +11809,7 @@ extern int main()
     total++; passed += testAliasWideCastTernaryRank() ? 1 : 0;
     total++; passed += testT118ConstFloatingDims() ? 1 : 0;
     total++; passed += testArrBoundAccept() ? 1 : 0;
+    total++; passed += testWholeFixedArrayAssign() ? 1 : 0;
     total++; passed += testPointerToIntegerAccepts() ? 1 : 0;
     total++; passed += testUnaryDerefDecay() ? 1 : 0;
     total++; passed += testNdPointerArrayDerefWrite() ? 1 : 0;

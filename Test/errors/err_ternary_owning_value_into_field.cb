@@ -1,0 +1,61 @@
+// A `?:` over a non-copyable owning value stored into a struct field decides per arm: a named arm
+// cannot be copied, so the store is refused exactly like the plain `z.n = x.n` / `{ n = x }`.
+
+import "unique.cb";
+
+struct TofN { int v = 0; int* p = nullptr; TofN(int k) { v = k; p = new int(k); } ~TofN() { delete p; } };
+struct TofNH { TofN n = TofN(1); int k = 0; };
+struct TofQ { int k = 0; unique<int> u = default; };
+struct TofQH { TofQ q = default; };
+
+// Field arms into a field (the arm the join selects would be owned twice).
+expect_error("copying owning value 'TofN' by value into a struct field") {
+    void tofFieldArms(int j) {
+        TofNH x = default; TofNH y = default;
+        x.n = j == 1 ? x.n : y.n;
+    }
+}
+
+// Through a pointer receiver.
+expect_error("copying owning value 'TofN' by value into a struct field") {
+    void tofPointerArms(TofNH* x, TofNH* y, int j) {
+        x.n = j == 1 ? x.n : y.n;
+    }
+}
+
+// A struct that owns a core unique field is not copyable either.
+expect_error("copying owning value 'TofQ' by value into a struct field") {
+    void tofUniqueOwnerArms(int j) {
+        TofQH x = default; TofQH y = default;
+        x.q = j == 1 ? x.q : y.q;
+    }
+}
+
+// A brace field.
+expect_error("copying owning value 'TofN' by value into a struct field") {
+    void tofBraceArms(int j) {
+        TofNH x = default; TofNH y = default;
+        TofNH z = { n = j == 1 ? x.n : y.n };
+    }
+}
+
+// A whole core unique variable arm into a brace field, like `{ u = x }`.
+expect_error("copying owning value 'unique<int>' by value into a struct field") {
+    void tofBraceUniqueArms(int j) {
+        unique<int> x = new int(5); unique<int> y = new int(6);
+        TofQ z = { u = j == 1 ? x : y };
+    }
+}
+
+// A dereferenced joined pointer names storage the field does not own.
+expect_error("copying owning value 'TofN' by value into a struct field") {
+    void tofDerefJoin(TofN* p1, TofN* p2, int j) {
+        TofNH z = default;
+        z.n = *(j == 1 ? p1 : p2);
+    }
+}
+
+extern int main()
+{
+    return 0;
+}

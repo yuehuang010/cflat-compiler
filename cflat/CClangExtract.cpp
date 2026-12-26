@@ -3036,6 +3036,24 @@ namespace cflat_cinterop
             return out;
         }
 
+        // NormPath of `p` with symlinks resolved, or empty when that is the same spelling. clang reports a
+        // file through the spelling it searched (MacOSX.sdk/...), the importer resolves its own.
+        std::string ResolvedScopePath(const std::string& p)
+        {
+#if defined(__APPLE__)
+            // Only a real file: `<built-in>` or a relative #line name would resolve against the cwd.
+            if (p.empty() || p.front() != '/') return {};
+            std::error_code ec;
+            std::filesystem::path canonical = std::filesystem::weakly_canonical(p, ec);
+            if (ec) return {};
+            std::string out = NormPath(canonical.string());
+            return out == NormPath(p) ? std::string() : out;
+#else
+            (void)p;
+            return {};
+#endif
+        }
+
         // dirs must already be normalized (via NormPath) and have trailing '/' stripped.
         bool PathInScope(const std::string& path, const std::vector<std::string>& normDirs)
         {
@@ -3208,7 +3226,7 @@ namespace cflat_cinterop
             std::unordered_set<std::string> emittedOpaqueForward;  // dedup opaque forward-decl records by identity
             std::unordered_set<const RecordDecl*> emittedDefinedRecords;
             std::unordered_set<std::string> emittedRequestedRecords;
-            std::vector<std::string> normDirs; // req.inScopeDirs normalized once (NormPath + trailing-/ stripped)
+            std::vector<std::string> normDirs; // req.inScopeDirs, as spelled and resolved, trailing-/ stripped
             // NOINC2: header bodies holding a tolerated error (tolerateBodyErrors), with the error.
             std::unordered_map<const FunctionDecl*, std::string> toleratedBodyErrorFunctions;
             // PathInScope is a pure function of the path (normDirs is fixed once the state is built),
@@ -3219,15 +3237,21 @@ namespace cflat_cinterop
                 size_t operator()(std::string_view v) const { return std::hash<std::string_view>{}(v); }
             };
             std::unordered_map<std::string, bool, PathHash, std::equal_to<>> scopeMemo;
-            std::unordered_set<std::string> includedScope;  // NormPath of headers AddScopeEdge admitted
+            std::unordered_set<std::string> includedScope;  // both spellings of headers AddScopeEdge admitted
             bool InScope(std::string_view path)
             {
                 if (normDirs.empty()) return true;
                 auto it = scopeMemo.find(path);
                 if (it != scopeMemo.end()) return it->second;
                 const std::string owned(path);
-                const bool in = PathInScope(owned, normDirs)
-                    || (!includedScope.empty() && includedScope.count(NormPath(owned)) != 0);
+                auto matches = [&](const std::string& p) {
+                    return PathInScope(p, normDirs)
+                        || (!includedScope.empty() && includedScope.count(NormPath(p)) != 0);
+                };
+                bool in = matches(owned);
+                if (!in)
+                    if (const std::string resolved = ResolvedScopePath(owned); !resolved.empty())
+                        in = matches(resolved);
                 scopeMemo.emplace(owned, in);
                 return in;
             }
@@ -3236,6 +3260,8 @@ namespace cflat_cinterop
             {
                 if (normDirs.empty() || InScope(edge.second) || !InScope(edge.first)) return;
                 includedScope.insert(NormPath(edge.second));
+                if (std::string resolved = ResolvedScopePath(edge.second); !resolved.empty())
+                    includedScope.insert(std::move(resolved));
                 scopeMemo.erase(edge.second);
             }
             bool InScope(const char* path) { return InScope(std::string_view(path != nullptr ? path : "")); }
@@ -3311,9 +3337,11 @@ namespace cflat_cinterop
                 probes = r.cxxMacroProbes;
                 for (const auto& d : r.inScopeDirs)
                 {
-                    std::string nd = NormPath(d);
-                    while (!nd.empty() && nd.back() == '/') nd.pop_back();
-                    normDirs.push_back(std::move(nd));
+                    for (std::string nd : { NormPath(d), ResolvedScopePath(d) })
+                    {
+                        while (!nd.empty() && nd.back() == '/') nd.pop_back();
+                        if (!nd.empty() || normDirs.empty()) normDirs.push_back(std::move(nd));
+                    }
                 }
                 if (r.scopeIncludeEdges != nullptr)
                     for (const auto& edge : *r.scopeIncludeEdges) AddScopeEdge(edge);

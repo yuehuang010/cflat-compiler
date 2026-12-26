@@ -1566,6 +1566,67 @@ expect_error("cannot return local value 'Thing' as interface 'IThing' - the inte
     }
 }
 
+// OWNRET: a raw pointer copied from a live unique owner and returned: the owner is destroyed at this return.
+expect_error("cannot return a borrow of a local owner") {
+    Thing* ownretRawBorrow()
+    {
+        unique Thing* o = new Thing();
+        Thing* q = o;
+        return q;
+    }
+}
+expect_error("cannot return a borrow of a local owner as interface 'IThing'") {
+    IThing ownretInterfaceBorrow() { unique Thing* o = new Thing(); Thing* q = o; return q; }
+}
+struct OwnretHolder { unique Thing* u = nullptr; Thing* raw = nullptr; int n = 0; };
+struct OwnretOuter { OwnretHolder h = default; };
+Thing* ownretKeep = nullptr;
+int ownretZero = 0;
+void ownretLook(Thing* p) { if (p->n == 12345) ownretZero = 0; }
+expect_error("cannot return a borrow of a local owner") {
+    Thing* ownretUniqueField() { OwnretOuter w = default; w.h.u = new Thing(); Thing* q = w.h.u; w.h.n = 2; w.h.raw = nullptr; return q; }
+}
+// The owner lets go on one path only; the other returns what it frees.
+expect_error("cannot return a borrow of a local owner") {
+    Thing* ownretMovedOnOnePath(bool c) { unique Thing* o = new Thing(); Thing* q = o; if (c) { ownretKeep = move o; } return q; }
+}
+// The path that returns is the one that did not move.
+expect_error("cannot return a borrow of a local owner") {
+    Thing* ownretWrongFlag(bool c)
+    {
+        unique Thing* o = new Thing(); Thing* q = o; bool took = false;
+        if (c) { ownretKeep = move o; took = true; }
+        if (took) return nullptr;
+        return q;
+    }
+}
+// A null test, a read-only call and a second local do not end the borrow.
+expect_error("cannot return a borrow of a local owner") {
+    Thing* ownretStillHeld() { unique Thing* o = new Thing(); Thing* p = o; Thing* q = p; if (o == nullptr) return nullptr; ownretLook(q); return q; }
+}
+// Moving the owner into another local owner keeps the object in this frame.
+expect_error("cannot return a borrow of a local owner") {
+    Thing* ownretMovedToLocalOwner() { unique Thing* o = new Thing(); Thing* q = o; unique Thing* b = move o; return q; }
+}
+// The borrow reaches the return only over the loop's back edge (judged when the body is complete).
+expect_error("cannot return a borrow of a local owner") {
+    Thing* ownretLoopLater() { Thing* q = nullptr; unique Thing* o = new Thing(); for (int k = 0; k < 3; k++) { if (k == 1) { return q; } q = o; } return nullptr; }
+}
+// A call may answer differently each time: the second test does not repeat the first.
+int ownretCalls = 0;
+bool ownretFlip() { ownretCalls++; return (ownretCalls % 2) == 0; }
+bool ownretMore() { ownretCalls++; return ownretCalls < 2; }
+expect_error("cannot return a borrow of a local owner") {
+    Thing* ownretCallRepeat() { unique Thing* o = new Thing(); Thing* q = o; if (ownretFlip()) { ownretKeep = move o; } if (ownretFlip()) return q; return nullptr; }
+}
+// A `while (call())` loop may run any number of times, not only zero.
+expect_error("cannot return a borrow of a local owner") {
+    Thing* ownretWhileCall() { unique Thing* o = new Thing(); Thing* q = o; int n = 0; while (ownretMore()) { n++; } if (n == 0) { ownretKeep = move o; } return q; }
+}
+expect_error("cannot return a borrow of a local owner") {
+    int* ownretListBuffer() { list<int> l = default; l.add(4); int* q = l._data; return q; }
+}
+
 extern int main()
 {
     return 0;

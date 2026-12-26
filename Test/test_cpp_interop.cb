@@ -242,7 +242,7 @@ import cpp {"library/cpp_braceback.hpp", "vector", "library/cpp_brlist_overloads
 import cpp "library/cpp_ilist_named.hpp";
 import "application.cb";
 import cpp "library/cpp_interop_struct_assign.h";
-import cpp {"library/cpp_defarg_trace.hpp", "library/cpp_cdefarg.hpp", "library/cpp_mixs2.hpp", "library/cpp_defcls.hpp", "library/cpp_braceprv.hpp", "library/cpp_interop_mixcond3.h", "library/cpp_copycount.hpp"};
+import cpp {"library/cpp_defarg_trace.hpp", "library/cpp_cdefarg.hpp", "library/cpp_mixs2.hpp", "library/cpp_defcls.hpp", "library/cpp_braceprv.hpp", "library/cpp_interop_mixcond3.h", "library/cpp_copycount.hpp", "library/cpp_wholearr.hpp"};
 import cpp "library/cpp_aggelide4_quiet.hpp";
 import cpp {"library/cpp_hdrglob_a.hpp", "library/cpp_hdrglob_b.hpp"};
 import cpp "library/cpp_hdrglob_r3_a.hpp";
@@ -11251,10 +11251,70 @@ int litargCppCallLegs()
     return 0;
 }
 
+// WHOLEARR: `T[N] b = a;`, `b = a;` and their `move` forms run per element the constructor or operator=
+// clang runs for a struct holding the array (the twins in cpp_wholearr.hpp), and the same destructors.
+struct WaN { wholearr.K k = default; };
+struct WaHold { wholearr.K[2] h = default; int t = default; };
+int waCxxDeclCopy() { wholearr.K[2] x = default; x[1].v = 7; wholearr.K[2] y = x; return y[1].v * 10 + x[1].v; }
+int waCxxDeclMove() { wholearr.K[2] x = default; x[1].v = 7; wholearr.K[2] y = move x; return y[1].v; }
+int waCxxAsgCopy() { wholearr.K[2] x = default; x[1].v = 7; wholearr.K[2] y = default; y = x; return y[1].v * 10 + x[1].v; }
+int waCxxAsgMove() { wholearr.K[2] x = default; x[1].v = 7; wholearr.K[2] y = default; y = move x; return y[1].v; }
+int waCxxNested()
+{
+    wholearr.K[2][2] x = default; x[1][1].v = 7;
+    wholearr.K[2][2] y = x;
+    wholearr.K[2][2] z = default;
+    z = y;
+    return z[1][1].v;
+}
+int waCxxMemberMove() { WaN[2] x = default; x[1].k.v = 7; WaN[2] y = move x; return y[1].k.v; }
+int waCxxBraceMove() { wholearr.K[2] x = default; x[1].v = 7; WaHold q = { h = move x, t = 3 }; return q.h[1].v; }
+// Reading and writing through `(y = x)` touches the elements of y and adds no copy.
+int waCxxIndexed()
+{
+    wholearr.K[2] x = default; x[1].v = 7; wholearr.K[2] y = default;
+    (y = x)[1].v += 0;
+    return y[1].v * 10 + x[1].v;
+}
+int waCxxCheck(int code, int got, int gotSig, int want, int wantSig)
+{
+    if (got == want && gotSig == wantSig) return 0;
+    printf("whole C++ array leg %d: value %d (want %d), counts %x (want %x)\n", code, got, want, gotSig, wantSig);
+    return code;
+}
+int wholeArrayCxxLegs()
+{
+    int bad = 0;
+    wholearr.St.reset(); int w = wholearr.declCopy(); int ws = wholearr.St.sig();
+    wholearr.St.reset(); int g = waCxxDeclCopy(); int gs = wholearr.St.sig();
+    bad = waCxxCheck(302700, g, gs, w, ws); if (bad != 0) return bad;
+    if (g != 77 || gs != 0x220004) return 302701;
+    wholearr.St.reset(); w = wholearr.declMove(); ws = wholearr.St.sig();
+    wholearr.St.reset(); g = waCxxDeclMove(); gs = wholearr.St.sig();
+    bad = waCxxCheck(302702, g, gs, w, ws); if (bad != 0) return bad;
+    wholearr.St.reset(); g = waCxxMemberMove(); gs = wholearr.St.sig();
+    bad = waCxxCheck(302703, g, gs, w, ws); if (bad != 0) return bad;
+    wholearr.St.reset(); g = waCxxBraceMove(); gs = wholearr.St.sig();
+    bad = waCxxCheck(302704, g, gs, w, ws); if (bad != 0) return bad;
+    wholearr.St.reset(); w = wholearr.asgCopy(); ws = wholearr.St.sig();
+    wholearr.St.reset(); g = waCxxAsgCopy(); gs = wholearr.St.sig();
+    bad = waCxxCheck(302705, g, gs, w, ws); if (bad != 0) return bad;
+    wholearr.St.reset(); g = waCxxIndexed(); gs = wholearr.St.sig();
+    bad = waCxxCheck(302708, g, gs, w, ws); if (bad != 0) return bad;
+    wholearr.St.reset(); w = wholearr.asgMove(); ws = wholearr.St.sig();
+    wholearr.St.reset(); g = waCxxAsgMove(); gs = wholearr.St.sig();
+    bad = waCxxCheck(302706, g, gs, w, ws); if (bad != 0) return bad;
+    wholearr.St.reset(); w = wholearr.nested(); ws = wholearr.St.sig();
+    wholearr.St.reset(); g = waCxxNested(); gs = wholearr.St.sig();
+    return waCxxCheck(302707, g, gs, w, ws);
+}
+
 extern int main()
 {
     int litargCode = litargCppCallLegs();
     if (litargCode != 0) return litargCode;
+    int wholeArrayCode = wholeArrayCxxLegs();
+    if (wholeArrayCode != 0) return wholeArrayCode;
     int explicitMoveCode = CppExplicitMoveLegs();
     if (explicitMoveCode != 0) return explicitMoveCode;
     int collectionReleaseCode = CoreCollectionMoveReleaseLegs();

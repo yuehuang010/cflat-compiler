@@ -20,12 +20,12 @@ extern int main()
         printf("c=%c\n", b[0][1]);
     }
 
-    // Array source, 2-D receiver - this was "Invalid bitcast ptr -> [8 x i8]".
-    expect_error("cannot assign to 'd[0]' as a whole") {
-        char[2][8] d = default;
-        char[8] src = default;
-        d[0] = src;
-    }
+    // Array source, 2-D receiver - this was "Invalid bitcast ptr -> [8 x i8]". The row takes an array
+    // of its own type (ruling 2026-12-16; counted value legs in test_basic.cb, testWholeFixedArrayAssign).
+    char[2][8] d = default;
+    char[8] src = "abc";
+    d[0] = src;
+    if (d[0][2] != 'c' || d[1][2] != 0) return 1;
 
     // Deeper nesting: a 3-D array indexed twice still leaves array storage.
     expect_error("cannot assign to 'e[0][1]' as a whole") {
@@ -35,11 +35,10 @@ extern int main()
     }
 
     // Not char-specific: an int element type reaches the same store.
-    expect_error("cannot assign to 'f[0]' as a whole") {
-        int[2][3] f = default;
-        int[3] isrc = default;
-        f[0] = isrc;
-    }
+    int[2][3] f = default;
+    int[3] isrc = { 1, 2, 3 };
+    f[0] = isrc;
+    if (f[0][2] != 3 || f[1][2] != 0) return 2;
 
     return 0;
 }

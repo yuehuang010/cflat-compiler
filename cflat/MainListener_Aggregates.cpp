@@ -720,7 +720,6 @@ bool MainListener::CanFreshBraceInitializeAggregate(
             return field != data.StructFields.end() && !field->Pointer && !field->ElemPointer
                 && !field->IsUnique && !compiler->IsCoreUniqueType(field->TypeName)
                 && !field->IsAlias && !field->IsArrayView && !field->IsFunctionPointer
-                && field->ConstArraySize == 0 && field->Rare.get().ConstInnerDimensions.empty()
                 && !compiler->IsCxxRecord(field->TypeName)
                 && !compiler->HasForeignNontrivialCxxField(field->TypeName)
                 && compiler->HasNonTrivialDestructor(field->TypeName);
@@ -5636,6 +5635,7 @@ void MainListener::EmitProgramRunWrapper(const std::string& name, CFlatParser::P
             // Ownership of _data transfers to the packet; trampoline frees the packet on completion.
             {
                 auto& runArgNV = compiler->stackNamedVariable.back().functionArgument["args"];
+                if (runArgNV.BindOrder == 0) runArgNV.BindOrder = compiler->nextDeclSequence++;
                 if (runArgNV.Storage != nullptr)
                     compiler->builder->CreateStore(
                         llvm::ConstantAggregateZero::get(listStringType), runArgNV.Storage);

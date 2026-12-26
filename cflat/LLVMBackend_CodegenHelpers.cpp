@@ -1207,10 +1207,12 @@ std::vector<LLVMBackend::FullDestructorMember> LLVMBackend::CollectFullDestructo
         std::vector<FullDestructorMember> work;
         auto dsIt = dataStructures.find(typeName);
         if (dsIt == dataStructures.end() || dsIt->second.IsUnion) return work;
+        // A reference survives a rehash of dataStructures; the iterator does not.
+        const auto& structFields = dsIt->second.StructFields;
 
-        for (unsigned i = 0; i < dsIt->second.StructFields.size(); ++i)
+        for (unsigned i = 0; i < structFields.size(); ++i)
         {
-            const auto& f = dsIt->second.StructFields[i];
+            const auto& f = structFields[i];
             if (f.IsAlias) continue;
             if (f.IsUnique
                 && f.Pointer && !f.ElemPointer && !f.IsArrayView && !f.IsSimd
@@ -1429,6 +1431,14 @@ llvm::Function* LLVMBackend::GetOrCreateFullDestructor(const std::string& typeNa
 
         auto work = CollectFullDestructorMembers(typeName);
 
+        dsIt = dataStructures.find(typeName);
+        if (dsIt == dataStructures.end())
+        {
+            fullDestructorInProgress_.erase(typeName);
+            return userDtor;
+        }
+        const auto& structData = dsIt->second;
+
         fullDestructorInProgress_.erase(typeName);
 
         if (work.empty())
@@ -1442,7 +1452,7 @@ llvm::Function* LLVMBackend::GetOrCreateFullDestructor(const std::string& typeNa
 
         // Synthesize a wrapper: user dtor first (so hand-written free-and-null logic runs
         // before member teardown), then each member's full destructor.
-        auto* structTy = dsIt->second.StructType;
+        auto* structTy = structData.StructType;
         auto* voidTy   = llvm::Type::getVoidTy(*context);
         auto* selfPtrTy = cflat_llvm::PointerTo(structTy);
         auto* fnTy = llvm::FunctionType::get(voidTy, { selfPtrTy }, false);
@@ -1461,10 +1471,10 @@ llvm::Function* LLVMBackend::GetOrCreateFullDestructor(const std::string& typeNa
 
         for (const auto& w : work)
         {
-            const unsigned element = CxxFieldElementIndex(dsIt->second, w.Index);
-            auto* fieldPtr = CreateCxxFieldGEP(b, dsIt->second, self, w.Index, "fld");
+            const unsigned element = CxxFieldElementIndex(structData, w.Index);
+            auto* fieldPtr = CreateCxxFieldGEP(b, structData, self, w.Index, "fld");
             auto* fieldTy = element == std::numeric_limits<unsigned>::max()
-                ? GetType(dsIt->second.StructFields[w.Index])
+                ? GetType(structData.StructFields[w.Index])
                 : structTy->getElementType(element);
             if (w.IsUniqueIface)
                 EmitUniqueInterfaceFieldRelease(b, fieldPtr, w.TypeName);
@@ -1497,10 +1507,12 @@ llvm::Function* LLVMBackend::GetOrCreateMovedFromShellDestructor(const std::stri
         auto dsIt = dataStructures.find(typeName);
         if (dsIt == dataStructures.end() || dsIt->second.StructType == nullptr) return nullptr;
         if (!fullDestructorInProgress_.insert(cacheKey).second) return nullptr;
+        const auto& structData = dsIt->second;
+        const auto& structFields = structData.StructFields;
         std::vector<std::pair<unsigned, llvm::Function*>> work;
-        for (unsigned i = 0; i < dsIt->second.StructFields.size(); ++i)
+        for (unsigned i = 0; i < structFields.size(); ++i)
         {
-            const auto& f = dsIt->second.StructFields[i];
+            const auto& f = structFields[i];
             if (f.IsAlias || f.Pointer || f.ElemPointer || f.IsArrayView || f.IsSimd
                 || f.IsBitfield || f.IsPadding)
                 continue;
@@ -1514,10 +1526,11 @@ llvm::Function* LLVMBackend::GetOrCreateMovedFromShellDestructor(const std::stri
         fullDestructorInProgress_.erase(cacheKey);
         dsIt = dataStructures.find(typeName);
         if (work.empty() || dsIt == dataStructures.end()) return nullptr;
+        const auto& shellData = dsIt->second;
         // Destroy the remaining C++ subobjects in reverse declaration order.
         ReverseMemberDestructionOrder(work);
 
-        auto* structTy = dsIt->second.StructType;
+        auto* structTy = shellData.StructType;
         auto* fnTy = llvm::FunctionType::get(llvm::Type::getVoidTy(*context),
                                              { cflat_llvm::PointerTo(structTy) }, false);
         auto* fn = llvm::Function::Create(fnTy, llvm::Function::InternalLinkage,
@@ -1529,13 +1542,13 @@ llvm::Function* LLVMBackend::GetOrCreateMovedFromShellDestructor(const std::stri
         auto* self = &*fn->arg_begin();
         for (const auto& [index, dtor] : work)
         {
-            const unsigned element = CxxFieldElementIndex(dsIt->second, index);
-            auto* fieldPtr = CreateCxxFieldGEP(b, dsIt->second, self, index, "fld");
+            const unsigned element = CxxFieldElementIndex(shellData, index);
+            auto* fieldPtr = CreateCxxFieldGEP(b, shellData, self, index, "fld");
             auto* fieldTy = element == std::numeric_limits<unsigned>::max()
-                ? GetType(dsIt->second.StructFields[index])
+                ? GetType(shellData.StructFields[index])
                 : structTy->getElementType(element);
             EmitFullDestructorOverStorage(b, fieldPtr, fieldTy, dtor,
-                                          dsIt->second.StructFields[index].TypeName, true);
+                                          shellData.StructFields[index].TypeName, true);
         }
         b.CreateRetVoid();
         return fn;
@@ -1548,22 +1561,24 @@ void LLVMBackend::EmitCflatOwnedFieldsDestruction(llvm::IRBuilder<>& b,
         auto dsIt = dataStructures.find(typeName);
         if (dsIt == dataStructures.end() || dsIt->second.StructType == nullptr || self == nullptr)
             return;
-        llvm::StructType* structTy = dsIt->second.StructType;
+        const auto& structData = dsIt->second;
+        llvm::StructType* structTy = structData.StructType;
+        const auto& structFields = structData.StructFields;
         std::vector<unsigned> work;
-        for (unsigned i = 0; i < dsIt->second.StructFields.size(); ++i)
+        for (unsigned i = 0; i < structFields.size(); ++i)
         {
-            const auto& f = dsIt->second.StructFields[i];
+            const auto& f = structFields[i];
             if (!f.IsCflatOwned || f.IsAlias || f.IsPadding || f.IsBitfield) continue;
-            const unsigned element = CxxFieldElementIndex(dsIt->second, i);
+            const unsigned element = CxxFieldElementIndex(structData, i);
             if (element == std::numeric_limits<unsigned>::max()) continue;
             work.push_back(i);
         }
         ReverseMemberDestructionOrder(work);
         for (unsigned i : work)
         {
-            const auto& f = dsIt->second.StructFields[i];
-            const unsigned element = CxxFieldElementIndex(dsIt->second, i);
-            auto* fieldPtr = CreateCxxFieldGEP(b, dsIt->second, self, i, "cflat_field");
+            const auto& f = structFields[i];
+            const unsigned element = CxxFieldElementIndex(structData, i);
+            auto* fieldPtr = CreateCxxFieldGEP(b, structData, self, i, "cflat_field");
             auto* fieldTy = structTy->getElementType(element);
             if (f.IsUnique && f.Pointer && !f.ElemPointer && !f.IsArrayView
                 && f.ConstArraySize == 0)
@@ -2522,6 +2537,15 @@ bool LLVMBackend::ClosureCaptureDeepCopyable(const std::string& typeName)
         return true;
     }
 
+// The env clone copies every owned capture; these types refuse that copy (see the lambda capture move).
+bool LLVMBackend::ClosureCaptureHasNoCopy(const std::string& typeName)
+{
+        if (HasCopyOverloadFor(typeName)) return false;
+        if (IsCoreUniqueType(typeName) || HasTypeAnnotation(typeName, "unique")) return true;
+        return HasNonTrivialDestructor(typeName)
+            && (TypeOwnsUniquePointer(typeName) || StructSynthCopyUnsafe(typeName));
+    }
+
 bool LLVMBackend::StructSynthCopyUnsafe(const std::string& typeName) const
 {
         if (typeName == "string" || typeName == "__closure_fat_ptr") return false;
@@ -2668,7 +2692,8 @@ llvm::Function* LLVMBackend::GetOrCreateMemberwiseCopy(const std::string& typeNa
             return it->second;
         auto dsIt = dataStructures.find(typeName);
         if (dsIt == dataStructures.end()) return nullptr;
-        auto* structTy = dsIt->second.StructType;
+        const auto& structData = dsIt->second;
+        auto* structTy = structData.StructType;
         if (structTy == nullptr) return nullptr;
 
         // Refuse before creating IR when a C++ field has no usable copy constructor. The
@@ -2691,7 +2716,8 @@ llvm::Function* LLVMBackend::GetOrCreateMemberwiseCopy(const std::string& typeNa
             if (!copyabilitySeen.insert(fieldType).second) return true;
             auto nested = dataStructures.find(fieldType);
             if (nested == dataStructures.end()) return true;
-            for (const auto& field : nested->second.StructFields)
+            const auto& nestedFields = nested->second.StructFields;
+            for (const auto& field : nestedFields)
             {
                 if (field.Pointer || field.ElemPointer || field.IsArrayView || field.IsSimd
                     || field.IsBitfield || field.IsPadding)
@@ -2702,7 +2728,7 @@ llvm::Function* LLVMBackend::GetOrCreateMemberwiseCopy(const std::string& typeNa
             }
             return true;
         };
-        for (const auto& field : dsIt->second.StructFields)
+        for (const auto& field : structData.StructFields)
         {
             if (field.Pointer || field.ElemPointer || field.IsArrayView || field.IsSimd
                 || field.IsBitfield || field.IsPadding)
@@ -2760,16 +2786,16 @@ llvm::Function* LLVMBackend::GetOrCreateMemberwiseCopy(const std::string& typeNa
         UnwindPartialScope copiedFields(*this);
         // Copy fields into the fresh object; never place a live C++ object representation over
         // a field before its copy constructor starts its lifetime.
-        for (unsigned i = 0; i < dsIt->second.StructFields.size(); ++i)
+        for (unsigned i = 0; i < structData.StructFields.size(); ++i)
         {
-            const auto& f = dsIt->second.StructFields[i];
-            const unsigned element = CxxFieldElementIndex(dsIt->second, i);
+            const auto& f = structData.StructFields[i];
+            const unsigned element = CxxFieldElementIndex(structData, i);
             if (element == std::numeric_limits<unsigned>::max())
             {
                 if (IsForeignNontrivialCxxClass(f.TypeName))
                 {
-                    auto* fieldPtr = CreateCxxFieldGEP(dsIt->second, resultSlot, i, "fld");
-                    auto* sourceFieldPtr = CreateCxxFieldGEP(dsIt->second, sourceSlot, i, "fldsrc");
+                    auto* fieldPtr = CreateCxxFieldGEP(structData, resultSlot, i, "fld");
+                    auto* sourceFieldPtr = CreateCxxFieldGEP(structData, sourceSlot, i, "fldsrc");
                     if (EmitCxxCopyOrMoveConstruct(f.TypeName, fieldPtr, sourceFieldPtr,
                             /*useMove*/ false,
                             std::format("in synthesized copy of struct '{}', field '{}'",
@@ -2779,8 +2805,8 @@ llvm::Function* LLVMBackend::GetOrCreateMemberwiseCopy(const std::string& typeNa
                 }
                 continue;
             }
-            auto* fieldPtr = CreateCxxFieldGEP(dsIt->second, resultSlot, i, "fld");
-            auto* sourceFieldPtr = CreateCxxFieldGEP(dsIt->second, sourceSlot, i, "fldsrc");
+            auto* fieldPtr = CreateCxxFieldGEP(structData, resultSlot, i, "fld");
+            auto* sourceFieldPtr = CreateCxxFieldGEP(structData, sourceSlot, i, "fldsrc");
             auto* fieldTy = structTy->getElementType(element);
             if (f.Pointer || f.ElemPointer || f.IsArrayView || f.IsSimd
                 || f.IsBitfield || f.IsPadding)
@@ -2794,41 +2820,11 @@ llvm::Function* LLVMBackend::GetOrCreateMemberwiseCopy(const std::string& typeNa
                 // independent (FULLY-LIVE contract, in lockstep with the destructor).
                 llvm::Type* elemTy = nullptr;
                 uint64_t n = PeelFixedArrayType(structTy->getElementType(element), elemTy);
-                auto* base = CreateCxxFieldGEP(dsIt->second, resultSlot, i, "fldarr");
-                auto* sourceBase = CreateCxxFieldGEP(dsIt->second, sourceSlot, i, "fldarrsrc");
-                auto* arrayTy = llvm::cast<llvm::ArrayType>(fieldTy);
-                uint64_t arrayIndex = 0;
-                EmitArrayConstructionWalk(base, elemTy, n, f.TypeName, [&](llvm::Value* elemPtr) {
-                    llvm::Value* indices[] = { builder->getInt32(0),
-                        builder->getInt64(arrayIndex++) };
-                    auto* sourceElem = builder->CreateInBoundsGEP(arrayTy, sourceBase, indices);
-                    if (IsForeignNontrivialCxxClass(f.TypeName))
-                    {
-                        EmitCxxCopyOrMoveConstruct(f.TypeName, elemPtr, sourceElem,
-                            /*useMove*/ false,
-                            std::format("in synthesized copy of struct '{}', field '{}'",
-                                        typeName, f.VariableName).c_str(),
-                            {}, false, /*directInit*/ true);
-                        return;
-                    }
-                    if (IsLoweredCFlatOnlyStruct(f.TypeName))
-                    {
-                        EmitLoweredMemberwiseCopy(f.TypeName, elemTy, elemPtr, sourceElem,
-                                                  "in synthesized copy of array field");
-                        return;
-                    }
-                    if (!HasCopyOverloadFor(f.TypeName) && !IsOwningValueType(f.TypeName))
-                    {
-                        builder->CreateStore(builder->CreateLoad(elemTy, sourceElem), elemPtr);
-                        return;
-                    }
-                    NamedVariable elemNV;
-                    elemNV.Storage  = sourceElem;
-                    elemNV.BaseType = elemTy;
-                    elemNV.TypeAndValue.TypeName = f.TypeName;
-                    if (auto* copied = CreateOverloadedFunctionCall("copy", { elemNV }))
-                        builder->CreateStore(copied, elemPtr);
-                });
+                auto* base = CreateCxxFieldGEP(structData, resultSlot, i, "fldarr");
+                auto* sourceBase = CreateCxxFieldGEP(structData, sourceSlot, i, "fldarrsrc");
+                EmitFixedArrayCopyConstruct(f.TypeName, fieldTy, base, sourceBase,
+                    std::format("in synthesized copy of struct '{}', field '{}'",
+                                typeName, f.VariableName).c_str());
                 NoteUnwindArrayPrefix(base, elemTy, builder->getInt64(n), f.TypeName);
                 continue;
             }
@@ -2926,6 +2922,63 @@ llvm::Function* LLVMBackend::GetOrCreateClosureEnvMove()
         b.CreateStore(fresh, slot);
         b.CreateRet(env);
         return fn;
+}
+
+static constexpr const char* kClosureCodeMD = "cflat.closure.code";
+static constexpr const char* kClosureGuardName = "__closure_checked_code";
+
+llvm::Value* LLVMBackend::CheckedClosureCode(llvm::Value* code, const TypeAndValue& closureType)
+{
+        auto* load = llvm::dyn_cast<llvm::ExtractValueInst>(code);
+        if (load == nullptr) return code;
+        if (module->getFunction(kClosureGuardName) == nullptr)
+        {
+            auto* abortFn = GetFunction("__closure_null_call");
+            if (abortFn == nullptr) return code;
+            auto* ptrTy = cflat_llvm::PointerTo(builder->getInt8Ty());
+            auto* type = llvm::FunctionType::get(ptrTy, { ptrTy, ptrTy }, false);
+            auto* guard = llvm::Function::Create(type, llvm::Function::InternalLinkage, kClosureGuardName, *module);
+            guard->addFnAttr(llvm::Attribute::AlwaysInline);
+            auto* entry = llvm::BasicBlock::Create(*context, "entry", guard);
+            auto* nullBB = llvm::BasicBlock::Create(*context, "null", guard);
+            auto* okBB = llvm::BasicBlock::Create(*context, "ok", guard);
+            llvm::IRBuilder<> b(entry);
+            b.CreateCondBr(b.CreateIsNull(guard->getArg(0)), nullBB, okBB,
+                           llvm::MDBuilder(*context).createBranchWeights(1, 1u << 20));
+            b.SetInsertPoint(nullBB);
+            b.CreateCall(abortFn->getFunctionType(), abortFn, { guard->getArg(1) });
+            b.CreateUnreachable();
+            b.SetInsertPoint(okBB);
+            b.CreateRet(guard->getArg(0));
+        }
+        TypeAndValue shown = closureType;
+        shown.VariableName.clear();
+        load->setMetadata(kClosureCodeMD, llvm::MDNode::get(*context,
+            { llvm::MDString::get(*context, SpellTypeForSymbolDump(*this, shown)) }));
+        return code;
+}
+
+void LLVMBackend::InsertClosureNullChecks()
+{
+        auto* guard = module->getFunction(kClosureGuardName);
+        if (guard == nullptr) return;
+        const unsigned kind = context->getMDKindID(kClosureCodeMD);
+        llvm::StringMap<llvm::Constant*> typeNames;
+        for (auto& function : *module)
+            for (auto& block : function)
+                for (auto& inst : llvm::make_early_inc_range(block))
+                {
+                    auto* node = inst.hasMetadataOtherThanDebugLoc() ? inst.getMetadata(kind) : nullptr;
+                    if (node == nullptr) continue;
+                    inst.setMetadata(kind, nullptr);
+                    const llvm::StringRef type = llvm::cast<llvm::MDString>(node->getOperand(0))->getString();
+                    llvm::IRBuilder<> b(inst.getNextNode());
+                    b.SetCurrentDebugLocation(inst.getDebugLoc());
+                    auto*& name = typeNames[type];
+                    if (name == nullptr) name = b.CreateGlobalString(type, "closure_type");
+                    auto* checked = b.CreateCall(guard, { &inst, name }, "checked_code");
+                    inst.replaceUsesWithIf(checked, [&](llvm::Use& use) { return use.getUser() != checked; });
+                }
 }
 
 llvm::Function* LLVMBackend::GenerateClosureCaptureCleanup(const std::string& name, llvm::StructType* capTy,

@@ -785,6 +785,7 @@ LLVMBackend::TypedValue MainListener::ParseEqualityExpression(CFlatParser::Equal
             // An owning-POINTER operand (`makePtr() != nullptr`) is the same shape: the comparison
             // yields a bool, so the pointer cannot escape and the temp is freed at the same point.
             Compiler(ctx)->lastCallReturnsOwned = false;
+            const bool bondedBefore = Compiler(ctx)->lastCallIsBonded;
             std::vector<DeferredMovedRead> lvMovedReads, rvMovedReads;
             auto lv = parseOperand(nextCtxs[0], lvMovedReads);
             StampFloatLiteralIdentity(lv, nextCtxs[0]);
@@ -799,6 +800,17 @@ LLVMBackend::TypedValue MainListener::ParseEqualityExpression(CFlatParser::Equal
                 CxxCallArgumentScope cxxArgumentScope(inCxxCallArgument_, cxxOperatorArgument);
                 return parseOperand(nextCtxs[1], rvMovedReads);
             }();
+            // Comparing a closure yields a bool, so an operand's bond does not reach the result.
+            auto isClosure = [&](const LLVMBackend::TypedValue& operand) {
+                return operand.value != nullptr
+                    && operand.value->getType() == Compiler(ctx)->GetClosureFatPtrType();
+            };
+            if (!bondedBefore && (isClosure(lv) || isClosure(rv)))
+            {
+                Compiler(ctx)->lastCallIsBonded = false;
+                Compiler(ctx)->lastCallBondByAddress = false;
+                Compiler(ctx)->lastCallBondedSources.clear();
+            }
             NormalizeCxxReferenceOperand(ctx, rv);
             // A bit-field beside a scalar is a promoted int operand (C 6.3.1.1p2, clang).
             PromoteBitfieldOperand(Compiler(ctx), lv, rv.value, rv.sourceTypeName);

@@ -108,3 +108,32 @@ Left: the first-pass place set is path-insensitive, so unioning it with the back
 `arf_origin_pointer_repointed_in_loop` (store guarded by `k==1`) - needs path sensitivity, tried and reverted. Still open: copy-carried multi-place
 sets, read-side multi-place pointers (scratch/repro_keep/aliasret7/); parameter / call-result left sides (use-after-free, needs a ruling); `c_store_through_o` is a
 conservative refusal. Corpus scratch/repro_keep/aliasret6/.
+
+## Ruling 2026-12-16 (c02)
+
+RULED 2026-12-16 (Fable, delegated by the maintainer; COMPILER SAFETY - the compiler's own drop-old double-frees; veto open):
+REFUSE an owning store into a field of an alias local - `x.u = <owner>` (and `move`, `new`, a `move` call result) where `x` is the
+alias result of an alias-return call. `x` does not own its interior, so there is no old value it may drop and no owner for the
+new one. Scalar field stores (`x.n = 4`) stay accepted and stay local to `x`. Rejected: promoting `x` to an owner on the first
+owning store (the origin `a` still frees the same block). Test consequence: c02 becomes an err_ leg beside the ALIASRET
+"cannot read 'x' after 'a.u' was reassigned" legs; the fix is `T x = move f(a);` or a store through `a`. Turns a compiling
+program into an error (one that aborts today). NOT decided: stores through a pointer field of `x` (`x.p->u = ...`).
+
+c02, measured 2026-12-16 on master f68c2f7cd (-o): compiles, run rc 133 (abort, double free).
+```cflat
+extern int printf(const char* fmt, ...);
+int dtorCount = 0;
+struct R { int v = 0; ~R() { dtorCount++; } };
+struct T { unique R* u = nullptr; int n = 0; };
+T f(T w) { return w; }
+T mk(int v) { T t = default; t.u = new R(); t.u->v = v; return t; }
+R* nr(int v) { R* r = new R(); r->v = v; return r; }
+extern int main()
+{
+    int got = 0;
+    { T a = mk(1); T x = f(a); x.u = nr(9); got = a.u->v; }
+    printf("got=%d dtors=%d\n", got, dtorCount);
+    return 0;
+}
+```
+With `x.n = 4; got = a.u->v * 10 + a.n;` in place of the store: rc 0, `got=10 dtors=1` (the scalar write stays in `x`).

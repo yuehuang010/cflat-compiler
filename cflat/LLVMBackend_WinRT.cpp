@@ -5314,8 +5314,21 @@ llvm::Value* LLVMBackend::LowerRvalueRefArg(const NamedVariable& arg, const Type
         return LowerAliasByPointerArg(arg, aliasParam);
     }
 
+llvm::Value* LLVMBackend::LendSelfClosure(llvm::Value* value, const TypeAndValue& param,
+                                          const NamedVariable& arg)
+{
+        auto* self = arg.RarePtrs.get().SelfClosureValue;
+        const bool lends = self != nullptr && value == arg.Primary && !param.Pointer && !param.IsAlias
+            && !param.IsMove && !param.IsUnique && !OwningSinkConsumesConcrete(param);
+        if (!lends) return value;
+        UnregisterOwnedClosureTemp(value);
+        lentSelfCopies_.emplace_back(value);
+        return self;
+}
+
 llvm::Value* LLVMBackend::LowerByValueArg(llvm::Value* value, const TypeAndValue& param, const NamedVariable& arg)
 {
+        value = LendSelfClosure(value, param, arg);
         if (arg.IsNullConditionalOwningValue && !param.Pointer && !param.IsAlias
             && (param.IsMove || OwningSinkConsumesConcrete(param)))
         {

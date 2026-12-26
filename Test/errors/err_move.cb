@@ -650,6 +650,69 @@ expect_error("cannot assign owning field 'IdxErrV.s' through 'alias' borrow 'v'"
     }
 }
 
+// The owner-store acceptance (Test/test_list_ownership.cb) does not reach these borrow stores.
+struct IdxErrNest { IdxErrBox inner = default; };
+
+expect_error("cannot assign owning field 'IdxErrV.s' through 'alias' borrow 'r2'") {
+    void idxErrAliasOfAlias()
+    {
+        array<IdxErrV> a = new IdxErrV[2];
+        alias array<IdxErrV> r = a;
+        alias array<IdxErrV> r2 = r;
+        r2[0].s = "x";
+    }
+}
+
+expect_error("cannot assign owning field 'IdxErrV.s' through 'alias' borrow 'n'") {
+    void idxErrAliasNested()
+    {
+        IdxErrNest o = default;
+        o.inner.items = new IdxErrV[2];
+        alias IdxErrNest n = o;
+        n.inner.items[0].s = "x";
+    }
+}
+
+struct IdxErrOp { IdxErrV one = default; alias IdxErrV operator[](alias IdxErrV other) { return other; } };
+struct IdxErrR { int v = 0; };
+struct IdxErrO { unique IdxErrR* p = nullptr; };
+struct IdxErrU { IdxErrO u = default; };
+struct IdxErrOpP { IdxErrU one = default; alias IdxErrU operator[](IdxErrU* other) { return *other; } };
+struct IdxErrW { IdxErrV one = default; };
+
+expect_error("cannot assign owning field 'IdxErrV.s' through 'alias' borrow 'oArg'") {
+    void idxErrOpArg(IdxErrV p)
+    {
+        IdxErrOp oArg = default;
+        oArg[p].s = "x";
+    }
+}
+
+expect_error("cannot assign owning field 'IdxErrV.s' through 'alias' borrow 'oField'") {
+    void idxErrOpField(IdxErrW p)
+    {
+        IdxErrOp oField = default;
+        oField[p.one].s = "x";
+    }
+}
+
+expect_error("cannot assign owning field 'IdxErrV.s' through 'alias' borrow 'oInfer'") {
+    void idxErrOpInferred(IdxErrV p)
+    {
+        IdxErrOp oInfer = default;
+        alias IdxErrV x = p;
+        oInfer[x].s = "x";
+    }
+}
+
+expect_error("cannot assign owning field 'IdxErrU.u' through 'alias' borrow 'oPtr'") {
+    void idxErrOpPtr(IdxErrU p)
+    {
+        IdxErrOpP oPtr = default;
+        oPtr[&p].u = default;
+    }
+}
+
 // A non-owning '?:' join is the SECOND declaration site that marks a local a borrow, and which arm
 // ran is not knowable, so the field spelling is rejected there too - the whole-value `move kj`
 // already was. (A join whose arms DISAGREE on ownership is rejected at the join itself, so the

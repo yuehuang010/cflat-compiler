@@ -99,3 +99,37 @@ move IShape dfl()
 }
 extern int main() { IShape v = dfl(); printf("%d\n", v.area()); delete v; return 0; }
 ```
+
+## Ruling 2026-12-16 (`T* q = o; return q;`)
+
+RULED 2026-12-16 (Fable, delegated by the maintainer; PRECEDENT 2026-08-22 (maintainer) "keep and strengthen guards for ...
+returning a pointer / alias to a frame-local owner"; veto open): REFUSE. A raw pointer whose REACHING store borrows a local owner
+that is destroyed at scope exit (`unique T* o`, an owning struct local) may not be returned, as pointer or as interface, with
+the "borrow of a local owner" text; the walk is the reaching-store one that already refuses `T x; T* q = &x; return q;`. The
+2026-09-24 "laundering via a local stays accepted" line is about C++ reference results and does not cover an owner the compiler
+itself frees. Rejected: accepting it as user responsibility (the release is the compiler's insert). Test consequence: one err_
+leg in Test/errors/err_iface_return_call_borrow.cb; `return o;` and `return move o;` stay accepted. Turns a compiling program
+into an error (one that returns freed memory today). NOT decided: `q` stored into a heap aggregate or a global before the return.
+
+Measured 2026-12-16 on master f68c2f7cd (-o):
+```cflat
+extern int printf(const char* fmt, ...);
+struct Th { int v = 3; ~Th() { v = -1; } };
+Th* f1() { unique Th* o = new Th(); Th* q = o; return q; }     // accepted today; main prints 4 (freed memory), expected 3
+Th* f2() { unique Th* o = new Th(); return o; }                // accepted, prints 3
+Th* f3() { Th x; Th* q = &x; return q; }                       // rc 1 "cannot return the address of a local through 'q' ..."
+extern int main() { Th* p = f1(); printf("%d\n", p->v); return 0; }
+```
+
+## After OWNRET (2026-12-16, review repros in scratch/repro_keep/ownret/rev/r1/p/ and p4/)
+
+- p08b_giveup14 (step cap): the walk gives up and ACCEPTS when a function's path states pass 2048 + 4 per block; p08b itself is refused now (facts on values no later test reads are dropped), but about 11+ independent two-way tests on values a later test re-reads, before the return, still reach the cap.
+- p07_innerscope (owner freed before the return): `{ unique Th* o = new Th(); q = o; } return q;` is accepted; the inner scope's destructor frees o before the return and the walk only asks about owners live at the return.
+- `o = nullptr;` / `o = new Th();` on a unique local after `q = o;`: accepted, but the store frees what q points to; the walk counts the store as ending the borrow.
+- c01_rebound_false (c02 hole): `T x = f(a); if (zero == 1) { x = mk(3); } x.u = nr(9);` is accepted (a copy re-bound on some path counts as owning) and frees a.u.
+- c02_nullstore (c02 hole): `T x = f(a); x.u = nullptr;` is accepted and frees a.u (no ruling for the null store yet).
+- c03_ptr_to_copy (c02 hole): `T x = f(a); T* px = &x; px->u = nr(9);` is accepted; the store through a pointer to the alias copy is not seen.
+- Shared budget starvation (review 2026-12-16, master accepts too): walks run in return order on one function budget, so an expensive
+  walk for a safe return (o1 followed through 14 independent tests, ~16k states) spends it and a cheap unsafe `return q2` a few blocks
+  from the entry is accepted. Repro scratch/repro_keep/ownret/rev/r1/p4/n12_starve.cb (control n12c_starvectl.cb, refused). Fix: a
+  minimum share per origin, or let each walk finish the returns it reaches within a few steps.

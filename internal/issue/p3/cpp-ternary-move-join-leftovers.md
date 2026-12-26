@@ -144,3 +144,41 @@ by-value params) all match clang and master now - no code change. Still open: au
 from clang; needs the tuple-element-destination-before-inference design) and `_ = move w.lu` on a [cpp] field (cflat v0 0/0/0/2,
 clang v-1 0/0/1/2) - proposed rule for a ruling: materialize and destroy the moved temporary, leaving the field moved-from, as for a
 local. Table: scratch/repro_keep/ternres/scratch/briefs/ternres_report.md.
+
+## Rulings 2026-12-16 (Fable, delegated by the maintainer; the three items still marked "needs a ruling")
+
+1. Conversion-operator join `return k ? px : PC(y);`: already RULED 2026-11-23 (stays refused); nothing added, the veto is open.
+
+2. `_ = move w.lu` on a `[cpp]` struct field. PROPOSED 2026-12-16 (Fable, PRECEDENT 2026-09-27 rule A (maintainer) "a struct with
+C++ fields is lowered like C++: member-wise specials"): move-construct a temporary through the member-wise move constructor,
+destroy it at once, leave the field in the C++ moved-from state and destroy it once with its owner - clang's `v=-1, 0/0/1/2`.
+Left as a question because it narrows the 2026-10-31 maintainer ruling "value-type destructors ALWAYS run on the zero-filled
+source", which is what master does here (`v0, 0/0/0/2; lu=2`): the `[cpp]` struct's own destructor and its C++ member's destructor
+both run a second time on zeroed bytes. Question: "`_ = move w.lu;` where `lu` is a `[cpp] struct` holding a C++ class: today
+CFlat destroys the field now, zero-fills it, and runs both destructors again on the zeroed object at scope end (C++ member
+destructor on an object that was never re-constructed). clang's twin `{ auto t = std::move(w.lu); }` moves out, destroys the
+temporary, and destroys the moved-from field once. Rust has no twin (a moved field is not dropped). (A) `[cpp]` structs follow
+clang: 1 move, 2 destructors, field reads as moved-from (Recommended). (B) Keep the zero-fill rule for every CFlat-declared
+struct. Not in question: native structs (2026-10-31 stands), and a plain C++ class field, which already follows clang."
+Measured 2026-12-16 on master f68c2f7cd for a C++ class field of a NATIVE struct (`struct W { h9.C lu = h9.C(0); }`, counting
+class h9::C): `_ = move w.lu;` gives ctor/copy/move/dtor 0/0/1/1 at the statement and 0/0/0/1 at scope end = clang.
+
+3. A native CFlat struct place leaf under a member access, `cft((j ? MkN(4) : nl).a)`. PROPOSED 2026-12-16 (Fable, PRECEDENT
+2026-09-21 #1 (maintainer) "a ternary collapses to the selected arm", extended from two lvalues to a prvalue + a place): ACCEPT,
+each arm meaning what it means written alone - the prvalue arm's member is moved out and the temporary destroyed, the place arm's
+member is read in place; no whole-struct temporary copy of the place arm. Left as a question because the refusal is the
+2026-09-03 maintainer ruling "a mixed owning / borrow `?:` join is a compile error". Question: "`struct N { CppClass a; }`,
+`N nl;`, `take((j ? MkN(4) : nl).a)` with `take(CppClass)`: today refused ('?:' arms handle ownership differently). clang
+copies `nl` into a temporary N and moves `.a` out of it. (A) Accept with selected-arm meaning: `MkN(4).a` or `nl.a` as if
+written alone (Recommended; one copy fewer than clang on the place arm). (B) Accept with clang's counts (whole-N temporary).
+(C) Keep refusing; the user writes an `if`. Specific to a member read of a join of one temporary and one named struct;
+pointer joins (unique vs raw) stay refused either way."
+Measured 2026-12-16 on master f68c2f7cd, counting class C (ctor/copy/move/dtor), `struct N { h9.C a = h9.C(0); }`:
+join `cft((j ? MkN(4) : nl).a)` rc 1 "the '?:' arms handle ownership differently: 'MkN(4)' owns its value, and 'nl' only uses an
+existing value ..."; alone `cft(MkN(4).a)` r=4 2/0/1/3; alone `cft(nl.a)` r=90 1/1/0/2. clang++ -std=c++20: join j=true r=4
+2/0/1/3, join j=false r=90 1/1/1/3, alone forms 2/0/1/3 and 1/1/0/2.
+
+## Cast join through a parenthesised deref (after TERNCAST, box 22)
+`M* pc = &c; (*pc).w = (W)(j == 1 ? a.w : b.w);` (W { D d }, D with copy()) still double-frees, master too. `pc.w = (W)(...)` and
+`c.w = (W)(...)` are fixed: the TERNCAST cast check finds the destination by its leading variable name, and `(*pc)` has none.
+Probe: scratch/repro_keep/terncast/rev/tc/ (p.sh prelude).

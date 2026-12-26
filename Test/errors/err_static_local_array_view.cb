@@ -6,15 +6,6 @@ struct LambdaEscapeBox { int n = default; };
 Lambda<int()> lambdaEscapeGlobal = default;
 
 expect_error("cannot store a lambda with a by-reference capture") {
-    int triggerGlobalLambdaEscape() {
-        LambdaEscapeBox b = LambdaEscapeBox();
-        b.n = 11;
-        lambdaEscapeGlobal = () => { return b.n; };
-        return 0;
-    }
-}
-
-expect_error("cannot store a lambda with a by-reference capture") {
     int triggerStaticLambdaEscape() {
         LambdaEscapeBox b = LambdaEscapeBox();
         b.n = 22;

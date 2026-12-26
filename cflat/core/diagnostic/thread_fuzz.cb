@@ -43,14 +43,14 @@ struct __FuzzTLS {
 thread_local __FuzzTLS __fuzz_tls = default;
 
 // splitmix64 (mirrors core/random.cb). Advances the per-thread state and returns
-// a scrambled draw. Constants are the signed i64 equivalents of the unsigned
+// a scrambled draw. Mixing is in u64 so the shifts are logical. Constants are the signed i64 equivalents of the unsigned
 // golden-ratio increment and the two avalanche multipliers.
 i64 __fuzz_splitmix64(__FuzzTLS* s) {
     s->rng += -7046029254386353131;   // +0x9e3779b97f4a7c15
-    i64 z = s->rng;
-    z = (z ^ (z >> 30)) * -4658895347498068487;   // *0xbf58476d1ce4e5b9
-    z = (z ^ (z >> 27)) * -7769279635992552469;   // *0x94d049bb133111eb
-    return z ^ (z >> 31);
+    u64 z = (u64)s->rng;
+    z = (z ^ (z >> 30)) * -4658895280553007687;   // *0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * -7723592293110705685;   // *0x94d049bb133111eb
+    return (i64)(z ^ (z >> 31));
 }
 
 // The hook. Called from arbitrary threads at every sched-point. 'site' is a small

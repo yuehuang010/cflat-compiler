@@ -48,3 +48,21 @@ constructor builds a temporary and copies it into x, so an address taken in a fi
 anonymous member `&o.as_int`) or a C++ member ctor storing `this` inside a native aggregate points at the dead temporary. In-place
 default construction (sret / destination slot) fixes both. Legs that pin only value-at-default / non-null until then:
 Test/test_basic.cb TFieldInitMemberAddress*, Test/test_c_interop.cb TFieldInitAnonAddr.
+
+## Optimized builds print garbage for the plainest shape (2026-12-16, box 22)
+
+`struct FA { int* p = &v; int v = 3; }; FA a = default; printf("%d\n", *a.p);` prints 3 without `-O` (the dead frame is still intact) and
+garbage at `-O1` / `-O2`, for a local and for `new FA()`. `Test/test_basic.cb -O2` stops with rc 133 after "typed local self address
+initializer" for the same reason, so that fixture cannot run optimized until this lands.
+
+Probe of `p == &obj.v` (0 = dangling) on f0fcc096d - every row is 0: field default, struct and class with a ctor body, with a dtor, as a
+nested field, as array elements, each for a local and for `new`. Storing `this` in a global keeps the dead frame too, for a local and for `new`.
+
+```cflat
+import "cruntime.cb";
+void* last = nullptr;
+struct E { int v = 3; E() { last = (void*)this; } };
+extern int main() { E* he = new E(); printf("%d\n", last == (void*)he); delete he; return 0; }   // prints 0, C++ prints 1
+```
+
+The scope for construction therefore has to include a struct whose only "constructor" is a field default that takes an address.

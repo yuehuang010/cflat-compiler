@@ -7,6 +7,7 @@
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Dominators.h>
+#include <llvm/ADT/SCCIterator.h>
 #include <llvm/IR/CFG.h>
 #include <unordered_set>
 #include <limits>
@@ -162,6 +163,40 @@ bool LLVMBackend::IsCoreUniqueReleaseResult(const llvm::Value* value) const
         const FunctionSymbol* sym = callee != nullptr ? FindSymbolForFunction(callee) : nullptr;
         return sym != nullptr && sym->IsMethod && sym->SourceName == "release"
             && !sym->Parameters.empty() && IsCoreUniqueType(sym->Parameters.front().TypeName);
+    }
+
+const LLVMBackend::FunctionSymbol* LLVMBackend::CoreUniqueMethod(const llvm::CallBase* call) const
+{
+        const llvm::Function* callee = call != nullptr ? call->getCalledFunction() : nullptr;
+        const auto* sym = callee != nullptr ? FindSymbolForFunction(callee) : nullptr;
+        return sym != nullptr && sym->IsMethod && !sym->Parameters.empty()
+            && IsCoreUniqueType(sym->Parameters.front().TypeName) ? sym : nullptr;
+}
+
+LLVMBackend::ReceiverEffect LLVMBackend::CallReceiverEffect(const llvm::CallBase* call) const
+{
+        const llvm::Function* callee = call != nullptr ? call->getCalledFunction() : nullptr;
+        if (callee == nullptr || call->arg_size() == 0) return {};
+        auto objectOf = [&](const std::string& name) -> llvm::Type* {
+            auto it = dataStructures.find(name);
+            return it != dataStructures.end() ? it->second.StructType : nullptr;
+        };
+        if (const auto* sym = CoreUniqueMethod(call))
+            return { objectOf(sym->Parameters.front().TypeName), sym->SourceName != "get" && sym->SourceName != "valid"
+                && sym->SourceName != "operator!" && sym->SourceName != "operator->" };
+        for (const auto& [name, destructor] : fullDestructorCache_)
+            if (destructor == callee) return { objectOf(name), true };
+        for (const auto& [name, data] : dataStructures)
+            if (data.Destructor == callee) return { data.StructType, true };
+        return {};
+    }
+
+std::optional<bool> LLVMBackend::CoreUniqueNullTest(const llvm::CallBase* call) const
+{
+        const auto* sym = CoreUniqueMethod(call);
+        if (sym != nullptr && sym->SourceName == "valid") return true;
+        if (sym != nullptr && sym->SourceName == "operator!") return false;
+        return std::nullopt;
     }
 
 bool LLVMBackend::IsCxxReferenceAliasArm(const llvm::Value* value) const
@@ -364,6 +399,7 @@ void LLVMBackend::BindNullCoalesceFallbackAssignment(llvm::Value* joined, llvm::
         auto* current = builder->CreateLoad(ptrTy, fallback.Slot, "coalesce.assign.cur");
         EmitOwningPtrCleanup(owner, current, nullptr);
         builder->CreateStore(current, ownerSlot);
+        owner.BindOrder = owner.DeclSequence;
         stackNamedVariable[frameIndex].namedVariable[name] = std::move(owner);
         fallbackOwnerGates_.push_back({ destSlot, init, true });
         // q holds the join, which it never owns: its own flag-gated releases must skip it.
@@ -1415,7 +1451,7 @@ void LLVMBackend::RecordPendingReturnDangleCheck(llvm::AllocaInst* slot,
 
 void LLVMBackend::RecordPendingReachingSlotCheck(PendingReturnDangleCheck check)
 {
-        if (check.Slot == nullptr || check.Block == nullptr || check.Block->getParent() == nullptr) return;
+        if ((check.Slot == nullptr && !check.OwnerStillHolds) || check.Block == nullptr || check.Block->getParent() == nullptr) return;
         llvm::Function* fn = check.Block->getParent();
         check.Fn = fn;
         check.ReturnedLoad = nullptr;
@@ -1560,6 +1596,23 @@ void LLVMBackend::RecordPendingNullIfaceDispatch(const NullIfaceDispatchSite& si
             { gbase, anchorInst, gVarName, site.MemberName, ifaceName, site.IsField,
               site.Line, site.Col, gpath });
     }
+
+void LLVMBackend::RecordPendingNullClosure(NullSlotRole role, const std::string& name, llvm::Value* load,
+                                           int line, int col)
+{
+        auto* read = llvm::dyn_cast_or_null<llvm::LoadInst>(load);
+        if (read == nullptr || name.empty() || line <= 0 || read->getParent() == nullptr) return;
+        auto* slot = llvm::dyn_cast<llvm::AllocaInst>(read->getPointerOperand());
+        if (slot == nullptr || slot->getFunction() != read->getFunction()) return;
+        PendingNullIfaceDispatch record;
+        record.Base = slot;
+        record.Anchor = read;
+        record.VarName = name;
+        record.Line = line;
+        record.Col = col;
+        record.Role = role;
+        pendingNullIfaceDispatch_[read->getFunction()].push_back(std::move(record));
+}
 
 void LLVMBackend::DiscardPendingNullIfaceDispatch(llvm::Function* F)
 {
@@ -2748,6 +2801,9 @@ bool LLVMBackend::IsOutsideOwnFlagControlPath(const NamedVariable& namedVar) con
             && std::equal(ownFlagControlPath_.begin(), ownFlagControlPath_.end(), joinPath.begin());
 }
 
+// The escape count of a block a slot holds as a borrow: far from zero, so no holder's release frees it.
+static constexpr int32_t kBorrowedEscapeCount = INT32_MIN / 2;
+
 void LLVMBackend::SetVariableOwning(const std::string& varName, bool value)
 {
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
@@ -2773,7 +2829,10 @@ void LLVMBackend::SetVariableOwning(const std::string& varName, bool value)
                 auto* flag = it->second.OwnFlag;
                 if (it->second.OwnFlagActive && flag != nullptr && IsInsertBlockLive()
                     && flag->getFunction() == builder->GetInsertBlock()->getParent())
-                    builder->CreateStore(builder->getInt1(value), flag);
+                {
+                    if (value) MarkSlotOwned(it->second);
+                    else builder->CreateStore(builder->getInt1(false), flag);
+                }
                 return;
             }
         }
@@ -2851,7 +2910,7 @@ void LLVMBackend::SetVariableOwnFlagValue(const std::string& varName, bool mayOw
                 && namedVar.OwnFlag->getFunction() == builder->GetInsertBlock()->getParent())
             {
                 namedVar.OwnFlagActive = true;
-                builder->CreateStore(value, namedVar.OwnFlag);
+                StoreSlotOwnFlag(namedVar, value);
             }
             return;
         }
@@ -2915,8 +2974,7 @@ void LLVMBackend::GateOwnFlagAdoption(const NamedVariable& nv, llvm::Value* stor
         }
         NoteOwnSlotLeavingLoad(ld);
         ownAdoptGates_.push_back({ src, dest, init, ld });
-        builder->CreateStore(builder->CreateLoad(builder->getInt1Ty(), gateSlot, "own.adopt"),
-                             nv.OwnFlag);
+        StoreSlotOwnFlag(nv, builder->CreateLoad(builder->getInt1Ty(), gateSlot, "own.adopt"));
     }
 
 const LLVMBackend::NamedVariable* LLVMBackend::FindMovedIfaceOwner(const llvm::Value* fatValue,
@@ -3053,7 +3111,7 @@ void LLVMBackend::RearmParamOwner(const std::string& name)
         // Re-owned: the suppression is spent (a stale flag let the return path free the returned value).
         if (nv->BorrowSuppressedOwner) { nv->IsOwning = true; nv->BorrowSuppressedOwner = false; }
         if (IsInsertBlockLive() && nv->OwnFlag->getFunction() == builder->GetInsertBlock()->getParent())
-            builder->CreateStore(builder->getInt1(true), nv->OwnFlag);
+            MarkSlotOwned(*nv);
     }
 
 LLVMBackend::NamedVariable* LLVMBackend::FindAdoptingPointerParam(const llvm::Value* storage)
@@ -3099,7 +3157,7 @@ void LLVMBackend::AdoptOwnedStoreIntoParam(NamedVariable& nv)
         nv.IsBorrowed = false;
         nv.BorrowedOrigin.clear();
         if (IsInsertBlockLive() && nv.OwnFlag->getFunction() == builder->GetInsertBlock()->getParent())
-            builder->CreateStore(builder->getInt1(true), nv.OwnFlag);
+            MarkSlotOwned(nv);
     }
 
 void LLVMBackend::ReleaseParamAdoptionForCapture(const std::string& name)
@@ -3140,7 +3198,7 @@ void LLVMBackend::ArmSuppressedOwnFlag(const std::string& name)
         if (nv == nullptr || !nv->BorrowSuppressedOwner || !nv->OwnFlagActive || nv->OwnFlag == nullptr
             || !IsInsertBlockLive()
             || nv->OwnFlag->getFunction() != builder->GetInsertBlock()->getParent()) return;
-        builder->CreateStore(builder->getInt1(true), nv->OwnFlag);
+        MarkSlotOwned(*nv);
     }
 
 bool LLVMBackend::OwnRestOfBlockAfterCrossBlockStore(llvm::Value* storage, size_t frameIndex)
@@ -3199,6 +3257,18 @@ void LLVMBackend::RestoreScopedOwnedRebinds(StackState& frame)
         frame.scopedOwnedRebinds.clear();
     }
 
+// The slot now holds a new block, owned when `owns`: an owned block has one holder, so its field-escape
+// count starts again at one; a borrowed one parks the count so no holder's release frees it.
+void LLVMBackend::StoreSlotOwnFlag(const NamedVariable& nv, llvm::Value* owns)
+{
+        builder->CreateStore(owns, nv.OwnFlag);
+        if (auto* count = nv.RarePtrs.get().RefCountStorage; count != nullptr)
+            builder->CreateStore(builder->CreateSelect(owns, builder->getInt32(1),
+                                                       builder->getInt32(kBorrowedEscapeCount)), count);
+    }
+
+void LLVMBackend::MarkSlotOwned(const NamedVariable& nv) { StoreSlotOwnFlag(nv, builder->getInt1(true)); }
+
 void LLVMBackend::EmitOwnedPtrRelease(const NamedVariable& namedVar, llvm::Value* replacement,
                                       llvm::Value* rhsOwnerSlot, bool rhsBorrowedParam)
 {
@@ -3245,12 +3315,11 @@ void LLVMBackend::EmitOwnedPtrRelease(const NamedVariable& namedVar, llvm::Value
             if (auto* read = llvm::dyn_cast<llvm::LoadInst>(user); read != nullptr && !priorReads.contains(user))
                 read->setMetadata("cflat.own-release-read", llvm::MDNode::get(*context, {}));
         RetargetStraightLineBlockFacts(preBlock, builder->GetInsertBlock());
-        // An aliased old block is neither released nor disowned (the pre-existing scope-exit
-        // behaviour), except that a provable stack address or null is never owned.
+        // The flag guards the block the slot holds NOW. A fresh or moved block sets it after this; any other
+        // replacement is a borrow, so an old block that stayed aliased leaks instead of passing its flag on.
         const bool rhsNotHeap = llvm::isa<llvm::ConstantPointerNull>(replacement)
             || IsProvableNonHeapAddress(replacement) || rhsBorrowedParam;
-        llvm::Value* aliasedFlag = rhsNotHeap ? builder->getInt1(false) : static_cast<llvm::Value*>(owned);
-        llvm::Value* next = builder->CreateSelect(gate, builder->getInt1(false), aliasedFlag);
+        llvm::Value* next = builder->getInt1(false);
         // A borrow of an owning local: disown while that owner still holds (and owns) the block;
         // otherwise the round-1 rule (never adopt a block that may be moved or still aliased).
         const NamedVariable* owner = rhsOwnerSlot != nullptr && !rhsNotHeap
@@ -3350,7 +3419,8 @@ void LLVMBackend::EmitOwnedPtrRelease(const NamedVariable& namedVar, llvm::Value
         if (namedVar.RarePtrs.get().RefCountStorage != nullptr)
         {
             auto* count = builder->CreateLoad(builder->getInt32Ty(), namedVar.RarePtrs.get().RefCountStorage);
-            builder->CreateStore(builder->CreateSelect(same, count, builder->getInt32(1)),
+            // A borrowed replacement never counts down to its own release; MarkSlotOwned restarts it.
+            builder->CreateStore(builder->CreateSelect(same, count, builder->getInt32(kBorrowedEscapeCount)),
                                  namedVar.RarePtrs.get().RefCountStorage);
         }
     }
@@ -3429,6 +3499,16 @@ std::vector<const llvm::Instruction*> LLVMBackend::OwnedSlotAliasPoints(
         return points;
     }
 
+// `t = t->next`: v reads a raw field out of the block that `root` (a load of the slot) points at. The
+// store site marks the read only when releasing that block cannot free what the field points at.
+static bool FieldReadOfBlock(const llvm::Value* v, const llvm::LoadInst* root)
+{
+        auto* read = llvm::dyn_cast<llvm::LoadInst>(v);
+        auto* field = read != nullptr ? llvm::dyn_cast<llvm::GetElementPtrInst>(read->getPointerOperand()) : nullptr;
+        return field != nullptr && field->getPointerOperand() == root
+            && read->getMetadata("cflat.own-walk") != nullptr;
+}
+
 bool LLVMBackend::OwnedSlotLoadEscapes(const llvm::LoadInst* root, const llvm::AllocaInst* slot)
 {
         llvm::SmallPtrSet<const llvm::Value*, 16> visited;
@@ -3449,7 +3529,7 @@ bool LLVMBackend::OwnedSlotLoadEscapes(const llvm::LoadInst* root, const llvm::A
                 {
                     if (st->getValueOperand() != v) continue;       // writing THROUGH the block
                     // `p = p` stores the slot's own value back; any other destination aliases.
-                    if (v == root && st->getPointerOperand() == slot) continue;
+                    if (st->getPointerOperand() == slot && (v == root || FieldReadOfBlock(v, root))) continue;
                     return true;
                 }
                 if (const auto* ld = llvm::dyn_cast<llvm::LoadInst>(inst))
@@ -3570,6 +3650,7 @@ bool LLVMBackend::CollectOrphanCopySlots(const llvm::AllocaInst* owner, const ll
 
 void LLVMBackend::ResolveOwnedReleaseGates()
 {
+        ResolveChainKeptReleases();
         // '??' fallback owners first: a bound owner is released only when no copy of its declared
         // pointer escapes (a return, a store, a retaining callee). Otherwise it stays leaked.
         std::vector<FallbackOwnerGate> fallbacks;
@@ -3745,16 +3826,499 @@ void LLVMBackend::ClearOwnFlag(const std::string& varName)
         }
     }
 
+size_t LLVMBackend::FrameObjectDepth(const llvm::AllocaInst* storage) const
+{
+        const auto* nv = FindVariableByStorage(storage);
+        if (nv == nullptr) return 0;
+        // A constructor builds its object in a frame slot registered as `this`; the object outlives the body.
+        const bool constructedSelf = nv->TypeAndValue.Pointer && storage->getAllocatedType()->isStructTy();
+        return constructedSelf ? 0 : nv->DeclarationScopeDepth;
+}
+
 size_t LLVMBackend::StorageOwnerDepth(const llvm::Value* destination) const
 {
         const llvm::Value* root = destination == nullptr ? nullptr : destination->stripPointerCasts();
         while (const auto* gep = llvm::dyn_cast_or_null<llvm::GetElementPtrInst>(root))
             root = gep->getPointerOperand()->stripPointerCasts();
-        const auto* nv = llvm::isa_and_nonnull<llvm::AllocaInst>(root) ? FindVariableByStorage(root) : nullptr;
-        return nv != nullptr ? nv->DeclarationScopeDepth : 0;
+        const auto* slot = llvm::dyn_cast_or_null<llvm::AllocaInst>(root);
+        return slot != nullptr ? FrameObjectDepth(slot) : 0;
 }
 
-void LLVMBackend::WithholdCallRelayedOwners(llvm::Value* result, size_t destinationDepth, const TypeAndValue& resultType)
+// The object an address lies in: pointer casts and element steps stripped.
+static const llvm::Value* AddressedObject(const llvm::Value* address)
+{
+        const llvm::Value* root = address->stripPointerCasts();
+        while (const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(root))
+            root = gep->getPointerOperand()->stripPointerCasts();
+        return root;
+}
+
+bool LLVMBackend::ReturnsOnlyItsArguments(const llvm::Function* fn, std::set<unsigned>& indexes, int depth) const
+{
+        const auto* symbol = fn == nullptr || depth > 6 ? nullptr : FindSymbolForFunction(fn);
+        // Core bodies are only present on a cold cache, so they are never read.
+        if (symbol == nullptr || symbol->IsCxx || symbol->IsCoreLibraryFunction || symbol->Recipe.hasLowering
+            || fn->isDeclaration() || fn == currentFunction || !fn->getReturnType()->isPointerTy()) return false;
+        std::vector<const llvm::Value*> values;
+        for (const auto& block : *fn)
+        {
+            const auto* terminator = cflat_llvm::GetTerminatorOrNull(&block);
+            if (terminator == nullptr) return false;
+            if (const auto* ret = llvm::dyn_cast<llvm::ReturnInst>(terminator)) values.push_back(ret->getReturnValue());
+        }
+        std::unordered_set<const llvm::Value*> seen;
+        while (!values.empty())
+        {
+            const llvm::Value* value = AddressedObject(values.back());
+            values.pop_back();
+            if (llvm::isa<llvm::ConstantPointerNull>(value) || !seen.insert(value).second) continue;
+            if (const auto* argument = llvm::dyn_cast<llvm::Argument>(value))
+                indexes.insert(argument->getArgNo());
+            else if (const auto* phi = llvm::dyn_cast<llvm::PHINode>(value))
+                values.insert(values.end(), phi->value_op_begin(), phi->value_op_end());
+            else if (const auto* select = llvm::dyn_cast<llvm::SelectInst>(value))
+                values.insert(values.end(), { select->getTrueValue(), select->getFalseValue() });
+            else if (const auto* call = llvm::dyn_cast<llvm::CallBase>(value))
+            {
+                std::set<unsigned> forwarded;
+                if (!ReturnsOnlyItsArguments(call->getCalledFunction(), forwarded, depth + 1)) return false;
+                for (unsigned index : forwarded)
+                {
+                    if (index >= call->arg_size()) return false;
+                    values.push_back(call->getArgOperand(index));
+                }
+            }
+            else
+            {
+                // Only a read of a local pointer whose every write is visible can be traced further.
+                const auto* load = llvm::dyn_cast<llvm::LoadInst>(value);
+                const auto* slot = load == nullptr ? nullptr : llvm::dyn_cast<llvm::AllocaInst>(load->getPointerOperand());
+                if (slot == nullptr || !slot->getAllocatedType()->isPointerTy()) return false;
+                for (const llvm::User* user : slot->users())
+                {
+                    if (llvm::isa<llvm::LoadInst>(user)) continue;
+                    const auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
+                    if (store == nullptr || store->getPointerOperand() != slot) return false;
+                    values.push_back(store->getValueOperand());
+                }
+            }
+        }
+        return !indexes.empty();
+}
+
+bool LLVMBackend::ReturnsElementStoredByValue(const llvm::Function* fn) const
+{
+        const auto* symbol = fn != nullptr ? FindSymbolForFunction(fn) : nullptr;
+        if (symbol == nullptr || !symbol->IsMethod || !symbol->ReturnsAlias || symbol->Parameters.empty()) return false;
+        const TypeAndValue& element = symbol->ReturnType;
+        const std::string& container = symbol->Parameters[0].TypeName;
+        // Only core templates are known to own their buffer; a user container may view foreign storage.
+        if (element.Pointer || element.IsArrayView || element.IsInterface
+            || gts.coreGenericTemplates.count(std::string(MangledBase(container))) == 0) return false;
+        // A container keeps a buffer of its element type; a cursor into another container does not.
+        auto layout = dataStructures.find(container);
+        return layout != dataStructures.end()
+            && std::ranges::any_of(layout->second.StructFields, [&](const auto& field) {
+                return field.TypeName == element.TypeName && field.ValuePointerDepth() == 1 && !field.IsArrayView; });
+}
+
+bool LLVMBackend::HoldsNoAddress(const llvm::Value* value, int depth) const
+{
+        if (!TypeHoldsPointer(value->getType())) return true;
+        if (const auto* constant = llvm::dyn_cast<llvm::Constant>(value))
+        {
+            if (constant->isNullValue() || llvm::isa<llvm::UndefValue>(constant)) return true;
+            return !constant->getType()->isPointerTy()
+                && std::ranges::all_of(constant->operands(), [&](const llvm::Use& part) {
+                    return HoldsNoAddress(part.get(), depth); });
+        }
+        // A default value: the callee builds it in one frame slot and only ever writes such values into it.
+        const auto* call = llvm::dyn_cast<llvm::CallBase>(value);
+        const llvm::Function* callee = call != nullptr && depth < 6 ? call->getCalledFunction() : nullptr;
+        const auto* symbol = callee != nullptr ? FindSymbolForFunction(callee) : nullptr;
+        if (symbol == nullptr || symbol->IsCxx || symbol->IsCoreLibraryFunction || callee->isDeclaration()
+            || callee == currentFunction) return false;
+        for (const auto& block : *callee)
+        {
+            const auto* terminator = cflat_llvm::GetTerminatorOrNull(&block);
+            if (terminator == nullptr) return false;
+            const auto* ret = llvm::dyn_cast<llvm::ReturnInst>(terminator);
+            if (ret == nullptr) continue;
+            if (ret->getReturnValue() == nullptr) return false;
+            if (HoldsNoAddress(ret->getReturnValue(), depth + 1)) continue;
+            const auto* load = llvm::dyn_cast<llvm::LoadInst>(ret->getReturnValue());
+            const auto* slot = load == nullptr ? nullptr : llvm::dyn_cast<llvm::AllocaInst>(load->getPointerOperand());
+            if (slot == nullptr) return false;
+            std::vector<const llvm::Value*> addresses{ slot };
+            while (!addresses.empty())
+            {
+                const llvm::Value* address = addresses.back();
+                addresses.pop_back();
+                for (const llvm::User* user : address->users())
+                {
+                    if (llvm::isa<llvm::LoadInst>(user)) continue;
+                    if (llvm::isa<llvm::GEPOperator>(user)) { addresses.push_back(user); continue; }
+                    const auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
+                    if (store == nullptr || store->getPointerOperand() != address
+                        || !HoldsNoAddress(store->getValueOperand(), depth + 1)) return false;
+                }
+            }
+        }
+        return true;
+}
+
+/*
+ * The objects `destination` may lie in, followed through visible writes only. A bound is given only on proof
+ * that every one of them dies with a local; whatever is not proven outlives every local (0), so the block
+ * leaks instead of being freed under the destination.
+ * With `site` (the walk is over, the scopes are gone) the writes that can come round to it are judged again;
+ * `anyOrder` judges every write in the function instead, a cheap first answer that never proves too much.
+ */
+size_t LLVMBackend::ChainDestinationDepth(const llvm::Value* destination, ChainBindings& bindings,
+                                          const llvm::Instruction* site, bool anyOrder) const
+{
+        // A local's own storage, or the heap block an owning pointer local releases; offset -1 = not known.
+        struct Place
+        {
+            const llvm::AllocaInst* slot;
+            bool ownedBlock;
+            int64_t offset;
+            bool operator<(const Place& other) const
+            {
+                return std::tie(slot, ownedBlock, offset) < std::tie(other.slot, other.ownedBlock, other.offset);
+            }
+        };
+        using Places = std::set<Place>;
+        const llvm::DataLayout& layout = module->getDataLayout();
+        std::map<const llvm::Value*, Places> known;
+        std::unordered_set<const llvm::Value*> visited;
+        bool proven = true;
+        bool grew = true;
+        int round = 0;
+        std::function<const Places&(const llvm::Value*)> rootPlaces;
+        auto bindingOf = [&](const llvm::AllocaInst* slot) -> const ChainBinding& {
+            auto [it, first] = bindings.try_emplace(slot);
+            // A local the walk did not trace the destination through: nothing is known about it any more.
+            if (first) it->second.Unknown = site != nullptr;
+            if (it->second.Unknown) proven = false;
+            if (!first || site != nullptr) return it->second;
+            it->second.ObjectDepth = FrameObjectDepth(slot);
+            if (const auto* nv = FindVariableByStorage(slot))
+            {
+                it->second.Named = true;
+                it->second.Depth = nv->DeclarationScopeDepth;
+                it->second.OwnFlag = nv->OwnFlag;
+                it->second.OwnsBlock = (nv->IsOwning || nv->IsNewAllocated) && slot->getAllocatedType()->isPointerTy();
+                it->second.OwnsArgument = nv->TypeAndValue.IsMove && !nv->AdoptedParamOwner;
+            }
+            return it->second;
+        };
+        // Blocks from which `site` is reached with nothing writing `slot` whole in between (its declaration, a new
+        // value); mapped to the write that ends the path inside the block, or null for all of it.
+        using Reach = std::unordered_map<const llvm::BasicBlock*, const llvm::StoreInst*>;
+        std::unordered_map<const llvm::AllocaInst*, Reach> reaches;
+        std::unordered_map<const llvm::AllocaInst*, std::unordered_map<const llvm::BasicBlock*, std::vector<const llvm::StoreInst*>>> wholeWrites;
+        auto lastWrite = [&](const llvm::AllocaInst* slot, const llvm::BasicBlock* block, const llvm::Instruction* before) {
+            auto [it, first] = wholeWrites.try_emplace(slot);
+            if (first)
+                for (const llvm::User* user : slot->users())
+                    if (const auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
+                        store != nullptr && store->getPointerOperand() == slot
+                        && store->getValueOperand()->getType() == slot->getAllocatedType())
+                        it->second[store->getParent()].push_back(store);
+            const llvm::StoreInst* last = nullptr;
+            if (auto writes = it->second.find(block); writes != it->second.end())
+                for (const auto* store : writes->second)
+                    if ((before == nullptr || store->comesBefore(before)) && (last == nullptr || last->comesBefore(store)))
+                        last = store;
+            return last;
+        };
+        // Only the local the destination reads is read at `site`. One further back was read earlier in the body, so a
+        // value overwritten before `site` may still be in the destination: every write that comes round counts.
+        const llvm::Value* direct = destination == nullptr ? nullptr : AddressedObject(destination);
+        if (const auto* load = llvm::dyn_cast_or_null<llvm::LoadInst>(direct)) direct = AddressedObject(load->getPointerOperand());
+        auto reachesSite = [&](const llvm::User* user, const llvm::AllocaInst* slot) {
+            const auto* write = llvm::dyn_cast<llvm::Instruction>(user);
+            if (site == nullptr || anyOrder || write == nullptr) return true;
+            const llvm::BasicBlock* here = site->getParent();
+            const llvm::StoreInst* above = slot == direct ? lastWrite(slot, here, site) : nullptr;
+            if (write->getParent() == here && write->comesBefore(site) && (above == nullptr || !write->comesBefore(above)))
+                return true;
+            auto [it, first] = reaches.try_emplace(slot);
+            if (first && above == nullptr)
+            {
+                std::vector<const llvm::BasicBlock*> work(llvm::pred_begin(here), llvm::pred_end(here));
+                while (!work.empty())
+                {
+                    const llvm::BasicBlock* block = work.back();
+                    work.pop_back();
+                    if (it->second.contains(block)) continue;
+                    const llvm::StoreInst* end = slot == direct ? lastWrite(slot, block, nullptr) : nullptr;
+                    it->second[block] = end;
+                    if (end == nullptr) work.insert(work.end(), llvm::pred_begin(block), llvm::pred_end(block));
+                }
+            }
+            auto block = it->second.find(write->getParent());
+            return block != it->second.end() && (block->second == nullptr || !write->comesBefore(block->second));
+        };
+        auto placesOf = [&](const llvm::Value* address, bool sameOffset = true) {
+            llvm::APInt offset(64, 0);
+            const llvm::Value* base = address->stripAndAccumulateConstantOffsets(layout, offset, /*AllowNonInbounds*/ true);
+            const llvm::Value* root = AddressedObject(base);
+            // A pointer stepped in a loop never settles on one offset.
+            const bool constantOffset = sameOffset && root == base && round < 3;
+            Places result;
+            for (Place place : rootPlaces(root))
+            {
+                place.offset = constantOffset && place.offset >= 0 ? place.offset + offset.getSExtValue() : -1;
+                result.insert(place);
+            }
+            return result;
+        };
+        // What the pointers stored at `place` point at; every write that can reach the object must be visible.
+        auto addStored = [&](const Place& place, Places& out) {
+            std::vector<const llvm::Value*> addresses;
+            std::unordered_set<const llvm::Value*> seen;
+            auto follow = [&](const llvm::Value* address) { if (seen.insert(address).second) addresses.push_back(address); };
+            // The address kept in a pointer local: writes through its reads count as well.
+            auto followReads = [&](const llvm::AllocaInst* pointer) {
+                for (const llvm::User* use : pointer->users())
+                    if (!reachesSite(use, place.slot)) continue;
+                    else if (llvm::isa<llvm::LoadInst>(use)) follow(use);
+                    else if (const auto* write = llvm::dyn_cast<llvm::StoreInst>(use);
+                             write == nullptr || write->getPointerOperand() != pointer) proven = false;
+            };
+            if (!place.ownedBlock) follow(place.slot);
+            else
+            {
+                followReads(place.slot);
+                for (const llvm::User* use : place.slot->users())
+                {
+                    const auto* store = llvm::dyn_cast<llvm::StoreInst>(use);
+                    const auto* made = store == nullptr ? nullptr : llvm::dyn_cast<llvm::CallBase>(store->getValueOperand());
+                    if (store == nullptr || !reachesSite(store, place.slot)
+                        || llvm::isa<llvm::ConstantPointerNull>(store->getValueOperand())) continue;
+                    // A block is followed from the `new` that initialized it whole.
+                    if (made == nullptr || std::ranges::none_of(made->users(), [&](const llvm::User* user) {
+                            const auto* init = llvm::dyn_cast<llvm::StoreInst>(user);
+                            return init != nullptr && init->getPointerOperand() == made
+                                && init->getValueOperand()->getType()->isStructTy(); })) proven = false;
+                    else follow(made);
+                }
+            }
+            for (size_t i = 0; i < addresses.size() && proven; i++)
+                for (const llvm::User* user : addresses[i]->users())
+                {
+                    if (llvm::isa<llvm::LoadInst, llvm::ICmpInst>(user)) continue;
+                    if (llvm::isa<llvm::GEPOperator>(user)) { follow(user); continue; }
+                    if (!reachesSite(user, place.slot)) continue;
+                    const auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
+                    if (store == nullptr) { proven = false; return; }
+                    const llvm::Value* value = store->getValueOperand();
+                    if (value == addresses[i])
+                    {
+                        const auto* pointer = llvm::dyn_cast<llvm::AllocaInst>(store->getPointerOperand());
+                        if (pointer == nullptr || !pointer->getAllocatedType()->isPointerTy()) { proven = false; return; }
+                        followReads(pointer);
+                        continue;
+                    }
+                    if (!value->getType()->isPointerTy())
+                    {
+                        if (!HoldsNoAddress(value)) proven = false;
+                        continue;
+                    }
+                    // A run-time index on either side, or a write through a pointer, may name the same place.
+                    llvm::APInt offset(64, 0);
+                    if (store->getPointerOperand()->stripAndAccumulateConstantOffsets(layout, offset, true) == place.slot
+                        && place.offset >= 0 && offset != static_cast<uint64_t>(place.offset)) continue;
+                    out.merge(placesOf(value));
+                }
+        };
+        // Read and then nulled in one block: the local moved its block out.
+        auto movedOut = [&](const llvm::AllocaInst* slot, const llvm::LoadInst* only) {
+            return std::ranges::any_of(slot->users(), [&](const llvm::User* use) {
+                const auto* nulled = llvm::dyn_cast<llvm::StoreInst>(use);
+                return nulled != nullptr && llvm::isa<llvm::ConstantPointerNull>(nulled->getValueOperand())
+                    && (only != nullptr || reachesSite(nulled, slot))
+                    && std::ranges::any_of(slot->users(), [&](const llvm::User* other) {
+                        const auto* read = llvm::dyn_cast<llvm::LoadInst>(other);
+                        return read != nullptr && (only == nullptr || read == only)
+                            && read->getParent() == nulled->getParent() && read->comesBefore(nulled); }); });
+        };
+        // A fresh block the receiver owns: `new`, or a call that hands one over.
+        auto isAllocation = [&](const llvm::Value* value) {
+            const auto* call = llvm::dyn_cast<llvm::CallBase>(value);
+            return call != nullptr && (IsRawNewResult(call) || CalleeReturnsOwned(call->getCalledFunction()));
+        };
+        // The unnamed slot a `??` joins its arms in.
+        auto joinTemp = [&](const llvm::Value* value) -> const llvm::AllocaInst* {
+            const auto* load = llvm::dyn_cast<llvm::LoadInst>(value);
+            const auto* temp = load == nullptr ? nullptr : llvm::dyn_cast<llvm::AllocaInst>(load->getPointerOperand());
+            return temp != nullptr && temp->getAllocatedType()->isPointerTy() && !bindingOf(temp).Named ? temp : nullptr;
+        };
+        // What an owning local points at: its own block only where its own allocation was stored, else whatever it was given.
+        auto addHeld = [&](const llvm::AllocaInst* slot, Places& out) {
+            std::vector<const llvm::Value*> values;
+            for (const llvm::User* use : slot->users())
+            {
+                if (llvm::isa<llvm::LoadInst>(use) || !reachesSite(use, slot)) continue;
+                const auto* store = llvm::dyn_cast<llvm::StoreInst>(use);
+                if (store == nullptr || store->getPointerOperand() != slot) { proven = false; return; }
+                values.push_back(store->getValueOperand());
+            }
+            std::unordered_set<const llvm::Value*> seen;
+            while (!values.empty())
+            {
+                const llvm::Value* value = values.back();
+                values.pop_back();
+                if (!seen.insert(value).second) continue;
+                // Each arm of a join counts for itself.
+                if (const auto* phi = llvm::dyn_cast<llvm::PHINode>(value))
+                    values.insert(values.end(), phi->value_op_begin(), phi->value_op_end());
+                else if (const auto* select = llvm::dyn_cast<llvm::SelectInst>(value))
+                    values.insert(values.end(), { select->getTrueValue(), select->getFalseValue() });
+                else if (llvm::isa<llvm::Argument>(value) ? bindingOf(slot).OwnsArgument : isAllocation(value))
+                    out.insert({ slot, true, 0 });
+                else if (const auto* temp = joinTemp(value))
+                {
+                    for (const llvm::User* use : temp->users())
+                        if (const auto* store = llvm::dyn_cast<llvm::StoreInst>(use);
+                            store != nullptr && store->getPointerOperand() == temp) values.push_back(store->getValueOperand());
+                        else if (!llvm::isa<llvm::LoadInst>(use)) proven = false;
+                }
+                else
+                    for (Place place : placesOf(value))
+                    {
+                        // A block moved in from another local is released by this one now.
+                        const auto* load = llvm::dyn_cast<llvm::LoadInst>(value);
+                        if (place.ownedBlock && place.slot != slot && load != nullptr
+                            && load->getPointerOperand() == place.slot && movedOut(place.slot, load)) place.slot = slot;
+                        out.insert(place);
+                    }
+            }
+        };
+        rootPlaces = [&](const llvm::Value* root) -> const Places& {
+            Places& places = known[root];
+            if (!proven || llvm::isa<llvm::ConstantPointerNull>(root) || !visited.insert(root).second) return places;
+            Places found;
+            if (const auto* slot = llvm::dyn_cast<llvm::AllocaInst>(root)) found.insert({ slot, false, 0 });
+            else if (const auto* select = llvm::dyn_cast<llvm::SelectInst>(root))
+            {
+                found.merge(placesOf(select->getTrueValue()));
+                found.merge(placesOf(select->getFalseValue()));
+            }
+            else if (const auto* phi = llvm::dyn_cast<llvm::PHINode>(root))
+                for (const llvm::Value* incoming : phi->incoming_values()) found.merge(placesOf(incoming));
+            else if (const auto* call = llvm::dyn_cast<llvm::CallBase>(root))
+            {
+                std::set<unsigned> indexes;
+                if (ReturnsElementStoredByValue(call->getCalledFunction())) indexes.insert(0);
+                else if (!ReturnsOnlyItsArguments(call->getCalledFunction(), indexes))
+                {
+                    // A block still in the local that allocated it (`h->next = a = new N()`).
+                    for (const llvm::User* use : call->users())
+                        if (const auto* store = llvm::dyn_cast<llvm::StoreInst>(use);
+                            store != nullptr && store->getValueOperand() == call && isAllocation(call))
+                            if (const auto* made = llvm::dyn_cast<llvm::AllocaInst>(store->getPointerOperand());
+                                made != nullptr && made->getAllocatedType()->isPointerTy() && bindingOf(made).OwnsBlock)
+                                found.insert({ made, true, 0 });
+                    if (found.empty()) proven = false;
+                }
+                for (unsigned index : indexes)
+                    if (index < call->arg_size() && call->getArgOperand(index)->getType()->isPointerTy())
+                        found.merge(placesOf(call->getArgOperand(index), false));
+                    else proven = false;
+            }
+            else if (const auto* load = llvm::dyn_cast<llvm::LoadInst>(root))
+            {
+                for (const Place& place : placesOf(load->getPointerOperand()))
+                    if (place.ownedBlock || !bindingOf(place.slot).OwnsBlock) addStored(place, found);
+                    else addHeld(place.slot, found);
+            }
+            else proven = false;
+            const size_t before = places.size();
+            places.merge(found);
+            grew = grew || places.size() != before;
+            return places;
+        };
+        // The block lives on elsewhere: its release was withheld, or the local moved it out.
+        auto givenAway = [&](const ChainBinding& binding, const llvm::AllocaInst* slot) {
+            return movedOut(slot, nullptr) || (binding.OwnFlag != nullptr
+                && std::ranges::any_of(binding.OwnFlag->users(), [&](const llvm::User* use) {
+                    const auto* store = llvm::dyn_cast<llvm::StoreInst>(use);
+                    return store != nullptr && store->getMetadata("cflat.release-withheld") != nullptr
+                        && reachesSite(store, slot); }));
+        };
+        Places targets;
+        // Recursive structures (`t = t->next`) settle in a few rounds; one that does not is not proven.
+        for (; destination != nullptr && proven && grew; round++)
+        {
+            grew = false;
+            visited.clear();
+            targets = placesOf(destination);
+            if (round > 8) proven = false;
+        }
+        if (!proven || targets.empty()) return 0;
+        size_t depth = static_cast<size_t>(-1);
+        for (const Place& place : targets)
+        {
+            const ChainBinding& binding = bindingOf(place.slot);
+            depth = std::min(depth, !place.ownedBlock ? binding.ObjectDepth
+                                    : givenAway(binding, place.slot) ? 0 : binding.Depth);
+        }
+        return proven ? depth : 0;
+}
+
+LLVMBackend::EscapeTarget LLVMBackend::ChainDestination(llvm::Value* destination) const
+{
+        EscapeTarget target(0);
+        target.Destination = destination;
+        target.Depth = ChainDestinationDepth(destination, target.Bindings, nullptr);
+        return target;
+}
+
+llvm::Value* LLVMBackend::ChainMiddleSlot(const llvm::Value* value) const
+{
+        if (value == nullptr || llvm::isa<llvm::Constant>(value) || llvm::isa<llvm::LoadInst>(value)) return nullptr;
+        for (const llvm::User* user : value->users())
+        {
+            const auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
+            if (store == nullptr || store->getValueOperand() != value) continue;
+            auto* slot = llvm::dyn_cast<llvm::AllocaInst>(store->getPointerOperand()->stripPointerCasts());
+            if (slot != nullptr && FindVariableByStorage(slot) != nullptr)
+                return const_cast<llvm::AllocaInst*>(slot);
+        }
+        return nullptr;
+}
+
+llvm::Value* LLVMBackend::ChainStoredValue(llvm::Value* value) const
+{
+        while (auto* load = llvm::dyn_cast_or_null<llvm::LoadInst>(value))
+        {
+            if (!llvm::isa<llvm::AllocaInst>(load->getPointerOperand())) return value;
+            llvm::StoreInst* stored = nullptr;
+            for (auto* prior = load->getPrevNode(); prior != nullptr && stored == nullptr; prior = prior->getPrevNode())
+                if (auto* store = llvm::dyn_cast<llvm::StoreInst>(prior);
+                    store != nullptr && store->getPointerOperand() == load->getPointerOperand())
+                    stored = store;
+            if (stored == nullptr) return value;
+            value = stored->getValueOperand();
+        }
+        return value;
+}
+
+void LLVMBackend::WithholdJoinArmOwners(llvm::Value* joined, llvm::Value* destination, const EscapeTarget& target)
+{
+        for (auto* arm : JoinArmValues(joined))
+        {
+            if (auto* load = llvm::dyn_cast_or_null<llvm::LoadInst>(arm))
+                WithholdEscapedOwner(load->getPointerOperand(), joined, target);
+            else if (auto* slot = ChainMiddleSlot(arm))
+                WithholdEscapedOwner(slot, joined, ChainDestination(destination));
+        }
+}
+
+void LLVMBackend::WithholdCallRelayedOwners(llvm::Value* result, const EscapeTarget& target, const TypeAndValue& resultType)
 {
         auto* call = llvm::dyn_cast_or_null<llvm::CallBase>(result == nullptr ? nullptr : result->stripPointerCasts());
         if (call == nullptr || !call->getType()->isPointerTy()) return;
@@ -3770,11 +4334,11 @@ void LLVMBackend::WithholdCallRelayedOwners(llvm::Value* result, size_t destinat
                 const auto* arg = FindVariableByStorage(load->getPointerOperand());
                 if (arg == nullptr || arg->TypeAndValue.TypeName != resultType.TypeName
                     || arg->TypeAndValue.ValuePointerDepth() != resultType.ValuePointerDepth()) continue;
-                WithholdEscapedOwner(load->getPointerOperand(), nullptr, destinationDepth);
+                WithholdEscapedOwner(load->getPointerOperand(), nullptr, target);
         }
 }
 
-void LLVMBackend::WithholdEscapedOwner(llvm::Value* slot, llvm::Value* joined, size_t destinationDepth)
+void LLVMBackend::WithholdEscapedOwner(llvm::Value* slot, llvm::Value* joined, const EscapeTarget& target)
 {
         // An owning local, or an alias that borrows one (OwningLocalStorage), is the owner whose release is withheld.
         const auto* alias = FindVariableByStorage(slot);
@@ -3788,20 +4352,73 @@ void LLVMBackend::WithholdEscapedOwner(llvm::Value* slot, llvm::Value* joined, s
         const auto* owner = ownerStorage != nullptr ? FindVariableByStorage(ownerStorage) : nullptr;
         if (owner == nullptr || !(owner->IsOwning || owner->IsNewAllocated
                 || hasSuppressedRuntimeOwner(*owner))
-            || owner->DeclarationScopeDepth <= destinationDepth || !owner->OwnFlagActive
-            || owner->OwnFlag == nullptr || owner->BaseType == nullptr
+            || !owner->OwnFlagActive || owner->OwnFlag == nullptr || owner->BaseType == nullptr
             || owner->OwnFlag->getFunction() != builder->GetInsertBlock()->getParent()) return;
-        if (joined == nullptr)
+        if (owner->DeclarationScopeDepth > target.Depth)
         {
-                builder->CreateStore(builder->getInt1(false), owner->OwnFlag);
+                EmitWithheldRelease(*builder, owner->OwnFlag, slot, alias->BaseType, joined);
                 return;
         }
+        // Kept for now. A write further down a loop body can still repoint the destination before the next pass.
+        if (target.Destination != nullptr && !builder->GetInsertBlock()->empty())
+            chainKeptReleases_.push_back({ target, owner->OwnFlag, owner->DeclarationScopeDepth, slot, alias->BaseType, joined,
+                                           joined != nullptr, &builder->GetInsertBlock()->back() });
+}
+
+void LLVMBackend::EmitWithheldRelease(llvm::IRBuilderBase& at, llvm::Value* ownFlag, llvm::Value* slot,
+                                      llvm::Type* slotType, llvm::Value* joined)
+{
+        llvm::Value* kept = at.getInt1(false);
         // A join clears the flag only on the path where the joined value IS the alias's block.
-        auto* held = builder->CreateLoad(alias->BaseType, slot, "join.held");
-        auto* taken = builder->CreateICmpEQ(builder->CreatePointerBitCastOrAddrSpaceCast(joined, held->getType()),
-                                            held, "join.taken");
-        auto* flag = builder->CreateLoad(builder->getInt1Ty(), owner->OwnFlag, "join.own");
-        builder->CreateStore(builder->CreateAnd(flag, builder->CreateNot(taken)), owner->OwnFlag);
+        if (joined != nullptr)
+        {
+                auto* held = at.CreateLoad(slotType, slot, "join.held");
+                auto* taken = at.CreateICmpEQ(at.CreatePointerBitCastOrAddrSpaceCast(joined, held->getType()),
+                                              held, "join.taken");
+                kept = at.CreateAnd(at.CreateLoad(at.getInt1Ty(), ownFlag, "join.own"), at.CreateNot(taken));
+        }
+        at.CreateStore(kept, ownFlag)->setMetadata("cflat.release-withheld", llvm::MDNode::get(*context, {}));
+}
+
+void LLVMBackend::ResolveChainKeptReleases()
+{
+        std::vector<ChainKeptRelease> pending;
+        pending.swap(chainKeptReleases_);
+        // Only a site on a cycle can be reached by a write lowered after it.
+        std::unordered_map<const llvm::Function*, std::unordered_set<const llvm::BasicBlock*>> cycles;
+        std::erase_if(pending, [&](const ChainKeptRelease& kept) {
+            const auto* site = llvm::dyn_cast_or_null<llvm::Instruction>(kept.Site);
+            if (site == nullptr || kept.Target.Destination == nullptr || kept.OwnFlag == nullptr || kept.Slot == nullptr
+                || (kept.IsJoin && kept.Joined == nullptr)) return true;
+            const llvm::Function* fn = site->getFunction();
+            auto [it, first] = cycles.try_emplace(fn);
+            if (first)
+                for (auto scc = llvm::scc_begin(fn); !scc.isAtEnd(); ++scc)
+                    if (scc.hasCycle()) it->second.insert(scc->begin(), scc->end());
+            return !it->second.contains(site->getParent());
+        });
+        // Withholding one block can leave what was stored into it without an owner: repeat until nothing changes.
+        for (bool changed = true; changed;)
+        {
+            changed = false;
+            std::erase_if(pending, [&](ChainKeptRelease& kept) {
+                auto* site = llvm::cast<llvm::Instruction>(kept.Site);
+                if (kept.OwnerDepth <= ChainDestinationDepth(kept.Target.Destination, kept.Target.Bindings, site, true)
+                    || kept.OwnerDepth <= ChainDestinationDepth(kept.Target.Destination, kept.Target.Bindings, site)) return false;
+                llvm::IRBuilder<> at(site->getParent(), std::next(site->getIterator()));
+                EmitWithheldRelease(at, kept.OwnFlag, kept.Slot, kept.SlotType, kept.Joined);
+                changed = true;
+                return true;
+            });
+        }
+}
+
+bool LLVMBackend::IsRawNewResult(const llvm::Value* value)
+{
+        const auto* call = llvm::dyn_cast<llvm::CallBase>(value->stripPointerCasts());
+        const llvm::Function* callee = call != nullptr ? call->getCalledFunction() : nullptr;
+        return callee != nullptr && (callee->getName().starts_with("_operator new$")
+            || callee->getName().starts_with("__cflat_opnew_"));
 }
 
 void LLVMBackend::SetVariableOwnsProducedInterfaceBox(const std::string& varName, bool value)

@@ -778,7 +778,7 @@ iterationStatement
 //    |   For '(' declaration  expression? ';' expression? ')' statement
 
 forCondition
-    : (expressionStatement | forDeclaration) assignmentExpression ';' forExpression?
+    : (expressionStatement | forDeclaration) assignmentExpression? ';' forExpression?
     ;
 
 forDeclaration
