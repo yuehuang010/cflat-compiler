@@ -1406,6 +1406,181 @@ bool MainListener::RejectPointerShapedInterfaceUpcast(antlr4::ParserRuleContext*
         return true;
     }
 
+// `IShape s = g[1];` on a `unique C*[N][M]`: a whole array or row of owners is no single instance.
+bool MainListener::RejectOwnerArrayInterfaceUpcast(antlr4::ParserRuleContext* errCtx,
+                                         const LLVMBackend::NamedVariable& source,
+                                         const std::string& interfaceName) {
+        if (!LLVMBackend::NamesFixedArray(source)
+            || !compilerLLVM->IsCoreUniqueType(source.TypeAndValue.TypeName))
+            return false;
+        LLVMBackend::TypeAndValue shape;
+        shape.TypeName = MangledGenericArgument(*compilerLLVM, source.TypeAndValue.TypeName);
+        shape.ConstArraySize = source.TypeAndValue.ConstArraySize;
+        if (shape.ConstArraySize == 0)
+            shape.ConstArraySize = llvm::cast<llvm::ArrayType>(source.BaseType)->getNumElements();
+        return RejectPointerShapedInterfaceUpcast(errCtx, shape, interfaceName);
+    }
+
+/*
+ * A unique<C> or unique<I> source at a PLAIN interface destination. The wrapper is an owner, not an
+ * implementor: expose the pointer (or fat value) it holds so the normal concrete-to-interface box
+ * borrows it. Only a MOVED unique<I> hands its object over.
+ */
+bool MainListener::LendCoreUniqueToInterface(antlr4::ParserRuleContext* errCtx,
+                                             LLVMBackend::NamedVariable& source, llvm::Value*& value,
+                                             const std::string& interfaceName) {
+        auto* compiler = compilerLLVM;
+        if (value == nullptr || source.TypeAndValue.Pointer
+            || RejectOwnerArrayInterfaceUpcast(errCtx, source, interfaceName)
+            || !compiler->IsCoreUniqueType(source.TypeAndValue.TypeName))
+            return false;
+        const bool coreFieldBorrow = IsUniqueFieldRead(source) || source.IsUniqueFieldAlias;
+        const std::string coreFieldOwner = coreFieldBorrow
+            ? DescribeUniqueFieldAccess(source) : std::string();
+        auto* uniqueStorage = source.Storage;
+        if (uniqueStorage == nullptr)
+        {
+            uniqueStorage = compiler->CreateAlloca(value->getType());
+            compiler->builder->CreateStore(value, uniqueStorage);
+        }
+        const auto& uniqueData = compiler->GetDataStructure(source.TypeAndValue.TypeName);
+        bool interfaceArm = false;
+        LLVMBackend::TypeAndValue armField;
+        for (size_t i = 0; i < uniqueData.StructFields.size(); i++)
+            if (uniqueData.StructFields[i].VariableName == "_p")
+            {
+                interfaceArm = uniqueData.StructFields[i].IsInterface;
+                armField = uniqueData.StructFields[i];
+                value = compiler->CreateLoad(compiler->CreateStructGEP(
+                    value->getType(), uniqueStorage, (uint32_t)i));
+                break;
+            }
+        const bool transfersOwnership = source.TypeAndValue.IsMove || source.IsExplicitMove;
+        if (interfaceArm)
+        {
+            armField.VariableName.clear();
+            source.TypeAndValue = armField;
+        }
+        else
+        {
+            source.TypeAndValue.TypeName = MangledGenericArgument(*compiler, source.TypeAndValue.TypeName);
+            source.TypeAndValue.Pointer = true;
+        }
+        source.TypeAndValue.IsMove = interfaceArm && transfersOwnership;
+        source.IsOwning = interfaceArm && transfersOwnership;
+        source.IsBorrowed = !source.IsOwning;
+        if (!source.IsOwning)
+        {
+            source.BorrowedOrigin = source.CallerName;
+            if (coreFieldBorrow && (!coreFieldOwner.empty() || source.RareFields.engaged()))
+                source.RareFields.mut().BorrowedUniqueField = coreFieldOwner;
+        }
+        source.Primary = value;
+        source.Storage = nullptr;
+        source.BaseType = value->getType();
+        return true;
+    }
+
+void MainListener::LendCoreUniqueToImplementedInterface(antlr4::ParserRuleContext* errCtx,
+                                                        LLVMBackend::NamedVariable& source, llvm::Value*& value,
+                                                        const std::string& interfaceName) {
+        auto* compiler = compilerLLVM;
+        if (LendCoreUniqueToInterface(errCtx, source, value, interfaceName) && source.TypeAndValue.Pointer
+            && !compiler->StructImplementsInterface(source.TypeAndValue.TypeName, interfaceName))
+            LogErrorContext(errCtx, std::format("'{}' does not implement interface '{}'",
+                SpellType(*compiler, LLVMBackend::TypeAndValue{ .TypeName = source.TypeAndValue.TypeName }),
+                SpellType(*compiler, LLVMBackend::TypeAndValue{ .TypeName = interfaceName })));
+    }
+
+/*
+ * `unique I z = move u;` / `z = move u;` with `unique C* u`: release the C, box it and hand the
+ * destination a finished `unique I`, so every later path sees a source of its own type.
+ */
+void MainListener::AdoptCoreUniqueIntoUniqueInterface(antlr4::ParserRuleContext* errCtx,
+                                                      antlr4::tree::ParseTree* sourceTree,
+                                                      const LLVMBackend::TypeAndValue& destination,
+                                                      const std::string& declaredName,
+                                                      const LLVMBackend::NamedVariable* assignedTo,
+                                                      LLVMBackend::NamedVariable& source) {
+        auto* compiler = compilerLLVM;
+        if (destination.Pointer || destination.IsArrayView || destination.ConstArraySize != 0
+            || !compiler->IsCoreUniqueType(destination.TypeName) || LLVMBackend::NamesFixedArray(source))
+            return;
+        const std::string interfaceName = MangledGenericArgument(*compiler, destination.TypeName);
+        // `move (c ? a.p : b)` joins the raw pointers: each arm gives its own slot up, as for `unique C*`.
+        if (const auto* join = compiler->FindUniqueFieldReadJoin(source.Primary);
+            join != nullptr && source.Primary->getType()->isPointerTy()
+            && compiler->IsInterfaceType(interfaceName)
+            && (source.IsExplicitMove || source.TypeAndValue.IsMove))
+        {
+            if (!JoinArmsCovered(*join))
+                LogErrorContext(errCtx, "'move' expression requires an addressable source (field or local).");
+            EmitImplicitUniqueFieldMove(source, source.Primary, nullptr, {}, errCtx,
+                                        /*allowOwningGlobalArms*/ JoinArmsAllOwningUnique(*join));
+            return;
+        }
+        if (source.TypeAndValue.Pointer || !compiler->IsCoreUniqueType(source.TypeAndValue.TypeName)) return;
+        const std::string pointee = MangledGenericArgument(*compiler, source.TypeAndValue.TypeName);
+        if (!compiler->IsInterfaceType(interfaceName) || pointee.empty() || compiler->IsInterfaceType(pointee)
+            || !compiler->StructImplementsInterface(pointee, interfaceName))
+            return;
+        // A temporary's field follows `unique C*`: only an assignment outside a field clears its slot.
+        if (assignedTo == nullptr) GuardOwningTempUniqueFieldEscape(source, "a local", errCtx);
+        else if (!assignedTo->FieldName.empty() && IsUniqueTempFieldRead(source))
+            RejectUniqueTempFieldToField(
+                source, std::format("unique field '{}'", DescribeUniqueFieldOwner(*assignedTo)), errCtx);
+        // A '??' join of a temporary's field keeps no slot to clear.
+        if (compiler->FindNullCoalesceJoin(source.Primary) != nullptr
+            && compiler->JoinCarriesOwningTempUniqueField(source.Primary))
+            RejectOwningTempUniqueFieldEscape(source, assignedTo == nullptr ? "a local" : "a longer-lived location", errCtx);
+        const bool handsOver = source.IsExplicitMove || source.TypeAndValue.IsMove || source.MovableTempField
+            || (source.Storage == nullptr && !source.IsBorrowed && !source.IsAliasBorrow
+                && !source.TypeAndValue.IsAlias && !source.FromOwningTempField
+                && compiler->IsProducedTempValue(source.Primary))
+            || JoinSurrendersEveryArm(sourceTree, compiler);
+        if (!handsOver)
+        {
+            const std::string sourceName = compiler->BorrowedSourceDisplayName(source);
+            const std::string uniqueType = SpellType(*compiler, destination);
+            if (assignedTo == nullptr && sourceName.empty())
+                LogErrorContext(errCtx, std::format(
+                    "cannot initialize {} '{}' from a borrowed value - the source still owns it; "
+                    "use 'new', a 'move' expression, or a move-returning call", uniqueType, declaredName));
+            else if (assignedTo == nullptr)
+                LogErrorContext(errCtx, std::format(
+                    "cannot initialize {} '{}' from borrowed value '{}' - the source still owns it; "
+                    "use 'new', a 'move' expression, or a move-returning call",
+                    uniqueType, declaredName, sourceName));
+            else if (assignedTo->FieldName.empty() && !assignedTo->IsElementAccess && !sourceName.empty())
+                LogErrorContext(errCtx, std::format(
+                    "cannot assign {} '{}' from borrowed value '{}' - the source "
+                    "still owns it; use 'new', a 'move' expression, or a move-returning call",
+                    uniqueType, assignedTo->CallerName, sourceName));
+            else
+                LogErrorContext(errCtx, std::format(
+                    "cannot assign a borrowed value to unique field '{}' - the source "
+                    "still owns it; use 'new', a 'move' expression, or a move-returning call",
+                    assignedTo->FieldName.empty() ? assignedTo->CallerName.get()
+                                                  : DescribeUniqueFieldOwner(*assignedTo)));
+            return;
+        }
+        LLVMBackend::TypeAndValue boxedType;
+        boxedType.TypeName = destination.TypeName;
+        llvm::Value* boxed = compiler->BoxCoreUniqueImplementor(source, boxedType);
+        if (boxed == nullptr) return;
+        if (source.MovableTempField)
+            compiler->ClearMovableTempField(source.RarePtrs.get().MoveTempStructType,
+                source.RarePtrs.get().MoveTempStructAlloca, source.RarePtrs.get().MoveTempFieldIndex,
+                compiler->GetType(source.TypeAndValue), source.TernaryTempAlreadyRegistered);
+        LLVMBackend::NamedVariable produced;
+        produced.Primary = boxed;
+        produced.BaseType = boxed->getType();
+        produced.TypeAndValue = boxedType;
+        produced.TypeAndValue.IsMove = true;
+        produced.IsExplicitMove = true;
+        source = std::move(produced);
+    }
+
 bool MainListener::RejectPrimitiveShapedInterfaceUpcast(antlr4::ParserRuleContext* errCtx,
                                               const LLVMBackend::TypeAndValue& src,
                                               const std::string& interfaceName) {
@@ -6019,7 +6194,8 @@ static std::string SteppedPathName(antlr4::tree::ParseTree* path, size_t count)
 // The names node steps (`i++`, `this.len++`) or assigns.
 static void CollectSteppedNames(antlr4::tree::ParseTree* node, std::set<std::string>& out)
 {
-    if (node == nullptr) return;
+    // A lambda's body does not run where the lambda is written; a call of it counts as a call.
+    if (node == nullptr || RuleAs<CFlatParser::LambdaExpressionContext>(node) != nullptr) return;
     auto add = [&](const std::string& name) { if (!name.empty()) out.insert(name); };
     // `p++.k` and `p++[1]` step in the middle of the path.
     if (auto* postfix = RuleAs<CFlatParser::PostfixExpressionContext>(node))
@@ -7098,6 +7274,10 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
         llvm::BasicBlock* assignStartBlock = compiler->builder->GetInsertBlock();
         auto condCtx = ctx->conditionalExpression();
         auto assignmentOp = ctx->assignmentOperator();
+        // `x /= 0`: a compound division judges its divisor by its source text.
+        llvm::SaveAndRestore divisorScope(compiler->literalDivisor_, assignmentOp != nullptr
+            && ctx->assignmentExpression() != nullptr
+            && LLVMBackend::IsLiteralOperandText(ctx->assignmentExpression()->getText()));
         auto unaryCtx = ctx->unaryExpression();
         auto castTargetCtx = ctx->castAssignmentTarget();
 
@@ -9131,7 +9311,7 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                         && !joinMoveTransfer && info != nullptr && info->hasMoveAssign
                         && !destinationReleased && !destinationConditional
                         && !destinationGlobalConditional;
-                    if (lvalueMoveRefused)
+                    if (lvalueMoveRefused && !compiler->RefuseNullConditionalCopy(tn, rhsNV.Storage))
                         LogErrorContext(ctx, std::format(
                             "cannot copy-assign C++ class '{}': it has no copy assignment operator "
                             "cflat can call, and assigning from an lvalue would silently move from "
@@ -10520,6 +10700,8 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
             // An UNBOUND call result carries no binding, so the declaration/'=' classification
             // never saw it; stamp it here so the store doors read the same borrow facts.
             ApplyCallResultBorrowProvenance(compiler, rightNV);
+            if (operatorText == "=")
+                AdoptCoreUniqueIntoUniqueInterface(ctx, assignCtx, namedVar.TypeAndValue, {}, &namedVar, rightNV);
             compiler->pendingInitAllocAlign = 0;  // one-shot; consumed by the `new` above if direct
             lambdaExpectedType = {};
 
@@ -11230,7 +11412,7 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
             if (operatorText == "=" && right != nullptr
                 && compiler->IsCoreUniqueType(rightNV.TypeAndValue.TypeName)
                 && !rightNV.TypeAndValue.Pointer && namedVar.TypeAndValue.Pointer
-                && namedVar.TypeAndValue.IsUnique && rightNV.TypeAndValue.ConstArraySize == 0)
+                && namedVar.TypeAndValue.IsUnique && !LLVMBackend::NamesFixedArray(rightNV))
             {
                 // A moved wrapper field has already been nulled by ParseMoveExpression. Preserve
                 // that ownership transfer when lowering it to the builtin pointer field path.
@@ -11279,7 +11461,7 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
             if (operatorText == "=" && right != nullptr
                 && compiler->IsCoreUniqueType(rightNV.TypeAndValue.TypeName)
                 && !rightNV.TypeAndValue.Pointer && namedVar.TypeAndValue.Pointer
-                && !namedVar.TypeAndValue.IsUnique && rightNV.TypeAndValue.ConstArraySize == 0)
+                && !namedVar.TypeAndValue.IsUnique && !LLVMBackend::NamesFixedArray(rightNV))
             {
                 // Read the wrapper's pointer field directly. The ordinary `get()` overload is
                 // equivalent, but its generated helper can be re-entered while pending generic
@@ -11314,6 +11496,16 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                     rightNV.Primary = right;
                     rightNV.BaseType = right->getType();
                 }
+            }
+
+            // The interface twin: `x = u;` borrows exactly as the declaration `I x = u;` does.
+            if (operatorText == "=" && right != nullptr
+                && namedVar.TypeAndValue.IsFatInterfaceValue() && !namedVar.TypeAndValue.IsUnique
+                && !namedVar.TypeAndValue.IsArrayView && !rightNV.TypeAndValue.Pointer
+                && compiler->IsCoreUniqueType(rightNV.TypeAndValue.TypeName))
+            {
+                GuardOwningTempUniqueFieldEscape(rightNV, "a longer-lived location", ctx);
+                LendCoreUniqueToImplementedInterface(ctx, rightNV, right, namedVar.TypeAndValue.TypeName);
             }
 
             // A core unique value assigned from a raw owning expression is reset in place. The
@@ -11862,6 +12054,9 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                     {
                         LLVMBackend::ImplicitUniqueResetScope resetScope(compiler->implicitUniqueReset);
                         compiler->CreateOverloadedFunctionCall("reset", { resetReceiver, resetArg });
+                        // The local below only borrows: the source keeps its own release past this call.
+                        if (unprovenRawValue && !destinationIsField && !namedVar.CallerName.empty())
+                            compiler->NoteBorrowingReset(resetReceiver.Primary);
                     }
                     // After the reset's own borrow check, so a chained or borrowed source keeps its text.
                     if (!destinationIsField)
@@ -12585,6 +12780,11 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                 return finishStore(right);
             }
 
+            // `s += "n=" + 5` appends the bytes past the literal's text (R5): the offset is refused as in '+'.
+            if (operatorText == "+=" && namedVar.TypeAndValue.TypeName == "string" && right != nullptr
+                && compiler->IsStringLiteralOffset(right))
+                LogErrorContext(ctx, "cannot concatenate a string literal plus an integer: '+' is pointer "
+                    "arithmetic here, not concatenation; use \"n=\" + toString(5) or an interpolated string");
             if (operatorText == "+=" && namedVar.TypeAndValue.TypeName == "string"
                 && !namedVar.FieldName.empty() && IsUnreboundAliasCopyRoot(compiler, namedVar)
                 && RejectStoreIntoBorrowedField(compiler, namedVar, ctx))
@@ -12689,7 +12889,7 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                 && right->getType()->isStructTy())
             {
                 LogErrorContext(ctx, std::format(
-                    "cannot assign a value of type '{}' to pointer variable '{}' - the right-hand side must be a pointer (call getPtr() or use '&')",
+                    "cannot assign a value of type '{}' to pointer variable '{}' - the right-hand side must be a pointer (use '&')",
                     SpellType(*compiler, rightNV.TypeAndValue), namedVar.CallerName));
                 return finishStore(right);
             }
@@ -14311,8 +14511,7 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
                 && rightNV.TypeAndValue.IsAlias
                 && !rightNV.TypeAndValue.IsMove)
             {
-                const bool namedAliasLocal = rightNV.Storage != nullptr
-                    && !rightNV.IsElementAccess && !rightNV.CallerName.empty();
+                const bool namedAliasLocal = IsNamedAliasStringBorrow(rightNV);
                 // A string taken from a TEMPORARY stores by IMPLICIT COPY under the ruling. A NAMED
                 // `alias` string local stays rejected: it is a deliberate borrow the user spelled,
                 // and silently copying it would turn that borrow into a second owner.
@@ -14424,12 +14623,14 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
             // A named owner or program-lifetime string source copies into the field. Field borrows
             // stay rejected because copying them would silently change the deliberate borrow.
             const bool rightHasProgramLifetimeStorage = IsProgramLifetimeStorage(rightNV);
+            // A `T[]` view element (`v[0]`) is a slot of its owner, read like `a[0]` of the array.
+            const bool rightIsSlotRead = rightNV.IsFixedArrayElementRead || rightNV.IsViewElement;
             if (operatorText == "=" && right && right->getType()->isStructTy()
                 && destIsStructField
                 && NamedVarIsString(namedVar)
                 && rightNV.TypeAndValue.TypeName == "string"
                 && (rightNV.IsOwningString || rightNV.BorrowsOwnedString
-                    || rightHasProgramLifetimeStorage || rightNV.IsFixedArrayElementRead
+                    || rightHasProgramLifetimeStorage || rightIsSlotRead
                     || rightNV.IsClosureRefCapture)
                 && rightNV.Storage != nullptr
                 && !rightNV.TypeAndValue.IsMove
@@ -14438,7 +14639,7 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
             {
                 // A by-reference lambda capture is the outer owner's slot: it copies like an owner (LAMMOVE4).
                 if ((rightNV.IsOwningString || rightHasProgramLifetimeStorage
-                        || rightNV.IsFixedArrayElementRead || rightNV.IsClosureRefCapture)
+                        || rightIsSlotRead || rightNV.IsClosureRefCapture)
                     && !rightNV.BorrowsOwnedString)
                 {
                     right = compiler->EmitOwnedStringDeepCopy(right);

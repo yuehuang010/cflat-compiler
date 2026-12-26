@@ -4918,11 +4918,186 @@ void MainListener::CheckCxxReferenceAggregateReturn(
     });
 }
 
+bool MainListener::IsUniqueOwnerType(LLVMBackend* compiler, const LLVMBackend::TypeAndValue& type)
+{
+    const std::string name = compiler->ResolveTypeAlias(type.TypeName);
+    return !type.Pointer && !type.IsAlias
+        && (compiler->IsCoreUniqueType(name) || !compiler->CxxUniquePtrPointee(name).empty());
+}
+
+// The operands a join selects from, a nested join's own operands in its place.
+void MainListener::CollectJoinOperands(antlr4::ParserRuleContext* value,
+                                       std::vector<CFlatParser::AssignmentExpressionContext*>& operands)
+{
+    auto* source = AsAssignmentExpression(value);
+    auto* join = SoleJoinExpression(source);
+    if (join == nullptr) return operands.push_back(source);
+    CollectJoinOperands(join->Question() != nullptr
+        ? static_cast<antlr4::ParserRuleContext*>(join->expression()) : join->logicalOrExpression(), operands);
+    CollectJoinOperands(join->conditionalExpression(), operands);
+}
+
+// The variable an arm names, as `a` or `move a`; a return moves it out either way.
+antlr4::tree::TerminalNode* MainListener::ReturnedOwnerName(antlr4::ParserRuleContext* arm)
+{
+    auto* move = TopLevelMoveExpression(arm);
+    return BareIdentifierInExpression(move != nullptr
+        ? static_cast<antlr4::tree::ParseTree*>(move->unaryExpression()) : arm);
+}
+
+// Every arm of `arm` gives up an owner: a `new`, nullptr, a move, a call returning one, and in a `return`
+// also a bare owning local.
+bool MainListener::ArmGivesOwnerUp(antlr4::ParserRuleContext* arm, bool returned, LLVMBackend* compiler)
+{
+    auto* source = AsAssignmentExpression(arm);
+    if (auto* join = SoleJoinExpression(source))
+    {
+        // `a ?? B` tests `a` and returns it; any other left operand is joined as one owner first.
+        antlr4::ParserRuleContext* first = join->Question() != nullptr
+            ? static_cast<antlr4::ParserRuleContext*>(join->expression()) : join->logicalOrExpression();
+        return ArmGivesOwnerUp(first, returned, compiler)
+            && ArmGivesOwnerUp(join->conditionalExpression(), returned, compiler);
+    }
+    if (IsNullptrLiteralExpressionTree(source) || AsDirectNew(source) != nullptr) return true;
+    if (auto* move = TopLevelMoveExpression(source))
+    {
+        if (move->unaryExpression() == nullptr) return false;
+        const auto moved = EvaluateOperandTypeOnly([&]() {
+            return ParseUnaryExpression(move->unaryExpression(), ResultUse::Value);
+        });
+        return moved.HasValue && IsUniqueOwnerType(compiler, moved.Type);
+    }
+    if (auto* name = returned ? ReturnedOwnerName(source) : nullptr)
+    {
+        const auto* local = compiler->FindLiveNamedVariable(name->getText());
+        return local != nullptr && IsUniqueOwnerType(compiler, local->TypeAndValue)
+            && !local->IsBorrowed && !local->IsAliasBorrow && !local->IsRangeForBorrow && !local->IsMoved
+            && llvm::isa_and_nonnull<llvm::AllocaInst>(local->Storage);
+    }
+    if (!FieldInitializerIsSingleCall(source)) return false;
+    // One verdict per statement: a nested call asks again each time an enclosing join is looked at.
+    const auto key = std::make_pair(static_cast<const antlr4::ParserRuleContext*>(source),
+        static_cast<const llvm::Function*>(compiler->currentFunction));
+    if (const auto known = callGivesOwnerUp_.find(key); known != callGivesOwnerUp_.end()) return known->second;
+    const auto call = EvaluateOperandTypeOnly([&]() { return ParseAssignmentExpressionNamed(source); });
+    const bool givesUp = call.HasValue && IsUniqueOwnerType(compiler, call.Type);
+    if (key.second != nullptr) callGivesOwnerUp_[key] = givesUp;
+    return givesUp;
+}
+
+// The arm of a `??` that names an owner without moving it, as the source spells it, else empty.
+std::string MainListener::UnmovedCoalesceOwner(antlr4::tree::ParseTree* expr)
+{
+    auto* join = SoleJoinExpression(expr);
+    if (join == nullptr || join->QuestionQuestion() == nullptr) return {};
+    std::vector<CFlatParser::AssignmentExpressionContext*> arms;
+    CollectJoinOperands(join, arms);
+    for (auto* source : arms)
+    {
+        if (IsNullptrLiteralExpressionTree(source) || AsDirectNew(source) != nullptr
+            || TopLevelMoveExpression(source) != nullptr || FieldInitializerIsSingleCall(source))
+            continue;
+        const auto operand = EvaluateOperandTypeOnly([&]() { return ParseAssignmentExpressionNamed(source); });
+        if (operand.HasValue && IsUniqueOwnerType(compilerLLVM, operand.Type)) return CollapsedSourceText(source);
+    }
+    return {};
+}
+
+bool MainListener::TryEmitReturnPerArm(antlr4::ParserRuleContext* errCtx,
+                                       CFlatParser::AssignmentExpressionContext* expr)
+{
+    auto* join = SoleJoinExpression(expr);
+    if (join == nullptr) return false;
+    auto* compiler = Compiler(errCtx);
+    const auto& returned = compiler->currentFunctionReturnTV;
+    if (compiler->IsAutoReturnCaptureActive() || !IsUniqueOwnerType(compiler, returned)
+        || !compiler->IsInsertBlockLive())
+        return false;
+    const std::string owner = compiler->ResolveTypeAlias(returned.TypeName);
+    const bool nativeOwner = compiler->IsCoreUniqueType(owner);
+    const std::string pointee = nativeOwner ? MangledGenericArgument(*compiler, owner)
+        : compiler->CxxUniquePtrPointee(owner);
+    std::vector<CFlatParser::AssignmentExpressionContext*> arms;
+    CollectJoinOperands(expr, arms);
+    size_t raw = 0;
+    for (auto* source : arms)
+    {
+        auto* fresh = AsDirectNew(source);
+        if (fresh != nullptr || IsNullptrLiteralExpressionTree(source)) raw++;
+        if (fresh == nullptr) continue;
+        std::string made;
+        EvaluateOperandTypeOnly([&]() {
+            auto object = ParseNewExpression(fresh);
+            if (const auto* owned = compiler->FindOwnedNewTemp(object.Primary)) made = owned->TypeName;
+            return object;
+        });
+        if (made.empty() || !NewFitsUniquePointee(made, pointee)) return false;
+    }
+    // C++ joins two 'std.unique_ptr' or two raw arms itself; only a mix of both has no join there.
+    if (!nativeOwner && (raw == 0 || raw == arms.size())) return false;
+    // `make() ?? B`: the left owner is a value to join, not a variable to test and return.
+    const bool coalesce = join->QuestionQuestion() != nullptr;
+    if ((coalesce && ReturnedOwnerName(join->logicalOrExpression()) == nullptr)
+        || !ArmGivesOwnerUp(expr, true, compiler))
+        return false;
+
+    auto* taken = compiler->CreateBasicBlock("return_first");
+    auto* other = compiler->CreateBasicBlock("return_second");
+    {
+        // The condition ends at a sequence point: its postfix steps and temporaries end before either arm.
+        BranchPostfixScope conditionPostfix(this);
+        const auto conditionTemps = compiler->MarkOwnedTemps();
+        llvm::Value* condition = nullptr;
+        if (coalesce)
+        {
+            auto* move = TopLevelMoveExpression(join->logicalOrExpression());
+            auto owner = move != nullptr ? ParseUnaryExpression(move->unaryExpression())
+                : ParseAssignmentExpressionNamed(AsAssignmentExpression(join->logicalOrExpression()));
+            condition = NullTestOfJoinOperand(owner, join);
+        }
+        else
+            condition = compiler->CoerceToBoolCondition(
+                ConvertConditionToBool(ParseConditionOperand(join, ResultUse::Value)));
+        conditionPostfix.Flush();
+        compiler->FlushOwnedTempsSince(conditionTemps, nullptr);
+        compiler->CreateConditionJump(condition, taken, other);
+    }
+    llvm::BasicBlock* last = nullptr;
+    auto returnArm = [&](antlr4::ParserRuleContext* arm) {
+        auto* source = AsAssignmentExpression(arm);
+        EmitReturnExpression(errCtx, source, source->getText());
+        last = compiler->builder->GetInsertBlock();
+    };
+    EmitFieldJoinBranches(join, taken, other,
+        [&]() { returnArm(coalesce ? static_cast<antlr4::ParserRuleContext*>(join->logicalOrExpression())
+                                   : join->expression()); },
+        [&]() { returnArm(join->conditionalExpression()); });
+    // Both arms returned: leave the builder where a plain `return` does, in a finished block.
+    if (auto* resume = compiler->builder->GetInsertBlock(); resume->empty() && llvm::pred_empty(resume))
+    {
+        compiler->SwitchToBlock(last);
+        resume->eraseFromParent();
+    }
+    return true;
+}
+
+// A load whose address is plain indexing. An `operator[]` result (`v[0][0]` on a `list<string>[]`)
+// keeps the view-element flag, but its call already settled who owns the string.
+static bool ReadsSlotDirectly(llvm::Value* value) {
+        auto* load = llvm::dyn_cast<llvm::LoadInst>(value);
+        if (load == nullptr) return false;
+        llvm::Value* address = load->getPointerOperand();
+        while (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(address)) address = gep->getPointerOperand();
+        return !llvm::isa<llvm::CallBase>(address);
+}
+
 void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                                         CFlatParser::AssignmentExpressionContext* assignExpr,
                                         const std::string& retText,
                                         bool defaultValue,
                                         CFlatParser::ReturnBraceInitializerContext* braceInitializer) {
+        if (assignExpr != nullptr && braceInitializer == nullptr && TryEmitReturnPerArm(errCtx, assignExpr))
+            return;
         auto* compiler = Compiler(errCtx);
         const bool autoReturnSite = compiler->IsAutoReturnCaptureActive();
         // T407: a by-value native struct return relocates the object; decided at module end.
@@ -5239,9 +5414,9 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
             compiler->pendingCxxTernaryDeclDest_ = cxxSretDest;
             compiler->pendingCxxTernaryDeclTypeName_ = compiler->currentFunctionReturnTypeName;
         }
-        if (cxxSretReturn)
+        if (cxxSretReturn || compiler->currentFunctionReturnTV.Pointer)
         {
-            // A temporary left by an EARLIER statement must not mark this operand movable.
+            // A temporary left by an EARLIER statement must not mark this operand movable, or a call result.
             compiler->lastCxxRetTemp_ = nullptr;
             compiler->lastCxxRetValue_ = nullptr;
             compiler->lastLoweredRetTemp_ = nullptr;
@@ -5333,6 +5508,49 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                 compiler->LogBorrowedMoveSlotError();
             GuardRawPointerIntoOwningTempField(returnNV, compiler->currentFunctionReturnTV,
                 true, compiler->currentFunctionReturnTV.IsAlias, "return value", errCtx);
+            // UNIQRAW: an owning call result returned as a raw pointer is freed by no one once the frame ends.
+            const auto& rawReturn = compiler->currentFunctionReturnTV;
+            // `unique T*` on a C++ class is std::unique_ptr<T>: its call result sits in a C++ temporary.
+            const bool cxxUniqueTemporary = compiler->lastCxxRetTemp_ != nullptr && assignExpr != nullptr
+                && ((returnNV.Primary != nullptr && returnNV.Primary == compiler->lastCxxRetValue_)
+                    || returnNV.Storage == compiler->lastCxxRetTemp_)
+                && !returnNV.TypeAndValue.Pointer
+                && !compiler->CxxUniquePtrPointee(returnNV.TypeAndValue.TypeName).empty();
+            if (assignExpr != nullptr && braceInitializer == nullptr && !defaultValue
+                && rawReturn.Pointer && !rawReturn.IsUnique && !rawReturn.IsMove
+                && !rawReturn.IsArrayView
+                && (returnNV.Storage == nullptr || cxxUniqueTemporary)
+                && !returnNV.IsExplicitMove && !returnNV.TypeAndValue.IsMove
+                && (returnNV.TernaryOwnedCallArms != 0
+                    || (returnNV.Primary != nullptr && compiler->ValueIsUniqueCallResult(returnNV.Primary))
+                    || cxxUniqueTemporary))
+            {
+                const auto* rawReturnSymbol = compiler->currentFunction != nullptr
+                    ? compiler->FindSymbolForFunction(compiler->currentFunction) : nullptr;
+                std::string rawReturnFn = rawReturnSymbol != nullptr
+                    ? std::string(MangledBase(rawReturnSymbol->SourceName)) : "this function";
+                if (rawReturnFn.starts_with("__lambda")) rawReturnFn = "this lambda";
+                // The const of `const T*` is part of the declared type the text asks to change.
+                const std::string rawReturnType = rawReturn.ConstMask != 0
+                    ? SpellTypeForSymbolDump(*compiler, rawReturn) : SpellDiagnosticType(*compiler, rawReturn);
+                if (rawReturn.IsAlias)
+                    LogErrorContext(errCtx, std::format(
+                        "cannot return an 'alias' value from the result of this call in '{}' - the object "
+                        "is freed when the function returns, leaving the borrow dangling. Declare the "
+                        "return type 'unique {}' so the caller owns the result",
+                        rawReturnFn, rawReturnType));
+                else if (cxxUniqueTemporary)   // `return mk().release();` is refused on a C++ class
+                    LogErrorContext(errCtx, std::format(
+                        "cannot return the result of this call from '{}' as raw pointer '{}' - nothing frees "
+                        "it. Declare the return type 'unique {}'",
+                        rawReturnFn, rawReturnType, rawReturnType));
+                else
+                    LogErrorContext(errCtx, std::format(
+                        "cannot return the result of this call from '{}' as raw pointer '{}' - nothing frees "
+                        "it. Declare the return type 'unique {}', or call '.release()' on the result to "
+                        "return the raw pointer",
+                        rawReturnFn, rawReturnType, rawReturnType));
+            }
             // SINKOWN A5: an implicit `return gv;` of a global or static owner consumes storage that
             // outlives the frame; `return move gv;` is the explicit form and stays legal.
             if (uniqueReturnDestination && !returnType.IsAlias)
@@ -6404,25 +6622,24 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
             std::function<bool(llvm::Value*, unsigned)> aliasSourcePointsIntoFrame;
             aliasSourcePointsIntoFrame = [&](llvm::Value* value, unsigned depth) -> bool {
                 if (value == nullptr || depth > 32) return false;
-                const bool viaGep = llvm::isa<llvm::GEPOperator>(value);
                 value = value->stripPointerCasts();
                 if (!visitedAliasRoots.insert(value).second) return false;
+                // A by-value param the callee owns (a non-copyable sink, e.g. one a lambda writes) is
+                // the callee's value, not the caller's slot: no alias of it can outlive the frame.
+                if (llvm::isa<llvm::Argument>(value))
+                {
+                    const auto* binding = compiler->FindVariableByStorage(value);
+                    return binding != nullptr && binding->IsOwningStruct;
+                }
 
                 llvm::Value* storageRoot = value;
                 while (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(storageRoot))
                     storageRoot = gep->getPointerOperand()->stripPointerCasts();
                 const bool isJoinRoot = llvm::isa<llvm::PHINode>(storageRoot)
                     || llvm::isa<llvm::SelectInst>(storageRoot);
-                if (!isJoinRoot && PointsIntoStackFrame(value))
-                {
-                    llvm::Value* root = value;
-                    while (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(root))
-                        root = gep->getPointerOperand()->stripPointerCasts();
-                    const auto* binding = compiler->FindVariableByStorage(root);
-                    // Only the param itself is caller-owned; a field of the callee's copy is not.
-                    if (viaGep || root != value || binding == nullptr || !IsBorrowedByValueParamBinding(compiler, *binding))
-                        return true;
-                }
+                // Any frame slot is the callee's own, even a by-value param spilled to one
+                // (`a = b; return c ? a : b;`): it dies with the frame. Only an argument is caller-owned.
+                if (!isJoinRoot && PointsIntoStackFrame(value)) return true;
 
                 if (auto* phi = llvm::dyn_cast<llvm::PHINode>(value))
                 {
@@ -6481,8 +6698,10 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
             if (aliasSourcePointsIntoFrame(returnNV.Storage, 0))
             {
                 // An alias LOCAL bound to a frame-local owner is still frame storage, so the
-                // borrow marker cannot excuse it - only a caller-owned by-value param can.
-                if (!IsBorrowedByValueParamBinding(compiler, returnNV))
+                // borrow marker cannot excuse it - only a caller-owned by-value param can, and that
+                // one is the argument itself (a spilled copy of it is frame storage).
+                if (!(llvm::isa<llvm::Argument>(returnNV.Storage)
+                        && IsBorrowedByValueParamBinding(compiler, returnNV)))
                 {
                     if (NamedVarIsString(returnNV))
                         LogErrorContext(errCtx,
@@ -6602,6 +6821,8 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
         if (!coreUniqueMoveParamInterfaceReturn
             && compiler->currentFunctionReturnTV.IsInterface
             && !returnNV.TypeAndValue.Pointer
+            && !RejectOwnerArrayInterfaceUpcast(
+                assignExpr, returnNV, compiler->currentFunctionReturnTV.TypeName)
             && compiler->IsCoreUniqueType(returnNV.TypeAndValue.TypeName)
             && returnNV.Storage != nullptr)
         {
@@ -7069,6 +7290,8 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
             }
             else
             {
+                // UNIQRAW: a raw pointer adopted into unique<T> must point at T (or a base of it).
+                compiler->RejectImplicitPointeePointerStore(returnNV, compiler->currentFunctionReturnTV);
                 auto ctorArg = returnNV;
                 ctorArg.Primary = right;
                 ctorArg.BaseType = right->getType();
@@ -7271,11 +7494,20 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                 && !right->getType()->isStructTy() && !right->getType()->isPointerTy();
             bool scalarFromPointer = returnTy->isIntegerTy() && right->getType()->isPointerTy();
             if (aggregateFromScalar || scalarFromPointer)
+            {
+                // An unnamed pointer that is a string literal (a char array global) spells as 'char*'.
+                auto* literal = llvm::dyn_cast<llvm::GlobalVariable>(right);
+                const bool stringLiteral = scalarFromPointer && literal != nullptr
+                    && literal->getValueType()->isArrayTy()
+                    && literal->getValueType()->getArrayElementType()->isIntegerTy(8);
+                const std::string valueSpelling = !returnNV.TypeAndValue.TypeName.empty()
+                    ? SpellType(*compiler, returnNV.TypeAndValue)
+                    : stringLiteral ? std::string("char*")
+                    : std::string("this expression");
                 LogErrorContext(errCtx, std::format(
                     "cannot return a value of type '{}' from a function that returns '{}'",
-                    returnNV.TypeAndValue.TypeName.empty() ? std::string("this expression")
-                                                             : SpellType(*compiler, returnNV.TypeAndValue),
-                    CurrentReturnTypeSpelling(compiler)));
+                    valueSpelling, CurrentReturnTypeSpelling(compiler)));
+            }
         }
 
         /*
@@ -7840,7 +8072,12 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
             && compiler->currentFunction != nullptr
             && compiler->currentFunction->getReturnType()
                 == llvm::StructType::getTypeByName(*compiler->context, "string")
-            && IsOwningArrayStringElementRead(returnNV, right))
+            && (IsOwningArrayStringElementRead(returnNV, right)
+                // A string field of a `T[]` view element (`return sv[0].name;`): the slot's
+                // buffer belongs to the owner, which the frame may destroy first.
+                || (returnNV.IsViewElement && ReadsSlotDirectly(right) && !returnNV.TypeAndValue.IsMove
+                    && !returnNV.TypeAndValue.Pointer && !returnNV.IsAliasBorrow
+                    && right->getType() == llvm::StructType::getTypeByName(*compiler->context, "string"))))
         {
             right = compiler->EmitOwnedStringDeepCopy(right);
             clearReturnedStringBorrowBit = false;
@@ -8620,6 +8857,7 @@ void MainListener::WalkFile(antlr4::tree::ParseTree* root)
 void MainListener::ParseStatement(CFlatParser::StatementContext* statement) {
         auto* compiler = Compiler(statement);
         refusedLogicalProbes_.clear();
+        callGivesOwnerUp_.clear();
         // A consume in an enclosing condition lands where this statement starts; its own at its end.
         compiler->FlushIndirectNullSets();
         struct FlushAtEnd
@@ -8818,6 +9056,13 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
             return;
         }
 
+        // A label outside a switch names no case (C 6.8.1): its statement, if any, runs in order.
+        if (labeledStatement != nullptr && switchStack.empty() && labeledStatement->Identifier() != nullptr)
+        {
+            if (labeledStatement->statement() != nullptr)
+                ParseStatement(labeledStatement->statement());
+            return;
+        }
         if (jump != nullptr)
         {
             if (jump->Return())
@@ -8951,6 +9196,8 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                 ParseExpression(express);
                 return;
             }
+            // A lone ';' is an empty statement (C 6.8.3): it emits no code.
+            return;
         }
         else if (iterationStatement != nullptr)
         {
@@ -8967,6 +9214,15 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                 auto folded = FoldCompileTimeInt(compiler, condition);
                 return folded.has_value() && *folded != 0;
             };
+            // A while / for condition that folds false never runs the body: refusals there are not raised.
+            const auto loopFold = [&]() -> std::optional<int64_t> {
+                if (iterationStatement->Do()) return std::nullopt;
+                antlr4::tree::ParseTree* cond = iterationStatement->While()
+                    ? static_cast<antlr4::tree::ParseTree*>(iterationStatement->expression())
+                    : iterationStatement->forCondition() == nullptr ? nullptr
+                    : static_cast<antlr4::tree::ParseTree*>(iterationStatement->forCondition()->assignmentExpression());
+                return cond == nullptr ? std::nullopt : FoldGuardCondition(compiler, cond);
+            }();
             if (!iterationStatement->Do())
             {
                 if (iterationStatement->While())
@@ -9023,7 +9279,10 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                 compiler->InitializeBlock(blockInner, true, blockCondition, blockResume, blockResume);
                 PrepareLoopConditionalDropFlags(innerStatement);
                 MarkCxxFactLoopEntersBody(true);
-                ParseControlledBody(innerStatement);
+                {
+                    LLVMBackend::ConstantDeadArmScope deadArm(compiler, loopFold && *loopFold == 0);
+                    ParseControlledBody(innerStatement);
+                }
                 if ((loopConditionAlwaysTrue_.empty() || !loopConditionAlwaysTrue_.back())
                     && compiler->IsInsertBlockLive() && !compiler->IsCurrentBlockUnreachable())
                     compiler->RecordOwnFlagLoopExitState();
@@ -9099,7 +9358,10 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                     llvm::FastMathFlags prevFMF = compiler->builder->getFastMathFlags();
                     ApplyVectorizeFpTier(compiler, fpTier);
                     PrepareLoopConditionalDropFlags(innerStatement);
-                    ParseControlledBody(innerStatement);
+                    {
+                        LLVMBackend::ConstantDeadArmScope deadArm(compiler, loopFold && *loopFold == 0);
+                        ParseControlledBody(innerStatement);
+                    }
                     compiler->builder->setFastMathFlags(prevFMF);
                     currentVectorizeBodyLine_ = prevBody;
                 }
@@ -9211,7 +9473,10 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                         llvm::FastMathFlags prevFMF = compiler->builder->getFastMathFlags();
                         ApplyVectorizeFpTier(compiler, fpTier);
                         PrepareLoopConditionalDropFlags(innerStatement);
-                        ParseControlledBody(innerStatement);
+                        {
+                            LLVMBackend::ConstantDeadArmScope deadArm(compiler, loopFold && *loopFold == 0);
+                            ParseControlledBody(innerStatement);
+                        }
                         compiler->builder->setFastMathFlags(prevFMF);
                         currentVectorizeBodyLine_ = prevBody;
                     }
@@ -11068,6 +11333,8 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
 
                 compiler->InitializeBlock(blockCondition, true, nullptr, nullptr, blockFalse);
                 auto condition = ParseConditionExpression(expression);
+                // A condition that folds (`Z != 0` with a const Z) leaves one arm dead: no refusal there.
+                const auto ifFold = FoldGuardCondition(compiler, expression);
                 condition = compiler->CoerceToBoolCondition(condition, true, expression);
                 // Free owned-string temps produced inside the condition (e.g. `if (s.toString()
                 // == x)`) here, while still in the condition block. The block-item flush runs in
@@ -11095,7 +11362,10 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                 const size_t factDepth = cxxFactRegions_.contains(compiler->currentFunction)
                     ? cxxFactRegions_[compiler->currentFunction].size() : 0;
                 lastPoppedCxxFactRegion_.Function = nullptr;
-                ParseControlledBody(innerStatement[0]);
+                {
+                    LLVMBackend::ConstantDeadArmScope deadArm(compiler, ifFold && *ifFold == 0);
+                    ParseControlledBody(innerStatement[0]);
+                }
                 CxxFactGroup thenFacts;
                 const bool haveThenFacts = TakeCxxFactBranch(thenFacts, factDepth);
                 bool thenReturned = straightLineReturned_ || straightLineJumped_;
@@ -11120,7 +11390,10 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                     straightLineJumped_ = false;
                     straightLineContinued_ = false;
                     lastPoppedCxxFactRegion_.Function = nullptr;
-                    ParseControlledBody(innerStatement[1]);
+                    {
+                        LLVMBackend::ConstantDeadArmScope deadArm(compiler, ifFold && *ifFold != 0);
+                        ParseControlledBody(innerStatement[1]);
+                    }
                     CxxFactGroup elseFacts;
                     if (haveThenFacts && TakeCxxFactBranch(elseFacts, factDepth))
                         JoinCxxFactKills({ thenFacts, elseFacts }, thenFacts.Start);

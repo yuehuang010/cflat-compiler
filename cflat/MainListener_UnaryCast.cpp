@@ -1102,7 +1102,23 @@ LLVMBackend::NamedVariable MainListener::ParseCastExpressionImpl(CFlatParser::Ca
                 rawType.TypeName = MangledGenericArgument(
                     *compiler, namedVar.TypeAndValue.TypeName);
                 rawType.Pointer = true;
-                namedVar.Primary = compiler->CreateCoreUniqueRawPointerCall(namedVar, rawType);
+                // `(T**)g`, `(void*)g[1]`: a unique<T>[N] or a row is already the address of element 0.
+                if (LLVMBackend::NamesFixedArray(namedVar) && namedVar.Primary->getType()->isPointerTy())
+                {
+                    // An address, not the owner: binding it moves nothing out of the array.
+                    rawType.PointerDepth = 2;
+                    rawType.ElemPointer = true;
+                    LLVMBackend::NamedVariable address;
+                    address.Primary = namedVar.Primary;
+                    namedVar = std::move(address);
+                }
+                else
+                {
+                    if (auto* castType = compiler->GetType(destTypeName);
+                        castType != nullptr && castType->isIntegerTy(1) && namedVar.IsParenthesizedProducedTemp)
+                        compiler->RegisterTestedJoinHome(namedVar.Primary, namedVar.Storage);
+                    namedVar.Primary = compiler->CreateCoreUniqueRawPointerCall(namedVar, rawType);
+                }
                 namedVar.Storage = nullptr;
                 namedVar.TypeAndValue = rawType;
             }
@@ -1911,6 +1927,7 @@ MainListener::UnevaluatedOperandType MainListener::EvaluateOperandTypeOnly(
     const std::function<LLVMBackend::NamedVariable()>& emit) {
         llvm::SaveAndRestore<int> unevaluated(unevaluatedOperandDepth_, unevaluatedOperandDepth_ + 1);
         auto* compiler = Compiler();
+        llvm::SaveAndRestore<int> unevaluatedCodegen(compiler->unevaluatedCodegenDepth_, compiler->unevaluatedCodegenDepth_ + 1);
         llvm::MapVector<llvm::Value*, IncrementWork> savedPostfix;
         savedPostfix.swap(PlusPlus);
         auto* savedRetTemp = compiler->lastCxxRetTemp_;
@@ -2416,7 +2433,7 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
             value.FieldPathText.clear();
             value.ConditionalMoveSources.clear();
             // The result of `-pq?.o` is not the guarded field read.
-            value.IsNullConditionalOwningValue = false;
+            value.LeaveNullConditionalPlace();
             value.TypeAndValue.VariableName.clear();
             if (value.TypeAndValue.Rare.engaged()) value.TypeAndValue.Rare.mut().ParentVariableName.clear();
             // An operator result is a new value, never the macro itself (only parens pass through).
@@ -2701,9 +2718,12 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                         diagnosticType.TypeName = unaryOperandLiteral->getValue().isSignedIntN(32) ? "int" : "long";
                     else if (!hasUnaryOperandSpelling && unaryOperandLLVMType != nullptr)
                         diagnosticType.TypeName = LLVMTypeToTypeName(unaryOperandLLVMType);
-                    LogErrorContext(ctx, std::format(
-                        "indirection requires pointer operand ('{}' invalid)",
-                        SpellType(*compiler, diagnosticType)));
+                    if (!hasUnaryOperandSpelling && llvm::isa_and_nonnull<llvm::ConstantPointerNull>(namedVar.Primary))
+                        LogErrorContext(ctx, "cannot dereference nullptr");
+                    else
+                        LogErrorContext(ctx, std::format(
+                            "indirection requires pointer operand ('{}' invalid)",
+                            SpellType(*compiler, diagnosticType)));
                 }
             }
 
@@ -2983,6 +3003,18 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                 // explicit-move-null deref guard off for good, per MarkVariableAddressEscaped.
                 compiler->MarkVariableAddressEscaped(namedVar.FieldPathRoot.empty()
                     ? namedVar.CallerName : namedVar.FieldPathRoot);
+                // `&(p?.c).s` with p null: the default object dies with the statement, so the
+                // address is nullptr, as `&(p?.c)` is.
+                auto* place = addressIsDerefOperand ? nullptr
+                    : LLVMBackend::NullConditionalPlaceOf(namedVar.Primary);
+                if (place != nullptr && llvm::isa<llvm::AllocaInst>(place->getIncomingValue(1)))
+                {
+                    auto* builder = compiler->builder.get();
+                    namedVar.Primary = builder->CreateSelect(
+                        builder->CreateICmpEQ(place, place->getIncomingValue(1), "nc.isdefault"),
+                        llvm::Constant::getNullValue(namedVar.Primary->getType()), namedVar.Primary, "nc.address");
+                    compiler->RegisterBorrowedAddressValue(namedVar.Primary);
+                }
             }
             else if (opText == "*")
             {
@@ -3149,6 +3181,7 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                         namedVar.BaseType = overload->getType();
                         namedVar.TypeAndValue = compiler->lastCallReturnType;
                         namedVar.FieldPathFromForwardedArrow = false;
+                        namedVar.LeaveNullConditionalPlace();
                         PrepareAliasCallResult(ctx, namedVar);
                         return namedVar;
                     }

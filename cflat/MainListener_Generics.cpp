@@ -4463,7 +4463,7 @@ void MainListener::PreDeclareInstantiationMembers(
             // if-const evaluator lets a move inside a live if-const branch mark the param a sink.
             // One evaluator for both scans: nothing between them can change a decided condition.
             const auto ifConst = SinkIfConstEvaluator();
-            ApplyOwningSinkInference(compiler, func, declAllParams, ifConst);
+            ApplyOwningSinkInference(compiler, func, declAllParams, ifConst, declReturnType.IsAlias);
             if (!isStaticLike)
                 RecordReceiverScan(compiler, func, declName, declReturnType, declAllParams, declVarargs, ifConst);
             bool declReturnsOwned = ComputeReturnsOwned(declReturnType, func, declAllParams);

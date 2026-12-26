@@ -1749,6 +1749,12 @@ std::optional<std::string> FoldCompileTimeValueArgSpelling(LLVMBackend* compiler
     return std::to_string(*folded);
 }
 
+std::optional<int64_t> FoldGuardCondition(LLVMBackend* compiler, antlr4::tree::ParseTree* node)
+{
+    const QuietConstantIntegerFoldDiagnostics quiet;
+    return FoldCompileTimeInt(compiler, node);
+}
+
 std::optional<int64_t> FoldCompileTimeInt(LLVMBackend* compiler, antlr4::tree::ParseTree* node) {
         gFoldType = {};
         if (node == nullptr) return std::nullopt;
@@ -2838,11 +2844,15 @@ std::optional<int64_t> FoldCompileTimeIntLeaf(LLVMBackend* compiler, antlr4::tre
                                                      !accType.Unsigned);
                         const llvm::APInt rightValue(gFoldType.Bits, static_cast<uint64_t>(*rhs),
                                                       !gFoldType.Unsigned);
-                        if (compiler->CheckUndefinedConstantIntegerOperation(operation,
+                        llvm::SaveAndRestore pureScope(compiler->pureLiteralDivide_, i > 0 && i + 1 < parent->children.size()
+                            && LLVMBackend::IsLiteralOperandText(parent->children[i - 1]->getText())
+                            && LLVMBackend::IsLiteralOperandText(parent->children[i + 1]->getText()));
+                        const bool refused = compiler->CheckUndefinedConstantIntegerOperation(operation,
                                 leftValue, accType.Bits, accType.Unsigned,
                                 rightValue, gFoldType.Bits, gFoldType.Unsigned,
-                                !gQuietUndefinedConstantIntegerDiagnostics))
-                            return std::nullopt;
+                                !gQuietUndefinedConstantIntegerDiagnostics
+                                && !compiler->DeadDivisionExempt(operation));
+                        if (refused) return std::nullopt;
                     }
                 }
                 if (gWideFoldMode)
@@ -6299,12 +6309,35 @@ std::vector<CFlatParser::DirectDeclaratorContext*> ClassifyNamedLocalReturnCandi
         if (candidate.named && !candidate.killed) out.push_back(candidate.declarator);
     return out;
 }
+// The values a returned expression can hand back: a `?:` gives its two arms (nested or
+// parenthesized ones followed), as `if (c) return a; return b;` does; any other node is a leaf.
+static void CollectReturnArmLeaves(antlr4::tree::ParseTree* node, std::vector<antlr4::tree::ParseTree*>& out)
+{
+    antlr4::tree::ParseTree* inner = node;
+    while (inner != nullptr && inner->children.size() == 1) inner = inner->children[0];
+    if (auto* cond = RuleAs<CFlatParser::ConditionalExpressionContext>(inner);
+        cond != nullptr && cond->children.size() == 5)
+    {
+        CollectReturnArmLeaves(cond->children[2], out);
+        CollectReturnArmLeaves(cond->children[4], out);
+        return;
+    }
+    if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(inner);
+        primary != nullptr && primary->LeftParen() != nullptr && primary->expression() != nullptr
+        && primary->children.size() == 3)
+    {
+        CollectReturnArmLeaves(primary->expression(), out);
+        return;
+    }
+    out.push_back(node);
+}
 ValueStructReturnKind ClassifyValueStructReturns(
     const LLVMBackend* compiler,
     CFlatParser::FunctionDefinitionContext* func,
     const LLVMBackend::DeclTypeAndValue& returnType,
     const std::vector<LLVMBackend::TypeAndValue>& allParams,
-    std::string* outBorrowedParamName)
+    std::string* outBorrowedParamName,
+    bool declaredAlias)
 {
     if (func == nullptr || func->compoundStatement() == nullptr) return ValueStructReturnKind::NotApplicable;
     if (returnType.TypeName.empty() || returnType.Pointer || returnType.ElemPointer) return ValueStructReturnKind::NotApplicable;
@@ -6314,20 +6347,15 @@ ValueStructReturnKind ClassifyValueStructReturns(
     CollectOwnReturnExpressions(func->compoundStatement(), returns);
     if (returns.empty()) return ValueStructReturnKind::NotApplicable;
 
-    int borrowed = 0;
-    int other = 0;
-    for (auto* expr : returns)
-    {
+    // One returned expression counts as a borrow only when EVERY `?:` arm it hands back is a borrowed
+    // param; a partly owned `?:` stays 'other' so the join check names its arms, as before.
+    auto borrowedArm = [&](antlr4::tree::ParseTree* node) -> bool {
         // `return (p);` / `return (T)p;` hand back the same borrow `return p;` does. Peel the
         // wrappers; a peeled CAST counts only when it names the return type itself (below).
         std::vector<std::string> wrapperTypes;
-        const std::string text = BareSourceText(expr, &wrapperTypes);
+        const std::string text = BareSourceText(node, &wrapperTypes);
         if (!wrapperTypes.empty() && !AllWrapperTypesName(compiler, wrapperTypes, returnType.TypeName))
-        {
-            ++other;
-            continue;
-        }
-        bool isBorrowedParam = false;
+            return false;
         for (const auto& p : allParams)
         {
             if (p.VariableName != text) continue;
@@ -6336,11 +6364,22 @@ ValueStructReturnKind ClassifyValueStructReturns(
             // A param the body also consumes (`w += k; return w;`) is owned by the callee, so its
             // return hands out that value; only a return-only sink is still a borrow here.
             if (p.IsOwningSink && (!p.IsReturnInferredSink || p.IsWriteInferredSink)) continue;
-            isBorrowedParam = true;
             if (outBorrowedParamName && outBorrowedParamName->empty()) *outBorrowedParamName = p.VariableName;
-            break;
+            return true;
         }
-        if (isBorrowedParam) ++borrowed; else ++other;
+        return false;
+    };
+    int borrowed = 0;
+    int other = 0;
+    for (auto* expr : returns)
+    {
+        // Only a declared 'alias' return reads the arms, as the sink inference does; without it an
+        // owning `?:` keeps the join diagnostic.
+        std::vector<antlr4::tree::ParseTree*> arms;
+        if (declaredAlias) CollectReturnArmLeaves(expr, arms);
+        else arms.push_back(expr);
+        const bool allBorrowed = std::all_of(arms.begin(), arms.end(), borrowedArm);
+        if (allBorrowed) ++borrowed; else ++other;
     }
     if (borrowed == 0) return ValueStructReturnKind::NotApplicable;
     return other == 0 ? ValueStructReturnKind::AllBorrowedParam : ValueStructReturnKind::Mixed;
@@ -7808,6 +7847,46 @@ bool NameShadowedByEnclosingLocal(antlr4::tree::ParseTree* use, const std::strin
     }
     return false;
 }
+// `return c ? a : b;` hands back the arm taken, so each arm is a returned name, as in
+// `if (c) return a; return b;`. Parenthesized and nested `?:` arms are followed; any other node is a leaf.
+static void RecordReturnedArmNames(CFlatParser::JumpStatementContext* jump, antlr4::tree::ParseTree* node,
+                                   const CFlatParser::LambdaExpressionContext* functionLambda,
+                                   std::unordered_set<std::string>& out, WrappedSourceNames* wrapped)
+{
+    std::vector<antlr4::tree::ParseTree*> arms;
+    CollectReturnArmLeaves(node, arms);
+    for (auto* arm : arms)
+        if (!NameShadowedByEnclosingLocal(jump, BareSourceText(arm), functionLambda))
+            RecordConsumeSourceName(arm, out, wrapped);
+}
+// The `?:` arms of every return under node, for an 'alias' return only: the same returned names
+// that `if (c) return a; return b;` gives, so an arm's by-value param is passed by address too.
+static void CollectReturnedArmNames(antlr4::tree::ParseTree* node, std::unordered_set<std::string>& out,
+                                    WrappedSourceNames* wrapped,
+                                    const CFlatParser::LambdaExpressionContext* functionLambda,
+                                    const IfConstEvaluator& evalIfConst)
+{
+    if (node == nullptr || !antlr4::RuleContext::is(*node)) return;
+    if (AsRuleCtx<CFlatParser::LambdaExpressionContext>(node)) return;
+    if (AsRuleCtx<CFlatParser::FunctionDefinitionContext>(node)) return;
+    if (auto* sel = AsRuleCtx<CFlatParser::SelectionStatementContext>(node))
+    {
+        antlr4::tree::ParseTree* liveBranch = nullptr;
+        if (TryGetKnownIfConstBranch(sel, evalIfConst, liveBranch))
+        {
+            if (liveBranch != nullptr) CollectReturnedArmNames(liveBranch, out, wrapped, functionLambda, evalIfConst);
+            return;
+        }
+    }
+    if (auto* jump = AsRuleCtx<CFlatParser::JumpStatementContext>(node))
+    {
+        if (jump->expression() != nullptr)
+            RecordReturnedArmNames(jump, jump->expression(), functionLambda, out, wrapped);
+        return;
+    }
+    for (auto* child : node->children)
+        CollectReturnedArmNames(child, out, wrapped, functionLambda, evalIfConst);
+}
 void CollectConsumedStoreNames(antlr4::tree::ParseTree* node, std::unordered_set<std::string>& out,
                                       WrappedSourceNames* wrapped,
                                       std::unordered_set<std::string>* returned,
@@ -8679,7 +8758,8 @@ void ApplyOwningSinkInferenceToBody(const LLVMBackend* compiler,
                                      std::vector<LLVMBackend::TypeAndValue>& allParams,
                                      const IfConstEvaluator& evalIfConst,
                                      const CFlatParser::LambdaExpressionContext* functionLambda,
-                                     CFlatParser::ConstructorInitializerListContext* ctorList)
+                                     CFlatParser::ConstructorInitializerListContext* ctorList,
+                                     bool returnsAlias)
 {
     if (body == nullptr) return;
     if (std::any_of(allParams.begin(), allParams.end(), [](const auto& p) {
@@ -8704,6 +8784,16 @@ void ApplyOwningSinkInferenceToBody(const LLVMBackend* compiler,
     std::unordered_set<std::string> writtenNames;
     CollectConsumedStoreNames(body, consumedNames, &wrappedConsumed, &returnedNames, &wrappedReturned,
                               &writtenNames, functionLambda, &explicitMoves, evalIfConst);
+    // An 'alias' return: a store inside a lambda to a COPYABLE param writes the closure's own copy
+    // (the t216 accept set), so it is no write of the caller's value. A non-copyable param's
+    // lambda store still writes the caller's slot, so it stays a write (r1 double free).
+    std::unordered_set<std::string> writtenOutsideLambdas;
+    if (returnsAlias)
+    {
+        CollectReturnedArmNames(body, returnedNames, &wrappedReturned, functionLambda, evalIfConst);
+        writtenOutsideLambdas = writtenNames;
+        CollectWholeNameStoreDestinations(body, writtenOutsideLambdas, true, functionLambda);
+    }
     CollectWholeNameStoreDestinations(body, writtenNames, false, functionLambda);
     if (ctorList != nullptr)
         for (auto* entry : ctorList->constructorInitializer())
@@ -8763,7 +8853,8 @@ void ApplyOwningSinkInferenceToBody(const LLVMBackend* compiler,
         }
         else if (cxxClass)
             continue;
-        else if (writtenNames.count(p.VariableName))
+        else if ((returnsAlias && compiler != nullptr && compiler->IsCopyableTypeForAnalysis(p.TypeName)
+                ? writtenOutsideLambdas : writtenNames).count(p.VariableName))
         {
             // A whole write is structural consume for non-strings; strings copy on entry, so the
             // caller keeps its buffer. Concrete copyability is decided at the call site.
@@ -8799,10 +8890,11 @@ void AdoptInferredParamSinks(LLVMBackend::TypeAndValue& dest,
 void ApplyOwningSinkInference(const LLVMBackend* compiler,
                                      CFlatParser::FunctionDefinitionContext* func,
                                      std::vector<LLVMBackend::TypeAndValue>& allParams,
-                                     const IfConstEvaluator& evalIfConst)
+                                     const IfConstEvaluator& evalIfConst,
+                                     bool returnsAlias)
 {
     ApplyOwningSinkInferenceToBody(compiler, func->compoundStatement(), allParams, evalIfConst,
-                                   nullptr, func->constructorInitializerList());
+                                   nullptr, func->constructorInitializerList(), returnsAlias);
 }
 std::string RecordReceiverScan(LLVMBackend* compiler, CFlatParser::FunctionDefinitionContext* func,
                                       const std::string& name, const LLVMBackend::DeclTypeAndValue& returnType,

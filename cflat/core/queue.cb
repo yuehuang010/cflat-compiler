@@ -68,6 +68,17 @@ class queue<T>
         }
     }
 
+    // Dequeuing or peeking an empty queue is a program bug: report and abort rather than
+    // reading the slot at _front (a stale value and a negative count, which loses the next enqueue).
+    void _checkNotEmpty(const char* op)
+    {
+        if (_size == 0)
+        {
+            fprintf(__std_iob(2), "queue.%s: the queue is empty.\n", op);
+            abort();
+        }
+    }
+
     // Drop the front slot after its element has been handed out.
     void _advance()
     {
@@ -120,6 +131,7 @@ class queue<T>
             compile_error("queue<T>: element type is [immovable] - dequeuing or copying relocates elements; use queue<T*>");
         else
         {
+            _checkNotEmpty("dequeue");
             T value = move _data[_front];
             _releaseAt(_front);
             _advance();
@@ -131,6 +143,7 @@ class queue<T>
     // Borrow the front element without removing it (caller must not free it).
     alias T peek()
     {
+        _checkNotEmpty("peek");
         return _data[_front];
     }
 

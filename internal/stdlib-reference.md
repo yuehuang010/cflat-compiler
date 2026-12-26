@@ -63,9 +63,9 @@ Method-level API discovery is via the LSP (hover / completion / `--symbol`); thi
 |------|---------|
 | `thread.cb` | `Thread` - OS thread wrapper |
 | `threadpool.cb` | `ThreadPool` - priority work queue with `submit`/`then`/`drain`; `TaskHandle`, `TaskResult<T>` |
-| `mutex.cb` | `mutex`, `atomic<T>`, `lock` statement - synchronization primitives |
-| `atomic.cb` | `Atomic<T>` - load/store/fetchAdd over LLVM atomic IR |
-| `semaphore.cb` | `semaphore` - counting semaphore |
+| `mutex.cb` | `mutex`, `condvar`, `lock` statement - synchronization primitives |
+| `atomic.cb` | `atomic_counter` (increment/add/read), `atomic__i32` / `atomic__i64` (load/store/cas), `atomic_flag` - over LLVM atomic IR |
+| `semaphore.cb` | `semaphore` - counting semaphore (`init`, `acquire`, `release`) |
 | `latch.cb` | `latch` - one-shot countdown latch |
 | `rwlock.cb` | `rwlock` - reader-writer lock |
 | `barrier.cb` | Reusable (cyclic) thread barriers |

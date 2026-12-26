@@ -57,6 +57,20 @@ int testRandom()
     passed += Test("random nextInt sees min (5)",  seen5,  true);
     passed += Test("random nextInt sees max (10)", seen10, true);
 
+    // nextInt over the full int range: the span is 2^32 (no zero divisor), results on both sides of 0
+    bool seenNeg = false;
+    bool seenPos = false;
+    i = 0;
+    while (i < 500)
+    {
+        int v = rng.nextInt(-2147483647 - 1, 2147483647);
+        if (v < 0) seenNeg = true;
+        if (v > 0) seenPos = true;
+        i++;
+    }
+    passed += Test("random nextInt full range sees negative", seenNeg, true);
+    passed += Test("random nextInt full range sees positive", seenPos, true);
+
     // nextDouble() in [0.0, 1.0)
     rng.seed(99);
     int outOfRangeD = 0;
@@ -318,7 +332,7 @@ extern int main()
 
     int r;
 
-    r = testRandom();      passed += r; total += 11;
+    r = testRandom();      passed += r; total += 13;
     r = testSubstreams();  passed += r; total += 3;
     r = testSort();        passed += r; total += 16;
 

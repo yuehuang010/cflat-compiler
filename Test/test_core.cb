@@ -990,6 +990,11 @@ int testStack()
 
     passed += Test("stack empty after drain", s.isEmpty(), true);
 
+    // Reuse after a full drain: the slot count restarts at zero, the next push is not lost
+    s.push(7);
+    passed += Test("stack reuse after drain", s.pop(), 7);
+    passed += Test("stack count after reuse pop", s.count(), 0);
+
     return passed;
 }
 
@@ -1016,6 +1021,21 @@ int testQueue()
     passed += Test("queue dequeue 3",        q.dequeue(), 30);
 
     passed += Test("queue empty after drain", q.isEmpty(), true);
+
+    // FIFO order with the front advanced past slot 0: enqueues past the buffer end regrow it
+    q.enqueue(1);
+    q.enqueue(2);
+    q.enqueue(3);
+    q.enqueue(4);
+    passed += Test("queue dequeue before regrow", q.dequeue(), 1);
+    q.enqueue(5);
+    q.enqueue(6);
+    passed += Test("queue order after regrow 1", q.dequeue(), 2);
+    passed += Test("queue order after regrow 2", q.dequeue(), 3);
+    passed += Test("queue order after regrow 3", q.dequeue(), 4);
+    passed += Test("queue order after regrow 4", q.dequeue(), 5);
+    passed += Test("queue order after regrow 5", q.dequeue(), 6);
+    passed += Test("queue empty after regrow drain", q.isEmpty(), true);
 
     return passed;
 }
@@ -1057,6 +1077,51 @@ int testStackQueueOwning()
         passed += Test("queue<string> peek after", q.peek(), "three");
         // "three" is left at the advanced _front: the destructor must free it.
     }
+
+    return passed;
+}
+
+// ---- list<T> shifts: removeAt / take / insert at first, middle, last, across growth ----
+
+int testListShiftEdges()
+{
+    int passed = 0;
+
+    list<int> l;
+    int i = 0;
+    while (i < 5) { l.add(i * 10); i++; }     // 0 10 20 30 40 (grows past the first capacity)
+    l.removeAt(l.count() - 1);                // 0 10 20 30
+    passed += Test("removeAt last: count", l.count(), 4);
+    passed += Test("removeAt last: tail", l.get(3), 30);
+    int t = l.take(1);                        // 0 20 30
+    passed += Test("take middle: value", t, 10);
+    passed += Test("take middle: count", l.count(), 3);
+    passed += Test("take middle: shifted", l.get(1), 20);
+    l.insert(0, 5);                           // 5 0 20 30
+    passed += Test("insert first: head", l.get(0), 5);
+    passed += Test("insert first: shifted", l.get(1), 0);
+    l.insert(2, 99);                          // 5 0 99 20 30
+    passed += Test("insert middle: slot", l.get(2), 99);
+    passed += Test("insert middle: tail", l.get(4), 30);
+    l.insert(l.count(), 7);                   // append
+    passed += Test("insert last: tail", l.get(l.count() - 1), 7);
+    int sum = 0;
+    i = 0;
+    while (i < l.count()) { sum += l.get(i); i++; }
+    passed += Test("shifted list sum", sum, 161);
+
+    list<string> s;
+    s.add("a");
+    s.add("b");
+    s.add("c");
+    s.removeAt(1);                            // a c
+    passed += Test("string removeAt middle", s.get(1).data(), "c");
+    s.insert(0, "z");                         // z a c
+    passed += Test("string insert first", s.get(0).data(), "z");
+    passed += Test("string insert first shifted", s.get(2).data(), "c");
+    string z = s.take(0);                     // a c
+    passed += Test("string take first", z.data(), "z");
+    passed += Test("string count after take", s.count(), 2);
 
     return passed;
 }
@@ -7845,6 +7910,7 @@ extern int main()
     r = testMemberDtor();       passed += r; total += 8;
     r = testList();             passed += r; total += 15;
     r = testListCopy();         passed += r; total += 19;
+    r = testListShiftEdges();   passed += r; total += 16;
     r = testHashset();          passed += r; total += 31;
     r = testHashsetNegative();  passed += r; total += 12;
     r = testHashsetTombstone(); passed += r; total += 7;
@@ -7861,8 +7927,8 @@ extern int main()
     r = testDictRehash();       passed += r; total += 9;
     r = testDictChurn();        passed += r; total += 12;
     r = testPair();             passed += r; total += 8;
-    r = testStack();            passed += r; total += 8;
-    r = testQueue();            passed += r; total += 8;
+    r = testStack();            passed += r; total += 10;
+    r = testQueue();            passed += r; total += 15;
     r = testStackQueueOwning(); passed += r; total += 7;
     r = testQueueStackTrackedRelease(); passed += r; total += 8;
     r = testListPtrOwnership(); passed += r; total += 4;

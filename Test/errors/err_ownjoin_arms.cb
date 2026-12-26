@@ -1,0 +1,49 @@
+// OWNJOIN: a '?:' or '??' with one arm that keeps its object and one that hands an object over has no
+// single owner. The error names the arm to change.
+int live = 0;
+interface IA { int go(); };
+class G : IA { int v = 0; int go() { return v; } G(int a) { v = a; live++; } ~G() { live--; } };
+class K : IA { int w = 0; int go() { return w; } K(int a) { w = a; live++; } ~K() { live--; } };
+struct HI { unique IA a = default; };
+unique G* mkn(bool c) { if (c) { return new G(1); } return nullptr; }
+int f(unique G* g) { return g == nullptr ? 0 : g.v; }
+int fb(G* g) { return g.v; }
+
+expect_error("cannot join 'i' and 'new G(2)' in a '??': 'i' keeps its object, and 'new G(2)' is a separate pointer; write 'move i'") {
+    void unmovedInterfaceOwner() { unique IA i = new G(1); HI h = default; h.a = i ?? new G(2); }
+}
+expect_error("cannot initialize unique<G> 't' from a borrowed value - 'p' still owns its object; write 'move p'") {
+    void unmovedOwnerDeclaration(bool c) { unique G* p = mkn(c); unique G* t = p ?? new G(2); }
+}
+expect_error("cannot join 'mkn(c)' and 'p' in a '??': 'mkn(c)' hands its object over, but 'p' only uses an existing object") {
+    void borrowedRight(bool c, G* p) { unique G* t = default; t = mkn(c) ?? p; }
+}
+expect_error("cannot join 'mkn(c)' and 'p' in a '??'") {
+    int borrowedRightArgument(bool c, G* p) { return f(mkn(c) ?? p); }
+}
+expect_error("cannot join 'unique<G>' and 'K*' in a '??': the pointee types differ") {
+    void otherClass(bool c) { unique G* t = default; t = mkn(c) ?? new K(2); }
+}
+expect_error("no overload of 'f' matches the given arguments") {
+    int borrowedArm(bool c, G* p) { unique G* a = mkn(c); return f(c ? move a : p); }
+}
+expect_error("cannot join 'G*' and 'K*' in a '?:': the pointee types differ") {
+    int otherClassArgument(bool c) { return f(c ? mkn(c) : new K(2)); }
+}
+expect_error("cannot return this value: its type does not match") {
+    unique G* returnedOtherClass(bool c) { return c ? new G(1) : new K(2); }
+}
+expect_error("'new G(1)' allocates a value") {
+    unique G* returnedBorrow(bool c, G* p) { return c ? new G(1) : p; }
+}
+expect_error("dereference of moved variable 'a'") {
+    int movedOwnerRead(bool c) { unique G* a = mkn(c); int r = f(move a ?? new G(2)); return r + a.v; }
+}
+expect_error("use of moved variable 'a'") {
+    unique G* returnedMoved(bool c) { unique G* a = new G(1); f(move a); return c ? a : nullptr; }
+}
+expect_error("write 'move (c ? a : b)' to hand the object over") {
+    int joinedNames(bool c) { unique G* a = mkn(c); unique G* b = mkn(c); unique G* t = (c ? a : b) ?? new G(9); return t.v; }
+}
+
+int main() { return 0; }

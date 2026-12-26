@@ -1,0 +1,8 @@
+// A class deriving from a C++ class is told the [cpp] struct spelling, not "cannot find the interface".
+import cpp "hunt6_cpp_base.h";
+
+expect_error("'hb.Shape' is a C++ class, not an interface") {
+    class Hex : hb.Shape { int k = 1; };
+}
+
+extern int main() { return 0; }

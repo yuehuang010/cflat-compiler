@@ -1,0 +1,35 @@
+// NCCXX: a `?.` read of a move-only C++ class field is refused. The value would need a copy
+// constructor, which the class does not have, so the field is not copied bytewise.
+import cpp "cpp_interop_nullcond_field.h";
+
+struct NcUniqueHolder { nullcnt.Unique u = default; };
+
+int takeNcUnique(nullcnt.Unique u) { return 1; }
+std.shared_ptr<nullcnt.Holder> makeNcShared() { return std.make_shared<nullcnt.Holder>(); }
+
+extern int main()
+{
+    NcUniqueHolder* p = nullptr;
+    expect_error("from a null-conditional '?.' access: it has no usable copy constructor") {
+        nullcnt.Unique x = p?.u;
+    }
+    nullcnt.Unique y = default;
+    expect_error("from a null-conditional '?.' access: it has no usable copy constructor") {
+        y = p?.u;
+    }
+    expect_error("from a null-conditional '?.' access: it has no usable copy constructor") {
+        takeNcUnique(p?.u);
+    }
+    // A `C&&` parameter takes `move p?.c`, never the live field itself, as for `p.c`.
+    nullcnt.Holder* h = nullptr;
+    expect_error("is an rvalue reference; pass 'move <arg>' or a temporary") {
+        nullcnt.steal(h?.c);
+    }
+    // The live field dies with the temporary that owns it; a named owner keeps it.
+    expect_error("cannot bind an alias to a reference that may refer to a temporary") {
+        const alias nullcnt.Counted dead = nullcnt.pass(makeNcShared()?.c);
+    }
+    std.shared_ptr<nullcnt.Holder> kept = makeNcShared();
+    const alias nullcnt.Counted live = nullcnt.pass(kept?.c);
+    return 0;
+}

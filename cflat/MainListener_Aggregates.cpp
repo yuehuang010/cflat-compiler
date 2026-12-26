@@ -394,7 +394,10 @@ llvm::Value* MainListener::EmitAggregateFieldInitialization(
                     compiler->LogWarning(std::format(
                         "implicit narrowing to '{}' in field '{}' - use an explicit cast",
                         SpellType(*compiler, field), field.VariableName));
+                // A `bool` field default that tests an owner frees it here: no statement end follows.
+                const auto testedMark = compiler->MarkOwnedTemps();
                 rvalue = compiler->CreateCast(rvalue, destType, false, field.IsUnsignedInteger() != -1);
+                compiler->FlushOwnedTempsSince(testedMark, nullptr);
             }
         }
         if (rvalue->getType() == destType)
@@ -975,8 +978,11 @@ llvm::Value* MainListener::ResolveAggregateFieldValue(
                 compiler->LogWarning(std::format(
                     "implicit narrowing to '{}' in field '{}' - use an explicit cast",
                     SpellType(*compiler, typeValue), typeValue.VariableName));
+            // A `bool` field default that tests an owner frees it here: no statement end follows.
+            const auto testedMark = compiler->MarkOwnedTemps();
             rvalue = compiler->CreateCast(rvalue, destType, false,
                 typeValue.IsUnsignedInteger() != -1);
+            compiler->FlushOwnedTempsSince(testedMark, nullptr);
         }
     }
     if (rvalue != firstPassValue)
@@ -7026,8 +7032,13 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
                                                 /*deferIncompleteCodegen*/ true)
                 || !compiler->IsCxxRecord(cppBaseName))
             {
+                // Only a class carries an interface list; the advice names the fix, not the C++ rule.
+                const std::string advice = compiler->IsInterfaceType(baseRequestName)
+                    ? std::format("; a struct cannot implement interface '{}'; declare '{}' as a class",
+                                  baseSpelling, structName)
+                    : std::string{};
                 Compiler(ctx)->LogErrorMessage(
-                    "base '{}' of struct '{}' is not a C++ class", { baseSpelling, structName });
+                    "base '{}' of struct '{}' is not a C++ class{}", { baseSpelling, structName, advice });
                 return;
             }
             compiler->EnsureCxxRecordProjected(cppBaseName, true);

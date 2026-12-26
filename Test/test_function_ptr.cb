@@ -11015,6 +11015,11 @@ extern int main(int argc, char** argv)
 
     total++; passed += testT414MoveSourcesNull() ? 1 : 0;
     total++; passed += testStaticClosureArrayCaptures() ? 1 : 0;
+    total++; passed += testClosureReplacedWhileRunning() ? 1 : 0;
+    total++; passed += testClosureClearedWhileRunning() ? 1 : 0;
+    total++; passed += testClosureRunningTwice() ? 1 : 0;
+    total++; passed += testClosureBorrowedWhileCleared() ? 1 : 0;
+    total++; passed += testClosureEnteredAfterRelease(1) ? 1 : 0;
     total++; passed += testLamcoalCoalesceDiscardedTernary() ? 1 : 0;
 
     // Function pointer tests
@@ -11701,6 +11706,312 @@ bool testLamcoalCoalesceDiscardedTernary()
     int* kept = inferred();
     passed &= Test("inferred ?? ternary join keeps the borrowed value", *kept, 4);
     return passed;
+}
+
+// A closure stays alive while it runs: replacing, clearing or deleting its slot from its own body frees
+// the environment only when the last running call of it returns. Master read freed captures in these.
+int crLive = 0;
+int crOut = 0;
+struct CrLive { int n = 0; CrLive(int v) { n = v; crLive++; } ~CrLive() { if (n != 0) crLive--; } };
+struct CrBtn
+{
+    Lambda<void()> h = default;
+    void on(Lambda<void()> f) { h = f; }
+    void fire() { h(); }
+};
+struct CrFsm
+{
+    Lambda<void()> state = default;
+    int log = 0;
+    void start(int k) { state = () => { log = log * 10 + k; this.next(k + 1); log = log + k * 100; }; }
+    void next(int k) { state = () => { log = log * 10 + k; }; }
+};
+CrBtn crBtn = default;
+CrBtn* crHeap = nullptr;
+Lambda<void()> crGlobal = default;
+Lambda<int(int)> crCalc = default;
+string crText(string a) { return a + "-0123456789"; }
+
+int crTake() { int v = crOut; crOut = 0; return v; }
+
+bool testClosureReplacedWhileRunning()
+{
+    bool result = true;
+    {
+        string s = crText("a");
+        crGlobal = () => { crGlobal = () => { crOut += 1; }; crOut += s.length(); };
+        crGlobal(); crGlobal();
+        result &= Test("cr global string capture", crTake(), 13);
+        int k = 5;
+        crGlobal = () => { crGlobal = () => { crOut += 1; }; crOut += k; };
+        crGlobal(); crGlobal();
+        result &= Test("cr global int capture", crTake(), 6);
+        crBtn.h = () => { crBtn.h = () => { crOut += 1; }; crOut += k; };
+        crBtn.h(); crBtn.fire();
+        result &= Test("cr global field", crTake(), 6);
+    }
+    {
+        CrBtn* b = new CrBtn();
+        int k = 5;
+        b.h = () => { b.h = () => { crOut += 1; }; crOut += k; };
+        b.h(); b.fire();
+        result &= Test("cr heap field", crTake(), 6);
+        b.on(() => { b.on(() => { crOut += 1; }); crOut += k; });
+        b.fire(); b.fire();
+        result &= Test("cr heap method", crTake(), 6);
+        delete b;
+    }
+    {
+        CrFsm f = default;
+        f.start(1); f.state(); f.state();
+        result &= Test("cr state machine", f.log, 1012);
+        CrFsm* h = new CrFsm();
+        h.start(1); h.state(); h.state();
+        result &= Test("cr heap state machine", h.log, 1012);
+        delete h;
+    }
+    {
+        int k = 5;
+        crBtn.h = () => { crOut += k; };
+        crBtn.h();
+        crBtn.h = () => { crOut += k * 2; };
+        crBtn.h();
+        result &= Test("cr replaced between calls", crTake(), 15);
+        crGlobal = () => { if (crOut < 20) { crOut += k; crGlobal(); } };
+        crGlobal();
+        result &= Test("cr recursion through the slot", crTake(), 20);
+    }
+    crBtn.h = default;
+    crGlobal = default;
+    return result;
+}
+
+// Each environment is freed exactly once: at the return of its last running call, not at the store.
+bool testClosureClearedWhileRunning()
+{
+    bool result = true;
+    int inside = 0;
+    int* p = &inside;
+    {
+        CrLive q = CrLive(3);
+        crBtn.h = () => { crBtn.h = default; *p = crLive; crOut += q.n; };
+    }
+    crBtn.h();
+    result &= Test("cr default value", crTake(), 3);
+    result &= Test("cr default alive inside", inside, 1);
+    result &= Test("cr default freed after", crLive, 0);
+    {
+        string s = crText("b");
+        crBtn.on(() => { crOut += 1; crBtn.h = default; crOut += s.length(); });
+    }
+    crBtn.fire();
+    result &= Test("cr one shot", crTake(), 13);
+    {
+        CrLive q = CrLive(6);
+        crHeap = new CrBtn();
+        crHeap.h = () => { delete crHeap; crHeap = nullptr; *p = crLive; crOut += q.n; };
+    }
+    crHeap.h();
+    result &= Test("cr delete the owner", crTake() * 100 + inside * 10 + crLive, 610);
+    {
+        int k = 4;
+        crCalc = (int a) => { crCalc = default; return a + k; };
+    }
+    result &= Test("cr result after clearing", crCalc(3), 7);
+    return result;
+}
+
+// The same closure running more than once: only the outermost return frees it.
+bool testClosureRunningTwice()
+{
+    bool result = true;
+    int inside = 0;
+    int* p = &inside;
+    {
+        CrLive q = CrLive(1);
+        int depth = 0;
+        crGlobal = () => {
+            depth++;
+            if (depth < 5) { crGlobal(); } else { crGlobal = default; }
+            *p = crLive;
+            crOut += q.n * depth;
+        };
+    }
+    crGlobal();
+    result &= Test("cr nested value", crTake(), 25);
+    result &= Test("cr nested alive in the outer call", inside, 1);
+    result &= Test("cr nested freed after", crLive, 0);
+    {
+        string s = crText("c");
+        crGlobal = () => { crGlobal = default; crOut += s.length(); };
+    }
+    Lambda<void()> copy = crGlobal.copy();
+    crGlobal(); copy();
+    result &= Test("cr copy has its own environment", crTake(), 24);
+    // Two threads run one closure that could release itself: the holder count stays exact.
+    {
+        CrLive q = CrLive(1);
+        crCalc = (int a) => { if (a < 0) { crCalc = default; } return a + q.n; };
+    }
+    int sums = 0;
+    Thread worker;
+    worker.start((void* context) => {
+        int* sum = (int*)context;
+        for (int i = 0; i < 100000; i++) { *sum += crCalc(1); }
+        return 0;
+    }, (void*)&sums);
+    int mine = 0;
+    for (int i = 0; i < 100000; i++) { mine += crCalc(1); }
+    worker.join();
+    result &= Test("cr two threads", sums + mine, 400000);
+    result &= Test("cr two threads keep it", crLive, 1);
+    int last = crCalc(-1);
+    result &= Test("cr freed by the last call", last * 10 + crLive, 0);
+    return result;
+}
+
+// A function that calls a borrowed closure again keeps it alive, also when the first call cleared its slot.
+bool crDone = false;
+list<Lambda<void()>> crList = default;
+void crStop() { crGlobal = default; }
+void crTwice(Lambda<void()> f) { f(); f(); }
+void crLoop(Lambda<void()> f) { for (int i = 0; i < 3; i++) { f(); } }
+void crChain(Lambda<void()> f) { crTwice(f); crTwice(f); }
+void crRecurse(Lambda<void()> f, int n) { if (n == 0) { return; } f(); crRecurse(f, n - 1); }
+void crEarly(Lambda<void()> f, bool stop) { f(); if (stop) { return; } f(); }
+void crDropThen(Lambda<void()> f) { crGlobal = default; f(); }
+void crTwiceField(CrBtn b) { b.h(); b.h(); }
+int crAdd(Lambda<int(int)> f, int k) { return f(k); }
+int crReplaceCalc() { crCalc = (int a) => a * 100; return 1; }
+void crArm(int v)
+{
+    CrLive q = CrLive(v);
+    crGlobal = () => { crStop(); crOut += q.n; };
+}
+void crArmGuarded(int v)
+{
+    CrLive q = CrLive(v);
+    crDone = false;
+    crGlobal = () => { if (crDone) { crStop(); return; } crDone = true; crOut += q.n; crStop(); };
+}
+// The value a run added, then 0 when its environment was freed.
+int crState() { return crTake() * 10 + crLive; }
+
+void crEach(int n, Lambda<void(int)> f) { for (int i = 0; i < n; i++) { f(i); } }
+void crNested(Lambda<void()> f) { crEach(3, (int i) => { f(); }); }
+void crNestedTwice(Lambda<void()> f) { Lambda<void()> g = () => { f(); f(); }; g(); }
+int crReplaceWith(int v) { crCalc = default; return v; }
+bool crReplaceTrue() { crCalc = default; return true; }
+void crUnwindRecursion(Lambda<void()> f, int n) { if (n == 0) { return; } f(); crUnwindRecursion(f, n - 1); f(); }
+int crPeak = 0;
+void crSetButton() { CrLive p = CrLive(1); crBtn.h = () => { crOut += p.n; }; }
+
+int crStopTaking(const char* s) { crStop(); return 0; }
+Lambda<void()> crOther = default;
+void crArmOther(int v) { CrLive q = CrLive(v); crOther = () => { if (q.n == 99) { crStop(); } }; }
+// `f` is gone and is not called; the next closure may get its address.
+int crBesideDead(Lambda<void()> f, bool call)
+{
+    int left = 0;
+    for (int i = 0; i < 4; i++) { crArmOther(i + 1); if (call) { f(); } crOther = default; left += crLive; }
+    return left;
+}
+int crDead(Lambda<void()> f, bool call) { c14CallTake(crStopTaking, "x"); return crBesideDead(f, call); }
+
+// The body may be entered with an environment that is freed already: right as long as it reads no capture.
+bool testClosureEnteredAfterRelease(int argc)
+{
+    bool result = true;
+    crArmGuarded(5); crNested(crGlobal);
+    result &= Test("cr nested closure guarded", crState(), 50);
+    crArmGuarded(5); crNestedTwice(crGlobal);
+    result &= Test("cr nested closure twice guarded", crState(), 50);
+    crArm(5); crNested(crGlobal);
+    result &= Test("cr nested closure reads", crState(), 150);
+    int k = 3;
+    crCalc = (int a) => { if (a > 100) { crCalc = default; } if (a == 5) { return 9; } return a + k; };
+    result &= Test("cr replaced in a ternary argument", crCalc(argc > 0 ? crReplaceWith(5) : 2), 9);
+    crCalc = (int a) => { if (a == 0) { crCalc = default; } return a == 1 ? 9 : k; };
+    result &= Test("cr replaced in an and argument", crCalc(argc > 0 && crReplaceTrue() ? 1 : 0), 9);
+    crCalc = (int a) => { if (a == 0) { crCalc = default; } return a + k; };
+    result &= Test("cr ternary argument reads", crCalc(argc > 0 ? crReplaceWith(5) : 2), 8);
+    {
+        CrLive q = CrLive(5);
+        crGlobal = () => { if (q.n == 99) { crStop(); } };
+    }
+    result &= Test("cr new closure at the address of a dead one", crDead(crGlobal, argc > 100), 0);
+    // More holds than the list keeps in line.
+    crArm(1); crUnwindRecursion(crGlobal, 200);
+    result &= Test("cr deep recursion", crState(), 4000);
+    // What a running body replaces over and over is freed at once.
+    {
+        CrLive q = CrLive(5);
+        crPeak = 0;
+        crGlobal = () => {
+            crStop();
+            for (int i = 0; i < 50; i++)
+            {
+                crSetButton();
+                crBtn.h();
+                if (crLive > crPeak) { crPeak = crLive; }
+            }
+            crOut += q.n;
+        };
+    }
+    crGlobal();
+    crBtn.h = default;
+    result &= Test("cr loop in a running body", crState(), 550);
+    result &= Test("cr loop in a running body frees", crPeak < 5 ? 1 : 0, 1);
+    return result;
+}
+
+bool testClosureBorrowedWhileCleared()
+{
+    bool result = true;
+    crArmGuarded(5); crLoop(crGlobal);
+    result &= Test("cr borrowed guarded one shot", crState(), 50);
+    crArmGuarded(5); crChain(crGlobal);
+    result &= Test("cr borrowed guarded chain", crState(), 50);
+    crArm(5); crTwice(crGlobal);
+    result &= Test("cr borrowed twice", crState(), 100);
+    crArm(5); crLoop(crGlobal);
+    result &= Test("cr borrowed in a loop", crState(), 150);
+    crArm(5); crChain(crGlobal);
+    result &= Test("cr borrowed chain", crState(), 200);
+    crArm(5); crRecurse(crGlobal, 4);
+    result &= Test("cr borrowed recursion", crState(), 200);
+    crArm(5); crEarly(crGlobal, true);
+    result &= Test("cr borrowed early return", crState(), 50);
+    crArm(5); crEarly(crGlobal, false);
+    result &= Test("cr borrowed late return", crState(), 100);
+    crArm(5); crDropThen(crGlobal);
+    result &= Test("cr cleared before the call", crState(), 50);
+    {
+        CrLive q = CrLive(3);
+        crBtn.h = () => { crBtn.h = default; crOut += q.n; };
+    }
+    crTwiceField(crBtn);
+    result &= Test("cr borrowed in a struct", crState(), 60);
+    {
+        CrLive q = CrLive(3);
+        crList.add(() => { crList.clear(); crOut += q.n; });
+    }
+    crTwice(crList.get(0));
+    result &= Test("cr borrowed list element", crState(), 60);
+    {
+        CrLive q = CrLive(4);
+        crCalc = (int a) => a + q.n;
+    }
+    int early = crCalc(crReplaceCalc());
+    result &= Test("cr replaced by its own argument", early * 10 + crLive, 50);
+    {
+        CrLive q = CrLive(4);
+        crCalc = (int a) => a + q.n;
+    }
+    early = crAdd(crCalc, crReplaceCalc());
+    result &= Test("cr replaced by a later argument", early * 10 + crLive, 50);
+    crCalc = default;
+    return result;
 }
 
 bool testStaticClosureArrayCaptures()

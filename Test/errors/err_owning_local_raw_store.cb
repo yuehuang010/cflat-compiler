@@ -1,0 +1,161 @@
+// An owning local handed to a helper that keeps the raw pointer in a field, a global or an object
+// that lives longer: the local frees the object at the end of its scope and the kept pointer dangles.
+// The accepted twins (handed over, cleared again, a target of the same scope) are in test_move.cb.
+class LN { int k = 0; LN* p = nullptr; LN* n = nullptr; LN(int a) { k = a; } };
+class L
+{
+    LN* h = nullptr; LN* t = nullptr; LN*[4] arr = default; int c = 0;
+    void fr(LN* x) { h = x; }
+    void viaThis(LN* x) { this.h = x; }
+    void fwd(LN* x) { fr(x); }
+    void link(LN* x) { x->n = h; if (h != nullptr) { h->p = x; } h = x; if (t == nullptr) { t = x; } }
+    void app(LN* x) { if (h == nullptr) { h = x; return; } LN* q = h; while (q->n != nullptr) { q = q->n; } q->n = x; }
+    void slot(int i, LN* x) { arr[i] = x; }
+    void sometimes(LN* x) { if (x->k > 3) { h = x; } }
+    void clr() { h = nullptr; }
+    void put(int k) { expect_error("call to 'fr': 'x' still owns the object it was given") { LN* x = new LN(k); fr(x); } }
+    void putThis(int k) { expect_error("call to 'viaThis': 'x' still owns the object it was given") { LN* x = new LN(k); this.viaThis(x); } }
+    // The helper is written below its caller.
+    void putLater(int k) { expect_error("call to 'later': 'x' still owns the object it was given") { LN* x = new LN(k); later(x); } }
+    void later(LN* x) { h = x; }
+};
+class Nd { LN* v = nullptr; Nd* nx = nullptr; int a = 0; int b = 0; Nd(LN* x) { v = x; } };
+class St { Nd* top = nullptr; void push(LN* x) { Nd* q = new Nd(x); q->nx = top; top = q; } };
+class Box<T> { T h = default; void set(T x) { h = x; } };
+class Holder { L l; L* pl = nullptr; };
+void keep(L* l, LN* x) { l->h = x; }
+void keepOut(LN** o, LN* x) { *o = x; }
+void keepT<T>(Box<T*>* b, T* x) { b->h = x; }
+LN* g = nullptr;
+LN*[4] ga = default;
+L gl;
+void setg(LN* x) { g = x; }
+void setga(int i, LN* x) { ga[i] = x; }
+LN* same(LN* x) { return x; }
+void viaSame(LN* x) { g = same(x); }
+void even(LN* x, int d);
+void odd(LN* x, int d) { if (d > 0) { even(x, d - 1); } g = x; }
+void even(LN* x, int d) { if (d > 0) { odd(x, d - 1); } }
+L* inst() { return &gl; }
+
+// One mistake per function: nothing after the call could take the pointer out again.
+void param1(L* o) { expect_error("but the helper keeps parameter 'x' in 'h', which lives longer") { LN* x = new LN(1); o->fr(x); } }
+void param2(L* o) { expect_error("call to 'fwd': 'x' still owns the object it was given") { LN* x = new LN(1); o->fwd(x); } }
+void param3(L* o) { expect_error("call to 'link': 'x' still owns the object it was given") { LN* x = new LN(1); o->link(x); } }
+void param4(L* o) { expect_error("call to 'app': 'x' still owns the object it was given") { LN* x = new LN(1); o->app(x); } }
+void param5(L* o) { expect_error("call to 'slot': 'x' still owns the object it was given") { LN* x = new LN(1); o->slot(1, x); } }
+void param6(L* o) { expect_error("call to 'sometimes': 'x' still owns the object it was given") { LN* x = new LN(1); o->sometimes(x); } }
+void param7(L* o) { expect_error("call to 'keep': 'x' still owns the object it was given") { LN* x = new LN(1); keep(o, x); } }
+void param8(L* o) { expect_error("call to 'keepOut': 'x' still owns the object it was given") { LN* x = new LN(1); keepOut(&o->h, x); } }
+void param9(Holder* w) { expect_error("call to 'fr': 'x' still owns the object it was given") { LN* x = new LN(1); w->l.fr(x); } }
+void param10(Holder* w) { expect_error("call to 'fr': 'x' still owns the object it was given") { LN* x = new LN(1); w->pl->fr(x); } }
+void param11(St* s) { expect_error("call to 'push': 'x' still owns the object it was given") { LN* x = new LN(1); s->push(x); } }
+void param12(Box<LN*>* b) { expect_error("call to 'set': 'x' still owns the object it was given") { LN* x = new LN(1); b->set(x); } }
+void param13(Box<LN*>* b) { expect_error("call to 'keepT<LN>': 'x' still owns the object it was given") { LN* x = new LN(1); keepT<LN>(b, x); } }
+// A new object that holds the pointer is itself stored.
+void param14(St* s) { expect_error("call to 'Nd': 'x' still owns the object it was given") { LN* x = new LN(1); Nd* q = new Nd(x); s->top = q; } }
+// A local alias of the parameter, and one path that frees without handing over.
+void param15(L* o) { expect_error("call to 'fr': 'x' still owns the object it was given") { LN* x = new LN(1); L* q = o; q->fr(x); } }
+void param16(L* o) { expect_error("call to 'fr': 'x' still owns the object it was given") { LN* x = new LN(1); o->fr(x); if (o->c > 0) { o->h = x; } } }
+// An unrelated call does not count as taking it out.
+void param17(L* o) { expect_error("call to 'fr': 'x' still owns the object it was given") { LN* x = new LN(1); o->fr(x); setg(nullptr); } }
+
+void global1() { expect_error("but the helper keeps parameter 'x' in 'g', which lives longer") { LN* x = new LN(1); setg(x); } }
+void global2() { expect_error("call to 'setga': 'x' still owns the object it was given") { LN* x = new LN(1); setga(2, x); } }
+void global3() { expect_error("call to 'viaSame': 'x' still owns the object it was given") { LN* x = new LN(1); viaSame(x); } }
+void global4() { expect_error("call to 'even': 'x' still owns the object it was given") { LN* x = new LN(1); even(x, 3); } }
+void global5() { expect_error("call to 'fr': 'x' still owns the object it was given") { LN* x = new LN(1); gl.fr(x); } }
+void global6() { expect_error("call to 'fr': 'x' still owns the object it was given") { LN* x = new LN(1); inst()->fr(x); } }
+
+// A target of an enclosing scope.
+void outer1() { L l; expect_error("call to 'fr': 'x' still owns the object it was given") { LN* x = new LN(1); l.fr(x); } }
+void outer2() { L* q = new L(); expect_error("call to 'fr': 'x' still owns the object it was given") { LN* x = new LN(1); q->fr(x); } }
+void outer3() { LN* y = nullptr; expect_error("call to 'keepOut': 'x' still owns the object it was given") { LN* x = new LN(1); keepOut(&y, x); } }
+void outer4() { L l; for (int i = 0; i < 1; i++) { expect_error("call to 'fr': 'x' still owns the object it was given") { LN* x = new LN(1); l.fr(x); } } }
+
+// A by-value parameter outlives the locals of a nested block.
+int intoValueParameter(L l)
+{
+    expect_error("call to 'fr': 'x' still owns the object it was given") { LN* x = new LN(1); l.fr(x); }
+    return l.c;
+}
+
+// The object it was stored in is handed out while the local is freed.
+move L* handedOut()
+{
+    expect_error("call to 'fr': 'x' still owns the object it was given") { L* l = new L(); LN* x = new LN(1); l->fr(x); return l; }
+    return new L();
+}
+
+// The holder came in as a 'move' parameter, but leaves again.
+move L* handedOn(move L* j) { expect_error("call to 'fr': 'x' still owns the object it was given") { LN* x = new LN(1); j->fr(x); return j; } return nullptr; }
+
+move L* handedOnSometimes(move L* j, bool b) { expect_error("call to 'fr': 'x' still owns the object it was given") { LN* x = new LN(1); j->fr(x); if (b) { return j; } } return nullptr; }
+
+// Counting up or setting a flag after a use does not say that the pointer is gone.
+int total = 0; bool ready = false;
+int lookTotal(L* o) { return total > 0 ? o->h->k : 0; }
+int lookReady(L* o) { return ready ? o->h->k : 0; }
+void counted(L* o) { expect_error("call to 'fr': 'x' still owns the object it was given") { LN* x = new LN(1); o->fr(x); int r = lookTotal(o); total++; } }
+void flagged(L* o) { expect_error("call to 'fr': 'x' still owns the object it was given") { LN* x = new LN(1); o->fr(x); int r = lookReady(o); ready = true; } }
+// printf changes nothing that the object is reached by.
+void printed(Holder* w) { expect_error("call to 'fr': 'x' still owns the object it was given") { LN* x = new LN(1); w->pl->fr(x); printf("%d\n", w->pl->h->k); } }
+
+// Unique owners: the same refusals as a plain `N* x = new ..` local, from the same analysis.
+class UA { LN* cur = nullptr; void set(LN* x) { cur = x; } void clear() { cur = nullptr; } };
+class UNd { LN* v = nullptr; UNd(LN* x) { v = x; } };
+UA gua;
+UNd* gnd = nullptr;
+void uniqueStore() { expect_error("call to 'set': 'x' still owns the object it was given") { unique LN* x = new LN(1); gua.set(x); } }
+void uniqueAssigned() { expect_error("call to 'set': 'x' still owns the object it was given") { unique LN* x = new LN(1); x = new LN(2); gua.set(x); } }
+void uniqueCtor() { expect_error("call to 'UNd': 'x' still owns the object it was given") { unique LN* x = new LN(1); gnd = new UNd(x); } }
+LN* kgh = nullptr;
+void kkeep(LN* x) { kgh = x; }
+void kclear() { kgh = nullptr; }
+void ktwo(LN* a, LN* b) { kgh = a; }
+void ktwo2(LN* a, LN* b) { kgh = b; }
+// Only the first of two calls to the same helper dangles (the early return ends the path).
+void uniqueFirstCall(bool f) { unique LN* x = new LN(1); if (f) { expect_error("call to 'kkeep': 'x' still owns the object it was given") { kkeep(x); } return; } kkeep(x); kclear(); }
+// Only the second of two calls dangles: the first is cleared before the second.
+void uniqueSecondCall() { unique LN* x = new LN(1); kkeep(x); kclear(); expect_error("call to 'kkeep': 'x' still owns the object it was given") { kkeep(x); } }
+// Two parameters, only the first kept: refused for x only.
+void uniqueTwoParams() { unique LN* x = new LN(1); unique LN* y = new LN(2); expect_error("call to 'ktwo': 'x' still owns the object it was given") { ktwo(x, y); } }
+// The same local for two parameters, only the second kept: refused for that argument.
+void uniqueSameSlot() { unique LN* x = new LN(1); expect_error("call to 'ktwo2': 'x' still owns the object it was given") { ktwo2(x, x); } }
+// A move in a branch that returned leaves the local owning on the other path.
+void ksink(move LN* p) { }
+void uniqueMovedElsewhere(bool f) { unique LN* x = new LN(1); if (f) { ksink(move x); return; } expect_error("call to 'kkeep': 'x' still owns the object it was given") { kkeep(x); } }
+void uniqueMovedToLocal(bool f) { unique LN* x = new LN(1); if (f) { unique LN* y = move x; return; } expect_error("call to 'kkeep': 'x' still owns the object it was given") { kkeep(x); } }
+// Reading the unique local after the call does not give the object up.
+void uniqueReadAfter() { expect_error("call to 'kkeep': 'x' still owns the object it was given") { unique LN* x = new LN(1); kkeep(x); x.k = 4; int q = x.k; if (x != nullptr) { q++; } } }
+void uniqueGetAfter() { expect_error("call to 'kkeep': 'x' still owns the object it was given") { unique LN* x = new LN(1); kkeep(x); LN* p = x.get(); p.k++; } }
+// Other spellings of the pointer, each followed by a second call that must not take its place.
+void uniqueGet() { unique LN* x = new LN(1); kkeep(x); kclear(); expect_error("call to 'kkeep': 'x' still owns the object it was given") { kkeep(x.get()); } }
+void uniqueCast() { unique LN* x = new LN(1); kkeep((LN*)x); kclear(); expect_error("call to 'kkeep': 'x' still owns the object it was given") { kkeep((LN*)x); } }
+void uniqueDeref() { unique LN* x = new LN(1); kkeep(&*x); kclear(); expect_error("call to 'kkeep': 'x' still owns the object it was given") { kkeep(&*x); } }
+// The destructor clears another place, not the one that keeps the pointer.
+class KOther { int k = 0; KOther(int a) { k = a; } ~KOther() { kgh = nullptr; } };
+KOther* kog = nullptr;
+void kokeep(KOther* x) { kog = x; }
+void uniqueOtherDtor() { expect_error("call to 'kokeep': 'x' still owns the object it was given") { unique KOther* x = new KOther(1); kokeep(x); } }
+
+extern int main()
+{
+    L o; Holder w; St s; Box<LN*> b;
+    w.pl = &o;
+    param1(&o); param2(&o); param3(&o); param4(&o); param5(&o); param6(&o); param7(&o); param8(&o);
+    param9(&w); param10(&w); param11(&s); param12(&b); param13(&b); param14(&s); param15(&o);
+    param16(&o); param17(&o); global1(); global2(); global3(); global4(); global5(); global6();
+    outer1(); outer2(); outer3(); outer4();
+    L* z = handedOut();
+    L* y = handedOn(new L());
+    L* v = handedOnSometimes(new L(), true); counted(&o); flagged(&o); printed(&w);
+    intoValueParameter(o);
+    uniqueStore(); uniqueAssigned(); uniqueCtor();
+    uniqueFirstCall(true); uniqueSecondCall(); uniqueTwoParams(); uniqueSameSlot();
+    uniqueMovedElsewhere(false); uniqueMovedToLocal(false);
+    uniqueReadAfter(); uniqueGetAfter(); uniqueGet(); uniqueCast(); uniqueDeref(); uniqueOtherDtor();
+    // A nested block of main ends before the program does.
+    expect_error("but the helper keeps parameter 'x' in 'g', which lives longer") { LN* x = new LN(1); setg(x); }
+    return 0;
+}

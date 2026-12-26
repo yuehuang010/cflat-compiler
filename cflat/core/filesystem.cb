@@ -134,7 +134,9 @@ class File
 
     // Return true if a file handle is currently open.
     bool isOpen() { return _handle != nullptr; }
-    // Return true if the stream is open and has reached end-of-file.
+    // True only after a read has already hit end-of-file (feof): a freshly opened or empty file
+    // is not atEnd until a read fails. Test it AFTER readLine(), with a blank line as the check:
+    // `string line = f.readLine(); if (line.length() == 0 && f.atEnd()) break;` - or use readLines().
     bool atEnd()  { return _handle != nullptr && _fs_feof(_handle) != 0; }
 
     // Read one line, stripping trailing \r and \n. Returns "" at EOF.

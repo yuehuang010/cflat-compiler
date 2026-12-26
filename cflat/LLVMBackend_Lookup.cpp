@@ -648,6 +648,8 @@ std::string LLVMBackend::CxxDeletedCopyMessage(const NamedVariable& arg,
                                                const std::string& functionName,
                                                bool moveRemedy) const
 {
+        if (std::string why = NullConditionalCopyRefusal(arg.TypeAndValue.TypeName, arg.Storage); !why.empty())
+            return why;
         std::string shown = SpellDiagnosticType(*this, arg.TypeAndValue);
         if (arg.TypeAndValue.Rare.get().DiagnosticTypeName.empty() && !arg.CallerName.empty())
             for (auto frame = stackNamedVariable.rbegin(); frame != stackNamedVariable.rend(); ++frame)

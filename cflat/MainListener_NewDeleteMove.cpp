@@ -2616,6 +2616,7 @@ LLVMBackend::NamedVariable MainListener::ParseDeleteOperand(
             ptrVal = ParseConditionalExpression(RuleAs<CFlatParser::ConditionalExpressionContext>(operand)).value;
         }
         if (!ptrVal) return {};
+        compiler->NoteDeletedPointer(ptrVal);
 
         // Interface fat-pointer operand: ptrVal is a {vtable, data} struct value. Extract the
         // data pointer, run the concrete destructor via the vtable, and free - a plain bitcast

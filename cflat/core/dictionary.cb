@@ -1,8 +1,9 @@
 // dictionary<K,V> - open-addressed hash map built on the same storage scheme
 // as hashset<T> (parallel status/keys arrays with linear probing), extended
 // with a parallel values array.  K must be a primitive or pointer type, or
-// implement hash().  K is non-owning - the caller manages the lifetime of any
-// heap-allocated keys.  A `unique` key is REJECTED (compile error): every
+// implement hash().  add() copies K into the table: a primitive or pointer key by value
+// (a pointer key is BORROWED - the dictionary never frees it), an owning key such as string
+// by deep copy, so the caller keeps its own argument.  A `unique` key is REJECTED (compile error): every
 // lookup reads the key for hashing/equality, and a `unique` argument would be
 // destructively moved out of the caller by that read - keys must be borrowed.
 // The dictionary owns its VALUES only when V is `unique`: add()/set() take

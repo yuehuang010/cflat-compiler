@@ -980,7 +980,11 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
                 if (!paramTakesOwnership)
                 {
                     // An in-place prvalue is owned by its caller slot (registered at the argument site).
-                    if (!ParameterUsesInPlaceStorage(param))
+                    // A unique owner lent as an interface was registered when its pointer was read.
+                    const TypeAndValue& argType = (*argNVs)[i].TypeAndValue;
+                    const bool lentOwner = param.IsFatInterfaceValue() && !argType.Pointer
+                        && IsCoreUniqueType(argType.TypeName);
+                    if (!ParameterUsesInPlaceStorage(param) && !lentOwner)
                         RegisterBorrowedByValueArgTemp((*argNVs)[i], param);
                     // Owned interface temp in a plain borrow slot: released at statement end unless the
                     // result may borrow from it or a target of the function value owns it.
@@ -2033,6 +2037,10 @@ llvm::Value* LLVMBackend::CoerceToBoolCondition(
             LogErrorMessage(
                 "cannot convert '{}' to 'bool': it is not a scalar and declares no implicit"
                 " 'operator bool'",
+                { DescribeConditionType(cond->getType()) });
+        else if (testingNullCoalesceLhs_)
+            LogErrorMessage(
+                "'??' needs a nullable left side; '{}' is never null, so '??' cannot test it",
                 { DescribeConditionType(cond->getType()) });
         else
             LogErrorMessage(

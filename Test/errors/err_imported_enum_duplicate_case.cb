@@ -1,0 +1,8 @@
+// A duplicate label whose enum is imported is still diagnosed.
+import "hunt6_enum_labels.cb";
+
+expect_error("duplicate case label") {
+    int hunt6Dup(HKind k) { switch (k) { case HKind.Ref: return 1; case HKind.Ref: return 2; } return 0; }
+}
+
+extern int main() { return 0; }

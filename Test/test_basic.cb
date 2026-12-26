@@ -1,4 +1,4 @@
-import "test_helper.cb"; import "list.cb"; import "application.cb"; import "library/arralias_typedef.h"; import "library/dyn_left.cb"; import "library/dyn_right.cb"; import "library/statdyn_box.cb"; import "dictionary.cb";
+import "test_helper.cb"; import "list.cb"; import "application.cb"; import "library/arralias_typedef.h"; import "library/dyn_left.cb"; import "library/dyn_right.cb"; import "library/statdyn_box.cb"; import "library/hunt6_enum_labels.cb"; import "dictionary.cb";
 
 // =============================================================
 // Union types
@@ -832,6 +832,16 @@ bool testEnum()
     result &= Test("local_enum_switch_lambda_sizeof",
         localEnumFeatures() + localEnumFeaturesSecond(), 36);
     result &= Test("local_enum_sibling_blocks", localEnumSiblingBlocks(), 7);
+    result &= Test("hunt6 imported enum labels", hunt6Kind(HKind.Lit) * 100 + hunt6Kind(HKind.Ref) * 10 + hunt6Kind(HKind.Neg), 123);
+    result &= Test("hunt6 imported namespaced enum labels", hunt6Namespaced(HNs.HMode.B) * 100 + hunt6Namespaced(HNs.HMode.C) * 10 + hunt6Namespaced(HNs.HMode.A), 231);
+    result &= Test("hunt6 imported u8 enum labels", hunt6Small(HSmall.SB) * 100 + hunt6Small(HSmall.SC) * 10 + hunt6Small(HSmall.SA), 231);
+    result &= Test("hunt6 imported i64 enum labels", hunt6Big(HBig.BX) * 10 + hunt6Big(HBig.BY), 12);
+    result &= Test("hunt6 imported u32 enum labels", hunt6Unsigned(HU.UHi) * 10 + hunt6Unsigned(HU.ULo), 12);
+    result &= Test("hunt6 imported negative and computed enum labels", hunt6Neg(-2) * 1000 + hunt6Neg(3) * 100 + hunt6Neg(16) * 10 + hunt6Neg(8), 1234);
+    result &= Test("hunt6 imported enum computed label", hunt6Computed(1) * 10 + hunt6Computed(4), 26);
+    result &= Test("hunt6 enum through two imports", hunt6Base(HBase.BP) * 10 + hunt6Base(HBase.BQ), 12);
+    result &= Test("hunt6 imported const and struct static labels", hunt6Const(3) * 10 + hunt6Const(4), 12);
+    result &= Test("hunt6 imported enum fixed array size", hunt6Sized(), 9);
     result &= Test("t371_qualified_enumerator", t371QualifiedEnumerator(), 3);
     result &= Test("t371_type_after_enum", t371TypeAfterEnum(), 3);
     result &= Test("t371_inner_value_wins", t371InnerValueWins(), 1);
@@ -12577,6 +12587,18 @@ bool testCtorInitList()
     return result;
 }
 
+// hunt6: imported enums, a struct static and a const global as case labels (one file = same).
+int hunt6Kind(HKind k) { switch (k) { case HKind.Lit: return 1; case HKind.Ref: return 2; case HKind.Neg: return 3; default: return 0; } }
+int hunt6Namespaced(HNs.HMode m) { switch (m) { case HNs.HMode.A: return 1; case HNs.HMode.B: return 2; case HNs.HMode.C: return 3; default: return 0; } }
+int hunt6Small(HSmall s) { switch (s) { case HSmall.SA: return 1; case HSmall.SB: return 2; case HSmall.SC: return 3; default: return 0; } }
+int hunt6Big(HBig b) { switch (b) { case HBig.BX: return 1; case HBig.BY: return 2; default: return 0; } }
+int hunt6Unsigned(HU u) { switch (u) { case HU.UHi: return 1; case HU.ULo: return 2; default: return 0; } }
+int hunt6Neg(int v) { switch (v) { case HNeg.M: return 1; case HNeg.Q: return 2; case HNeg.R: return 3; case HNeg.P: return 4; default: return 0; } }
+int hunt6Computed(int v) { switch (v) { case HKind.Lit + 1: return 2; case HKind.Neg * 2: return 6; default: return 0; } }
+int hunt6Base(HBase b) { switch (b) { case HBase.BP: return 1; case HBase.BQ: return 2; default: return 0; } }
+int hunt6Const(int v) { switch (v) { case HLimit: return 1; case HCfg.Lim: return 2; default: return 0; } }
+int hunt6Sized() { int[HSz.SzN] arr; arr[3] = 9; return arr[3]; }
+
 extern int main()
 {
     MyStruct my = MyStruct();
@@ -21280,6 +21302,16 @@ bool testStringNullptrConcatAccept()
     return ok;
 }
 
+struct TailR1 { int n; int[1] d; };
+union UnionR2 { int[1] a; int[4] b; };
+int r2Mean(int sum) { const int cnt = 0; if (cnt == 0) { return -3; } return sum / cnt; }
+const int r2Zero = 0;
+const int r2Five = 5;
+int r2Global(int x) { int[3] a = { 1, 2, 3 }; if (r2Zero == 0 && r2Five >= 3) { return -1; } x /= r2Zero; return x % r2Zero + a[r2Five]; }
+int r3Div<T>(int x) { if (sizeof(T) <= 4) { return x; } x /= (int)(sizeof(T) - 4); return x; }
+struct TailThis { int n; int[1] d; int* at() { return &d[2]; } };
+int r3Size<T>(T x) { int[4] a = default; int r = 3; if (sizeof(T) > 100) { r = a[sizeof(T) - 7]; } return r; }
+
 bool testStaticStorageRules()
 {
     bool result = true;
@@ -21345,5 +21377,86 @@ bool testStaticStorageRules()
     cs1.n.k = 7; cs1.v.k = 8;
     result &= Test("converting constructor the global takes is shared", cs2.n.k * 10 + cs2.v.k, 78);
     result &= Test("shared converted statics take no slot", (int)sizeof(SsrConvShared), 4);
+    // Constant-index, empty-statement, float-zero and literal-pointer-offset legs (hunt7fix).
+    {
+        int[3] fa;
+        fa[0] = 4;
+        fa[2] = 9;
+        result &= Test("fixed array last element is in range", fa[2] + fa[0], 13);
+        int* fpast = &fa[3];
+        result &= Test("address one past a fixed array stays legal", fpast != nullptr ? 1 : 0, 1);
+        result &= Test("sizeof an out-of-range element is unevaluated", (int)sizeof(fa[5]), 4);
+    }
+    {
+        int ec = 3;
+        while (ec-- > 0);
+        if (ec < 0);
+        do ; while (ec++ < 0);
+        result &= Test("empty statements emit no code", ec, 1);
+        double fzero = 1.0 / 0.0;
+        result &= Test("float division by a zero constant is legal", fzero > 1.0 ? 1 : 0, 1);
+        char* lp = (char*)"hello" + 2;
+        const char* lq = "hello" + 2;
+        result &= Test("literal pointer plus an offset stays a C pointer", (lp[0] == 'l' && lq[0] == 'l') ? 1 : 0, 1);
+    }
+    {
+        // A constant-guarded arm never runs: its zero divisor or out-of-range index is not refused.
+        const int dz = 0;
+        const int dk = 2;
+        int dr = -1;
+        if (dz != 0) { dr = 10 / dz; }
+        if (false) { dr = 10 / dz; }
+        int dt = dz != 0 ? 10 / dz : -2;
+        int dq = dz != 0 && 10 / dz > 1 ? 1 : 0;
+        int dw = 0;
+        while (dz > 0) { dw = 10 % dz; }
+        int[2] da = default;
+        if (dk > 2) { dr += da[2]; }
+        result &= Test("constant-dead arms: divisor and index not refused", dr * 100 + dt * 10 + dq + dw, -120);
+        // The guard of a named constant divisor may be a flag, a loop bound or an early return.
+        const bool dbg = false;
+        int df = dbg ? 5 / dz : 4;
+        if (dbg && 5 / dz > 1) { df = 9; }
+        for (int i = 0; i < dz; i++) { df = i / dz; }
+        result &= Test("named zero divisor behind a flag, a loop and an early return", df * 10 + r2Mean(8), 37);
+        result &= Test("global constants behind an early return", r2Global(4), -1);
+        result &= Test("compound division by a type-dependent size", r3Div<int>(8) * 10 + r3Div<double>(8), 82);
+        TailThis tt = default;
+        result &= Test("[1] tail through an implicit this", (int)((i64)tt.at() - (i64)&tt.d[0]), 8);
+    }
+    {
+        // A struct's last [1] array, and every union member, may be indexed past their extent.
+        TailR1 tail = default;
+        int* tp = &tail.d[2];
+        UnionR2 uu = default;
+        uu.b[2] = 6;
+        result &= Test("[1] record tail and union member stay legal", (tp != nullptr && uu.a[2] == 6) ? 1 : 0, 1);
+        // Middle dimension of a 3-D array is checked against its own extent (3), not the outer one.
+        int[2][3][4] m3 = default;
+        m3[1][2][0] = 5;
+        result &= Test("3-D middle index inside its extent", m3[1][2][0], 5);
+    }
+    result &= Test("generic type-dependent subscript in a dead arm is not refused", r3Size<int>(1), 3);
+    {
+        // Runtime offset into a literal stays a const char* (only a string conversion refuses it).
+        int rn = 1;
+        const char* rp = "count: " + rn;
+        result &= Test("runtime offset stays a const char* pointer", rp[0] == 'o' ? 1 : 0, 1);
+    }
+    // R5: a literal plus an integer is refused wherever it converts to string or is appended to one.
+    expect_error("cannot convert a string literal plus an integer") {
+        int rn = 1;
+        string rs = "count: " + rn;
+    }
+    expect_error("cannot concatenate a string literal plus an integer") {
+        int rn = 1;
+        string sa = "x";
+        sa += "n=" + rn;
+    }
+    // R6: a comparison of a non-integer with a string literal is an operator error, not a module failure.
+    expect_error("no overload of 'operator=='") {
+        float fx = 1.0f;
+        bool rb = fx == "5";
+    }
     return result;
 }

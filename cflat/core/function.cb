@@ -59,6 +59,162 @@ void __closure_env_free(i8* env)
     delete[] base;
 }
 
+// Destruct the owning captures of an owned env, then free it.
+void __closure_env_destroy(i8* env)
+{
+    i8* captures = (i8*)((i64)env & ~(i64)1);
+    i64* hdr = (i64*)((i64)captures - (i64)16);
+    if (hdr[1] != (i64)0)
+    {
+        function<void(i8*, i8*, int)> cleanup = (function<void(i8*, i8*, int)>)(void*)hdr[1];
+        cleanup(captures, nullptr, 0);
+    }
+    __closure_env_free(env);
+}
+
+// A closure stays alive while it runs: LLVMBackend::HoldRunningClosures opens a hold on the env before
+// a call that can release it and closes it when the function leaves. A hold is an entry in a list of
+// this thread and names the env by address only - the env may be freed already and is never read.
+// `scope` is a slot in the function's stack frame: the id of the open hold, 0 when there is none. The
+// compiler passes the list in: reading the address of a thread_local is a call on some platforms.
+struct __ClosureHold
+{
+    i64* scope = nullptr;
+    i64 id = 0;                                          // what `*scope` reads while the hold is open
+    i8* env = nullptr;                                   // OWNED-tagged
+    bool released = false;                               // its owner let go: the last hold frees it
+};
+struct __ClosureHolds
+{
+    i64 count = 0;
+    i64 capacity = 0;                                    // of `items`; 0 until the first hold
+    i64 lastId = 0;
+    __ClosureHold* items = nullptr;                      // `first`, or a heap block when that is full
+    __ClosureHold[8] first = default;
+};
+thread_local __ClosureHolds __closure_holds = default;
+
+bool __closure_hold_grow(__ClosureHolds* holds)
+{
+    if (holds.items == nullptr)
+    {
+        holds.items = &holds.first[0];
+        holds.capacity = (i64)8;
+        return true;
+    }
+    i64 used = holds.capacity * (i64)sizeof(__ClosureHold);
+    __ClosureHold* items = (__ClosureHold*)malloc(used * (i64)2);
+    if (items == nullptr) return false;
+    memcpy((void*)items, (void*)holds.items, used);
+    if (holds.items != &holds.first[0]) free((void*)holds.items);
+    holds.items = items;
+    holds.capacity = holds.capacity * (i64)2;
+    return true;
+}
+
+// Take entry `index` out of the list. When the owner has let go of the env, another hold on it
+// takes over, else the env is destroyed.
+void __closure_hold_remove(__ClosureHolds* holds, i64 index)
+{
+    __ClosureHold* items = holds.items;
+    i8* env = items[index].env;
+    bool released = items[index].released;
+    i64 last = holds.count - (i64)1;
+    holds.count = last;
+    for (i64 i = index; i < last; i++)
+    {
+        items[i].scope = items[i + (i64)1].scope;
+        items[i].id = items[i + (i64)1].id;
+        items[i].env = items[i + (i64)1].env;
+        items[i].released = items[i + (i64)1].released;
+    }
+    if (released)
+    {
+        for (i64 i = (i64)0; i < last; i++)
+        {
+            if (items[i].env == env) { items[i].released = true; released = false; break; }
+        }
+    }
+    if (last == (i64)0 && items != &holds.first[0])
+    {
+        free((void*)items);
+        holds.items = &holds.first[0];
+        holds.capacity = (i64)8;
+    }
+    if (released) __closure_env_destroy(env);            // last: it may run closures and holds
+}
+
+// A hold whose function is gone without closing it (longjmp): its slot lies below `frame`, the frame
+// address of a function that runs now, or has been written since.
+bool __closure_hold_stale(__ClosureHold* hold, i8* frame)
+{
+    return (i64)hold.scope < (i64)frame || *hold.scope != hold.id;
+}
+
+void __closure_hold_sweep(__ClosureHolds* holds, i8* frame)
+{
+    while (holds.count > (i64)0 && __closure_hold_stale(&holds.items[holds.count - (i64)1], frame))
+        __closure_hold_remove(holds, holds.count - (i64)1);
+}
+
+void __closure_hold_open(__ClosureHolds* holds, i64* scope, i8* env, i8* frame)
+{
+    *scope = (i64)0;
+    if (((i64)env & (i64)1) == (i64)0 || (i64)env == (i64)1) return;
+    __closure_hold_sweep(holds, frame);
+    if (holds.count == holds.capacity && !__closure_hold_grow(holds)) return;
+    i64 id = holds.lastId + (i64)1;
+    holds.lastId = id;
+    __ClosureHold* item = &holds.items[holds.count];
+    item.scope = scope;
+    item.id = id;
+    item.env = env;
+    item.released = false;
+    holds.count = holds.count + (i64)1;
+    *scope = id;
+}
+
+void __closure_hold_close(__ClosureHolds* holds, i64* scope)
+{
+    *scope = (i64)0;
+    i64 last = holds.count - (i64)1;
+    // Nearly always the newest entry, still owned, in the inline block.
+    if (last >= (i64)0 && holds.capacity == (i64)8 && holds.items[last].scope == scope && !holds.items[last].released)
+    {
+        holds.count = last;
+        return;
+    }
+    for (i64 i = last; i >= (i64)0; i--)
+    {
+        if (holds.items[i].scope != scope) continue;
+        __closure_hold_remove(holds, i);
+        return;
+    }
+}
+
+// A new env took the address of one that is gone: the holds that still name the old one let go of it.
+void __closure_hold_forget(__ClosureHolds* holds, i8* env)
+{
+    for (i64 i = (i64)0; i < holds.count; i++)
+    {
+        if (holds.items[i].env == env) holds.items[i].env = nullptr;
+    }
+}
+
+// The owner of an owned env lets go of it (in programs that hold closures at all).
+void __closure_env_release(__ClosureHolds* holds, i8* env, i8* frame)
+{
+    __closure_hold_sweep(holds, frame);
+    for (i64 i = holds.count - (i64)1; i >= (i64)0; i--)
+    {
+        __ClosureHold* item = &holds.items[i];
+        if (item.env != env) continue;
+        if (!__closure_hold_stale(item, frame)) { item.released = true; return; }
+        __closure_hold_remove(holds, i);
+    }
+    __closure_env_destroy(env);
+}
+
 // A call through a null `Lambda<...>`: a program bug with no value to return in its place. Reached from
 // the compiler-emitted check on every closure call; `type` is the closure type as written.
 void __closure_null_call(const char* type)

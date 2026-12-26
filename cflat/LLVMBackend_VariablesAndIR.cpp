@@ -561,6 +561,9 @@ void LLVMBackend::RegisterFunctionArgument(const std::string& name, NamedVariabl
         namedVar.DeclarationScopeDepth = stackNamedVariable.size();
         namedVar.DeclarationBlock = builder != nullptr ? builder->GetInsertBlock() : nullptr;
         if (namedVar.Storage != nullptr) RecordLocalScopeDepth(namedVar.Storage);
+        if (namedVar.TypeAndValue.IsMove && namedVar.TypeAndValue.Pointer && namedVar.Storage != nullptr
+            && !namedVar.TypeAndValue.IsInterface && !namedVar.TypeAndValue.IsFunctionPointer)
+            rawOwnerSlots_.push_back({ namedVar.Storage, nullptr, stackNamedVariable.size() });
         stackNamedVariable.back().functionArgument[name] = std::move(namedVar);
 }
 
@@ -707,7 +710,10 @@ llvm::Value* LLVMBackend::CreateLocalVariable(const TypeAndValue& typeValue, llv
                 namedVariable.RarePtrs.mut().OwnFlagInit =
                     builder->CreateStore(builder->getInt1(false), namedVariable.OwnFlag);
             }
+            rawOwnerSlots_.push_back({ alloc, namedVariable.OwnFlag, namedVariable.DeclarationScopeDepth });
         }
+        else if (!typeValue.Pointer && typeValue.ConstArraySize == 0 && IsCoreUniqueType(typeValue.TypeName))
+            rawOwnerSlots_.push_back({ alloc, nullptr, namedVariable.DeclarationScopeDepth });
         RecordMoveGenBind(typeValue.VariableName); // fresh local binding
         // --sanitize=ownership (M1): give every pointer local a zero-initialized move-origin slot.
         if (typeValue.Pointer)
@@ -1178,6 +1184,8 @@ llvm::StoreInst* LLVMBackend::CreateAssignment(llvm::Value* value, llvm::Value* 
             // converts here too - the same conversion the condition path applies.
             TypeAndValue boolDest;
             boolDest.TypeName = "bool";
+            // `bool b = mk();` keeps only the truth value: the owner is freed after the statement.
+            RegisterTestedOwner(value);
             if (auto* converted = ConvertViaImplicitConversionOperator(value, boolDest))
                 value = converted;
             // Same truth test as an explicit '(bool)' cast: a float or pointer source needs its
@@ -1559,7 +1567,10 @@ llvm::Value* LLVMBackend::CreateCast(llvm::Value* value, llvm::Type* destType, b
         // A cast to bool is a truth test, not a narrowing: '(bool)2' is true. Truncating to i1
         // would keep only bit 0, so route every source shape through the condition coercion.
         if (destType->isIntegerTy(1))
+        {
+            RegisterTestedOwner(value);
             return CoerceToBoolCondition(value);
+        }
 
         // Integer <-> Integer
         if (srcType->isIntegerTy() && destType->isIntegerTy())
@@ -1632,7 +1643,7 @@ llvm::Value* LLVMBackend::CreateCast(llvm::Value* value, llvm::Type* destType, b
         {
             if (auto* converted = ConvertAggregateViaImplicitConversionOperator(value, destType))
                 return converted;
-            LogError("cannot assign a struct value to a pointer variable - use getPtr() or take the address with '&'");
+            LogError("cannot assign a struct value to a pointer variable - take the address with '&'");
             return value;
         }
 
@@ -1729,8 +1740,9 @@ llvm::Value* LLVMBackend::CreateCast(llvm::Value* value, llvm::Type* destType, b
                 };
                 const std::string srcName = spell(srcStruct);
                 if (auto* destStruct = llvm::dyn_cast<llvm::StructType>(destType))
-                    LogError(std::format("cannot cast an aggregate value - cannot initialize or "
-                        "assign '{}' from unrelated struct type '{}'", spell(destStruct), srcName));
+                    LogError(std::format("cannot assign '{}' to '{}': cannot cast an aggregate value - "
+                        "cannot initialize or assign '{}' from unrelated struct type '{}'",
+                        srcName, spell(destStruct), spell(destStruct), srcName));
                 else
                     LogError(std::format("cannot cast an aggregate value - cannot initialize or "
                         "assign a non-struct value from unrelated struct type '{}'", srcName));
@@ -4155,6 +4167,38 @@ bool LLVMBackend::CheckUndefinedConstantIntegerOperation(Operation op,
     return false;
 }
 
+bool LLVMBackend::IsLiteralOperandText(const std::string& text)
+{
+    if (text.empty()) return false;
+    for (const char c : text)
+        if (std::string_view("0123456789()+-*/% \t").find(c) == std::string_view::npos) return false;
+    return true;
+}
+
+bool LLVMBackend::DeadDivisionExempt(Operation op) const
+{
+    const bool division = op == Operation::Divide || op == Operation::DivideAssignment
+        || op == Operation::Modulo || op == Operation::ModAssignment;
+    return division && !pureLiteralDivide_ && (IsConstantDeadPosition() || typeDependentDivide_);
+}
+
+bool LLVMBackend::RejectConstantZeroDivisor(Operation op, llvm::Value* left, llvm::Value* right) const
+{
+    if (op != Operation::Divide && op != Operation::DivideAssignment
+        && op != Operation::Modulo && op != Operation::ModAssignment)
+        return false;
+    if (!literalDivisor_ || left == nullptr || right == nullptr || !left->getType()->isIntegerTy()
+        || genericValueBindings_ != 0 || unevaluatedCodegenDepth_ != 0 || DeadDivisionExempt(op))
+        return false;
+    auto* divisor = llvm::dyn_cast<llvm::ConstantInt>(right);
+    if (divisor == nullptr || !divisor->isZero()) return false;
+    const char* zeroDivisorOp = op == Operation::Divide ? "/"
+        : op == Operation::DivideAssignment ? "/=" : op == Operation::Modulo ? "%" : "%=";
+    LogError(std::format("constant integer operation '{}' is undefined for a zero divisor: "
+                         "division by zero", zeroDivisorOp));
+    return true;
+}
+
 llvm::Value* LLVMBackend::CreateOperation(Operation op, llvm::Value* left, llvm::Value* right, bool intIsUnsigned)
 {
         if (left == nullptr)
@@ -4162,6 +4206,39 @@ llvm::Value* LLVMBackend::CreateOperation(Operation op, llvm::Value* left, llvm:
 
         RejectBareFunctionValue(left);
         RejectBareFunctionValue(right);
+
+        // An integer compared with a string literal: the literal is text, not an address. Same header
+        // as the overload refusal that '"5" == x' gets, so both orders read alike.
+        if (left->getType()->isPointerTy() != right->getType()->isPointerTy())
+        {
+            llvm::Value* literalSide = left->getType()->isPointerTy() ? left : right;
+            llvm::Value* intSide = literalSide == left ? right : left;
+            const char* comparison = nullptr;
+            switch (op)
+            {
+            case Operation::Equal: comparison = "operator=="; break;
+            case Operation::NotEqual: comparison = "operator!="; break;
+            case Operation::Less: comparison = "operator<"; break;
+            case Operation::LessEqual: comparison = "operator<="; break;
+            case Operation::Greater: comparison = "operator>"; break;
+            case Operation::GreaterEqual: comparison = "operator>="; break;
+            default: break;
+            }
+            // A float side has no string comparison either: without this it reached FCmp with a pointer.
+            if (comparison != nullptr
+                && (intSide->getType()->isIntegerTy() || intSide->getType()->isFloatingPointTy())
+                && IsStringLiteralConstant(llvm::dyn_cast_or_null<llvm::Constant>(literalSide)))
+            {
+                const std::string intName = intSide->getType()->isIntegerTy(8) ? std::string("char")
+                    : LlvmTypeToTypeName(intSide->getType());
+                const std::string first = literalSide == left ? "string" : intName;
+                const std::string second = literalSide == left ? intName : "string";
+                LogError(std::format("no overload of '{}' matches the given arguments.\n"
+                    "  Call arguments (2):\n    [0] {} <unnamed>\n    [1] {} <unnamed>",
+                    comparison, first, second));
+                return nullptr;
+            }
+        }
 
         // Pointer operations: must run before Upconvert, which would corrupt pointer/int pairs.
         if (left->getType()->isPointerTy() || right->getType()->isPointerTy())
@@ -4361,9 +4438,12 @@ llvm::Value* LLVMBackend::CreateOperation(Operation op, llvm::Value* left, llvm:
             ? right->getType()->getIntegerBitWidth() : 0;
         if (auto* leftConstant = llvm::dyn_cast<llvm::ConstantInt>(left))
             if (auto* rightConstant = llvm::dyn_cast<llvm::ConstantInt>(right))
-                if (CheckUndefinedConstantIntegerOperation(op, leftConstant->getValue(),
-                        operationLeftBits, false, rightConstant->getValue(), operationRightBits, false))
+                if (!DeadDivisionExempt(op) && CheckUndefinedConstantIntegerOperation(op,
+                        leftConstant->getValue(), operationLeftBits, false, rightConstant->getValue(),
+                        operationRightBits, false))
                     return nullptr;
+        if (RejectConstantZeroDivisor(op, left, right))
+            return nullptr;
 
         // Upconvert both
         left = Upconvert(left, right);
@@ -4602,9 +4682,13 @@ llvm::Value* LLVMBackend::CreateOperation(Operation op, llvm::Value* left, llvm:
 
         if (auto* leftConstant = llvm::dyn_cast<llvm::ConstantInt>(left))
             if (auto* rightConstant = llvm::dyn_cast<llvm::ConstantInt>(right))
-                if (CheckUndefinedConstantIntegerOperation(op, leftConstant->getValue(), leftBits,
-                        leftIsUnsigned, rightConstant->getValue(), rightBits, rightIsUnsigned))
+                if (!DeadDivisionExempt(op) && CheckUndefinedConstantIntegerOperation(op,
+                        leftConstant->getValue(), leftBits, leftIsUnsigned, rightConstant->getValue(),
+                        rightBits, rightIsUnsigned))
                     return nullptr;
+
+        if (RejectConstantZeroDivisor(op, left, right))
+            return nullptr;
 
         left  = Upconvert(left,  right, leftIsUnsigned);
         right = Upconvert(right, left,  rightIsUnsigned);

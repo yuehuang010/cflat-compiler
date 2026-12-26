@@ -7210,6 +7210,35 @@ alias UniqueBox pickBorrowedBox(UniqueBox borrowed, UniqueBox borrowed2, bool c)
     return c ? borrowed2 : borrowed;
 }
 
+// `?:` arms that name by-value params (parenthesized, nested, cast, method, generic): the alias result
+// is the caller's copy slot, so the value must survive a clobbered stack (aliasArmClobber).
+struct AliasArmPair { int v = 0; int w = 0; };
+alias AliasArmPair aliasArmPick(AliasArmPair a, AliasArmPair b, bool c) { return c ? a : b; }
+alias AliasArmPair aliasArmParen(AliasArmPair a, AliasArmPair b, bool c) { return c ? (a) : (b); }
+alias AliasArmPair aliasArmNest(AliasArmPair a, AliasArmPair b, bool c, bool d) { return c ? (d ? a : b) : (d ? b : a); }
+alias AliasArmPair aliasArmCast(AliasArmPair a, AliasArmPair b, bool c) { return c ? (AliasArmPair)a : b; }
+alias T aliasArmGen<T>(T a, T b, bool c) { return c ? a : b; }
+struct AliasArmBox { int z = 0; alias AliasArmPair pick(AliasArmPair a, AliasArmPair b, bool c) { return c ? a : b; } };
+int aliasArmClobber(int x)
+{
+    AliasArmPair t = { v = x, w = x };
+    AliasArmPair u = { v = x, w = x };
+    return t.v + u.w;
+}
+// Unique-owning arms (r2): a temporary argument reaches the caller's copy slot, and a lambda store to a
+// non-copyable 'alias' param writes the caller's value, not a closure copy (no double free).
+int aliasArmFreed = 0;
+struct AliasArmRes { int id = 0; ~AliasArmRes() { aliasArmFreed++; } };
+struct AliasArmOwn { unique AliasArmRes* item = nullptr; };
+AliasArmOwn aliasArmMk(int id) { AliasArmOwn b; b.item = new AliasArmRes(); b.item->id = id; return b; }
+alias AliasArmOwn aliasArmPickOwn(AliasArmOwn a, AliasArmOwn b, bool c) { return c ? a : b; }
+alias AliasArmOwn aliasArmLamStore(AliasArmOwn a, alias AliasArmOwn b)
+{
+    Lambda<int()> g = () => { a = aliasArmMk(7); return 1; };
+    int q = g();
+    return b;
+}
+
 // A plain by-value parameter READS a borrow without persisting it - no destructor of its own runs
 // over the borrowed storage, so passing an `alias`-return local here must stay legal.
 int readBoxId(UniqueBox b) { return b.item->id; }
@@ -7450,6 +7479,42 @@ int testOwningStructTernaryJoin()
         passed += Test("struct_ternary_alias_return_no_adoption", dtorCount, 0);
     }
     passed += Test("struct_ternary_alias_return_owner_freed_once", dtorCount, 1);
+
+    // `?:` arms naming by-value params, through every call shape: each result is read after the
+    // stack is clobbered, so a dead spill of the parameter shows up at -O0 as well as -O2.
+    {
+        AliasArmPair armA = { v = 1, w = 2 };
+        AliasArmPair armB = { v = 3, w = 4 };
+        alias AliasArmPair k1 = aliasArmPick(armA, armB, false);
+        aliasArmClobber(7);
+        passed += Test("alias_arm_pick_value", k1.v * 10 + k1.w, 34);
+        alias AliasArmPair k2 = aliasArmParen(armA, armB, true);
+        aliasArmClobber(7);
+        passed += Test("alias_arm_paren_value", k2.v * 10 + k2.w, 12);
+        alias AliasArmPair k3 = aliasArmNest(armA, armB, false, true);
+        aliasArmClobber(7);
+        passed += Test("alias_arm_nest_value", k3.v * 10 + k3.w, 34);
+        alias AliasArmPair k4 = aliasArmCast(armA, armB, true);
+        aliasArmClobber(7);
+        passed += Test("alias_arm_cast_value", k4.v * 10 + k4.w, 12);
+        AliasArmBox box = default;
+        alias AliasArmPair k5 = box.pick(armA, armB, false);
+        aliasArmClobber(7);
+        passed += Test("alias_arm_method_value", k5.v * 10 + k5.w, 34);
+        alias AliasArmPair k6 = aliasArmGen<AliasArmPair>(armA, armB, false);
+        aliasArmClobber(7);
+        passed += Test("alias_arm_generic_value", k6.v * 10 + k6.w, 34);
+        alias AliasArmOwn tk1 = aliasArmPickOwn(aliasArmMk(1), aliasArmMk(2), false);
+        aliasArmClobber(7);
+        passed += Test("alias_arm_temp_arg_value", tk1.item->id, 2);
+        alias AliasArmOwn tk2 = aliasArmPickOwn(aliasArmMk(1), aliasArmMk(2), true);
+        aliasArmClobber(7);
+        passed += Test("alias_arm_temp_arg_taken_value", tk2.item->id, 1);
+        AliasArmOwn lamKeep = aliasArmMk(2);
+        alias AliasArmOwn lk = aliasArmLamStore(aliasArmMk(1), lamKeep);
+        aliasArmClobber(7);
+        passed += Test("alias_arm_lambda_store_unique_value", lk.item->id, 2);
+    }
 
     /*
      * ACCEPT SET for the borrow-laundering rejects (Test/errors/err_move.cb `aliasBorrow*` legs).
@@ -8890,6 +8955,14 @@ string[2] gAveStrArr;
 void aveStoreThroughParam(OaiBox[] v, OaiBox src) { v[0] = src; }
 int aveReadThroughParam(string[] v) { string q = v[0]; return q == "abcd" ? 1 : 0; }
 string aveReturnThroughParam(string[] v) { return v[0]; }
+// hunt6: a view element stored into a struct field copies the slot (as `a[0]` does).
+struct HvRec { string name = default; };
+struct HvHold { string[] v = default; };
+string[2] hvGlobalArr;
+string[] hvGlobalView;
+int hvFieldFromParam(string[] w) { HvRec r = default; r.name = w[0]; return r.name == "abcd" ? 1 : 0; }
+string hvStructViewReturn(HvRec[] sv) { return sv[0].name; }
+string hvStructViewLocal() { HvRec[2] sa = default; sa[0].name = "ab" + "cd"; HvRec[] sv = sa; return sv[0].name; }
 
 // A raw `string*` PARAMETER is the same non-owning heap array seen from the callee frame: its
 // destructive `delete` is rejected there too, so its slot must borrow just like the caller's.
@@ -9144,6 +9217,51 @@ int testOwningAssignIntoArrayViewElement()
         passed += Test("avelr_owning_no_early_free", dtorCount, 0);
     }
     passed += Test("avelr_owning_freed_once", dtorCount, 1);
+
+    // 16. A `string` FIELD store from a view element copies the slot, as `a[0]` does. Every
+    // provenance but the global view shared the slot's buffer and freed it twice (rc 133).
+    {
+        string[2] base;
+        base[0] = "ab" + "cd";
+        string[] v = base;
+        HvRec r = default;
+        r.name = v[0];
+        passed += Test("avelf_local_value", r.name, "abcd");
+        passed += Test("avelf_local_independent", r.name.data() != v[0].data(), true);
+        passed += Test("avelf_local_source_live", base[0], "abcd");
+        passed += Test("avelf_param_field", hvFieldFromParam(base), 1);
+
+        HvHold hh = default;
+        hh.v = base;
+        HvRec r2 = default;
+        r2.name = hh.v[0];
+        passed += Test("avelf_field_value", r2.name, "abcd");
+        passed += Test("avelf_field_source_live", hh.v[0], "abcd");
+
+        string[] hv = new string[2];
+        hv[0] = "ab" + "cd";
+        HvRec r3 = default;
+        r3.name = hv[0];
+        passed += Test("avelf_heap_value", r3.name, "abcd");
+        passed += Test("avelf_heap_independent", r3.name.data() != hv[0].data(), true);
+
+        hvGlobalArr[0] = "abcd";
+        hvGlobalView = hvGlobalArr;
+        HvRec r4 = default;
+        r4.name = hvGlobalView[0];
+        passed += Test("avelf_global_value", r4.name, "abcd");
+        passed += Test("avelf_global_independent", r4.name.data() != hvGlobalView[0].data(), true);
+    }
+
+    // 17. A string FIELD of an owning struct element read through a view, returned: the frame
+    // destroys the array it views, so the caller must get its own buffer.
+    passed += Test("avelf_struct_return_local", hvStructViewLocal(), "abcd");
+    {
+        HvRec[2] sb = default;
+        sb[0].name = "ab" + "cd";
+        passed += Test("avelf_struct_return_param", hvStructViewReturn(sb), "abcd");
+        passed += Test("avelf_struct_return_source_live", sb[0].name, "abcd");
+    }
 
     // 14. ACCEPT SET for the read arm, and the LOAD-BEARING INVARIANT next to it. A raw heap
     // `string*` is not a view - `new string[n]` does not take ownership of assigned strings, so
@@ -22424,12 +22542,832 @@ int testBracuniqBraceMoves()
     return ok;
 }
 
+// OWNJOIN: a '?:' or '??' of owned arms returned as `unique T*` hands over exactly one owner. The arm
+// not taken keeps its object, or never builds it; every leg is checked against the live count at the end.
+int ojLive = 0;
+class OjG { int v = 0; OjG(int a) { v = a; ojLive++; } ~OjG() { ojLive--; } };
+int ojV(unique OjG* t) { if (t == nullptr) return 0; return t.v; }
+unique OjG* ojNew(bool c) { return c ? new OjG(1) : new OjG(2); }
+unique OjG* ojNull(bool c) { return c ? new OjG(1) : nullptr; }
+unique OjG* ojNullFirst(bool c) { return c ? nullptr : new OjG(2); }
+unique OjG* ojMove(bool c) { unique OjG* a = new OjG(1); return c ? move a : new OjG(2); }
+unique OjG* ojMoveNull(bool c) { unique OjG* a = new OjG(1); return c ? move a : nullptr; }
+unique OjG* ojTwoMoves(bool c) { unique OjG* a = new OjG(1); unique OjG* b = new OjG(2); return c ? move a : move b; }
+unique OjG* ojBareOwner(bool c) { unique OjG* a = new OjG(1); return c ? a : nullptr; }
+unique OjG* ojBareNest(bool c) { unique OjG* a = new OjG(1); unique OjG* b = new OjG(2); return c ? a : (c ? nullptr : b); }
+unique OjG* ojNested(bool c) { return c ? new OjG(1) : c ? nullptr : new OjG(3); }
+unique OjG* ojLoop(bool c) { for (int k = 0; k < 3; k++) { if (k == 2) { return c ? new OjG(k) : nullptr; } } return nullptr; }
+unique OjG* ojEarly(bool c) { if (!c) { return nullptr; } return c ? new OjG(4) : new OjG(5); }
+unique OjG* ojCoal(bool c) { unique OjG* a = c ? new OjG(1) : nullptr; return a ?? new OjG(2); }
+unique OjG* ojCoalNull(bool c) { unique OjG* a = c ? new OjG(1) : nullptr; return a ?? nullptr; }
+
+interface IOj { int go(); };
+class OjA : IOj { int v = 0; int go() { return v; } OjA(int a) { v = a; ojLive++; } ~OjA() { ojLive--; } };
+class OjB : IOj { int w = 0; int go() { return w * 10; } OjB(int a) { w = a; ojLive++; } ~OjB() { ojLive--; } };
+struct OjH { unique OjG* f = default; };
+int ojEv = 0;
+unique OjG* ojMk(int v) { ojEv++; return new OjG(v); }
+unique OjG* ojMaybe(bool c) { ojEv++; if (c) { return new OjG(1); } return nullptr; }
+unique IOj ojMkI(bool c) { if (c) { return new OjA(1); } return nullptr; }
+int ojBorrow(OjG* t) { return t.v; }
+int ojOver(OjG* t) { return 100 + t.v; }
+int ojOver(unique OjG* t) { return 200 + t.v; }
+int ojSink(unique OjG* t) { return t == nullptr ? 0 : t.v; }
+int ojSink(int k) { return k; }
+int ojVI(unique IOj t) { return t == nullptr ? 0 : t.go(); }
+int ojTwo(unique OjG* x, unique OjG* y) { return x.v * 10 + y.v; }
+unique OjG* ojCallCoal(bool c) { return ojMaybe(c) ?? new OjG(2); }
+unique OjG* ojMoveCoal(bool c) { unique OjG* a = c ? new OjG(1) : nullptr; return move a ?? ojMk(2); }
+unique OjG* ojTernCoal(bool c) { return (c ? ojMk(1) : nullptr) ?? new OjG(2); }
+unique OjG* ojCallNew(bool c) { return c ? ojMk(1) : new OjG(2); }
+unique T* ojGen<T>(bool c) { unique T* a = new T(1); return c ? move a : new T(2); }
+unique IOj ojI(bool c) { return c ? new OjA(1) : new OjA(2); }
+unique IOj ojINull(bool c) { return c ? new OjA(1) : nullptr; }
+unique IOj ojIMove(bool c) { unique IOj i = new OjA(1); return c ? move i : new OjA(2); }
+unique IOj ojITwo(bool c) { return c ? new OjA(1) : new OjB(2); }
+unique IOj ojICoal(bool c) { return ojMkI(c) ?? new OjB(2); }
+
+int ojTest(string name, bool c, int actual, int expected)
+{
+    string full = name + (c ? "_true" : "_false");
+    return Test(full.data(), actual, expected);
+}
+
+int testOwnjoinArguments()
+{
+    int passed = 0;
+    for (int k = 0; k < 2; k++)
+    {
+        const bool c = k == 0;
+        unique OjG* a = new OjG(1);
+        passed += ojTest("oj_arg_move_new", c, ojV(c ? move a : new OjG(2)), c ? 1 : 2);
+        unique OjG* b = new OjG(1);
+        passed += ojTest("oj_arg_null_move", c, ojV(c ? nullptr : move b), c ? 0 : 1);
+        list<unique OjG*> l = default;
+        unique OjG* d = new OjG(1);
+        l.add(c ? move d : new OjG(2));
+        l.add(ojMaybe(c) ?? new OjG(5));
+        passed += ojTest("oj_arg_list_ternary", c, l[0].v, c ? 1 : 2);
+        passed += ojTest("oj_arg_list_coalesce", c, l[1].v, c ? 1 : 5);
+        unique OjG* e = new OjG(1);
+        passed += ojTest("oj_arg_borrowed", c, ojBorrow(c ? move e : new OjG(2)), c ? 1 : 2);
+        passed += ojTest("oj_arg_borrowed_coalesce", c, ojBorrow(ojMaybe(c) ?? new OjG(2)), c ? 1 : 2);
+        passed += ojTest("oj_arg_borrowed_calls", c, ojBorrow((c ? ojMk(1) : ojMk(3)) ?? ojMk(2)), c ? 1 : 3);
+        passed += ojTest("oj_arg_overload_new", c, ojOver(c ? new OjG(1) : new OjG(2)), c ? 101 : 102);
+        unique OjG* g = new OjG(1);
+        unique OjG* h = new OjG(2);
+        passed += ojTest("oj_arg_overload_moves", c, ojOver(c ? move g : move h), c ? 201 : 202);
+        unique OjG* i = new OjG(1);
+        passed += ojTest("oj_arg_overload_sink", c, ojSink(c ? move i : new OjG(2)), c ? 1 : 2);
+        unique OjG* o = new OjG(1);
+        passed += ojTest("oj_arg_overload_null", c, ojSink(c ? move o : nullptr), c ? 1 : 0);
+        unique OjG* j = new OjG(1);
+        unique OjG* m = new OjG(2);
+        passed += ojTest("oj_arg_two_joins", c, ojTwo(c ? move j : new OjG(3), c ? new OjG(4) : move m), c ? 14 : 32);
+        unique OjG* n = c ? new OjG(1) : nullptr;
+        passed += ojTest("oj_arg_move_coalesce", c, ojV(move n ?? new OjG(2)), c ? 1 : 2);
+        passed += ojTest("oj_arg_tern_coalesce", c, ojV((c ? ojMk(1) : nullptr) ?? new OjG(2)), c ? 1 : 2);
+        passed += ojTest("oj_arg_coalesce_tern", c, ojV(ojMaybe(c) ?? (c ? ojMk(4) : new OjG(2))), c ? 1 : 2);
+        passed += ojTest("oj_receiver", c, (c ? ojMk(1) : new OjG(2)).v + (ojMaybe(c) ?? new OjG(20)).v, c ? 2 : 22);
+        unique IOj q = new OjA(1);
+        passed += ojTest("oj_iarg_move", c, ojVI(c ? move q : new OjB(2)), c ? 1 : 20);
+        passed += ojTest("oj_iarg_two_classes", c, ojVI(c ? new OjA(1) : new OjB(2)), c ? 1 : 20);
+        passed += ojTest("oj_iarg_coalesce", c, ojVI(ojMkI(c) ?? new OjB(2)), c ? 1 : 20);
+        const string text = "text";
+        unique OjG* r = new OjG(1);
+        passed += ojTest("oj_iarg_new_text", c, ojV(c ? move r : new OjG((text + "xy").length())), c ? 1 : 6);
+    }
+    // One owner ends each time around, also when the loop's own owner is moved in.
+    int sum = 0;
+    for (int k = 0; k < 4; k++)
+    {
+        unique OjG* a = k % 2 == 0 ? new OjG(k) : nullptr;
+        sum += ojV(move a ?? new OjG(10));
+    }
+    passed += Test("oj_arg_loop", sum, 22);
+    ojEv = 0;
+    sum = ojV(ojMaybe(true) ?? ojMk(3)) + ojV(ojMaybe(false) ?? ojMk(3)) + ojV(true ? ojMk(1) : ojMk(2));
+    passed += Test("oj_arm_runs_once", ojEv * 10 + sum, 45);
+    return passed;
+}
+
+// OWNJOIN: an overloaded call takes the parameter each arm picks alone, whatever the declaration order.
+int ojUF(unique OjG* t) { return 100 + (t == nullptr ? 0 : t.v); }
+int ojUF(OjG* t) { return 200 + (t == nullptr ? 0 : t.v); }
+int ojIF(unique IOj t) { return 300 + (t == nullptr ? 0 : t.go()); }
+int ojIF(OjA* t) { return 200 + (t == nullptr ? 0 : t.v); }
+int ojFI(OjA* t) { return 200 + (t == nullptr ? 0 : t.v); }
+int ojFI(unique IOj t) { return 300 + (t == nullptr ? 0 : t.go()); }
+int ojMF(move OjG* t) { return 600 + (t == nullptr ? 0 : t.v); }
+int ojMF(OjG* t) { return 200 + (t == nullptr ? 0 : t.v); }
+int ojGO<T>(T k, OjG* t) { return 200 + (t == nullptr ? 0 : t.v); }
+int ojGO<T>(T k, move OjG* t) { return 600 + (t == nullptr ? 0 : t.v); }
+int ojGoV(IOj t) { return t.go(); }
+struct OjS
+{
+    int r = 0;
+    OjS(unique OjG* t) { r = 100 + t.v; }
+    OjS(OjG* t) { r = 200 + t.v; }
+    int put(unique OjG* t) { return 100 + t.v; }
+    int put(OjG* t) { return 200 + t.v; }
+};
+unique OjA* ojMkA(int v) { return new OjA(v); }
+class OjN
+{
+    int v = 0;
+    int val() { return v; }
+    int operator[](int i) { return v * 10 + i; }
+    OjN(int a) { v = a; ojLive++; }
+    ~OjN() { ojLive--; }
+};
+unique OjN* ojMkN(int v) { return new OjN(v); }
+unique OjN* ojMaybeN(bool c) { if (c) { return new OjN(1); } return nullptr; }
+unique OjG* ojMoveJoinCoal(bool c) { unique OjG* a = new OjG(1); unique OjG* b = new OjG(5); return move (c ? a : b) ?? new OjG(9); }
+int ojLate(OjG* t, int n) { return 200 + t.v; }
+int ojLate(unique OjG* t, string n) { return 100 + t.v; }
+int ojLate2(unique OjG* t, unique OjG* u, string n) { return 100 + t.v + 10 * u.v; }
+int ojLate2(OjG* t, OjG* u, int n) { return 200 + t.v + 10 * u.v; }
+int ojLateD(unique OjG* t, string s) { return 100 + t.v; }
+int ojLateD(OjG* t, int n = 3) { return 200 + t.v + n; }
+int ojLateI(IOj t, int n) { return 400 + t.go(); }
+int ojLateI(unique IOj t, string n) { return 300 + t.go(); }
+int ojLateG<T>(T k, unique OjG* t, int n) { return 100 + t.v; }
+int ojLateG<T>(T k, OjG* t, string n) { return 200 + t.v; }
+struct OjL
+{
+    int r = 0;
+    OjL(unique OjG* t, string n) { r = 100 + t.v; }
+    OjL(OjG* t, int n) { r = 200 + t.v; }
+    int put(OjG* t, int n) { return 200 + t.v; }
+    int put(unique OjG* t, string n) { return 100 + t.v; }
+};
+// Its fields sit elsewhere than OjA's, so a call through the wrong class reads another value.
+class OjW : IOj
+{
+    double pad = 8.0;
+    int x = 7;
+    int w = 0;
+    int go() { return x * 1000 + w; }
+    OjW(int a) { w = a; ojLive++; }
+    ~OjW() { ojLive--; }
+};
+struct OjV
+{
+    int r = 0;
+    OjV(unique IOj t) { r = t.go(); }
+    int put(unique IOj t) { return t.go(); }
+};
+
+int testOwnjoinUses()
+{
+    int passed = 0;
+    for (int k = 0; k < 2; k++)
+    {
+        const bool c = k == 0;
+        passed += ojTest("oj_qdot_null", c, (ojMaybeN(c) ?? nullptr)?.v ?? 7, c ? 1 : 7);
+        unique OjN* a = ojMaybeN(c);
+        unique OjN* b = new OjN(5);
+        passed += ojTest("oj_qdot_moves", c, (move a ?? move b)?.v ?? 7, c ? 1 : 5);
+        passed += ojTest("oj_qdot_new", c, (ojMaybeN(c) ?? new OjN(3))?.v ?? 7, c ? 1 : 3);
+        passed += ojTest("oj_qdot_method", c, (ojMaybeN(c) ?? new OjN(3))?.val() ?? 7, c ? 1 : 3);
+        passed += ojTest("oj_qdot_ternary", c, (c ? ojMkN(1) : nullptr)?.v ?? 7, c ? 1 : 7);
+        passed += ojTest("oj_qdot_ternary_new", c, (c ? ojMkN(1) : new OjN(3))?.val() ?? 7, c ? 1 : 3);
+        passed += ojTest("oj_dot_method", c, (ojMaybeN(c) ?? new OjN(3)).val(), c ? 1 : 3);
+        passed += ojTest("oj_arrow", c, (ojMaybeN(c) ?? new OjN(3))->v, c ? 1 : 3);
+        passed += ojTest("oj_index", c, (ojMaybeN(c) ?? new OjN(3))[2], c ? 12 : 32);
+        passed += ojTest("oj_qdot_twice", c,
+            ((ojMaybeN(c) ?? nullptr)?.v ?? 7) + ((ojMaybeN(!c) ?? new OjN(20))?.v ?? 7), c ? 21 : 8);
+
+        passed += ojTest("oj_pick_call_new", c, ojUF(c ? ojMk(1) : new OjG(2)), c ? 201 : 202);
+        passed += ojTest("oj_pick_call_null", c, ojUF(c ? ojMk(1) : nullptr), c ? 201 : 200);
+        unique OjG* d = new OjG(1);
+        passed += ojTest("oj_pick_move_call", c, ojUF(c ? move d : ojMk(2)), c ? 101 : 102);
+        passed += ojTest("oj_pick_coalesce", c, ojUF(ojMaybe(c) ?? new OjG(2)), c ? 201 : 202);
+        passed += ojTest("oj_pick_iface", c, ojIF(c ? ojMkA(1) : new OjA(2)), c ? 201 : 202);
+        passed += ojTest("oj_pick_iface_order", c, ojFI(c ? ojMkA(1) : new OjA(2)), c ? 201 : 202);
+        unique OjG* e = new OjG(1);
+        passed += ojTest("oj_pick_sink", c, ojMF(c ? move e : ojMk(2)), c ? 601 : 602);
+        unique OjG* f = new OjG(1);
+        passed += ojTest("oj_pick_generic", c, ojGO<int>(0, c ? move f : nullptr), c ? 601 : 600);
+        OjS s = OjS(c ? ojMk(1) : new OjG(2));
+        passed += ojTest("oj_pick_ctor", c, s.r, c ? 201 : 202);
+        passed += ojTest("oj_pick_method", c, s.put(c ? ojMk(1) : new OjG(2)), c ? 201 : 202);
+        unique OjA* g = new OjA(1);
+        passed += ojTest("oj_iface_borrow", c, ojGoV(c ? move g : new OjA(3)), c ? 1 : 3);
+
+        unique OjG* m = new OjG(1);
+        unique OjG* n = new OjG(5);
+        unique OjG* o = move (c ? m : n) ?? new OjG(9);
+        passed += ojTest("oj_move_join", c, o.v, c ? 1 : 5);
+        passed += ojTest("oj_move_join_source", c, (c ? m == nullptr : n == nullptr) ? 1 : 0, 1);
+        passed += ojTest("oj_move_join_ret", c, ojV(ojMoveJoinCoal(c)), c ? 1 : 5);
+        unique OjG* p = new OjG(1);
+        unique OjG* q = new OjG(5);
+        passed += ojTest("oj_move_join_arg", c, ojV(move (c ? p : q) ?? new OjG(9)), c ? 1 : 5);
+
+        int seen = 0;
+        if (ojMaybe(c) ?? new OjG(2)) { seen += 1; }
+        if (ojMaybe(c) ?? nullptr) { seen += 10; }
+        if (c ? ojMk(1) : nullptr) { seen += 100; }
+        passed += ojTest("oj_condition", c, seen, c ? 111 : 1);
+    }
+    // Overloads that only a later argument, a name or a default tells apart.
+    for (int k = 0; k < 2; k++)
+    {
+        const bool c = k == 0;
+        passed += ojTest("oj_late_borrowed", c, ojLate(c ? ojMk(1) : ojMk(2), 5), c ? 201 : 202);
+        passed += ojTest("oj_late_owned", c, ojLate(c ? ojMk(1) : new OjG(2), "s"), c ? 101 : 102);
+        unique OjG* a = new OjG(1);
+        passed += ojTest("oj_late_move", c, ojLate(c ? move a : ojMk(2), "s"), c ? 101 : 102);
+        passed += ojTest("oj_late_coalesce", c, ojLate(ojMaybe(c) ?? new OjG(2), 5), c ? 201 : 202);
+        passed += ojTest("oj_late_named", c, ojLate(n: 5, t: c ? ojMk(1) : ojMk(2)), c ? 201 : 202);
+        passed += ojTest("oj_late_nested", c, ojLate(c ? ojMk(1) : (k == 1 ? ojMk(2) : nullptr), 5), c ? 201 : 202);
+        passed += ojTest("oj_late_two_borrowed", c, ojLate2(c ? ojMk(1) : ojMk(2), c ? ojMk(3) : new OjG(4), 5), c ? 231 : 242);
+        passed += ojTest("oj_late_two_owned", c, ojLate2(c ? ojMk(1) : ojMk(2), c ? ojMk(3) : new OjG(4), "s"), c ? 131 : 142);
+        OjL s = OjL(c ? ojMk(1) : ojMk(2), 5);
+        passed += ojTest("oj_late_ctor", c, s.r, c ? 201 : 202);
+        passed += ojTest("oj_late_method", c, s.put(c ? ojMk(1) : ojMk(2), 5), c ? 201 : 202);
+        passed += ojTest("oj_late_method_owned", c, s.put(c ? ojMk(1) : ojMk(2), "s"), c ? 101 : 102);
+        passed += ojTest("oj_late_default", c, ojLateD(c ? ojMk(1) : ojMk(2)), c ? 204 : 205);
+        passed += ojTest("oj_late_iface", c, ojLateI(c ? ojMkA(1) : ojMkA(2), 5), c ? 401 : 402);
+        passed += ojTest("oj_late_iface_owned", c, ojLateI(c ? ojMkA(1) : ojMkA(2), "s"), c ? 301 : 302);
+        passed += ojTest("oj_late_generic", c, ojLateG<int>(0, c ? ojMk(1) : new OjG(2), 5), c ? 101 : 102);
+    }
+    // A join of two classes inside a join: each object keeps its own class behind the interface.
+    for (int k = 0; k < 4; k++)
+    {
+        const bool c = k < 2;
+        const bool d = k % 2 == 0;
+        unique OjA* a = new OjA(1);
+        passed += ojTest("oj_nest_move", d, ojVI(c ? move a : (d ? new OjA(3) : new OjW(2))), c ? 1 : d ? 3 : 7002);
+        passed += ojTest("oj_nest_swap", d, ojVI(c ? ojMkA(1) : d ? new OjW(3) : new OjA(2)), c ? 1 : d ? 7003 : 2);
+        passed += ojTest("oj_nest_first", d, ojVI(c ? (d ? new OjA(3) : new OjW(2)) : ojMkA(1)), c ? (d ? 3 : 7002) : 1);
+        passed += ojTest("oj_nest_both", d, ojVI(c ? (d ? new OjA(3) : new OjW(2)) : (d ? new OjW(5) : new OjA(6))),
+            c ? (d ? 3 : 7002) : (d ? 7005 : 6));
+        passed += ojTest("oj_nest_call", d, ojVI(c ? new OjA(1) : (d ? ojMkA(3) : new OjW(2))), c ? 1 : d ? 3 : 7002);
+        passed += ojTest("oj_nest_deep", d, ojVI(c ? ojMkA(1) : (d ? new OjB(3) : (k == 3 ? new OjW(2) : new OjA(4)))),
+            c ? 1 : d ? 30 : 7002);
+        OjV s = OjV(c ? ojMkA(1) : (d ? new OjA(3) : new OjW(2)));
+        passed += ojTest("oj_nest_ctor", d, s.r, c ? 1 : d ? 3 : 7002);
+        passed += ojTest("oj_nest_method", d, s.put(c ? ojMkA(1) : (d ? new OjA(3) : new OjW(2))), c ? 1 : d ? 3 : 7002);
+    }
+    return passed;
+}
+
+int testOwnjoinCoalesce()
+{
+    int passed = 0;
+    for (int k = 0; k < 2; k++)
+    {
+        const bool c = k == 0;
+        unique OjG* a = c ? new OjG(1) : nullptr;
+        unique OjG* t = new OjG(9);
+        t = move a ?? new OjG(2);
+        passed += ojTest("oj_coal_assign", c, t.v, c ? 1 : 2);
+        passed += ojTest("oj_coal_source_empty", c, a == nullptr ? 1 : 0, 1);
+        unique OjG* u = ojMaybe(c) ?? new OjG(2);
+        passed += ojTest("oj_coal_declare", c, u.v, c ? 1 : 2);
+        unique OjG* b = c ? new OjG(1) : nullptr;
+        unique OjG* d = new OjG(3);
+        unique OjG* w = move b ?? move d;
+        passed += ojTest("oj_coal_two_moves", c, w.v, c ? 1 : 3);
+        OjH h = default;
+        h.f = ojMaybe(c) ?? new OjG(2);
+        passed += ojTest("oj_coal_field", c, h.f.v, c ? 1 : 2);
+        h.f = move h.f ?? new OjG(4);
+        passed += ojTest("oj_coal_field_self", c, h.f.v, c ? 1 : 2);
+        _ = ojMaybe(c) ?? new OjG(2);
+        unique IOj i = ojMkI(c) ?? new OjB(2);
+        passed += ojTest("oj_coal_iface", c, i.go(), c ? 1 : 20);
+        unique OjG* x = ojMaybe(false) ?? ojMaybe(c) ?? new OjG(6);
+        passed += ojTest("oj_coal_chain", c, x.v, c ? 1 : 6);
+        passed += ojTest("oj_ret_call_coal", c, ojV(ojCallCoal(c)), c ? 1 : 2);
+        passed += ojTest("oj_ret_move_coal", c, ojV(ojMoveCoal(c)), c ? 1 : 2);
+        passed += ojTest("oj_ret_tern_coal", c, ojV(ojTernCoal(c)), c ? 1 : 2);
+        passed += ojTest("oj_ret_call_new", c, ojV(ojCallNew(c)), c ? 1 : 2);
+        passed += ojTest("oj_ret_generic", c, ojV(ojGen<OjG>(c)), c ? 1 : 2);
+        Lambda<unique<OjG>(bool)> make = (bool b) => { return ojMaybe(b) ?? new OjG(2); };
+        passed += ojTest("oj_ret_lambda", c, ojV(make(c)), c ? 1 : 2);
+        passed += ojTest("oj_iret_new", c, ojVI(ojI(c)), c ? 1 : 2);
+        passed += ojTest("oj_iret_null", c, ojVI(ojINull(c)), c ? 1 : 0);
+        passed += ojTest("oj_iret_move", c, ojVI(ojIMove(c)), c ? 1 : 2);
+        passed += ojTest("oj_iret_two_classes", c, ojVI(ojITwo(c)), c ? 1 : 20);
+        passed += ojTest("oj_iret_coal", c, ojVI(ojICoal(c)), c ? 1 : 20);
+    }
+    return passed;
+}
+
+int testOwnjoinReturns()
+{
+    int passed = 0;
+    passed += Test("oj_new_true", ojV(ojNew(true)), 1);
+    passed += Test("oj_new_false", ojV(ojNew(false)), 2);
+    passed += Test("oj_null_true", ojV(ojNull(true)), 1);
+    passed += Test("oj_null_false", ojV(ojNull(false)), 0);
+    passed += Test("oj_nullfirst_true", ojV(ojNullFirst(true)), 0);
+    passed += Test("oj_nullfirst_false", ojV(ojNullFirst(false)), 2);
+    passed += Test("oj_move_true", ojV(ojMove(true)), 1);
+    passed += Test("oj_move_false", ojV(ojMove(false)), 2);
+    passed += Test("oj_movenull_true", ojV(ojMoveNull(true)), 1);
+    passed += Test("oj_movenull_false", ojV(ojMoveNull(false)), 0);
+    passed += Test("oj_twomoves_false", ojV(ojTwoMoves(false)), 2);
+    passed += Test("oj_bare_true", ojV(ojBareOwner(true)), 1);
+    passed += Test("oj_bare_false", ojV(ojBareOwner(false)), 0);
+    passed += Test("oj_barenest_true", ojV(ojBareNest(true)), 1);
+    passed += Test("oj_barenest_false", ojV(ojBareNest(false)), 2);
+    passed += Test("oj_nested_false", ojV(ojNested(false)), 3);
+    passed += Test("oj_loop_true", ojV(ojLoop(true)), 2);
+    passed += Test("oj_loop_false", ojV(ojLoop(false)), 0);
+    passed += Test("oj_early_false", ojV(ojEarly(false)), 0);
+    passed += Test("oj_early_true", ojV(ojEarly(true)), 4);
+    passed += Test("oj_coal_true", ojV(ojCoal(true)), 1);
+    passed += Test("oj_coal_false", ojV(ojCoal(false)), 2);
+    passed += Test("oj_coalnull_false", ojV(ojCoalNull(false)), 0);
+    passed += Test("oj_live_zero", ojLive, 0);
+    return passed;
+}
+
+/*
+ * KEEPRAW accepted twins of Test/errors/err_owning_local_raw_store.cb: the helper keeps the raw
+ * pointer of an owning local, but the pointer is handed over, is taken out again, or sits in an
+ * object that does not outlive the local. Each leg checks the value read back and that every node
+ * was freed exactly once.
+ */
+int krLive = 0;
+class KrN { int k = 0; KrN* p = nullptr; KrN* n = nullptr; KrN(int a) { k = a; krLive = krLive + 1; } ~KrN() { krLive = krLive - 1; } };
+class KrL
+{
+    KrN* h = nullptr; KrN*[4] arr = default; int c = 0; int seen = 0;
+    void fr(KrN* x) { h = x; }
+    void psh(KrN* x) { x->n = h; h = x; }
+    void own(KrN* x) { x->n = h; }
+    void look() { if (h != nullptr) { seen = seen + h->k; } }
+    void clr() { h = nullptr; }
+    void with(KrN* x) { h = x; look(); h = nullptr; }
+    void withOld(KrN* x) { KrN* old = h; h = x; look(); h = old; }
+    void withClr(KrN* x) { h = x; look(); clr(); }
+    void un(KrN* x) { if (h == x) { h = x->n; } }
+    void pop() { if (h != nullptr) { h = h->n; } }
+    void slot(KrN* x) { arr[c] = x; c = c + 1; }
+    void unslot() { seen = seen + arr[c - 1]->k; c = c - 1; }
+    void take(move KrN* x) { h = x; }
+    int drop() { int k = h->k; delete h; h = nullptr; return k; }
+};
+class KrNd { KrN* v = nullptr; KrNd* nx = nullptr; int a = 0; int b = 0; KrNd(KrN* x) { v = x; } };
+class KrSt { KrNd* top = nullptr; int seen = 0; void look(KrN* x) { KrNd* q = new KrNd(x); seen = seen + q->v->k; delete q; } };
+interface KrIK { void ik(KrN* x); };
+class KrKI : KrIK { KrN* h = nullptr; void ik(KrN* x) { h = x; } };
+KrN* krG = nullptr;
+void krSetG(KrN* x) { krG = x; }
+void krClrG() { krG = nullptr; }
+void krOut(KrN** o, KrN* x) { *o = x; }
+move KrNd* krWrap(KrN* x) { return new KrNd(x); }
+void krLink(KrN* a, KrN* b) { a->n = b; }
+KrN* krSame(KrN* x) { return x; }
+
+// Taken out again: by the helper, by a later call, by a plain store. One function per program, so
+// that no program hides behind the stores of the next.
+void krTaken1(KrL* o) { KrN* x = new KrN(1); o->with(x); }
+void krTaken2(KrL* o) { KrN* x = new KrN(2); o->withOld(x); }
+void krTaken3(KrL* o) { KrN* x = new KrN(4); o->withClr(x); }
+void krTaken4(KrL* o) { KrN* x = new KrN(8); o->fr(x); o->look(); o->un(x); }
+void krTaken5(KrL* o) { KrN* x = new KrN(16); o->psh(x); o->look(); o->pop(); }
+void krTaken6(KrL* o) { KrN* x = new KrN(32); o->fr(x); o->look(); o->h = nullptr; }
+void krTaken7(KrL* o) { KrN* x = new KrN(64); o->slot(x); o->unslot(); }
+void krTaken8(KrL* o) { KrN* x = new KrN(128); krSetG(x); o->seen = o->seen + krG->k; krClrG(); }
+void krTaken9(KrL* o) { for (int i = 0; i < 2; i++) { KrN* x = new KrN(256); o->fr(x); o->look(); o->clr(); } }
+void krTakenOut(KrL* o)
+{
+    krTaken1(o); krTaken2(o); krTaken3(o); krTaken4(o); krTaken5(o); krTaken6(o); krTaken7(o); krTaken8(o); krTaken9(o);
+}
+
+// The holder is a 'move' parameter that dies here, or a flag / state says that the pointer is gone.
+class KrF { bool on = false; };
+bool krHave = false;
+int krCur = -1;
+KrN*[4] krTab = default;
+int krUseG() { return krHave ? krG->k : -1; }
+int krUseTab() { return krCur >= 0 ? krTab[krCur]->k : -1; }
+int krUseF(KrL* o, KrF* f) { return f->on ? o->h->k : -1; }
+void krReg(int i, KrN* x) { krTab[i] = x; }
+int krHolderDies(move KrL* j) { KrN* x = new KrN(3); j->fr(x); j->look(); return j->seen; }
+int krHolderLoop(move KrL* j) { for (int i = 1; i < 4; i++) { KrN* x = new KrN(i); j->fr(x); j->look(); } return j->seen; }
+int krFlag() { KrN* x = new KrN(4); krSetG(x); krHave = true; int r = krUseG(); krHave = false; return r; }
+int krIndex() { KrN* x = new KrN(5); krReg(2, x); krCur = 2; int r = krUseTab(); krCur = -1; return r; }
+int krFlagObject(KrL* o, KrF* f) { KrN* x = new KrN(6); o->fr(x); f->on = true; int r = krUseF(o, f); f->on = false; return r; }
+
+// Handed over: inline, as a fresh object, through a 'move' parameter, by return, by delete.
+void krInline(KrL* o) { KrN* x = new KrN(3); o->fr(x); o->h = x; }
+void krFresh(KrL* o) { o->fr(new KrN(4)); }
+void krMove(KrL* o) { KrN* x = new KrN(5); o->fr(x); o->take(move x); }
+move KrN* krRet(KrL* o) { KrN* x = new KrN(6); o->fr(x); return x; }
+void krDel(KrL* o) { KrN* x = new KrN(7); o->fr(x); o->look(); o->clr(); delete x; }
+void krBorrow(KrL* o, KrN* x) { o->fr(x); }
+
+// The target dies with the local or before it, or the store goes into the argument itself.
+int krSameScope()
+{
+    KrN* x = new KrN(1);
+    KrL l; l.fr(x); l.look();
+    { KrL m; m.fr(x); m.look(); l.seen = l.seen + m.seen; }
+    KrL* q = new KrL(); q->fr(x); q->look();
+    KrNd* d = new KrNd(x);
+    KrNd* w = krWrap(x);
+    KrN* y = nullptr; krOut(&y, x);
+    KrN* z = krSame(x);
+    KrN* v = new KrN(10); krLink(v, x);
+    KrSt s; s.look(x);
+    l.own(x);
+    return l.seen + q->seen + d->v->k + w->v->k + y->k + z->k + v->n->k + s.seen;
+}
+int krThroughInterface(KrKI* q) { KrN* x = new KrN(9); KrIK k = q; k.ik(x); int r = q->h->k; q->h = nullptr; return r; }
+
+int testKeepRawAccepted()
+{
+    int ok = 0;
+    krLive = 0;
+    {
+        KrL o;
+        krTakenOut(&o);
+        ok += o.seen == 767 ? 1 : 0;
+        ok += (o.h == nullptr && krG == nullptr && krLive == 0) ? 1 : 0;
+        krInline(&o);
+        ok += (krLive == 1 && o.drop() == 3 && krLive == 0) ? 1 : 0;
+        krFresh(&o);
+        ok += (krLive == 1 && o.drop() == 4 && krLive == 0) ? 1 : 0;
+        krMove(&o);
+        ok += (krLive == 1 && o.drop() == 5 && krLive == 0) ? 1 : 0;
+        KrN* r = krRet(&o);
+        ok += (r->k == 6 && o.h == r && krLive == 1) ? 1 : 0;
+        krBorrow(&o, r);
+        ok += o.h->k == 6 ? 1 : 0;
+        o.seen = 0;
+        krDel(&o);
+        ok += (o.seen == 7 && o.h == nullptr && krLive == 1) ? 1 : 0;
+    }
+    ok += krLive == 0 ? 1 : 0;
+    ok += (krHolderDies(new KrL()) == 3 && krHolderLoop(new KrL()) == 6 && krLive == 0) ? 1 : 0;
+    ok += (krFlag() == 4 && krUseG() == -1 && krIndex() == 5 && krUseTab() == -1 && krLive == 0) ? 1 : 0;
+    { KrL o; KrF f; ok += (krFlagObject(&o, &f) == 6 && krUseF(&o, &f) == -1 && krLive == 0) ? 1 : 0; }
+    ok += (krSameScope() == 9 && krLive == 0) ? 1 : 0;
+    KrKI q;
+    ok += (krThroughInterface(&q) == 9 && krLive == 0) ? 1 : 0;
+    return ok;
+}
+
+/*
+ * KEEPRAW, programs that MAY take the pointer out: a write on one path, a counter or a flag, a call
+ * that cannot be read, a restoring destructor, a target that dies with the local. All run rightly
+ * and must be accepted.
+ */
+class KrM
+{
+    KrN* cur = nullptr; KrN*[4] st = default; int d = 0; bool on = false;
+    void set(KrN* x) { cur = x; }
+    void clear() { cur = nullptr; }
+    int use() { return cur == nullptr ? 0 : cur->k; }
+    void push(KrN* x) { st[d] = x; d++; }
+    void pop() { d--; }
+    int size() { return d; }
+    int top() { return st[d - 1]->k; }
+    void reg(KrN* x) { cur = x; on = true; }
+    bool begin(KrN* x) { if (on) { return false; } cur = x; on = true; return true; }
+};
+// Conditional clears.
+int krIfNull(KrM* m) { KrN* x = new KrN(1); if (m != nullptr) { m->set(x); } int r = x->k; if (m != nullptr) { m->clear(); } return r; }
+int krQdot(KrM* m) { KrN* x = new KrN(2); m?.set(x); int r = x->k; m?.clear(); return r; }
+int krOwnIf(KrM* m) { KrN* x = new KrN(3); m->set(x); int r = m->use(); if (m->cur == x) { m->cur = nullptr; } return r; }
+int krDrain(KrM* m) { KrN* x = new KrN(4); KrN* y = new KrN(5); m->push(x); m->push(y); int r = 0; while (m->size() > 0) { r = r * 10 + m->top(); m->pop(); } return r; }
+int krEarly(KrM* m) { KrN* x = new KrN(6); if (!m->begin(x)) { return 0; } int r = m->use(); m->on = false; return r; }
+int krAfterBlock(KrM* m) { int r = 0; { KrN* x = new KrN(7); m->set(x); r = m->use(); } m->clear(); return r; }
+// The helper undoes its own store.
+void krVisit(KrM* m, KrN* x) { m->push(x); if (x->n != nullptr) { krVisit(m, x->n); } m->d--; }
+int krVisits(KrM* m) { KrN* x = new KrN(8); krVisit(m, x); return m->st[0]->k; }
+void krHelpIf(KrM* m, KrN* x, int* out) { m->cur = x; *out = m->use(); if (m->cur == x) { m->cur = nullptr; } }
+int krHelpsIf(KrM* m) { KrN* x = new KrN(9); int r = 0; krHelpIf(m, x, &r); return r; }
+// The target does not outlive the local, or is ended before it.
+KrM* krApp = nullptr;
+void krSetApp(KrM* m) { krApp = m; }
+int krCurrent() { KrM l; KrM* old = krApp; krSetApp(&l); KrN* x = new KrN(10); krApp->set(x); int r = krApp->use(); krSetApp(old); return r; }
+int krAlias(KrM* m) { KrM l; KrM* c = m; int r = c->use(); c = &l; KrN* x = new KrN(11); c->set(x); return r + c->use(); }
+int krOuterVar() { KrM* c = nullptr; int r = 0; for (int i = 0; i < 2; i++) { KrM l; c = &l; KrN* x = new KrN(12); c->set(x); r = r + c->use(); } return r; }
+int krDelete() { krApp = new KrM(); KrN* x = new KrN(13); krApp->set(x); int r = krApp->use(); delete krApp; krApp = nullptr; return r; }
+void krStop(move KrM* m) { delete m; }
+int krStops(move KrM* m) { KrN* x = new KrN(14); m->set(x); int r = m->use(); krStop(move m); return r; }
+// Calls that cannot be read.
+interface KrIC { void reset(); };
+class KrC : KrIC { KrN* cur = nullptr; void set(KrN* x) { cur = x; } void reset() { cur = nullptr; } };
+int krIface(KrC* c, KrIC i) { KrN* x = new KrN(15); c->set(x); int r = c->cur->k; i.reset(); return r; }
+int krLambda(KrM* m, function<void(KrM*)> done) { KrN* x = new KrN(16); m->set(x); int r = m->use(); done(m); return r; }
+int krCapture(KrM* m) { KrN* x = new KrN(17); Lambda<void()> done = () => { m->clear(); }; m->set(x); int r = m->use(); done(); return r; }
+// Buffers, wrapper nodes, flags, counters next to the array, guards.
+void krPut(KrN*[] b, int i, KrN* x) { b[i] = x; }
+int krBuf(KrN*[] b) { KrN* x = new KrN(18); krPut(b, 1, x); int r = b[1]->k; b[1] = nullptr; return r; }
+class KrBus
+{
+    KrNd* h = nullptr;
+    ~KrBus() { delete h; }
+    void add(KrN* x) { KrNd* q = new KrNd(x); q->nx = h; h = q; }
+    void rem(KrN* x) { KrNd* q = h; while (q != nullptr) { if (q->v == x) { q->v = nullptr; } q = q->nx; } }
+};
+int krNode(KrBus* b) { KrN* x = new KrN(19); b->add(x); int r = b->h->v->k; b->rem(x); return r; }
+int krFlag(KrM* m) { KrN* x = new KrN(20); m->reg(x); int r = m->use(); m->on = false; return r; }
+KrN*[4] krStack = default;
+int krSp = 0;
+void krPush(KrN* x) { krStack[krSp] = x; krSp++; }
+int krGlobalStack() { KrN* x = new KrN(21); krPush(x); int r = krStack[krSp - 1]->k; krSp--; return r; }
+class KrBack { KrM* m = nullptr; KrN* old = nullptr; KrBack(KrM* a) { m = a; old = a->cur; } ~KrBack() { m->cur = old; } };
+int krGuard(KrM* m) { KrBack g = KrBack(m); KrN* x = new KrN(22); m->set(x); return m->use(); }
+
+int testKeepRawMayClear()
+{
+    int ok = 0;
+    krLive = 0;
+    KrM m;
+    KrC c;
+    KrBus bus;
+    KrN*[4] b = default;
+    ok += (krIfNull(&m) == 1 && m.cur == nullptr && m.d == 0 && krLive == 0) ? 1 : 0;
+    ok += (krIfNull(nullptr) == 1 && krLive == 0) ? 1 : 0;
+    ok += (krQdot(&m) == 2 && m.cur == nullptr && m.d == 0 && krLive == 0) ? 1 : 0;
+    ok += (krOwnIf(&m) == 3 && m.cur == nullptr && m.d == 0 && krLive == 0) ? 1 : 0;
+    ok += (krDrain(&m) == 54 && m.cur == nullptr && m.d == 0 && krLive == 0) ? 1 : 0;
+    ok += (krEarly(&m) == 6 && !m.on && krLive == 0) ? 1 : 0;
+    m.cur = nullptr;
+    ok += (krAfterBlock(&m) == 7 && m.cur == nullptr && m.d == 0 && krLive == 0) ? 1 : 0;
+    ok += (krVisits(&m) == 8 && m.cur == nullptr && m.d == 0 && krLive == 0) ? 1 : 0;
+    ok += (krHelpsIf(&m) == 9 && m.cur == nullptr && m.d == 0 && krLive == 0) ? 1 : 0;
+    ok += (krCurrent() == 10 && krApp == nullptr && krLive == 0) ? 1 : 0;
+    ok += (krAlias(&m) == 11 && m.cur == nullptr && m.d == 0 && krLive == 0) ? 1 : 0;
+    ok += (krOuterVar() == 24 && krLive == 0) ? 1 : 0;
+    ok += (krDelete() == 13 && krLive == 0) ? 1 : 0;
+    ok += (krStops(new KrM()) == 14 && krLive == 0) ? 1 : 0;
+    ok += (krIface(&c, c) == 15 && c.cur == nullptr && krLive == 0) ? 1 : 0;
+    ok += (krLambda(&m, (KrM* q) => { q->clear(); }) == 16 && m.cur == nullptr && m.d == 0 && krLive == 0) ? 1 : 0;
+    ok += (krCapture(&m) == 17 && m.cur == nullptr && m.d == 0 && krLive == 0) ? 1 : 0;
+    ok += (krBuf(b) == 18 && b[1] == nullptr && krLive == 0) ? 1 : 0;
+    ok += (krNode(&bus) == 19 && bus.h->v == nullptr && krLive == 0) ? 1 : 0;
+    ok += (krFlag(&m) == 20 && !m.on && krLive == 0) ? 1 : 0;
+    m.cur = nullptr;
+    ok += (krGlobalStack() == 21 && krSp == 0 && krLive == 0) ? 1 : 0;
+    ok += (krGuard(&m) == 22 && m.cur == nullptr && m.d == 0 && krLive == 0) ? 1 : 0;
+    return ok;
+}
+
+// GLOBARR: a file-scope `unique T*[N]` owns its slots like a local one: a store drops the old element once.
+int globarrLive = 0;
+class GlobarrNode { int v = 0; GlobarrNode(int k) { v = k; globarrLive++; } ~GlobarrNode() { globarrLive--; } };
+unique GlobarrNode*[3] globarrArr = default;
+unique GlobarrNode*[2][2] globarrGrid = default;
+unique GlobarrNode* globarrOne = default;
+struct GlobarrHolder { unique GlobarrNode*[3] s = default; };
+GlobarrHolder globarrHolder = default;
+unique GlobarrNode* globarrMake(int k) { return new GlobarrNode(k); }
+unique GlobarrNode* globarrReplace() { globarrArr[0] = new GlobarrNode(50); return new GlobarrNode(51); }
+void globarrStatic(int k) { static unique GlobarrNode*[2] s = default; s[k % 2] = new GlobarrNode(k); }
+struct GlobarrField2 { unique GlobarrNode*[2][2] m = default; };
+interface GlobarrIface { int get(); };
+class GlobarrIfaceNode : GlobarrIface { int v = 0; GlobarrIfaceNode(int k) { v = k; globarrLive++; } ~GlobarrIfaceNode() { globarrLive--; } int get() { return v; } };
+unique GlobarrIface[2] globarrIfaceArr = default;
+
+int globarrScope(bool early)
+{
+    unique GlobarrNode*[2][3] g = default;
+    unique GlobarrNode*[2][2][2] deep = default;
+    unique GlobarrIface[2][2] face = default;
+    for (int i = 0; i < 6; i++) { g[i / 3][i % 3] = new GlobarrNode(i); }
+    deep[1][1][1] = new GlobarrNode(7);
+    face[1][0] = new GlobarrIfaceNode(8);
+    if (early) { return globarrLive; }
+    unique GlobarrNode* out = move g[1][2];
+    return out->v;
+}
+int globarrFirst(GlobarrNode** p) { return p[0]->v; }
+int globarrRows()
+{
+    unique GlobarrNode*[2][3] g = default;
+    unique GlobarrNode*[3] one = default;
+    g[1][0] = new GlobarrNode(200); one[0] = new GlobarrNode(22);
+    GlobarrNode** row = g[1];
+    GlobarrNode** again = nullptr; again = g[1];
+    int sum = again[0]->v + globarrFirst((GlobarrNode**)g[1]) + globarrFirst(&g[1][0]);
+    sum = sum + globarrFirst((GlobarrNode**)one);
+    void* any = (void*)one;
+    return sum + globarrFirst((GlobarrNode**)any) + globarrFirst(&one[0]);
+}
+int globarrLoop()
+{
+    int seen = 0;
+    for (int i = 0; i < 3; i++) { unique GlobarrNode*[2][2] g = default; g[1][1] = new GlobarrNode(i); seen = seen + globarrLive; if (i == 1) { continue; } }
+    return seen;
+}
+int testGlobarrGlobalOwnerArray()
+{
+    int passed = 0;
+    globarrArr[0] = new GlobarrNode(2);
+    globarrArr[0] = new GlobarrNode(3);
+    passed += Test("globarr_const_store_value", globarrArr[0].v, 3);
+    passed += Test("globarr_const_store_frees_old", globarrLive, 1);
+    globarrArr[0] = nullptr;
+    passed += Test("globarr_const_null_frees_last", globarrLive, 0);
+
+    int i = 1;
+    globarrArr[i] = new GlobarrNode(4);
+    globarrArr[i] = new GlobarrNode(5);
+    passed += Test("globarr_var_index_frees_old", globarrLive, 1);
+    globarrArr[i] = nullptr;
+    passed += Test("globarr_var_index_null_frees_last", globarrLive, 0);
+
+    globarrArr[0] = new GlobarrNode(1);
+    globarrArr[2] = new GlobarrNode(2);
+    globarrArr[0] = new GlobarrNode(3);
+    passed += Test("globarr_two_slots_replace_one", globarrLive, 2);
+    globarrArr[0] = nullptr;
+    globarrArr[2] = nullptr;
+    passed += Test("globarr_two_slots_cleared", globarrLive, 0);
+
+    for (int k = 0; k < 5; k++) globarrArr[k % 2] = new GlobarrNode(k);
+    passed += Test("globarr_loop_store_values", globarrArr[0].v + globarrArr[1].v, 7);
+    passed += Test("globarr_loop_store_live", globarrLive, 2);
+    globarrArr[0] = nullptr;
+    globarrArr[1] = nullptr;
+    passed += Test("globarr_loop_cleared", globarrLive, 0);
+
+    globarrHolder.s[1] = new GlobarrNode(1);
+    globarrHolder.s[1] = new GlobarrNode(2);
+    passed += Test("globarr_member_array_frees_old", globarrLive, 1);
+    globarrHolder.s[1] = nullptr;
+    passed += Test("globarr_member_array_null", globarrLive, 0);
+
+    globarrArr[0] = new GlobarrNode(1);
+    {
+        unique GlobarrNode* t = move globarrArr[0];
+        globarrArr[0] = new GlobarrNode(2);
+        passed += Test("globarr_move_out_then_store_live", globarrLive, 2);
+    }
+    passed += Test("globarr_move_out_scope_frees_moved", globarrLive, 1);
+    globarrArr[0] = nullptr;
+    passed += Test("globarr_move_out_then_null", globarrLive, 0);
+
+    globarrArr[0] = new GlobarrNode(2);
+    globarrArr[0] = move globarrArr[0];
+    passed += Test("globarr_self_move_keeps_value", globarrArr[0].v, 2);
+    passed += Test("globarr_self_move_live", globarrLive, 1);
+    globarrArr[0] = nullptr;
+
+    globarrArr[0] = new GlobarrNode(1);
+    globarrArr[1] = new GlobarrNode(2);
+    globarrArr[0] = move globarrArr[1];
+    passed += Test("globarr_move_other_value", globarrArr[0].v, 2);
+    passed += Test("globarr_move_other_frees_old", globarrLive, 1);
+    globarrArr[0] = nullptr;
+    passed += Test("globarr_move_other_null", globarrLive, 0);
+
+    if (globarrLive > 100) globarrArr[0] = new GlobarrNode(9);
+    else globarrArr[0] = new GlobarrNode(10);
+    globarrArr[0] = new GlobarrNode(11);
+    passed += Test("globarr_conditional_store_live", globarrLive, 1);
+    globarrArr[0] = nullptr;
+
+    globarrArr[0] = new GlobarrNode(1);
+    globarrArr[0] = globarrReplace();
+    passed += Test("globarr_rhs_replaces_value", globarrArr[0].v, 51);
+    passed += Test("globarr_rhs_replaces_live", globarrLive, 1);
+    globarrArr[0] = nullptr;
+    passed += Test("globarr_rhs_replaces_null", globarrLive, 0);
+
+    globarrArr[0] = new GlobarrNode(1);
+    globarrArr[0] = globarrMake(globarrArr[0].v + 1);
+    passed += Test("globarr_rhs_reads_old_value", globarrArr[0].v, 2);
+    passed += Test("globarr_rhs_reads_live", globarrLive, 1);
+    globarrArr[0] = nullptr;
+
+    globarrGrid[1][0] = new GlobarrNode(1);
+    globarrGrid[1][0] = new GlobarrNode(2);
+    passed += Test("globarr_2d_frees_old", globarrLive, 1);
+    globarrGrid[1][0] = nullptr;
+    passed += Test("globarr_2d_null_frees", globarrLive, 0);
+
+    globarrOne = new GlobarrNode(1);
+    globarrOne = new GlobarrNode(2);
+    passed += Test("globarr_scalar_global_frees_old", globarrLive, 1);
+    globarrOne = nullptr;
+    passed += Test("globarr_scalar_global_null", globarrLive, 0);
+
+    unique GlobarrNode*[2][2] local2 = default;
+    local2[1][1] = new GlobarrNode(1);
+    local2[1][1] = new GlobarrNode(2);
+    passed += Test("globarr_local_2d_frees_old", globarrLive, 1);
+    local2[1][1] = nullptr;
+    passed += Test("globarr_local_2d_null_frees", globarrLive, 0);
+
+    GlobarrField2 gf2 = default;
+    gf2.m[1][0] = new GlobarrNode(1);
+    gf2.m[1][0] = new GlobarrNode(2);
+    passed += Test("globarr_field_2d_frees_old", globarrLive, 1);
+    gf2.m[1][0] = nullptr;
+    passed += Test("globarr_field_2d_null_frees", globarrLive, 0);
+
+    globarrIfaceArr[0] = new GlobarrIfaceNode(2);
+    globarrIfaceArr[0] = new GlobarrIfaceNode(3);
+    passed += Test("globarr_iface_array_value", globarrIfaceArr[0].get(), 3);
+    passed += Test("globarr_iface_array_frees_old", globarrLive, 1);
+    globarrIfaceArr[0] = nullptr;
+    passed += Test("globarr_iface_array_null_frees", globarrLive, 0);
+
+    passed += Test("globarr_scope_early_return", globarrScope(true), 8);
+    passed += Test("globarr_scope_early_return_frees", globarrLive, 0);
+    passed += Test("globarr_scope_end", globarrScope(false), 5);
+    passed += Test("globarr_scope_end_frees", globarrLive, 0);
+    passed += Test("globarr_row_and_array_as_pointer", globarrRows(), 666);
+    passed += Test("globarr_row_and_array_frees", globarrLive, 0);
+    passed += Test("globarr_loop_body_frees", globarrLoop(), 3);
+    passed += Test("globarr_loop_end_frees", globarrLive, 0);
+
+    globarrStatic(1);
+    globarrStatic(3);
+    globarrStatic(4);
+    passed += Test("globarr_static_local_array_live", globarrLive, 2);
+    return passed;
+}
+
+class KuN { int k = 0; KuN(int a) { k = a; } };
+class KuA { KuN* cur = nullptr; void set(KuN* x) { cur = x; } void clear() { cur = nullptr; } int use() { return cur == nullptr ? -1 : cur.k; } };
+void kuReg(list<KuN*>* l, KuN* x) { l.add(x); }
+// Unique owners that are accepted: cleared after the store, a target of the same scope, handed over, a conditional clear, a borrowing list.
+int kuCleared() { KuA a; unique KuN* x = new KuN(3); a.set(x); a.clear(); return a.use(); }
+void kuSink(move KuN* x) { }
+// A move in a branch that returned, then the same store with a clear.
+int kuMovedElsewhere(KuA* a, bool f) { unique KuN* x = new KuN(9); if (f) { kuSink(move x); return 1; } a.set(x); int s = a.use(); a.clear(); return s; }
+int kuSameScope() { KuA a; unique KuN* x = new KuN(4); a.set(x); return a.use(); }
+KuN* kuRet(KuA* a) { unique KuN* x = new KuN(5); a.set(x); return x.release(); }
+void kuKeep(KuA* a) { unique KuN* x = new KuN(7); a.set(x); if (a.use() == 7) a.clear(); }
+int kuRegister() { list<KuN*> l = default; unique KuN* x = new KuN(6); kuReg(&l, x); return l.count(); }
+// The object's own destructor takes the kept pointer out: from a global, from the holder, from a registry.
+KuSelf* kuSelf = nullptr;
+class KuSelf { int k = 0; KuSelf(int a) { k = a; } ~KuSelf() { if (kuSelf == this) { kuSelf = nullptr; } } };
+void kuSelfKeep(KuSelf* x) { kuSelf = x; }
+int kuSelfClears() { int s = 0; for (int i = 0; i < 3; i++) { unique KuSelf* x = new KuSelf(i); kuSelfKeep(x); x.k += 1; s += kuSelf.k; } return kuSelf == nullptr ? s : -1; }
+class KuKid { KuPar* up = nullptr; int k = 0; KuKid(int a) { k = a; } ~KuKid() { if (up != nullptr) { up.kid = nullptr; } } };
+class KuPar { KuKid* kid = nullptr; void adopt(KuKid* c) { kid = c; c.up = this; } };
+int kuChild() { KuPar p; int s = 0; { unique KuKid* c = new KuKid(8); p.adopt(c); s = p.kid.k + c.k; } return p.kid == nullptr ? s : -1; }
+KuObs*[4] kuObs = default;
+class KuObs { int k = 0; KuObs(int a) { k = a; } ~KuObs() { for (int i = 0; i < 4; i++) { if (kuObs[i] == this) { kuObs[i] = nullptr; } } } };
+void kuWatch(int i, KuObs* x) { kuObs[i] = x; }
+int kuObservers() { { unique KuObs* a = new KuObs(1); unique KuObs* b = new KuObs(2); kuWatch(0, a); kuWatch(2, b); b.k = kuObs[0].k + 4; if (b.k != 5) { return -1; } } return kuObs[0] == nullptr && kuObs[2] == nullptr ? 1 : 0; }
+// Reads between the store and the clear, and the other spellings of the pointer.
+KuN* kuG = nullptr;
+void kuPut(KuN* x) { kuG = x; }
+int kuReads() { unique KuN* x = new KuN(1); kuPut(x.get()); x.k = 4; int q = kuG.k; kuPut((KuN*)x); q += x.k; kuPut(&*x); if (x != nullptr) { q += kuG.k; } kuPut(nullptr); return q; }
+// The object is replaced by an assignment, kept anew and handed over: the first release is no scope exit.
+int kuReplaced() { unique KuN* k = nullptr; { unique KuN* y = new KuN(3); unique KuN* x = new KuN(1); kuPut(x); x = move y; kuPut(x); k = move x; } int r = kuG.k; kuPut(nullptr); return r; }
+// The object lives on after a read: handed to another owner.
+int kuReadThenMove() { unique KuN* k = nullptr; { unique KuN* x = new KuN(6); kuPut(x); int q = x.k; k = move x; if (q != 6) { return -1; } } int r = kuG.k; kuPut(nullptr); return r; }
+
+int testKeepRawUniqueAccepted()
+{
+    int ok = 0;
+    ok += kuSelfClears() == 6 ? 1 : 0;
+    ok += kuChild() == 16 ? 1 : 0;
+    ok += kuObservers() == 1 ? 1 : 0;
+    ok += kuReads() == 12 ? 1 : 0;
+    ok += kuReadThenMove() == 6 ? 1 : 0;
+    ok += kuReplaced() == 3 ? 1 : 0;
+    ok += kuCleared() == -1 ? 1 : 0;
+    ok += kuSameScope() == 4 ? 1 : 0;
+    KuA a;
+    KuN* r = kuRet(&a);
+    ok += (r.k == 5 && a.use() == 5) ? 1 : 0;
+    delete r;
+    KuA b;
+    kuKeep(&b);
+    ok += b.use() == -1 ? 1 : 0;
+    ok += kuRegister() == 1 ? 1 : 0;
+    KuA m;
+    ok += (kuMovedElsewhere(&m, true) == 1 && kuMovedElsewhere(&m, false) == 9 && m.use() == -1) ? 1 : 0;
+    return ok;
+}
+
 extern int main()
 {
     int passed = 0;
     int total  = 0;
+    total += 14;
+    passed += testKeepRawAccepted();
+    total += 22;
+    passed += testKeepRawMayClear();
+    total += 12;
+    passed += testKeepRawUniqueAccepted();
     total += 127;
     passed += testBracuniqBraceMoves();
+    total += 42;
+    passed += testOwnjoinArguments();
+    total += 114;
+    passed += testOwnjoinUses();
+    total += 38;
+    passed += testOwnjoinCoalesce();
+    total += 24;
+    passed += testOwnjoinReturns();
     total += 22;
     passed += testTemporderCfl();
     total += 11;
@@ -22879,6 +23817,8 @@ extern int main()
     total += 17;
     passed += testT281PlainOwnerArrayAcceptSet();
     total += 10;
+    passed += testGlobarrGlobalOwnerArray();
+    total += 46;
     passed += testT281ArrayIfElseReinit(0, 2873);
     passed += testT281ArrayIfElseReinit(1, 2872);
     passed += testT281ArraySwitchReinit(0, 2882);
@@ -22960,7 +23900,7 @@ extern int main()
     total += 22;
 
     passed += testOwningStructTernaryJoin();
-    total += 121;
+    total += 130;
 
     passed += testBucketAExpressionOwnership();
     total += 113;
@@ -23019,7 +23959,7 @@ extern int main()
     total += 92;
 
     passed += testOwningAssignIntoArrayViewElement();
-    total += 79;
+    total += 92;
 
     passed += testOwningBraceInitFixedArray();
     total += 63;
@@ -23918,6 +24858,15 @@ extern int main()
     passed += testCtorInitOwnership();
     total += 2;
     passed += testStringFieldAssignCopies();
+    total += 14;
+    passed += testUniqrawConditionTemps();
+    total += 34;
+    passed += testUniqraw2TestedOwners();
+    // The program ends with main's own locals, so a global may keep one of them.
+    KrN* krMain = new KrN(131);
+    krSetG(krMain);
+    total++;
+    passed += Test("keep_raw_main_local_in_global", krG->k, 131);
     printf("\n%d / %d tests passed.\n", passed, total);
     return passed == total ? 0 : 1;
 }
@@ -38031,4 +38980,220 @@ expect_error("use of moved variable 'a': an earlier argument borrows it") {
         string out = "v{a}-{mvoEatPiece(move a)}";
         return (int)out.length();
     }
+}
+
+// UNIQRAW: a unique call result that only a bool test or a nullptr comparison reads is freed at the
+// end of its condition. A comparison with a raw pointer and a raw-returning release stay as they were.
+class UniqrawBox
+{
+    int v = 0;
+    UniqrawBox(int a) { v = a; }
+    ~UniqrawBox() { dtorCount = dtorCount + 1; }
+};
+unique UniqrawBox* uniqrawMake(int a) { return new UniqrawBox(a); }
+UniqrawBox* uniqrawRelease(int a) { return uniqrawMake(a).release(); }
+move UniqrawBox* uniqrawMove(int a) { return uniqrawMake(a); }
+
+int testUniqrawConditionTemps()
+{
+    int passed = 0;
+    int before = dtorCount;
+    if (uniqrawMake(1)) { passed += 0; }
+    passed += Test("uniq_if_bool_freed", dtorCount - before, 1);
+    before = dtorCount;
+    bool present = uniqrawMake(2) != nullptr;
+    passed += Test("uniq_ne_null_freed", dtorCount - before, 1);
+    passed += Test("uniq_ne_null_value", present ? 1 : 0, 1);
+    before = dtorCount;
+    int i = 0;
+    while (uniqrawMake(3) != nullptr && i < 2) { i++; }
+    passed += Test("uniq_while_freed", dtorCount - before, 3);
+    passed += Test("uniq_while_count", i, 2);
+    before = dtorCount;
+    dtorCount = 0;
+    int steps = 0;
+    for (int k = 0; uniqrawMake(k) && k < 2; k++) { steps++; }
+    passed += Test("uniqraw_for_and_steps", steps, 2);
+    passed += Test("uniqraw_for_and_freed", dtorCount, 3);
+
+    dtorCount = 0;
+    bool both = uniqrawMake(1) && uniqrawMake(2);
+    bool skipped = steps == 9 && uniqrawMake(3);
+    bool either = steps == 9 || uniqrawMake(4);
+    passed += Test("uniqraw_logical_values", (both ? 1 : 0) + (skipped ? 10 : 0) + (either ? 100 : 0), 101);
+    passed += Test("uniqraw_logical_freed", dtorCount, 3);
+
+    before = dtorCount;
+    UniqrawBox* none = nullptr;
+    bool same = uniqrawMake(4) == none;
+    passed += Test("uniq_eq_raw_freed", dtorCount - before, 1);
+    passed += Test("uniq_eq_raw_value", same ? 1 : 0, 0);
+    before = dtorCount;
+    UniqrawBox* kept = uniqrawRelease(5);
+    passed += Test("uniq_release_not_freed", dtorCount - before, 0);
+    passed += Test("uniq_release_value", kept.v, 5);
+    delete kept;
+    UniqrawBox* moved = uniqrawMove(6);
+    passed += Test("uniq_move_return_value", moved.v, 6);
+    delete moved;
+    return passed;
+}
+
+// UNIQRAW2: an owner that is only tested - a `?:` / `??` of owners, the receiver of a borrowed result,
+// a store or cast to bool - is freed at the end of the full expression, before the body runs.
+Uq2Box* uq2Kept = nullptr;
+int uq2Trace = 0;     // one digit per event: an object id when it dies, 9 when a body runs
+class Uq2Box
+{
+    int id = 0;
+    Uq2Box* next = nullptr;
+    Uq2Box(int a) { id = a; }
+    ~Uq2Box() { uq2Trace = uq2Trace * 10 + id; }
+    Uq2Box* self() { return this; }
+    Uq2Box* keep() { uq2Kept = this; return this; }
+};
+class Uq2Gen<T>
+{
+    T id = 0;
+    Uq2Gen(T a) { id = a; }
+    ~Uq2Gen() { uq2Trace = uq2Trace * 10 + (int)id; }
+    Uq2Gen<T>* self() { return this; }
+};
+struct Uq2Flags { bool set = false; bool other = false; };
+struct Uq2Defaulted { bool set = uq2Make(4); };
+unique Uq2Box* uq2Make(int a) { return new Uq2Box(a); }
+unique Uq2Box* uq2Maybe(bool c, int a) { if (c) { return new Uq2Box(a); } return nullptr; }
+unique Uq2Gen<int>* uq2MakeGen(int a) { return new Uq2Gen<int>(a); }
+bool uq2SelfIs(Uq2Box* other) { return uq2Make(5)->self() == other; }
+bool uq2SelfIsGeneric<T>(T* other) { return uq2Make(6)->self() == other; }
+void uq2StoreThrough(bool* p) { *p = uq2Make(7); }
+bool uq2Both(bool a, bool b) { return a && b; }
+int uq2ReturnInside(bool c)
+{
+    if (c ? uq2Make(1) : uq2Make(2)) { uq2Trace = uq2Trace * 10 + 9; return 1; }
+    return 0;
+}
+
+int testUniqraw2TestedOwners()
+{
+    int passed = 0;
+    bool yes = passed == 0;
+    bool no = !yes;
+
+    // A join of owners that is only tested: the arm that ran is freed once, before the body.
+    uq2Trace = 0;
+    if (yes ? uq2Make(1) : uq2Make(2)) { uq2Trace = uq2Trace * 10 + 9; }
+    passed += Test("uq2_if_ternary", uq2Trace, 19);
+    uq2Trace = 0;
+    int returned = uq2ReturnInside(no);
+    passed += Test("uq2_if_ternary_return", returned * 100 + uq2Trace, 129);
+    uq2Trace = 0;
+    if (uq2Maybe(no, 1) ?? uq2Make(2)) { uq2Trace = uq2Trace * 10 + 9; }
+    passed += Test("uq2_if_coalesce", uq2Trace, 29);
+    uq2Trace = 0;
+    bool negated = !(no ? uq2Make(1) : nullptr);
+    passed += Test("uq2_not_ternary_null", (negated ? 1 : 0) * 10 + uq2Trace, 10);
+    uq2Trace = 0;
+    int turns = 0;
+    while (yes ? uq2Make(turns + 1) : uq2Make(8)) { turns++; if (turns == 1) { continue; } if (turns == 3) { break; } }
+    passed += Test("uq2_while_ternary", uq2Trace, 123);
+    uq2Trace = 0;
+    bool skipped = no && (yes ? uq2Make(1) : uq2Make(2));
+    passed += Test("uq2_and_not_run", (skipped ? 100 : 0) + uq2Trace, 0);
+    {
+        unique Uq2Box* held = uq2Make(3);
+        uq2Trace = 0;
+        bool same = (yes ? uq2Make(1) : uq2Make(2)) == held;
+        passed += Test("uq2_ternary_eq", (same ? 100 : 0) + uq2Trace, 1);
+        uq2Trace = 0;
+        bool differs = uq2Make(1)->self() != held && uq2Make(2)->self() != held;
+        passed += Test("uq2_self_ne_both", (differs ? 100 : 0) + uq2Trace, 121);
+        uq2Trace = 0;
+        bool notRun = no && uq2Make(1)->self() != held;
+        passed += Test("uq2_self_not_run", (notRun ? 100 : 0) + uq2Trace, 0);
+        uq2Trace = 0;
+    }
+    passed += Test("uq2_held_freed_once", uq2Trace, 3);
+
+    // A borrowed result that is only tested keeps its receiver to the end of the condition.
+    uq2Trace = 0;
+    if (uq2Make(1)->self()) { uq2Trace = uq2Trace * 10 + 9; }
+    passed += Test("uq2_if_self", uq2Trace, 19);
+    uq2Trace = 0;
+    if (uq2Make(1)->next) { uq2Trace = uq2Trace * 10 + 8; } else { uq2Trace = uq2Trace * 10 + 9; }
+    passed += Test("uq2_if_field", uq2Trace, 19);
+    uq2Trace = 0;
+    for (int i = 1; uq2Make(i)->self() != nullptr && i < 3; i++) { uq2Trace = uq2Trace * 10 + 9; }
+    passed += Test("uq2_for_self", uq2Trace, 19293);
+    uq2Trace = 0;
+    passed += Test("uq2_return_self_eq", uq2SelfIs(nullptr) ? 1 : 0, 0);
+    passed += Test("uq2_generic_self_eq", uq2SelfIsGeneric<Uq2Box>(nullptr) ? 1 : 0, 0);
+    passed += Test("uq2_return_self_freed", uq2Trace, 56);
+    uq2Trace = 0;
+    if (uq2MakeGen(4)->self()) { uq2Trace = uq2Trace * 10 + 9; }
+    bool generic = uq2MakeGen(5);
+    passed += Test("uq2_generic_class", (generic ? 1000 : 0) + uq2Trace, 1495);
+
+    // A result kept by an assignment is not freed under the reader: the condition only borrows it.
+    uq2Trace = 0;
+    Uq2Box* kept = nullptr;
+    int read = 0;
+    if ((kept = uq2Make(6)->self()) != nullptr) { read = kept->id; }
+    passed += Test("uq2_kept_result_alive", read * 10 + uq2Trace, 60);
+    delete kept;
+    passed += Test("uq2_kept_result_freed_once", uq2Trace, 6);
+
+    // A store, an initializer or a cast to bool keeps the truth value and frees the owner.
+    uq2Trace = 0;
+    bool direct = uq2Make(1);
+    passed += Test("uq2_bool_init", (direct ? 100 : 0) + uq2Trace, 101);
+    uq2Trace = 0;
+    bool absent = uq2Maybe(no, 1);
+    passed += Test("uq2_bool_init_null", (absent ? 100 : 0) + uq2Trace, 0);
+    uq2Trace = 0;
+    direct = no ? uq2Make(1) : uq2Make(2);
+    passed += Test("uq2_bool_assign_ternary", (direct ? 100 : 0) + uq2Trace, 102);
+    uq2Trace = 0;
+    bool joined = uq2Maybe(no, 1) ?? uq2Make(3);
+    passed += Test("uq2_bool_init_coalesce", (joined ? 100 : 0) + uq2Trace, 103);
+    uq2Trace = 0;
+    Uq2Flags flags = default;
+    flags.set = uq2Make(4);
+    flags.other = uq2Make(5)->self();
+    passed += Test("uq2_bool_field", (flags.set && flags.other ? 100 : 0) + uq2Trace, 145);
+    uq2Trace = 0;
+    bool[2] slots;
+    slots[1] = uq2Make(6);
+    uq2StoreThrough(&slots[0]);
+    passed += Test("uq2_bool_element_and_pointer", (slots[0] && slots[1] ? 100 : 0) + uq2Trace, 167);
+    uq2Trace = 0;
+    bool cast = (bool)(yes ? uq2Make(1) : uq2Make(2));
+    passed += Test("uq2_bool_cast_ternary", (cast ? 100 : 0) + uq2Trace, 101);
+    uq2Trace = 0;
+    bool castSelf = (bool)uq2Make(3)->self();
+    passed += Test("uq2_bool_cast_self", (castSelf ? 100 : 0) + uq2Trace, 103);
+    uq2Trace = 0;
+    bool both = uq2Both((bool)uq2Make(1), (bool)(no ? uq2Make(2) : uq2Make(3)));
+    passed += Test("uq2_bool_cast_arguments", (both ? 100 : 0) + uq2Trace, 131);
+    uq2Trace = 0;
+    both = uq2Both(uq2Make(4)->self() != nullptr, uq2Make(5)->self() == nullptr);
+    passed += Test("uq2_self_tests_as_arguments", (both ? 100 : 0) + uq2Trace, 54);
+    {
+        uq2Trace = 0;
+        unique Uq2Box* given = uq2Make(7);
+        bool taken = move given;
+        passed += Test("uq2_bool_init_move", (taken ? 100 : 0) + uq2Trace, 107);
+    }
+    passed += Test("uq2_bool_init_move_once", uq2Trace, 7);
+    uq2Trace = 0;
+    Uq2Defaulted defaulted;
+    passed += Test("uq2_bool_field_default", (defaulted.set ? 100 : 0) + uq2Trace, 104);
+    // A method that also stores `this`: the object must live on in the body.
+    uq2Trace = 0;
+    int keptId = 0;
+    if (uq2Make(3)->keep()) { keptId = uq2Kept->id; }
+    passed += Test("uq2_receiver_kept_lives", keptId, 3);
+    passed += Test("uq2_receiver_kept_not_freed", uq2Trace, 0);
+    delete uq2Kept;
+    return passed;
 }

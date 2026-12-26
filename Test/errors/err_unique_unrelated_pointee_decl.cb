@@ -1,0 +1,7 @@
+// `unique A* t = new B(..)` with unrelated classes A and B: the unique pointee would be A but the
+// object is a B. Refused like the raw form `A* t = new B(..)`.
+expect_error("implicitly: the pointee types differ") {
+    class UqPtrA { int v = 0; UqPtrA(int a) { v = a; } };
+    class UqPtrB { int v = 0; UqPtrB(int a) { v = a; } };
+    int uqPtrDecl() { unique UqPtrA* t = new UqPtrB(1); return t.v; }
+}

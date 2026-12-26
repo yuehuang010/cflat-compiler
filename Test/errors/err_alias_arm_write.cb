@@ -1,0 +1,41 @@
+// An `alias` return of a by-value parameter that a whole-name write re-binds (`a = b;`) has no
+// caller slot: the value is a spill of the callee's frame, through a `?:` arm or a plain `if`.
+// Each expect_error wraps the offending return statement.
+struct ArmWritePair { int v = 0; int w = 0; };
+alias ArmWritePair armWriteTernary(ArmWritePair a, ArmWritePair b, bool c)
+{
+    a = b;
+    expect_error("cannot return an 'alias' value that borrows frame-local storage") { return c ? a : b; }
+}
+
+alias ArmWritePair armWriteIf(ArmWritePair a, ArmWritePair b, bool c)
+{
+    a = b;
+    expect_error("cannot return an 'alias' value that borrows frame-local storage") { if (c) return a; return b; }
+}
+
+// A forwarded `?:` alias hands back the arm of its own by-value param (through a call, or a local),
+// exactly as the `if` form does: each forwarder is refused at its return.
+alias ArmWritePair armFwdPick(ArmWritePair a, ArmWritePair b, bool c) { return c ? a : b; }
+expect_error("cannot return an 'alias' value that borrows frame-local storage") {
+    alias ArmWritePair armFwdCall(ArmWritePair a, ArmWritePair b, bool c) { return armFwdPick(a, b, c); }
+}
+expect_error("cannot return an 'alias' value that borrows frame-local storage") {
+    alias ArmWritePair armFwdLocal(ArmWritePair a, ArmWritePair b, bool c) { alias ArmWritePair r = armFwdPick(a, b, c); return r; }
+}
+
+// A lambda that writes a by-value param the callee owns (non-copyable) leaves it owned: returning it
+// through an 'alias' return would hand out the callee's own value.
+struct ArmWriteRes { int id = 0; ~ArmWriteRes() { } };
+struct ArmWriteOwn { unique ArmWriteRes* item = nullptr; };
+ArmWriteOwn armWriteMk(int id) { ArmWriteOwn b; b.item = new ArmWriteRes(); b.item->id = id; return b; }
+expect_error("cannot return an 'alias' value that borrows frame-local storage") {
+    alias ArmWriteOwn armWriteLam(ArmWriteOwn a) { Lambda<int()> g = () => { a = armWriteMk(7); return 1; }; int q = g(); return a; }
+}
+
+// Without 'alias' an owning `?:` of two parameters is still a join of two owners, and says so.
+expect_error("that joins two") {
+    ArmWriteOwn armPlainOwn(ArmWriteOwn a, ArmWriteOwn b, bool c) { return c ? a : b; }
+}
+
+int main() { return 0; }

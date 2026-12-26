@@ -98,6 +98,17 @@ class stack<T>
         }
     }
 
+    // Popping or peeking an empty stack is a program bug: report and abort rather than reading
+    // slot -1 (a stale value and a negative count, which then loses the next push).
+    void _checkNotEmpty(const char* op)
+    {
+        if (_size == 0)
+        {
+            fprintf(__std_iob(2), "stack.%s: the stack is empty.\n", op);
+            abort();
+        }
+    }
+
     // Remove and return the top element. Ownership DEFERS to T: a `unique` element transfers
     // out, a bare pointer / interface comes back as a borrow (a `stack<alias T*>` still rejects
     // deleting the result), a value transfers because its slot is gone. Mirrors queue.dequeue().
@@ -107,6 +118,7 @@ class stack<T>
             compile_error("stack<T>: element type is [immovable] - popping or relocating elements; use stack<T*>");
         else
         {
+            _checkNotEmpty("pop");
             int index = _size - 1;
             T value = move _data[index];
             _releaseAt(index);
@@ -119,6 +131,7 @@ class stack<T>
     // Borrow the top element without removing it (caller must not free it).
     alias T peek()
     {
+        _checkNotEmpty("peek");
         return _data[_size - 1];
     }
 

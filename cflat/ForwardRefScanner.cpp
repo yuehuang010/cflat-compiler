@@ -386,7 +386,8 @@ LLVMBackend::DeclTypeAndValue ForwardRefScanner::ParseDeclarationSpecifiers(CFla
                 {
                     if (typeSpec->rootQualifiedTypeName() != nullptr
                         && !IsGlobalScopeQualifiedType(typeSpec))
-                        compiler->LogError("expected 'global' before '::' scope qualifier");
+                        compiler->LogError("'::' is not a CFlat name separator; spell a namespace "
+                            "or C++ name with '.', e.g. 'std.vector<int>'");
                     auto* declSpecWithSuffix = LastDeclarationTypeSpecifier(
                         declSpecs->declarationSpecifier());
                     if (declSpecWithSuffix == nullptr) declSpecWithSuffix = declSpec;
@@ -888,7 +889,7 @@ LLVMBackend::DeclTypeAndValue ForwardRefScanner::ParseDeclarationSpecifiers(CFla
                         || (!declType.IsInterface && declType.Pointer && !declType.ElemPointer))
                     && !declType.IsArrayView
                     && (declType.ArraySize == nullptr || uniqueArrayOk)
-                    && declType.AliasArraySize == 0 && declType.ExtraArrayDims.empty()
+                    && declType.AliasArraySize == 0 && (declType.ExtraArrayDims.empty() || uniqueArrayOk)
                     && (declSpecs->parent == nullptr
                         || (uniqueArrayOk || !HasParameterArrayDeclarator(declSpecs))))
                 {
@@ -1241,7 +1242,7 @@ void ForwardRefScanner::ScanFunctionDefinition(CFlatParser::FunctionDefinitionCo
         const IfConstEvaluator scannerIfConst = [this](CFlatParser::ExpressionContext* expr) {
             return ScannerDecideIfConst(expr);
         };
-        ApplyOwningSinkInference(compiler, func, allParams, scannerIfConst);
+        ApplyOwningSinkInference(compiler, func, allParams, scannerIfConst, returnType.IsAlias);
 
         bool returnsOwned = ComputeReturnsOwned(returnType, func, allParams);
         if (isMethod)
@@ -1449,7 +1450,7 @@ void ForwardRefScanner::ScanFunctionDefinition(CFlatParser::FunctionDefinitionCo
             auto directReturnProbe = returnType;
             directReturnProbe.IsAlias = false;
             const bool returnsDirectByValueParam = ClassifyValueStructReturns(
-                compiler, func, directReturnProbe, allParams, nullptr)
+                compiler, func, directReturnProbe, allParams, nullptr, returnType.IsAlias)
                 == ValueStructReturnKind::AllBorrowedParam;
             const bool returnsMovedByValueParam = ReturnsOnlyMovedByValueParam(
                 compiler, func, directReturnProbe, allParams);
@@ -1476,7 +1477,7 @@ void ForwardRefScanner::ScanFunctionDefinition(CFlatParser::FunctionDefinitionCo
             auto probe = returnType;
             probe.IsAlias = false;
             if (!returnType.external && returnType.IsAlias
-                && ClassifyValueStructReturns(compiler, func, probe, allParams, &borrowedParam)
+                && ClassifyValueStructReturns(compiler, func, probe, allParams, &borrowedParam, true)
                     == ValueStructReturnKind::AllBorrowedParam)
                 if (auto it = compiler->functionTable.find(name); it != compiler->functionTable.end())
                     for (auto& sym : it->second)
@@ -3606,7 +3607,8 @@ std::string ForwardRefScanner::ResolveForwardTypeArg(CFlatParser::TypeParameterE
         const bool forceRootType = IsGlobalScopeQualifiedType(typeSpec);
         if (typeSpec != nullptr && typeSpec->rootQualifiedTypeName() != nullptr
             && !forceRootType)
-            Compiler(entry)->LogError("expected 'global' before '::' scope qualifier");
+            Compiler(entry)->LogError("'::' is not a CFlat name separator; spell a namespace "
+                "or C++ name with '.', e.g. 'std.vector<int>'");
         std::string resolved;
         std::string innerBase;
         // The scan mangles a nested generic base itself, so its name is not yet in any type
@@ -5756,9 +5758,10 @@ void ForwardRefScanner::ScanExternalDeclaration(CFlatParser::ExternalDeclaration
                         compilerLLVM->LogError("typedef declarations cannot have an initializer");
                     if (direct != nullptr && direct->assignmentExpression() != nullptr)
                         compilerLLVM->LogError(std::format(
-                            "C-style array declaration '{}[{}]' is not allowed; use '[{}] {}'",
+                            "C-style array declaration '{}[{}]' is not allowed; use '{}[{}] {}'",
                             id != nullptr ? id->getText() : std::string("<anonymous>"),
                             direct->assignmentExpression()->getText(),
+                            SpellType(*compilerLLVM, type),
                             direct->assignmentExpression()->getText(),
                             id != nullptr ? id->getText() : std::string("<anonymous>")));
                     if (declarator != nullptr

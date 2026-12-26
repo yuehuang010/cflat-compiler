@@ -1,0 +1,17 @@
+// NCCXX: a `?.` read of a C++ class field whose class has no default constructor is refused. A null
+// receiver needs a default-constructed result; a zeroed object would be destroyed later.
+import cpp "cpp_interop_nullcond_field.h";
+
+struct NcNoDefaultHolder { nullcnt.NoDefault n = nullcnt.NoDefault(5); };
+
+extern int main()
+{
+    NcNoDefaultHolder* p = nullptr;
+    expect_error("it has no default constructor cflat can call for the null result") {
+        nullcnt.NoDefault x = p?.n;
+    }
+    expect_error("it has no default constructor cflat can call for the null result") {
+        int v = (p?.n).get();
+    }
+    return 0;
+}

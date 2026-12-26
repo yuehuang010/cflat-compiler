@@ -1146,6 +1146,8 @@ kept[0]();                                  // 2
 
 To be independent of that rule, write the copy yourself (`string c = name.copy();` and capture `c`) for a snapshot, or put the string in a struct to share it. After a closure took a string by move, using the string is a compile error that names this copy.
 
+**While it runs** - the body of a closure may replace, clear or delete the variable or field that holds the closure (`btn.h = () => { btn.h = default; use(k); };`): its captures stay valid until the last running call of it returns, and are released then. The same holds for a function that received the closure as an argument and calls it again. It covers what the compiler can follow from the body: a release behind a function pointer, an interface call or C++ `std::function`, or by another thread, is not seen, so copy the captures you still need to locals first. A body that has let go of its own closure and then calls `exit()` does not run the destructors of its captures, as `exit()` runs none of live locals. Do not abandon a fiber (`ucontext`) in the middle of such a call.
+
 **Lifetime constraint** - a lambda that borrows a local variable is *bonded* to it. Where such a lambda leaves, it takes the variable with it: the value is moved into the closure, and a later use of the variable is a compile error. What the function does not own cannot be taken, so a borrowed parameter needs a written copy:
 
 ```c
@@ -1724,6 +1726,7 @@ consume(res);   // res is automatically nulled in the caller after this call
 ```
 
 - **Call site is silent** - no annotation required; the caller's pointer is automatically nulled after a `move` call.
+- A borrowed parameter may be stored (`void keep(Resource* r) { last = r; }`), but passing a local that still owns its object (a plain `N* x = new N()` or a `unique N* x` local) is an error when the stored pointer would outlive that local and nothing after the call could take it out again: pass the new object directly (`keep(new Resource())`), or declare the parameter `move`.
 - `move` is a soft keyword detected by text matching, not an ANTLR token - identifiers named `move` still work.
 - For value types `move` is a no-op; ownership semantics only activate on pointer types.
 
@@ -2975,7 +2978,7 @@ Likewise, when widening a small integer (an enum value, a control id) into a
 pointer slot, cast it to `i64` first - `(void*)(i64)id` - so the value occupies the
 full pointer width rather than relying on the narrow integer's extension.
 
-A struct **value** cast to a pointer is rejected (use `&value` or `getPtr()`); only
+A struct **value** cast to a pointer is rejected (use `&value`; `array<T>.getPtr(i)` is the element pointer of an array); only
 integers and other pointers reinterpret to a pointer.
 
 ### Unsigned narrow-integer casts: always widen to `int` before use
@@ -3021,6 +3024,11 @@ int readValue(Node* node)
 The result is a value, so `node?.value = 5` is an error: check the pointer first.
 
 A shared `static` member follows the same rule: `node?.count` is zero when `node` is null.
+
+A field of a C++ class (`node?.items`) is read in place; it is copied only where the value is kept (a
+variable, a by-value parameter, `return`). When `node` is null, the reader sees a default-constructed
+object that lives to the end of the full expression, so the class needs a default constructor.
+The address of the field or of one of its members (`&(node?.items).count`) is `nullptr` in that case.
 
 ### Null-Coalescing (`??`)
 
@@ -3389,6 +3397,9 @@ auto a = new int[64];                        // deduces array<int>
 int* raw = new int[64];                      // escape hatch: raw pointer, you manage the count
 ```
 
+Only the `array<T>` form is zero-filled: a raw `T*` or a `T[]` view from `new T[n]` of a primitive
+is not, and its elements are indeterminate until written.
+
 `auto x = new T[n]` deduces `array<T>`. To keep a raw heap array and manage its size
 yourself, spell the pointer type: `T* p = new T[n]`.
 
@@ -3655,6 +3666,20 @@ int value = box?.field; // null stays nullable; non-null forwards to Item
   string s = "hello";
   string u = s.toUpper();
   ```
+
+### Use `++` and `--` once per statement
+
+`++` and `--` are postfix only: the expression gives the old value. Do not use them more than once in a
+statement, and do not read the same variable again in that statement. Such code is easy to get wrong, and
+its result is not something to rely on. Write one step per statement:
+
+```cflat
+int v = (*p++ << 8) | *p++;   // avoid: unclear when each step takes effect
+
+int hi = *p; p++;             // clear
+int lo = *p; p++;
+int v = (hi << 8) | lo;
+```
 
 ### Bitwise and Shift Operators
 
@@ -4232,11 +4257,11 @@ need a real wall-clock or millisecond duration.
 |------|---------|
 | `thread.cb` | `Thread` - OS thread wrapper |
 | `threadpool.cb` | `ThreadPool` - priority work queue with `submit`/`then`/`drain` |
-| `mutex.cb` | `mutex`, `atomic<T>`, `lock` statement - synchronization primitives |
-| `atomic.cb` | `Atomic<T>` - load/store/fetchAdd over LLVM atomic IR |
-| `semaphore.cb` | `Semaphore` - counting semaphore |
-| `latch.cb` | `Latch` - one-shot countdown latch |
-| `rwlock.cb` | `RwLock` - readers-writer lock |
+| `mutex.cb` | `mutex`, `condvar`, `lock` statement - synchronization primitives |
+| `atomic.cb` | `atomic_counter` (increment/add/read), `atomic__i32` / `atomic__i64` (load/store/cas), `atomic_flag` - over LLVM atomic IR |
+| `semaphore.cb` | `semaphore` - counting semaphore (`init`, `acquire`, `release`) |
+| `latch.cb` | `latch` - one-shot countdown latch (`init`, `count_down`, `wait`) |
+| `rwlock.cb` | `rwlock` - readers-writer lock |
 | `barrier.cb` | Reusable (cyclic) thread barriers |
 | `channel.cb` | `channel<T>` - blocking MPMC queue |
 | `arena_channel.cb` | Bucket-backed allocator + zero-copy MPMC channel |
@@ -4275,7 +4300,7 @@ extern int main() {
 `os.cb` is the one place a capability performs its actual system call; everything else in
 `core/` reaches the OS only through it. The functions are stateless (a caller-owned `void**`
 slot carries any state) so `os.*` never allocates a wrapper of its own - stateful wrapper
-structs (`mutex`, `rwlock`, `semaphore`, `event`, `Latch`, `thread`, ...) live in their own
+structs (`mutex`, `rwlock`, `semaphore`, `event`, `latch`, `thread`, ...) live in their own
 `.cb` files and call into `os.*` underneath:
 
 | Group | Functions |
@@ -4292,7 +4317,7 @@ structs (`mutex`, `rwlock`, `semaphore`, `event`, `Latch`, `thread`, ...) live i
 | Terminal | `term_make_raw`, `term_restore`, `term_poll_in`, `term_read_byte`, `term_get_size`, `std_write`, `std_stream` |
 | Filesystem | `mkdir`, `rmdir`, `is_dir`, `access`, `unlink`, `rename`, `getcwd`, `chdir`, `opendir`/`readdir_name`/`closedir`, `realpath`, temp-path and directory-enumeration helpers |
 
-Prefer the stateful wrapper struct for your own code (`mutex`, `thread`, `Latch`, and so on) -
+Prefer the stateful wrapper struct for your own code (`mutex`, `thread`, `latch`, and so on) -
 `os.*` is the substrate they are built on, useful directly mainly when writing a new
 concurrency primitive or porting one that needs a raw platform handle.
 

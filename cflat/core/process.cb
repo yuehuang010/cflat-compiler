@@ -423,7 +423,8 @@ class process : IProcess {
         }
     }
 
-    // IProcess interface - run with a value list (forwards to the pointer overload).
+    // IProcess interface - run with a value list; forwards to the pointer overload and returns true.
+    // A direct call on a `process` value binds to run(list<string>*) (void): write p.run(&args).
     bool run(list<string> args) {
         run(&args);
         return true;

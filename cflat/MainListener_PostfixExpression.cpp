@@ -1786,7 +1786,7 @@ static bool FunctionArgumentMayBeReturned(const llvm::Function* function, size_t
 
 bool MainListener::AliasResultMayBorrowOwnedTemp(
     LLVMBackend* compiler, const LLVMBackend::NamedVariable& nv,
-    const LLVMBackend::OwnedTempMark& mark)
+    const LLVMBackend::OwnedTempMark& mark, std::vector<llvm::Value*>& nullDefaults)
 {
     if (compiler == nullptr || nv.Storage == nullptr) return false;
 
@@ -1803,6 +1803,15 @@ bool MainListener::AliasResultMayBorrowOwnedTemp(
             for (unsigned i = 0; i < call->arg_size(); ++i)
             {
                 if (!FunctionArgumentMayBeReturned(callee, i)) continue;
+                auto* place = LLVMBackend::NullConditionalPlaceOf(call->getArgOperand(i));
+                if (place != nullptr && llvm::isa<llvm::AllocaInst>(place->getIncomingValue(1))
+                    && !compiler->AddressDerivesFromOwnedStructTempSince(mark, place->getIncomingValue(0)))
+                {
+                    nullDefaults.push_back(place->getIncomingValue(1));
+                    // The live arm can still reach a temporary, through `mkShared()?.c`.
+                    pending.push_back(place->getIncomingValue(0));
+                    continue;
+                }
                 if (compiler->AddressDerivesFromOwnedStructTempSince(mark, call->getArgOperand(i)))
                     return true;
                 pending.push_back(call->getArgOperand(i));  // chained calls: `C(1).self().self()`
@@ -3413,6 +3422,15 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpression(CFlatParser::Pos
             const bool hasCallArgumentPath = FindCallArgumentPath(ctx, &callArgumentPath);
             const bool pointerCallArgument = !IsDerefOperandChain(ctx)
                 && (borrows || addressOfOperandDepth_ != 0);
+            // `if (mk()->save())` where save() also stores `this`: the stored pointer outlives the condition.
+            const auto receiverMayBeKept = [&]
+            {
+                const auto* call = llvm::dyn_cast_or_null<llvm::CallBase>(namedVar.Primary);
+                if (call == nullptr || call->arg_size() == 0) return false;
+                const auto* function = llvm::dyn_cast<llvm::Function>(call->getCalledOperand()->stripPointerCasts());
+                return function == nullptr || !Compiler(ctx)->FunctionBodyIsComplete(function)
+                    || FunctionArgumentMayEscape(function, 0, /*returnedValueEscapes*/ false);
+            };
             size_t write = arrowTempMark;
             for (size_t i = arrowTempMark; i < arrowOwnedTemps_.size(); ++i)
             {
@@ -3471,7 +3489,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpression(CFlatParser::Pos
                             if (sourceIsFieldAddress && resultMayDeriveFromArgument)
                                 argumentEscapes = true;
                         }
-                        if (argumentEscapes)
+                        // `f(mk()->self() == p)` passes the answer, not the borrow.
+                        if (argumentEscapes && !Compiler(ctx)->IsTestedReceiverTemp(temp.Storage))
                             Compiler(ctx)->UnregisterOwnedStructTemp(temp.Storage);
                         continue;
                     }
@@ -3480,6 +3499,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpression(CFlatParser::Pos
                 }
                 if (readInPlace)
                     continue;
+                if (borrows && !aliasDecl && !receiverMayBeKept())
+                    Compiler(ctx)->NoteBorrowedReceiverTemp(temp.Storage, namedVar.Primary, namedVar.Storage);
                 if (pointerDifferenceSite.Expression != nullptr
                     && (temp.Origin == ctx
                         || temp.PendingPointerDifference == pointerDifferenceSite.Expression))
@@ -4437,6 +4458,151 @@ bool MainListener::ApplyByValueEarlyCopy(const ByValueEarlyCopyShape& shape, boo
     return true;
 }
 
+// What the expression around `node` does with a class object it reads (through parentheses).
+enum class PlaceUse { Object, Address, NoObject };
+
+// Address: `&x`. NoObject: a condition, a comparison with `nullptr`, or `_ = x`.
+static PlaceUse SurroundingPlaceUse(antlr4::tree::ParseTree* node)
+{
+    if (MainListener::IsDiscardAssignedValue(node)) return PlaceUse::NoObject;
+    for (; node != nullptr && node->parent != nullptr; node = node->parent)
+    {
+        auto* parent = node->parent;
+        if (RuleAs<CFlatParser::SelectionStatementContext>(parent) != nullptr)
+        {
+            auto* first = TreeAs<antlr4::tree::TerminalNode>(parent->children[0]);
+            return first != nullptr && first->getSymbol()->getType() == CFlatParser::If
+                ? PlaceUse::NoObject : PlaceUse::Object;
+        }
+        if (auto* loop = RuleAs<CFlatParser::IterationStatementContext>(parent))
+            return loop->While() != nullptr ? PlaceUse::NoObject : PlaceUse::Object;
+        if (auto* head = RuleAs<CFlatParser::ForConditionContext>(parent))
+            return node == head->assignmentExpression() ? PlaceUse::NoObject : PlaceUse::Object;
+        if (parent->children.size() == 1) continue;
+        if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(parent))
+        {
+            if (primary->expression() != node || primary->LeftParen() == nullptr
+                || primary->NameOf() != nullptr || primary->TypeOf() != nullptr)
+                return PlaceUse::Object;
+            continue;
+        }
+        if (auto* unary = RuleAs<CFlatParser::UnaryExpressionContext>(parent))
+        {
+            if (unary->unaryOperator() == nullptr) return PlaceUse::Object;
+            const auto op = unary->unaryOperator()->getStart()->getType();
+            return op == CFlatParser::And ? PlaceUse::Address
+                : op == CFlatParser::Not ? PlaceUse::NoObject : PlaceUse::Object;
+        }
+        if (RuleAs<CFlatParser::LogicalAndExpressionContext>(parent) != nullptr
+            || RuleAs<CFlatParser::LogicalOrExpressionContext>(parent) != nullptr)
+            return PlaceUse::NoObject;
+        if (auto* conditional = RuleAs<CFlatParser::ConditionalExpressionContext>(parent))
+            return conditional->Question() != nullptr && conditional->children[0] == node
+                ? PlaceUse::NoObject : PlaceUse::Object;
+        if (RuleAs<CFlatParser::EqualityExpressionContext>(parent) != nullptr && parent->children.size() == 3)
+            return IsNullptrLiteralExpressionTree(parent->children[parent->children[0] == node ? 2 : 0])
+                ? PlaceUse::NoObject : PlaceUse::Object;
+        return PlaceUse::Object;
+    }
+    return PlaceUse::Object;
+}
+
+// `p?.c` whose last link is a field of a C++ class or `[cpp] struct` with its own copy or destructor.
+bool MainListener::IsNullConditionalCxxPlace(LLVMBackend& compiler, const LLVMBackend::NamedVariable& field,
+                                             const LLVMBackend::OwnedTempMark* mark)
+{
+    const std::string& typeName = field.TypeAndValue.TypeName;
+    if (field.Storage == nullptr || field.TypeAndValue.Pointer || field.BaseType == nullptr
+        || !field.BaseType->isStructTy() || !field.Storage->getType()->isPointerTy()
+        || !compiler.IsForeignNontrivialCxxClass(typeName))
+        return false;
+    // A call result is no field: its own temp stays the slot.
+    auto* load = llvm::dyn_cast_or_null<llvm::LoadInst>(field.Primary);
+    return !field.IsCxxPrvalueTemp && (mark == nullptr
+        || (!compiler.IsOwnedStructTempSince(*mark, field.Storage)
+            && (load == nullptr || !compiler.IsOwnedStructTempSince(*mark, load->getPointerOperand()))));
+}
+
+/*
+ * Joins `p?.c` as a PLACE: the live field, or a default object built only when a receiver is null and
+ * destroyed at the end of the full expression. A consumer that keeps the value copies it from there.
+ */
+void MainListener::JoinNullConditionalCxxPlace(antlr4::ParserRuleContext* ctx, LLVMBackend::NamedVariable& field,
+                                               const std::optional<LLVMBackend::OwnedTempMark>& mark,
+                                               llvm::BasicBlock* hoistBlock, llvm::BasicBlock* nullBlock,
+                                               llvm::BasicBlock* resumeBlock)
+{
+    auto* compiler = Compiler(ctx);
+    auto* builder = compiler->builder.get();
+    const std::string typeName = field.TypeAndValue.TypeName;
+    const PlaceUse use = SurroundingPlaceUse(ctx);
+    llvm::Value* live = field.Storage;
+    auto* pointerType = llvm::cast<llvm::PointerType>(live->getType());
+
+    const LLVMBackend::CxxClassInfo::Structor* defaultCtor = nullptr;
+    if (use != PlaceUse::Address)
+    {
+        std::string bindError;
+        compiler->TryBindCxxImplicitDefaultCtor(typeName, bindError);
+        defaultCtor = compiler->FindCxxDefaultCtor(typeName);
+        if (defaultCtor == nullptr && use == PlaceUse::Object)
+        {
+            // The report unwinds, so the blocks of the open chain are closed first.
+            builder->CreateUnreachable();
+            for (auto* block : { nullBlock, resumeBlock })
+            {
+                compiler->SwitchToBlock(block);
+                builder->CreateUnreachable();
+            }
+            LogErrorContext(ctx, std::format(
+                "cannot read C++ class '{}' through a null-conditional '?.' access: "
+                "it has no default constructor cflat can call for the null result",
+                compiler->DisplayCxxClassName(typeName)));
+        }
+    }
+
+    // The field may live in a temporary of the chain, so those are kept to the end of the expression.
+    if (mark.has_value())
+        compiler->FlushOwnedTempsSince(*mark, live, hoistBlock);
+    llvm::AllocaInst* built = defaultCtor == nullptr ? nullptr
+        : compiler->AllocaAtEntry(builder->getInt1Ty(), nullptr, "nc.default.live");
+    if (built != nullptr) builder->CreateStore(builder->getInt1(false), built);
+    auto* accessPred = builder->GetInsertBlock();
+    compiler->CreateJump(resumeBlock);
+
+    compiler->SwitchToBlock(nullBlock);
+    llvm::Value* whenNull = llvm::ConstantPointerNull::get(pointerType);
+    if (use != PlaceUse::Address)
+    {
+        auto* slot = compiler->AllocaAtEntry(field.BaseType, nullptr, "nc.default");
+        whenNull = slot;
+        if (defaultCtor != nullptr)
+        {
+            compiler->EmitCxxStructorCall(typeName, *defaultCtor, slot, {});
+            builder->CreateStore(builder->getInt1(true), built);
+        }
+        else  // read as "no value", never destroyed
+            builder->CreateStore(llvm::Constant::getNullValue(field.BaseType), slot);
+    }
+    auto* nullPred = builder->GetInsertBlock();
+    compiler->CreateJump(resumeBlock);
+
+    compiler->SwitchToBlock(resumeBlock);
+    auto* place = builder->CreatePHI(pointerType, 2, "nc.place");
+    place->addIncoming(live, accessPred);
+    place->addIncoming(whenNull, nullPred);
+    LLVMBackend::MarkNullConditionalPlace(place);
+    if (built != nullptr)
+        compiler->RegisterOwnedStructTemp(whenNull, typeName, built);
+    field.Storage = place;
+    field.Primary = compiler->CreateLoad(field.BaseType, place);
+    // A receiver's call result (`mk()?.c`) is not the value of this expression.
+    compiler->lastCxxRetTemp_ = nullptr;
+    compiler->lastCxxRetValue_ = nullptr;
+    // May be the default object: readable, never an assignment target.
+    field.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::NullConditionalBorrowStorage, place);
+}
+
 LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser::PostfixExpressionContext* ctx, bool lValue,
                                                        size_t dropTrailingChildren, ResultUse use) {
         /*
@@ -5166,6 +5332,11 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                     case CFlatParser::RightParen:
                     {
                         if (tokenType == CFlatParser::LeftBracket) callParen = terminal;
+                        else
+                        {
+                            namedVar.LeaveNullConditionalPlace();
+                            structVar.LeaveNullConditionalPlace();
+                        }
                         prevToken = tokenType;
                         break;
                     }
@@ -5511,6 +5682,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 }
                             }
                         }
+                        // Only the receiver (structVar) is still the place; the member has its own address.
+                        namedVar.LeaveNullConditionalPlace();
                         break;
                     }
                     case CFlatParser::Tilde:
@@ -7473,7 +7646,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             auto* leadTok = prevPrimary->Identifier();
                             if (leadTok == nullptr || leadTok->getText() != "global")
                             {
-                                LogErrorContext(prevPrimary, "expected 'global' before '::' scope qualifier");
+                                LogErrorContext(prevPrimary, "'::' is not a CFlat name separator; spell a namespace "
+                  "or C++ name with '.', e.g. 'std.vector<int>'");
                                 namedVar.Reset();
                                 structVar.Reset();
                                 break;
@@ -9074,6 +9248,47 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         bool baseWasArrayView = namedVar.TypeAndValue.IsArrayView;
                         const int baseFixedExtent = baseWasArrayView ? 0
                             : static_cast<int>(namedVar.TypeAndValue.ConstArraySize);
+                        // A constant subscript outside a fixed array. One past the end is legal only as '&a[N]'.
+                        // A struct-tail [0] / [1] array (the flexible idiom) and generic bounds are exempt.
+                        // A 2-D row (`m[1]`) keeps its extent in ConstInnerDimensions, not ConstArraySize.
+                        // A row of a 2-D or deeper array keeps the next dimension in ConstInnerDimensions[0].
+                        const auto& rowType = namedVar.TypeAndValue;
+                        const bool rowForm = !rowType.IsArrayView && !rowType.IsSimd && rowType.ConstArraySize == 0
+                            && !rowType.Rare.get().ConstInnerDimensions.empty();
+                        const int checkExtent = rowForm
+                            ? static_cast<int>(rowType.Rare.get().ConstInnerDimensions[0])
+                            : baseWasArrayView ? 0 : baseFixedExtent;
+                        // A `[1]` inside a record may be the flexible-tail idiom, also through an implicit `this`
+                        // or an anonymous C member: only a `[1]` variable is judged.
+                        const bool recordExtentOne = checkExtent == 1 && !(namedVar.FieldName.empty()
+                            && (llvm::isa_and_nonnull<llvm::GlobalVariable>(namedVar.Storage)
+                                || Compiler(ctx)->FindVariableByStorage(namedVar.Storage) != nullptr));
+                        // Only a literal subscript is judged: the guard of a named constant may be anywhere above.
+                        const bool literalIndex = LLVMBackend::IsLiteralOperandText(expressCtx->getText());
+                        if (checkExtent > 0 && hasFixedArrayShape(namedVar)
+                            && !namedVar.TypeAndValue.IsFlexibleArrayMember
+                            && !namedVar.TypeAndValue.IsZeroLengthArrayMember && !subscriptedFlexibleArrayMember
+                            && unevaluatedOperandDepth_ == 0 && Compiler(ctx)->genericValueBindings_ == 0
+                            && literalIndex && !recordExtentOne
+                            && !Compiler(ctx)->IsConstantDeadPosition())
+                        {
+                            auto constIndex = FoldCompileTimeInt(Compiler(ctx), expressCtx);
+                            if (!constIndex)
+                                if (auto* indexConstant = llvm::dyn_cast_or_null<llvm::ConstantInt>(rvalue))
+                                    constIndex = idxIsUnsigned ? static_cast<int64_t>(indexConstant->getZExtValue())
+                                                               : indexConstant->getSExtValue();
+                            const bool oneBeyondAddress = constIndex && *constIndex == checkExtent
+                                && addressOfOperandDepth_ != 0;
+                            if (constIndex && (*constIndex < 0 || *constIndex >= checkExtent) && !oneBeyondAddress)
+                            {
+                                LLVMBackend::TypeAndValue elementOfFixed = namedVar.TypeAndValue;
+                                elementOfFixed.ConstArraySize = 0;
+                                elementOfFixed.Rare.mut().ConstInnerDimensions.clear();
+                                LogErrorContext(expressCtx, std::format(
+                                    "index {} is out of range for '{}[{}]' (valid: 0 to {})", *constIndex,
+                                    SpellType(*Compiler(ctx), elementOfFixed), checkExtent, checkExtent - 1));
+                            }
+                        }
                         if (subscriptedFlexibleArrayMember && namedVar.BaseType != nullptr
                             && !namedVar.BaseType->isPointerTy() && !namedVar.BaseType->isArrayTy()
                             && !namedVar.TypeAndValue.IsSimd)
@@ -13486,17 +13701,19 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     const auto& fp = funcPtrTV.Rare.get().FuncPtrParams[i];
                                     if (fp.Pointer || fp.TypeName.empty()) continue;
                                     if (argNVs[i].Storage == nullptr && argNVs[i].Primary == nullptr) continue;
-                                    if (fp.IsMove)
+                                    LLVMBackend::TypeAndValue sink;
+                                    sink.TypeName = fp.TypeName;
+                                    sink.IsInterface = Compiler(ctx)->IsInterfaceType(fp.TypeName);
+                                    sink.IsMove = fp.IsMove;
+                                    if (fp.IsMove && Compiler(ctx)->IsCoreUniqueToImplementor(argNVs[i], sink))
                                     {
-                                        LLVMBackend::TypeAndValue sink;
-                                        sink.TypeName = fp.TypeName;
-                                        sink.IsInterface = Compiler(ctx)->IsInterfaceType(fp.TypeName);
-                                        sink.IsMove = true;
-                                        if (Compiler(ctx)->IsCoreUniqueToImplementor(argNVs[i], sink))
-                                        {
-                                            callArgs[i] = Compiler(ctx)->BoxCoreUniqueImplementor(argNVs[i], sink);
-                                            continue;
-                                        }
+                                        callArgs[i] = Compiler(ctx)->BoxCoreUniqueImplementor(argNVs[i], sink);
+                                        continue;
+                                    }
+                                    if (Compiler(ctx)->IsCoreUniqueToInterfaceBorrow(argNVs[i], sink))
+                                    {
+                                        callArgs[i] = Compiler(ctx)->BorrowCoreUniqueAsInterface(argNVs[i], sink);
+                                        continue;
                                     }
                                     callArgs[i] = Compiler(ctx)->CoerceArgToInterface(
                                         argNVs[i], callArgs[i], fp.TypeName,
@@ -14670,6 +14887,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             // Class-pointer joins the arg loop could not box yet are probed together
                             // after every ordinary argument is typed.
                             std::vector<DeferredClassJoinArgument> pendingJoinArguments;
+                            std::vector<OwnerJoinArgument> ownerJoinArguments;
                             auto evaluateCallArguments = [&]()
                             {
                                 CxxCallArgumentParseStateScope argumentState(Compiler(ctx));
@@ -16305,12 +16523,25 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     const bool suppressFloatLiteralContext = !uniqueResolvedCallCandidate
                                         && !ternaryArgDest.Pointer
                                         && (expectedArgType == "float" || expectedArgType == "double");
-                                    argExpectedScope.emplace(&declExpectedType, ternaryArgDest, true);
+                                    // A join of owners has no destination until every argument is known.
+                                    std::string ownedJoinInterface;
+                                    const bool ownerJoin = funcSym != nullptr && funcSymFamily != nullptr
+                                        && IsOverloadedOwnerJoin(namedArgument->assignmentExpression(), *funcSym,
+                                            *funcSymFamily, argName ? argName->getText() : std::string(),
+                                            argIdx + paramOffset, paramOffset + namedArgCtx.size(), ownedJoinInterface);
+                                    if (ownerJoin)
+                                        ownerJoinArguments.push_back({ arguments.size(), namedArgument->assignmentExpression() });
+                                    llvm::SaveAndRestore<antlr4::ParserRuleContext*> ownerJoinArgumentScope(
+                                        ownerJoinArgument_, ownerJoin ? namedArgument->assignmentExpression() : ownerJoinArgument_);
+                                    llvm::SaveAndRestore<std::string> ownerJoinInterfaceScope(
+                                        ownerJoinInterface_, ownerJoin ? ownedJoinInterface : ownerJoinInterface_);
+                                    argExpectedScope.emplace(&declExpectedType,
+                                        ownerJoin ? LLVMBackend::TypeAndValue{} : ternaryArgDest, true);
                                     llvm::SaveAndRestore<bool> expectedFloatLiteralContextScope(
                                         suppressExpectedFloatLiteralContext_, suppressFloatLiteralContext);
                                     // One candidate: its parameter is the argument's proven destination.
                                     CallArgumentScope callArgumentScope(inCallArgument_, ternaryCallArgumentDepth_,
-                                        callArgDestinationUnique_, uniqueResolvedCallCandidate
+                                        callArgDestinationUnique_, (uniqueResolvedCallCandidate && !ownerJoin)
                                             || uniqueVoidConstructorDestination
                                             || uniqueGenericVoidDestination);
                                     DirectViewCallArgumentScope directViewArgumentScope(
@@ -17952,6 +18183,10 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         unboundTypeDefaultContext = namedArgument;
                                     arguments.emplace_back(std::move(argVar));
                                 }
+                                if (!ownerJoinArguments.empty())
+                                    ResolveOwnerJoinArguments(arguments, ownerJoinArguments, *funcSym, *funcSymFamily,
+                                        paramOffset + namedArgCtx.size());
+                                ownerJoinArguments.clear();
                                 // All pending joins share one candidate set. The helper probes every
                                 // ordinary argument and interface target before it emits any boxing IR.
                                 if (!pendingJoinArguments.empty()
@@ -20629,7 +20864,11 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                 bool isArrayFinal = namedVar.Primary == nullptr && namedVar.Storage != nullptr
                     && namedVar.BaseType != nullptr && llvm::isa<llvm::ArrayType>(namedVar.BaseType);
 
-                if (isArrayFinal)
+                if (IsNullConditionalCxxPlace(*compiler, namedVar,
+                        ncTempMark.has_value() ? &*ncTempMark : nullptr))
+                    JoinNullConditionalCxxPlace(ctx, namedVar, ncTempMark, ncHoistBlock,
+                        ncChainNullBlock, resumeBlock);
+                else if (isArrayFinal)
                 {
                     llvm::Type* arrType = namedVar.BaseType;
                     llvm::Value* liveArrayPtr = namedVar.Storage;
@@ -24675,6 +24914,8 @@ LLVMBackend::NamedVariable MainListener::ParseLambdaExpression(CFlatParser::Lamb
         {
             const unsigned trailingReturnCount = compiler->ReturnCarriesRawArrayCount(returnType) ? 1u : 0u;
             auto* envArg = fn->getArg(static_cast<unsigned>(fn->arg_size()) - 1u - trailingReturnCount);
+            if (closureAlloca == nullptr)   // heap env: it has the header
+                fn->addFnAttr(LLVMBackend::kClosureEnvArgumentAttr, std::to_string(envArg->getArgNo()));
             auto* closurePtr = compiler->builder->CreateBitCast(
                 envArg, cflat_llvm::PointerTo(closureStructTy), "closure");
 
@@ -24710,7 +24951,14 @@ LLVMBackend::NamedVariable MainListener::ParseLambdaExpression(CFlatParser::Lamb
                     auto* outerPtr  = compiler->builder->CreateLoad(
                         cflat_llvm::PointerTo(structTy), fieldGEP, cap.Name + "_ref");
 
-                    if (cap.TV.ConstArraySize > 0)
+                    if (cap.TV.ConstArraySize > 0 && !cap.TV.Rare.get().ConstInnerDimensions.empty())
+                    {
+                        // `T[N][M]`: an element pointer would lose the row stride, so bind the array itself.
+                        captureNV.Storage      = outerPtr;
+                        captureNV.TypeAndValue = cap.TV;
+                        captureNV.BaseType     = compiler->GetType(cap.TV);
+                    }
+                    else if (cap.TV.ConstArraySize > 0)
                     {
                         // A fixed array 'T[N]' captured by reference decays to an element
                         // pointer 'T*' inside the lambda (indexed with arr[i]); register
@@ -28940,6 +29188,8 @@ llvm::Value* MainListener::ConvertConditionToBool(llvm::Value* value) {
 
 llvm::Value* MainListener::ConvertConditionToBool(const LLVMBackend::TypedValue& tv) {
         llvm::Value* left = tv.value;
+        // UNIQRAW: `if (mk(1))`, `mk(1) && ..` free the unique result at the end of the condition, like `see(mk(1))`.
+        Compiler()->RegisterTestedOwner(left);
         LLVMBackend::NamedVariable operand;
         operand.Primary = left;
         if (tv.hasSourceType) operand.TypeAndValue = tv.sourceType;

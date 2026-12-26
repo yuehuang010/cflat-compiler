@@ -1,0 +1,53 @@
+// An implementing method must return the interface method's return type (IFACERET): value type,
+// pointer depth, or void against a value. No covariant returns. Each case is its own scoped block
+// at file scope, so every rejection is checked on its own.
+interface IfErrArea { int area(); };
+interface IfErrSelf { IfErrSelf self(); };
+interface IfErrRun { void run(); };
+interface IfErrGet<T> { T get(); };
+
+expect_error("method 'IfErrDbl.area' returns 'double', but interface 'IfErrArea' declares 'int area()'") {
+    class IfErrDbl : IfErrArea { double r = 2.5; double area() { return r; } };
+}
+
+expect_error("method 'IfErrLng.area' returns 'long', but interface 'IfErrArea' declares 'int area()'") {
+    class IfErrLng : IfErrArea { long area() { return 1; } };
+}
+
+expect_error("method 'IfErrPtr.self' returns 'IfErrPtr*', but interface 'IfErrSelf' declares 'IfErrSelf self()'") {
+    class IfErrPtr : IfErrSelf { IfErrPtr* self() { return this; } };
+}
+
+expect_error("method 'IfErrVoid.run' returns 'int', but interface 'IfErrRun' declares 'void run()'") {
+    class IfErrVoid : IfErrRun { int run() { return 1; } };
+}
+
+expect_error("method 'IfErrGI.get' returns 'double', but interface 'IfErrGet<int>' declares 'int get()'") {
+    class IfErrGI : IfErrGet<int> { double get() { return 1.0; } };
+}
+
+expect_error("method 'IfErrGBox<int>.area' returns 'double', but interface 'IfErrArea' declares 'int area()'") {
+    class IfErrGBox<T> : IfErrArea { double area() { return 1.0; } };
+    IfErrGBox<int>* b = new IfErrGBox<int>();
+}
+
+// A `move T*` method writes an array count that a call through a `unique T*` interface does not pass.
+class IfErrOwned { int v = 0; ~IfErrOwned() { v = 0; } };
+interface IfErrUniqueMake { unique IfErrOwned* make(); };
+
+expect_error("method 'IfErrMoveMake.make' returns") {
+    class IfErrMoveMake : IfErrUniqueMake { move IfErrOwned* make() { return new IfErrOwned(); } };
+}
+
+int ifErrTwice(int a) { return a * 2; }
+double ifErrHalf(double a) { return a / 2.0; }
+interface IfErrFn { function<int(int)> pick(); };
+interface IfErrLanes { simd<int,8> wide(); };
+
+expect_error("method 'IfErrFnBad.pick' returns 'function<double(double)>', but interface 'IfErrFn' declares 'function<int(int)> pick()'") {
+    class IfErrFnBad : IfErrFn { function<double(double)> pick() { return ifErrHalf; } };
+}
+
+expect_error("method 'IfErrNarrow.wide' returns 'simd<int,4>', but interface 'IfErrLanes' declares 'simd<int,8> wide()'") {
+    class IfErrNarrow : IfErrLanes { simd<int,4> wide() { simd<int,4> r = 5; return r; } };
+}

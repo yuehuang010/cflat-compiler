@@ -516,6 +516,21 @@ extern char* strtok(char* str, const char* delim);
 extern void* memcpy(void* dest, const void* src, win_usize n);
 // Copy `n` bytes from src to dest, handling overlapping regions.
 extern void* memmove(void* dest, const void* src, win_usize n);
+
+// Copy `n` text bytes (nothing when n <= 0). For the core library: the compiler knows this helper
+// keeps neither pointer, which it cannot know of memcpy - a struct's bytes may hold an owner.
+void __core_copy_chars(char* dest, const char* src, i32 n)
+{
+    if (n > 0) memcpy(dest, src, (win_usize)n);
+}
+
+// Shift `n` bytes of plain slots INSIDE one container buffer (regions may overlap). Known to the
+// compiler like the helper above: a pointer slot stays in its buffer, so nothing leaves it.
+void __core_shift_slots(void* dest, const void* src, i64 n)
+{
+    if (n > 0) memmove(dest, src, (win_usize)n);
+}
+
 // Fill `n` bytes at `s` with byte value `c`.
 extern void* memset(void* s, int c, win_usize n);
 // Compare `n` bytes of two buffers; 0 if equal.

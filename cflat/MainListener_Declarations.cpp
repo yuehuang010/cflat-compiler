@@ -738,7 +738,8 @@ std::string MainListener::ResolveTypeArgEntryRaw(CFlatParser::TypeParameterEntry
         const bool forceRootType = IsGlobalScopeQualifiedType(typeSpec);
         if (typeSpec != nullptr && typeSpec->rootQualifiedTypeName() != nullptr
             && !forceRootType)
-            LogErrorContext(typeSpec, "expected 'global' before '::' scope qualifier");
+            LogErrorContext(typeSpec, "'::' is not a CFlat name separator; spell a namespace "
+                  "or C++ name with '.', e.g. 'std.vector<int>'");
         // Pointee const the argument carries (`(const int)*` = 1); top-level const is #14 (R6 A).
         int argConstDepth = 0;
         // The body pre-scan (ScanAndQueueGenericTypeUses) runs before an expect_error is armed;
@@ -1800,7 +1801,8 @@ LLVMBackend::DeclTypeAndValue MainListener::ParseDeclarationSpecifiers(CFlatPars
             {
                 if (typeSpec->rootQualifiedTypeName() != nullptr
                     && !IsGlobalScopeQualifiedType(typeSpec))
-                    LogErrorContext(typeSpec, "expected 'global' before '::' scope qualifier");
+                    LogErrorContext(typeSpec, "'::' is not a CFlat name separator; spell a namespace "
+                  "or C++ name with '.', e.g. 'std.vector<int>'");
                 auto* declSpecWithSuffix = LastDeclarationTypeSpecifier(declSpecList);
                 if (declSpecWithSuffix == nullptr) declSpecWithSuffix = declSpec;
                 // Pointer depth from a pointer alias (using Handle = void*); peeled off the
@@ -2611,7 +2613,9 @@ LLVMBackend::DeclTypeAndValue MainListener::ParseDeclarationSpecifiers(CFlatPars
                 const bool uniqueFatInterface = declType.IsFatInterfaceValue();
                 // A FIELD's `[N]` sits on the declarator, not on these specifiers. Local and field
                 // declarators may still desugar to fixed arrays of unique<T>.
-                const bool uniqueArrayOk = inLocalDecl_ || inStructFieldDecl_;
+                // A file-scope `unique T*[N]` desugars to the owning wrapper array like a local's.
+                const bool uniqueArrayOk = inLocalDecl_ || inStructFieldDecl_
+                    || (global_scope && !isParameterDecl && !isReturnDecl);
                 if (hasUniqueSpecifier
                     && !UniqueDeclPointeeIsUnbound(Compiler(declSpecs), declSpecs, declType.TypeName)
                     && (global_scope || inLocalDecl_ || isParameterDecl || inStructFieldDecl_ || isReturnDecl)
@@ -2625,7 +2629,7 @@ LLVMBackend::DeclTypeAndValue MainListener::ParseDeclarationSpecifiers(CFlatPars
                     && !declType.IsArrayView
                     && (declType.ArraySize == nullptr || uniqueArrayOk)
                     && declType.AliasArraySize == 0
-                    && declType.ExtraArrayDims.empty()
+                    && (declType.ExtraArrayDims.empty() || uniqueArrayOk)
                     && (declSpecs->parent == nullptr
                         || (uniqueArrayOk || !HasParameterArrayDeclarator(declSpecs))))
                 {
@@ -6815,7 +6819,7 @@ void MainListener::ParseFunctionDefinition(CFlatParser::FunctionDefinitionContex
         // so this is redundant there; for a generic-CLASS-method instantiation it is the ONLY
         // place the sink flag reaches the emitted FunctionSymbol (no forward-scan pre-declaration).
         // Pass the if-const evaluator so a move inside a LIVE if-const branch marks the param a sink.
-        ApplyOwningSinkInference(Compiler(), func, allParams, SinkIfConstEvaluator());
+        ApplyOwningSinkInference(Compiler(), func, allParams, SinkIfConstEvaluator(), returnType.IsAlias);
 
         if (!structName.empty())
         {
@@ -6953,7 +6957,7 @@ void MainListener::ParseFunctionDefinition(CFlatParser::FunctionDefinitionContex
         auto directReturnProbe = returnType;
         directReturnProbe.IsAlias = false;
         const bool returnsDirectByValueParam = ClassifyValueStructReturns(
-            Compiler(), func, directReturnProbe, allParams, nullptr)
+            Compiler(), func, directReturnProbe, allParams, nullptr, returnType.IsAlias)
             == ValueStructReturnKind::AllBorrowedParam;
         const bool returnsMovedByValueParam = ReturnsOnlyMovedByValueParam(
             Compiler(), func, directReturnProbe, allParams);
@@ -6992,7 +6996,7 @@ void MainListener::ParseFunctionDefinition(CFlatParser::FunctionDefinitionContex
             auto probe = returnType;
             probe.IsAlias = false;
             std::string unused;
-            aliasOfByValueParam = ClassifyValueStructReturns(Compiler(), func, probe, allParams, &unused)
+            aliasOfByValueParam = ClassifyValueStructReturns(Compiler(), func, probe, allParams, &unused, true)
                 == ValueStructReturnKind::AllBorrowedParam;
         }
 
@@ -7288,7 +7292,7 @@ void MainListener::ParseFunctionDefinition(CFlatParser::FunctionDefinitionContex
 
             // Local using aliases are registered while the body is walked. Re-run sink inference
             // now so a cast through an alias declared in this function updates the emitted symbol.
-            ApplyOwningSinkInference(Compiler(), func, allParams, SinkIfConstEvaluator());
+            ApplyOwningSinkInference(Compiler(), func, allParams, SinkIfConstEvaluator(), returnType.IsAlias);
             auto symIt = compiler->functionTable.find(name);
             if (symIt != compiler->functionTable.end())
             {
@@ -16836,9 +16840,10 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                         LogErrorContext(item, "typedef declarations cannot have an initializer");
                     if (direct != nullptr && direct->assignmentExpression() != nullptr)
                         LogErrorContext(direct, std::format(
-                            "C-style array declaration '{}[{}]' is not allowed; use '[{}] {}'",
+                            "C-style array declaration '{}[{}]' is not allowed; use '{}[{}] {}'",
                             id != nullptr ? id->getText() : std::string("<anonymous>"),
                             direct->assignmentExpression()->getText(),
+                            SpellType(*compiler, type),
                             direct->assignmentExpression()->getText(),
                             id != nullptr ? id->getText() : std::string("<anonymous>")));
                     if (declarator != nullptr
@@ -17485,8 +17490,9 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                     // doesn't support 'char*[N]' - so only error on non-pointer types.
                     if (!typeAndValue.Pointer)
                         LogErrorContext(direct, std::format(
-                            "C-style array declaration '{}[{}]' is not allowed; use '[{}] {}'",
+                            "C-style array declaration '{}[{}]' is not allowed; use '{}[{}] {}'",
                             name, direct->assignmentExpression()->getText(),
+                            SpellType(*compiler, typeAndValue),
                             direct->assignmentExpression()->getText(), name));
                     llvm::Value* sizeVal = TryFoldArrayDim(direct->assignmentExpression(),
                         typeAndValue.staticStorage);
@@ -18264,62 +18270,9 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                             // A core unique<T> local is an owner wrapper, not an implementor
                             // object. A plain interface destination borrows its pointee, so expose
                             // the wrapper's _p slot before the normal concrete-to-interface box.
-                            if (right != nullptr && !rightNV.TypeAndValue.Pointer
-                                && compiler->IsCoreUniqueType(rightNV.TypeAndValue.TypeName))
-                            {
-                                bool coreFieldBorrow =
-                                    IsUniqueFieldRead(rightNV) || rightNV.IsUniqueFieldAlias;
-                                std::string coreFieldOwner = coreFieldBorrow
-                                    ? DescribeUniqueFieldAccess(rightNV) : std::string();
-                                auto* uniqueStorage = rightNV.Storage;
-                                if (uniqueStorage == nullptr)
-                                {
-                                    uniqueStorage = compiler->CreateAlloca(right->getType());
-                                    compiler->builder->CreateStore(right, uniqueStorage);
-                                }
-                                const auto& uniqueData = compiler->GetDataStructure(
-                                    rightNV.TypeAndValue.TypeName);
-                                // The interface arm stores the fat value in its interface-typed
-                                // field; unwrapping it yields the interface directly, and a MOVED
-                                // source hands the boxed object over rather than lending it.
-                                bool interfaceArm = false;
-                                LLVMBackend::TypeAndValue armField;
-                                for (size_t i = 0; i < uniqueData.StructFields.size(); i++)
-                                    if (uniqueData.StructFields[i].VariableName == "_p")
-                                    {
-                                        interfaceArm = uniqueData.StructFields[i].IsInterface;
-                                        armField = uniqueData.StructFields[i];
-                                        right = compiler->CreateLoad(compiler->CreateStructGEP(
-                                            right->getType(), uniqueStorage, (uint32_t)i));
-                                        break;
-                                    }
-                                bool transfersOwnership = rightNV.TypeAndValue.IsMove
-                                    || rightNV.IsExplicitMove;
-                                if (interfaceArm)
-                                {
-                                    armField.VariableName.clear();
-                                    rightNV.TypeAndValue = armField;
-                                }
-                                else
-                                {
-                                    rightNV.TypeAndValue.TypeName = MangledGenericArgument(
-                                        *compiler, rightNV.TypeAndValue.TypeName);
-                                    rightNV.TypeAndValue.Pointer = true;
-                                }
-                                rightNV.TypeAndValue.IsMove = interfaceArm && transfersOwnership;
-                                rightNV.IsOwning = interfaceArm && transfersOwnership;
-                                rightNV.IsBorrowed = !rightNV.IsOwning;
-                                if (!rightNV.IsOwning)
-                                {
-                                    rightNV.BorrowedOrigin = rightNV.CallerName;
-                                    if (coreFieldBorrow && (!coreFieldOwner.empty() || rightNV.RareFields.engaged()))
-                                        rightNV.RareFields.mut().BorrowedUniqueField = coreFieldOwner;
-                                }
-                                rightNV.Primary = right;
-                                rightNV.Storage = nullptr;
-                                rightNV.BaseType = right->getType();
+                            if (LendCoreUniqueToInterface(
+                                    assignmentExpression, rightNV, right, typeAndValue.TypeName))
                                 interfaceSourceNV = rightNV;
-                            }
                             // Derived-interface -> parent-interface: re-box (a derived vtable is not
                             // layout-compatible with the parent's once field slots exist). A '?:'
                             // result has no NamedVariable TypeName, so fall back to its join ledger.
@@ -18976,6 +18929,9 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                     if (rightNV.RarePtrs.engaged()) rightNV.RarePtrs.mut().ChainedAssignSlot = nullptr;
                                     rightNV.ChainedAssignJoinRhs = false;
                                 }
+                                if (!global_scope)
+                                    AdoptCoreUniqueIntoUniqueInterface(assignmentExpression, assignmentExpression,
+                                        typeAndValue, name, nullptr, rightNV);
                                 initializerSourceNV = rightNV;
                                 haveInitializerSourceNV = true;
                                 if (global_scope)
@@ -19028,9 +18984,13 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                     && (rightNV.Storage != nullptr || foldedConstAlias)
                                     && typeAndValue.IsAlias && !aliasFunctionReferenceSource)
                                 {
-                                    if (AliasResultMayBorrowOwnedTemp(compiler, rightNV, ownedTemps.mark))
+                                    std::vector<llvm::Value*> nullDefaults;
+                                    if (AliasResultMayBorrowOwnedTemp(compiler, rightNV, ownedTemps.mark, nullDefaults))
                                         LogErrorContext(direct,
                                             "cannot bind an alias to a reference that may refer to a temporary; bind the temporary to a local first");
+                                    // `alias C r = (p?.c).self()`: the default object lives as long as r.
+                                    for (llvm::Value* slot : nullDefaults)
+                                        compiler->ExtendCxxStructTempsToScopeSince(ownedTemps.mark, slot);
                                     aliasStorage = rightNV.Storage != nullptr ? rightNV.Storage
                                         : compiler->CxxFoldedObjectStorage(rightNV.RarePtrs.get().CxxFoldedConstGlobal);
                                     aliasSourceName = rightNV.CallerName;
@@ -19269,7 +19229,9 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                     && rightNV.TypeAndValue.TypeName == typeAndValue.TypeName
                                     && !rightNV.TypeAndValue.IsMove
                                     && !rightNV.IsExplicitMove
-                                    && !compiler->lastCallReturnsOwned)
+                                    && !compiler->lastCallReturnsOwned
+                                    // `move a ?? move b`: a join whose arms all hand over is a produced owner.
+                                    && !(llvm::isa<llvm::LoadInst>(right) && compiler->IsProducedTempValue(right)))
                                 {
                                     const std::string sourceName =
                                         compiler->BorrowedSourceDisplayName(rightNV);
@@ -19317,9 +19279,10 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                 // and let the move/borrow classification below decide ownership.
                                 // A unique<T>[N] source is not one unique value: it decays to the
                                 // address of element 0 (as `&a[0]`), so `_p` is never extracted.
+                                // A row `g[1]` of a `unique<T>[N][M]` has an array type as well.
                                 if (right != nullptr && typeAndValue.Pointer
                                     && !rightNV.TypeAndValue.Pointer
-                                    && rightNV.TypeAndValue.ConstArraySize == 0
+                                    && !LLVMBackend::NamesFixedArray(rightNV)
                                     && compiler->IsCoreUniqueType(rightNV.TypeAndValue.TypeName))
                                 {
                                     srcCoreUniqueElementBorrow = rightNV.TypeAndValue.IsAlias
@@ -19380,6 +19343,8 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                 if (right != nullptr && typeAndValue.IsInterface
                                     && !typeAndValue.IsUnique
                                     && !rightNV.TypeAndValue.Pointer
+                                    && !RejectOwnerArrayInterfaceUpcast(
+                                        assignmentExpression, rightNV, typeAndValue.TypeName)
                                     && compiler->IsCoreUniqueType(rightNV.TypeAndValue.TypeName))
                                 {
                                     auto* uniqueStorage = rightNV.Storage;
@@ -20213,7 +20178,14 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                 {
                                     const std::string sourceName =
                                         compiler->BorrowedSourceDisplayName(initializerSourceNV);
-                                    if (sourceName.empty())
+                                    const std::string owner = sourceName.empty()
+                                        ? UnmovedCoalesceOwner(assignmentExpression) : std::string{};
+                                    if (!owner.empty())
+                                        LogErrorContext(initDecl, std::format(
+                                            "cannot initialize {0} '{1}' from a borrowed value - '{2}' still owns its "
+                                            "object; write 'move {2}', or use each arm in its own branch",
+                                            SpellType(*compiler, typeAndValue), name, owner));
+                                    else if (sourceName.empty())
                                         LogErrorContext(initDecl, std::format(
                                             "cannot initialize {} '{}' from a borrowed value - the source still owns it; "
                                             "use 'new', a 'move' expression, or a move-returning call",
@@ -20336,7 +20308,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                 // Spell the RIGHT-HAND side's type - printing the destination's
                                 // pointer type made the message contradict its own reason.
                                 LogErrorContext(assignmentExpression, std::format(
-                                    "cannot initialize pointer '{}' with a value of type '{}' - the right-hand side must be a pointer (call getPtr() or use '&')",
+                                    "cannot initialize pointer '{}' with a value of type '{}' - the right-hand side must be a pointer (use '&')",
                                     name, SpellType(*compiler, haveInitializerSourceNV
                                         ? initializerSourceNV.TypeAndValue : typeAndValue)));
                                 right = nullptr;
@@ -23491,6 +23463,14 @@ bool MainListener::IsUniqueTempFieldRead(const LLVMBackend::NamedVariable& nv) {
             || IsOwningUniqueField(nv.TypeAndValue);
     }
 
+bool MainListener::IsNamedAliasStringBorrow(const LLVMBackend::NamedVariable& nv) const {
+        return nv.Storage != nullptr
+            && !nv.IsElementAccess && !nv.CallerName.empty()
+            // A call result (`keep[0]`) keeps its receiver's name for diagnostics: not the local itself.
+            && (!llvm::isa<llvm::CallBase>(nv.Storage) || compilerLLVM == nullptr
+                || compilerLLVM->FindVariableStorage(nv.CallerName).Storage == nv.Storage);
+    }
+
 bool MainListener::IsImplicitCopyableStringTemp(const LLVMBackend::NamedVariable& nv) {
         if (nv.TypeAndValue.TypeName != "string") return false;
         if (nv.TypeAndValue.Pointer || nv.TypeAndValue.IsMove) return false;
@@ -23499,12 +23479,7 @@ bool MainListener::IsImplicitCopyableStringTemp(const LLVMBackend::NamedVariable
         if (!nv.TypeAndValue.IsAlias) return false;
         if (nv.MovableTempField) return false;
         // A NAMED `alias` string local (`alias string a = ...; ... = a;`) keeps its reject.
-        const bool namedAliasLocal = nv.Storage != nullptr
-            && !nv.IsElementAccess && !nv.CallerName.empty()
-            // A call result (`keep[0]`) keeps its receiver's name for diagnostics: not the local itself.
-            && (!llvm::isa<llvm::CallBase>(nv.Storage) || compilerLLVM == nullptr
-                || compilerLLVM->FindVariableStorage(nv.CallerName).Storage == nv.Storage);
-        return !namedAliasLocal;
+        return !IsNamedAliasStringBorrow(nv);
     }
 
 bool MainListener::AdoptImplicitStringTempCopy(LLVMBackend::NamedVariable& nv, llvm::Value*& value,

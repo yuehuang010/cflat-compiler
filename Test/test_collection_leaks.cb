@@ -1588,6 +1588,108 @@ int _holdOwnedInList() { list<HoldOwner> h = default; { HoldOwner e = default; h
 i64 _holdParamAddress = 0;
 int _holdIntoParam(HoldNode* p) { { HoldList h = default; HoldNode* x = nullptr; h.head = x = new HoldNode(); x.v = 6; p = h.head; } int got = _holdProbeAfter(p); _holdParamAddress = (i64)p; return got; }
 dictionary<int, HoldList> _holdRetDictionary() { dictionary<int, HoldList> h = default; { HoldList e = default; h[1] = move e; } HoldNode* x = nullptr; h[1].head = x = new HoldNode(); x.v = 7; dictionary<int, HoldList> t = h; return t; }
+// DELALIAS: an owning local's block freed through a name no store connects with it is freed once, not again at scope exit.
+HoldNode* _aliasId(HoldNode* p) { return p; }
+int _aliasDrainCursor() { HoldNode* head = nullptr; for (int i = 0; i < 3; i++) { HoldNode* n = new HoldNode(); n.v = i; n.next = head; head = n; } int s = 0; HoldNode* c = head; while (c != nullptr) { s = s * 10 + c.v; HoldNode* k = c.next; delete c; c = k; } return s; }
+int _aliasDrainForHeader() { HoldNode* head = nullptr; for (int i = 0; i < 3; i++) { HoldNode* n = new HoldNode(); n.v = i; n.next = head; head = n; } int s = 0; HoldNode* k = nullptr; for (HoldNode* c = head; c != nullptr; delete c, c = k) { k = c.next; s = s * 10 + c.v; } return s; }
+int _aliasDrainReversed() { HoldNode* head = nullptr; for (int i = 0; i < 3; i++) { HoldNode* n = new HoldNode(); n.v = i; n.next = head; head = n; } HoldNode* p = nullptr; HoldNode* c = head; while (c != nullptr) { HoldNode* k = c.next; c.next = p; p = c; c = k; } int s = 0; while (p != nullptr) { s = s * 10 + p.v; HoldNode* k = p.next; delete p; p = k; } return s; }
+// The head is skipped, so the cursor frees the other two and the local still frees its own.
+int _aliasDrainSkipsHead() { HoldNode* head = nullptr; for (int i = 0; i < 3; i++) { HoldNode* n = new HoldNode(); n.v = i; n.next = head; head = n; } HoldNode* c = head; while (c != nullptr) { HoldNode* k = c.next; if (c.v == 2) { c = k; continue; } delete c; c = k; } return head.v; }
+int _aliasDeleteInBranch(bool taken) { HoldNode* a = new HoldNode(); a.v = 3; HoldNode* c = _aliasId(a); int r = c.v; if (taken) { delete c; } return r; }
+int _aliasDeleteEarlyExit(int m) { int r = 0; for (int i = 0; i < 4; i++) { HoldNode* a = new HoldNode(); a.v = i; HoldNode* c = _aliasId(a); r = r + c.v; if (i == m) { continue; } if (i == m + 1) { break; } delete c; } return r; }
+int _aliasDeleteThenReuse() { HoldNode* a = new HoldNode(); HoldNode* c = _aliasId(a); delete c; a = new HoldNode(); a.v = 5; return a.v; }
+int _aliasDeleteByAddress() { HoldNode* a = new HoldNode(); a.v = 6; HoldNode** p = &a; int r = a.v; delete *p; return r; }
+void _aliasReplace(HoldNode** p) { delete *p; *p = new HoldNode(); (*p).v = 7; }
+int _aliasReplacedByCallee() { HoldNode* a = new HoldNode(); _aliasReplace(&a); return a.v; }
+void _aliasDrop(HoldNode* p) { HoldNode* q = _aliasId(p); delete q; }
+int _aliasDeleteInCallee() { HoldNode* a = new HoldNode(); a.v = 8; int r = a.v; _aliasDrop(a); return r; }
+void _aliasTake(move HoldNode* p) { delete p; }
+int _aliasMoveParameter() { HoldNode* a = new HoldNode(); a.v = 9; HoldNode* c = _aliasId(a); int r = c.v; _aliasTake(c); return r; }
+int _aliasUniqueLocal() { unique HoldNode* a = new HoldNode(); a.v = 4; HoldNode* c = _aliasId(a); int r = c.v; delete c; return r; }
+int _aliasOtherBlock() { HoldNode* a = new HoldNode(); a.v = 1; HoldNode* c = _aliasId(a); int r = c.v; c = new HoldNode(); c.v = 2; r = r * 10 + c.v; delete c; return r * 10 + a.v; }
+int _aliasClosureDeletes() { HoldNode* b = new HoldNode(); b.v = 5; int r = b.v; Lambda<void()> f = () => { delete b; }; f(); return r; }
+void _aliasRun(Lambda<void()> f) { f(); }
+int _aliasClosurePassed() { HoldNode* b = new HoldNode(); b.v = 6; int r = b.v; _aliasRun(() => { delete b; }); return r; }
+int _aliasClosureNotCalled(bool call) { HoldNode* b = new HoldNode(); b.v = 7; int r = b.v; Lambda<void()> f = () => { delete b; }; if (call) { f(); } return r; }
+int _aliasClosureReads() { HoldNode* b = new HoldNode(); b.v = 8; int r = 0; Lambda<int()> f = () => { return b.v; }; r = f(); return r; }
+// DELALIAS: the block leaves the local's scope through a call result, a join or the local's address.
+int _aliasSiblingField() { HoldNode* a = new HoldNode(); HoldNode* b = new HoldNode(); b.v = 20; HoldNode* c = _aliasId(b); a.next = c; return a.next.v; }
+int _aliasUniqueBorrows(bool c) { unique HoldNode* a = nullptr; HoldNode* o = new HoldNode(); o.v = 6; HoldNode* b = nullptr; a = b = (c ? o : nullptr); return a.v; }
+int _aliasUniqueBorrowReset(bool c) { unique HoldNode* a = nullptr; HoldNode* o = new HoldNode(); o.v = 6; HoldNode* b = nullptr; a = b = (c ? o : nullptr); int r = a.v; a = nullptr; return r * 10 + _holdLive; }
+int _aliasUniqueOnOnePath(bool c) { unique HoldNode* a = new HoldNode(); a.v = 2; HoldNode* o = new HoldNode(); o.v = 6; HoldNode* b = nullptr; if (c) { a = b = (c ? o : nullptr); } return a.v; }
+struct AliasTree { int v = 0; AliasTree* l = nullptr; AliasTree* r = nullptr; AliasTree* up = nullptr; AliasTree(int a) { v = a; _holdLive++; } ~AliasTree() { _holdLive--; delete l; delete r; } };
+AliasTree* _aliasSpot(AliasTree* t, int k) { AliasTree* c = t; while (true) { AliasTree* n = k < c.v ? c.l : c.r; if (n == nullptr) { return c; } c = n; } return c; }
+struct AliasLink { int v = 0; AliasLink* to = nullptr; AliasLink(int a) { v = a; _holdLive++; } ~AliasLink() { _holdLive--; } };
+AliasLink* _aliasSame(AliasLink* p) { return p; }
+AliasLink* _aliasMax(AliasLink* a, AliasLink* b) { return a.v > b.v ? a : b; }
+int _aliasParentTree() { AliasTree* root = new AliasTree(5); int[3] ks = { 3, 8, 4 }; for (int i = 0; i < 3; i++) { int k = ks[i]; AliasTree* p = _aliasSpot(root, k); AliasTree* n = new AliasTree(k); n.up = p; if (k < p.v) { p.l = n; } else { p.r = n; } } return root.l.r.up.v * 10 + root.l.r.v; }
+int _aliasParentLink() { AliasTree* root = new AliasTree(1); AliasTree* p = _aliasSpot(root, 0); p.l = new AliasTree(2); p.l.up = p; return root.l.up.v * 10 + root.l.v; }
+int _aliasCrossLinks() { AliasLink* a = new AliasLink(1); AliasLink* b = new AliasLink(2); for (int i = 0; i < 2; i++) { AliasLink* s = i == 0 ? a : b; AliasLink* t = i == 0 ? b : a; s.to = _aliasSame(t); } return a.to.v * 10 + b.to.v; }
+int _aliasSiblingLink() { AliasLink* a = new AliasLink(1); AliasLink* b = new AliasLink(2); AliasLink* m = _aliasMax(a, b); a.to = m; return a.to.v; }
+int _aliasCleanup(bool bad) { AliasLink* a = new AliasLink(3); int rc = bad ? 1 : 0; Lambda<void()> clean = () => { if (rc != 0) { delete a; } }; clean(); return bad ? 0 : a.v; }
+void _aliasRunIf(Lambda<void()> f, bool run) { if (run) { f(); } }
+int _aliasPassed(bool run) { AliasLink* a = new AliasLink(6); _aliasRunIf(() => { delete a; }, run); return run ? 1 : a.v; }
+int _aliasParamClosure(int k) { AliasLink* a = new AliasLink(5); Lambda<void(int)> f = (int n) => { if (n > 0) { delete a; } }; f(k); return k > 0 ? 9 : a.v; }
+int _aliasCopiedClosure() { AliasLink* a = new AliasLink(5); Lambda<void()> f = () => { delete a; }; Lambda<void()> g = f; g(); return 1; }
+int _aliasTwoClosures(bool other) { AliasLink* a = new AliasLink(5); int n = 0; Lambda<void()> f = () => { delete a; }; if (other) { f = () => { n++; }; } f(); return other ? a.v : 2; }
+void _aliasMayFree(void* p, bool y) { if (y) { free(p); } }
+int _aliasNotFreed() { AliasLink* a = new AliasLink(7); _aliasMayFree((void*)a, false); return a.v; }
+struct AliasCtx { AliasLink* cur = nullptr; int n = 0; };
+int _aliasCtxStep(AliasCtx* c) { AliasLink* a = new AliasLink(8); AliasLink* x = _aliasSame(a); c.cur = x; int r = c.cur.v; c.cur = nullptr; return r; }
+int _aliasCtxCleared() { AliasCtx c; return _aliasCtxStep(&c); }
+int _aliasCtxTurns() { AliasCtx c; for (int i = 0; i < 3; i++) { AliasLink* a = new AliasLink(i + 1); AliasLink* x = _aliasSame(a); c.cur = x; c.n = c.n * 10 + c.cur.v; } return c.n; }
+int _aliasHeapCtx() { AliasCtx* c = new AliasCtx(); { AliasLink* a = new AliasLink(4); AliasLink* x = _aliasSame(a); c.cur = x; c.n = c.cur.v; } return c.n; }
+struct AliasInner { int z = 0; };
+struct AliasOuter { AliasInner i; int q = 0; AliasOuter() { _holdLive++; } ~AliasOuter() { _holdLive--; } };
+struct AliasInnerRef { AliasInner* p = nullptr; };
+AliasInner* _aliasInnerSame(AliasInner* p) { return p; }
+int _aliasFirstField() { AliasInnerRef h; int r = 0; { AliasOuter* o = new AliasOuter(); AliasInner* p = _aliasInnerSame(&o.i); h.p = p; h.p.z = 4; r = h.p.z; } return r; }
+
+// DELALIAS: what the release looks at may be absent, freed, not made yet, or hold another block by then.
+int _aliasOptOut(AliasCtx* c) { AliasLink* a = new AliasLink(1); AliasLink* x = _aliasSame(a); if (c != nullptr) { c.cur = x; } return a.v; }
+int _aliasOptEarly(AliasCtx* c) { AliasLink* a = new AliasLink(1); AliasLink* x = _aliasSame(a); if (c == nullptr) { return 7; } c.cur = x; int r = c.cur.v; c.cur = nullptr; return r; }
+int _aliasOptPicked(AliasCtx* c, AliasLink* b) { AliasLink* a = new AliasLink(1); AliasLink* m = a.v > b.v ? a : b; if (c != nullptr) { c.cur = m; } return m.v; }
+int _aliasOptPickedNone() { AliasLink* b = new AliasLink(5); return _aliasOptPicked(nullptr, b); }
+int _aliasOptSlot(AliasLink** o) { AliasLink* a = new AliasLink(1); AliasLink* x = _aliasSame(a); if (o != nullptr) { *o = x; } return a.v; }
+void _aliasRelSlot(AliasLink** p) { if (p == nullptr) { return; } delete *p; *p = nullptr; }
+int _aliasRelSlotOf(int k) { AliasLink* a = new AliasLink(k); AliasLink** p = nullptr; if (a.v == 3) { p = &a; } _aliasRelSlot(p); return k == 3 ? 0 : a.v; }
+void _aliasRelCtx(AliasCtx* c) { if (c == nullptr) { return; } AliasLink* q = _aliasSame(c.cur); delete q; }
+int _aliasRelCtxOf(int k) { AliasCtx c; AliasLink* a = new AliasLink(k); c.cur = _aliasSame(a); AliasCtx* p = nullptr; if (a.v == 3) { p = &c; } _aliasRelCtx(p); return k == 3 ? 0 : a.v; }
+int _aliasHolderFreed(AliasCtx* c) { AliasLink* a = new AliasLink(1); AliasLink* x = _aliasSame(a); c.cur = x; int r = c.cur.v; free(c); return r; }
+int _aliasHolderFreedOf() { AliasCtx* c = (AliasCtx*)malloc(sizeof(AliasCtx)); return _aliasHolderFreed(c); }
+void _aliasDropCtx(move AliasCtx* c) { c.n = 0; }
+int _aliasHolderMoved() { AliasCtx* c = new AliasCtx(); AliasLink* a = new AliasLink(1); AliasLink* x = _aliasSame(a); c.cur = x; int r = c.cur.v; _aliasDropCtx(move c); return r; }
+int _aliasHolderTaken(move AliasCtx* c) { AliasLink* a = new AliasLink(1); AliasLink* x = _aliasSame(a); c.cur = x; return c.cur.v; }
+int _aliasHolderClosure(AliasCtx* c) { AliasLink* a = new AliasLink(1); AliasLink* x = _aliasSame(a); c.cur = x; int r = c.cur.v; Lambda<void()> end = () => { free(c); }; end(); return r; }
+int _aliasHolderClosureOf() { AliasCtx* c = (AliasCtx*)malloc(sizeof(AliasCtx)); return _aliasHolderClosure(c); }
+int _aliasHolderRemade() { AliasCtx* c = new AliasCtx(); int r = 0; for (int i = 0; i < 3; i++) { AliasLink* a = new AliasLink(i); AliasLink* x = _aliasSame(a); c.cur = x; r = r * 10 + c.cur.v; c = new AliasCtx(); } return r; }
+int _aliasSeenBefore() { AliasLink* last = nullptr; int n = 0; for (int i = 0; i < 4; i++) { AliasLink* a = new AliasLink(i); AliasLink* x = _aliasSame(a); if (last != nullptr) { n++; } last = x; if (i == 2) { break; } } return n; }
+struct AliasFreer { AliasLink* b = nullptr; int k = 0; ~AliasFreer() { delete b; } };
+int _aliasLateHolder(int i) { AliasLink* a = new AliasLink(i); if (i == 0) { return 9; } AliasFreer h; AliasLink* x = _aliasSame(a); h.b = x; return h.b.v; }
+int _aliasSlotsCleared() { AliasLink*[4] o = default; int r = 0; for (int i = 0; i < 4; i++) { AliasLink* a = new AliasLink(i); AliasLink* x = _aliasSame(a); o[i] = x; r = r * 10 + o[i].v; o[i] = nullptr; } return r; }
+int _aliasCopyCleared() { AliasCtx u; { AliasCtx t; AliasLink* a = new AliasLink(1); AliasLink* x = _aliasSame(a); t.cur = x; u = t; u.n = u.cur.v; u.cur = nullptr; } return u.n; }
+void _aliasCtxUse(AliasCtx* c) { c.n = c.n * 10 + c.cur.v; }
+int _aliasCtxDone(AliasCtx* c) { return c.n; }
+int _aliasCtxUsed() { AliasCtx c; for (int i = 1; i < 4; i++) { AliasLink* a = new AliasLink(i); AliasLink* x = _aliasSame(a); c.cur = x; _aliasCtxUse(&c); } return _aliasCtxDone(&c); }
+struct AliasRing { AliasRing* next = nullptr; AliasLink* item = nullptr; string name = "r"; AliasRing() { next = this; _holdLive++; } ~AliasRing() { _holdLive--; } };
+int _aliasSentinel() { AliasRing* h = new AliasRing(); AliasLink* a = new AliasLink(4); AliasLink* x = _aliasSame(a); h.next.item = x; int r = h.item.v; delete h; return r; }
+int _aliasStringField() { AliasRing* h = new AliasRing(); int r = 0; for (int i = 1; i < 4; i++) { AliasLink* a = new AliasLink(i); AliasLink* x = _aliasSame(a); h.item = x; h.name = h.name + "n"; r = r * 10 + h.item.v; } h.item = nullptr; return r * 10 + (int)h.name.length(); }
+// The callee or closure takes the pointer out, or puts another block there: the caller's block is not freed by the call.
+struct AliasMaybeOwner { AliasLink* p = nullptr; bool own = false; ~AliasMaybeOwner() { if (!own) { p = nullptr; } delete p; } };
+int _aliasDtorDisowns(bool own) { AliasLink* a = new AliasLink(1); int r = 0; { AliasMaybeOwner h; h.own = own; h.p = _aliasSame(a); r = h.p.v; } return r * 10 + a.v; }
+void _aliasPutNew(AliasLink** p) { *p = new AliasLink(9); }
+void _aliasRefill(AliasLink** p) { delete *p; _aliasPutNew(p); }
+int _aliasRefilled() { AliasLink* a = new AliasLink(1); _aliasRefill(&a); return a.v; }
+struct AliasSlots { AliasLink*[3] s = default; bool own = false; ~AliasSlots() { for (int i = 0; i < 3; i++) { if (!own) { s[i] = nullptr; } } delete s[0]; } };
+int _aliasSlotsDisowned() { AliasLink* a = new AliasLink(1); int r = 0; { AliasSlots h; h.s[0] = _aliasSame(a); r = h.s[0].v; } return r * 10 + a.v; }
+void _aliasWipe(AliasCtx* c) { memset(c, 0, sizeof(AliasCtx)); free(c.cur); }
+int _aliasWiped() { AliasCtx c; AliasLink* a = new AliasLink(6); c.cur = _aliasSame(a); _aliasWipe(&c); return a.v; }
+int _aliasClosureClears(bool gone) { AliasLink* a = new AliasLink(3); Lambda<void()> f = () => { if (gone) { delete a; } a = nullptr; }; f(); return a.v; }
+// A pointer into the middle of the holder is a name for its block too: nothing reads the field once the holder is gone.
+struct AliasWide { int[32] pad = default; AliasCtx ctx = default; AliasLink*[2] slots = default; };
+int _aliasInteriorField() { AliasWide* w = new AliasWide(); AliasLink* a = new AliasLink(1); AliasLink* x = _aliasSame(a); AliasCtx* q = &w.ctx; q.cur = x; int r = q.cur.v; delete w; return r; }
+int _aliasInteriorSlot() { AliasWide* w = new AliasWide(); AliasLink* a = new AliasLink(2); AliasLink* x = _aliasSame(a); AliasLink** q = &w.slots[1]; *q = x; int r = w.slots[1].v; delete w; return r; }
+
 // CHAINESC controls: the destination dies with the local, so the local still frees its block exactly once.
 struct ChainEscProbeHolder { int pad = 0; NewTempProbe* p = nullptr; };
 struct ChainEscOuterHolder { int pad = 0; ChainEscProbeHolder* h = nullptr; };
@@ -2927,6 +3029,16 @@ bool _ownWalkBorrowedResult() {
     _ownWalkShared = nullptr;
     return kept && v == 5;
 }
+
+// A string element bound to a field is copied (the element stays put, nothing is shared).
+struct C4Rec { string name = default; list<string> names = default; };
+struct C4Fresh { int n = 3; string operator[](int i) { return ctorArgText(this.n + i); } };
+string c4ViewList(list<string>[] v) { return v[0][0]; }
+string c4ViewField(C4Rec[] v) { return v[0].name; }
+string c4ViewFresh(C4Fresh[] v) { return v[0][0]; }
+void c4FillFromAlias(C4Rec* r, alias list<string> q) { r->name = q[0]; }
+void c4FillFromDict(C4Rec* r, alias dictionary<string, string> d) { r->name = d["k"]; }
+string c4ReturnElem(list<string> f) { return f[0]; }
 
 extern int main()
 {
@@ -8578,6 +8690,214 @@ extern int main()
         total++; passed += Test("HOLDESC holder copied into a parameter value", _holdIntoParam(nullptr), 6);
         { HoldNode* f = (HoldNode*)_holdParamAddress; delete f; }
         { dictionary<int, HoldList> d = _holdRetDictionary(); int got = _holdProbeAfter(d[1].head); HoldNode* f = d[1].head; d[1].head = nullptr; delete f; total++; passed += Test("HOLDESC returned dictionary holder value", got, 7); }
+        // DELALIAS: a block freed through another name than its owning local; one that is only stored keeps its release.
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS list drained by a cursor value", _aliasDrainCursor(), 210);
+        total++; passed += Test("DELALIAS list drained by a cursor live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS list drained in a for header value", _aliasDrainForHeader(), 210);
+        total++; passed += Test("DELALIAS list drained in a for header live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS list reversed then drained value", _aliasDrainReversed(), 12);
+        total++; passed += Test("DELALIAS list reversed then drained live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS drain that skips the head value", _aliasDrainSkipsHead(), 2);
+        total++; passed += Test("DELALIAS drain that skips the head live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS delete in a taken branch value", _aliasDeleteInBranch(true), 3);
+        total++; passed += Test("DELALIAS delete in a taken branch live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS delete in a branch not taken value", _aliasDeleteInBranch(false), 3);
+        total++; passed += Test("DELALIAS delete in a branch not taken live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS delete with continue and break value", _aliasDeleteEarlyExit(1), 3);
+        total++; passed += Test("DELALIAS delete with continue and break live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS local reassigned after the delete value", _aliasDeleteThenReuse(), 5);
+        total++; passed += Test("DELALIAS local reassigned after the delete live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS delete through the address value", _aliasDeleteByAddress(), 6);
+        total++; passed += Test("DELALIAS delete through the address live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS block replaced by a callee value", _aliasReplacedByCallee(), 7);
+        total++; passed += Test("DELALIAS block replaced by a callee live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS delete in a callee value", _aliasDeleteInCallee(), 8);
+        total++; passed += Test("DELALIAS delete in a callee live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS alias moved into a parameter value", _aliasMoveParameter(), 9);
+        total++; passed += Test("DELALIAS alias moved into a parameter live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS unique local value", _aliasUniqueLocal(), 4);
+        total++; passed += Test("DELALIAS unique local live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS delete of another block value", _aliasOtherBlock(), 121);
+        total++; passed += Test("DELALIAS delete of another block live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS closure deletes its capture value", _aliasClosureDeletes(), 5);
+        total++; passed += Test("DELALIAS closure deletes its capture live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS closure passed on deletes its capture value", _aliasClosurePassed(), 6);
+        total++; passed += Test("DELALIAS closure passed on deletes its capture live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS deleting closure not called value", _aliasClosureNotCalled(false), 7);
+        total++; passed += Test("DELALIAS deleting closure not called live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS deleting closure called in a branch value", _aliasClosureNotCalled(true), 7);
+        total++; passed += Test("DELALIAS deleting closure called in a branch live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS closure that only reads value", _aliasClosureReads(), 8);
+        total++; passed += Test("DELALIAS closure that only reads live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS field of a sibling local value", _aliasSiblingField(), 20);
+        total++; passed += Test("DELALIAS field of a sibling local live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS unique local borrowing through a chain value", _aliasUniqueBorrows(true), 6);
+        total++; passed += Test("DELALIAS unique local borrowing through a chain live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS unique borrower reset value", _aliasUniqueBorrowReset(true), 60);
+        total++; passed += Test("DELALIAS unique borrower reset live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS unique local taking a block on one path value", _aliasUniqueOnOnePath(true), 6);
+        total++; passed += Test("DELALIAS unique local taking a block on one path live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS unique local keeping its block value", _aliasUniqueOnOnePath(false), 2);
+        total++; passed += Test("DELALIAS unique local keeping its block live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS tree with parent pointers value", _aliasParentTree(), 34);
+        total++; passed += Test("DELALIAS tree with parent pointers live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS child linked back to its parent value", _aliasParentLink(), 12);
+        total++; passed += Test("DELALIAS child linked back to its parent live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS cross links in one scope value", _aliasCrossLinks(), 21);
+        total++; passed += Test("DELALIAS cross links in one scope live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS sibling link found by a call value", _aliasSiblingLink(), 2);
+        total++; passed += Test("DELALIAS sibling link found by a call live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS error cleanup closure not taken value", _aliasCleanup(false), 3);
+        total++; passed += Test("DELALIAS error cleanup closure not taken live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS error cleanup closure taken value", _aliasCleanup(true), 0);
+        total++; passed += Test("DELALIAS error cleanup closure taken live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS closure passed and not run value", _aliasPassed(false), 6);
+        total++; passed += Test("DELALIAS closure passed and not run live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS closure passed and run value", _aliasPassed(true), 1);
+        total++; passed += Test("DELALIAS closure passed and run live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS closure with a parameter value", _aliasParamClosure(1), 9);
+        total++; passed += Test("DELALIAS closure with a parameter live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS closure with a parameter not taken value", _aliasParamClosure(0), 5);
+        total++; passed += Test("DELALIAS closure with a parameter not taken live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS copied closure value", _aliasCopiedClosure(), 1);
+        total++; passed += Test("DELALIAS copied closure live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS one of two closures in a local value", _aliasTwoClosures(true), 5);
+        total++; passed += Test("DELALIAS one of two closures in a local live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS the deleting one of two closures value", _aliasTwoClosures(false), 2);
+        total++; passed += Test("DELALIAS the deleting one of two closures live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS callee that may free value", _aliasNotFreed(), 7);
+        total++; passed += Test("DELALIAS callee that may free live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS context field cleared again value", _aliasCtxCleared(), 8);
+        total++; passed += Test("DELALIAS context field cleared again live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS outer field overwritten each turn value", _aliasCtxTurns(), 123);
+        total++; passed += Test("DELALIAS outer field overwritten each turn live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS outer block naming an inner one for a while value", _aliasHeapCtx(), 4);
+        total++; passed += Test("DELALIAS outer block naming an inner one for a while live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS address of the first field value", _aliasFirstField(), 4);
+        total++; passed += Test("DELALIAS address of the first field live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS optional holder not given value", _aliasOptOut(nullptr), 1);
+        total++; passed += Test("DELALIAS optional holder not given live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS early return before the store value", _aliasOptEarly(nullptr), 7);
+        total++; passed += Test("DELALIAS early return before the store live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS optional holder of a ternary not given value", _aliasOptPickedNone(), 5);
+        total++; passed += Test("DELALIAS optional holder of a ternary not given live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS optional out slot not given value", _aliasOptSlot(nullptr), 1);
+        total++; passed += Test("DELALIAS optional out slot not given live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS callee given a null slot value", _aliasRelSlotOf(1), 1);
+        total++; passed += Test("DELALIAS callee given a null slot live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS callee given the slot value", _aliasRelSlotOf(3), 0);
+        total++; passed += Test("DELALIAS callee given the slot live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS callee given a null holder value", _aliasRelCtxOf(1), 1);
+        total++; passed += Test("DELALIAS callee given a null holder live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS callee given the holder value", _aliasRelCtxOf(3), 0);
+        total++; passed += Test("DELALIAS callee given the holder live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS holder freed before the release value", _aliasHolderFreedOf(), 1);
+        total++; passed += Test("DELALIAS holder freed before the release live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS holder moved away before the release value", _aliasHolderMoved(), 1);
+        total++; passed += Test("DELALIAS holder moved away before the release live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS holder taken by move value", _aliasHolderTaken(new AliasCtx()), 1);
+        total++; passed += Test("DELALIAS holder taken by move live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS holder freed by a closure value", _aliasHolderClosureOf(), 1);
+        total++; passed += Test("DELALIAS holder freed by a closure live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS holder made anew each turn value", _aliasHolderRemade(), 12);
+        total++; passed += Test("DELALIAS holder made anew each turn live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS outer local only compared value", _aliasSeenBefore(), 2);
+        total++; passed += Test("DELALIAS outer local only compared live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS holder declared after an early return value", _aliasLateHolder(1) * 100 + _aliasLateHolder(0) * 10 + _aliasLateHolder(2), 192);
+        total++; passed += Test("DELALIAS holder declared after an early return live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS array slots cleared again value", _aliasSlotsCleared(), 123);
+        total++; passed += Test("DELALIAS array slots cleared again live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS copied holder cleared again value", _aliasCopyCleared(), 1);
+        total++; passed += Test("DELALIAS copied holder cleared again live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS pointer to a field of the holder value", _aliasInteriorField(), 1);
+        total++; passed += Test("DELALIAS pointer to a field of the holder live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS pointer to a slot of the holder value", _aliasInteriorSlot(), 2);
+        total++; passed += Test("DELALIAS pointer to a slot of the holder live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS context read by a callee each turn value", _aliasCtxUsed(), 123);
+        total++; passed += Test("DELALIAS context read by a callee each turn live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS holder linked to itself value", _aliasSentinel(), 4);
+        total++; passed += Test("DELALIAS holder linked to itself live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS holder with a string field value", _aliasStringField(), 1234);
+        total++; passed += Test("DELALIAS holder with a string field live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS destructor that disowns value", _aliasDtorDisowns(false), 11);
+        total++; passed += Test("DELALIAS destructor that disowns live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS callee puts a new block there value", _aliasRefilled(), 9);
+        total++; passed += Test("DELALIAS callee puts a new block there live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS slots cleared in a loop value", _aliasSlotsDisowned(), 11);
+        total++; passed += Test("DELALIAS slots cleared in a loop live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS holder wiped first value", _aliasWiped(), 6);
+        total++; passed += Test("DELALIAS holder wiped first live", _holdLive, 0);
+        _holdLive = 0;
+        total++; passed += Test("DELALIAS closure only clears its capture value", _aliasClosureClears(false), 3);
+        total++; passed += Test("DELALIAS closure only clears its capture live", _holdLive, 0);
 
         // T222: `?.` chains on owned temps. The count legs fail on the pre-T222 build (the receiver leaked);
         // a pointer result into the receiver stays a leak like `->`, so those legs pin the value only.
@@ -9279,6 +9599,97 @@ extern int main()
         }
         bool ok = seen == 50 && HeapAudit.reportLeaks() == before;
         total++; passed += Test("new_moved_string_argument", ok, true);
+    }
+
+    {
+        u64 before = HeapAudit.reportLeaks();
+        bool ok = false;
+        {
+            list<string> f = default;
+            f.add("elem");
+            C4Rec r = default;
+            r.name = f[0];
+            bool copied = r.name == "elem";
+            r.name = "changed";
+            bool untouched = f[0] == "elem";
+            c4FillFromAlias(&r, f);
+            bool refilled = r.name == "elem" && f[0] == "elem";
+            ok = copied && untouched && refilled;
+        }
+        bool clean = HeapAudit.reportLeaks() == before;
+        total++; passed += Test("string field from list element copies (no double free)", ok && clean, true);
+    }
+
+    {
+        u64 before = HeapAudit.reportLeaks();
+        bool ok = false;
+        {
+            dictionary<string, string> d = default;
+            d.add("k", "dict elem");
+            C4Rec r = default;
+            r.name = d["k"];
+            bool copied = r.name == "dict elem";
+            r.name = "changed";
+            c4FillFromDict(&r, d);
+            ok = copied && r.name == "dict elem" && d["k"] == "dict elem";
+        }
+        bool clean = HeapAudit.reportLeaks() == before;
+        total++; passed += Test("string field from dictionary element copies", ok && clean, true);
+    }
+
+    {
+        u64 before = HeapAudit.reportLeaks();
+        bool ok = false;
+        {
+            list<string> f = default;
+            f.add("brace elem");
+            C4Rec r = default;
+            C4Rec braced = { name = f[0] };
+            r.names.add("slot");
+            r.names[0] = f[0];
+            string fromReturn = c4ReturnElem(f);
+            ok = braced.name == "brace elem" && r.names[0] == "brace elem"
+                && fromReturn == "brace elem" && f[0] == "brace elem";
+        }
+        bool clean = HeapAudit.reportLeaks() == before;
+        total++; passed += Test("string element copies into brace member, element slot and return", ok && clean, true);
+    }
+
+    {
+        u64 before = HeapAudit.reportLeaks();
+        bool ok = false;
+        {
+            list<C4Rec> recs = default;
+            C4Rec src = default;
+            src.name = "field elem";
+            recs.add(move src);
+            C4Rec r = default;
+            r.name = recs[0].name;
+            ok = r.name == "field elem" && recs[0].name == "field elem";
+            r.name = "changed";
+            ok = ok && recs[0].name == "field elem";
+        }
+        bool clean = HeapAudit.reportLeaks() == before;
+        total++; passed += Test("string field of a list element copies into a field", ok && clean, true);
+    }
+
+    {
+        u64 before = HeapAudit.reportLeaks();
+        bool ok = false;
+        {
+            list<string>[1] lists = default;
+            lists[0].add(ctorArgText(1));
+            C4Rec[1] recs = default;
+            recs[0].name = ctorArgText(2);
+            C4Fresh[1] fresh = default;
+            string a = c4ViewList(lists);
+            string b = c4ViewField(recs);
+            string c = c4ViewFresh(fresh);
+            ok = a == ctorArgText(1) && b == ctorArgText(2) && c == ctorArgText(3)
+                && lists[0][0] == ctorArgText(1) && recs[0].name == ctorArgText(2);
+        }
+        bool clean = HeapAudit.reportLeaks() == before;
+        total++; passed += Test("string returned through a view: list element, field, fresh operator[] result", ok && clean, true);
     }
 
     if (passed == total)

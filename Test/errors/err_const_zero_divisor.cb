@@ -1,0 +1,12 @@
+// Integer '/' with a constant-zero right side is refused like '10 / 0'; '%' and '/=' take the same
+// refusal (repro table). A named constant divisor is not judged: its guard may be anywhere above. Float division by zero stays legal (testStaticStorageRules in test_basic.cb).
+extern int main()
+{
+    expect_error("constant integer operation '/' is undefined for a zero divisor") {
+        int x = 5;
+        if (x > 2) {
+            int y = x / 0;
+        }
+    }
+    return 0;
+}

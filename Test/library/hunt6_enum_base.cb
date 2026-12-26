@@ -1,0 +1,2 @@
+// Reached through two imports: test_basic.cb imports hunt6_enum_labels.cb, which imports this file.
+enum HBase : int { BP = 7, BQ };

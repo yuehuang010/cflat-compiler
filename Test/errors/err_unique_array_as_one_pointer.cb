@@ -1,0 +1,25 @@
+// A whole `unique T*[N]` or a row of a `unique T*[N][M]` is the address of its first slot,
+// never one owner: every place that unwraps one unique value refuses it.
+interface IErrUa { int k(); };
+class ErrUa : IErrUa { int v = 0; int k() { return v; } };
+
+unique ErrUa*[2][3] errUaGrid = default;
+
+int errUaOwn(unique ErrUa* p) { return p.v; }
+int errUaPlain(ErrUa* p) { return p.v; }
+
+expect_error("cannot convert 'unique<ErrUa>[3]' to 'ErrUa*' implicitly") {
+    ErrUa* errUaRow() { return errUaGrid[1]; }
+}
+
+extern int main()
+{
+    unique ErrUa*[3] a = default;
+    expect_error("cannot convert 'unique<ErrUa>[3]' to 'ErrUa*' implicitly") { ErrUa* p = errUaGrid[1]; }
+    ErrUa* q = nullptr;
+    expect_error("cannot convert 'unique<ErrUa>[3]' to 'ErrUa*' implicitly") { q = errUaGrid[1]; }
+    expect_error("no overload of 'errUaOwn' matches the given arguments") { errUaOwn(move a); }
+    expect_error("no overload of 'errUaPlain' matches the given arguments") { errUaPlain(errUaGrid[1]); }
+    expect_error("cannot convert 'ErrUa[3]' to interface 'IErrUa'") { IErrUa s = errUaGrid[1]; }
+    return 0;
+}

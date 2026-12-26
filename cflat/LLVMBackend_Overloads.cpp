@@ -426,6 +426,17 @@ void LLVMBackend::RejectImplicitPointeePointerStore(const NamedVariable& from, c
         LogError(ImplicitIntegerPointeeConversionText(source, to));
     else if (IsImplicitUnrelatedStructPointeeConversion(source, to, false, /*ownerTypes*/ true))
         LogError(ImplicitIntegerPointeeConversionText(DecayedPointeeSource(source, to), to));
+    // `unique G*` is the core type unique$G: its pointee is G*, which an unrelated K* must not fill.
+    else if (!to.Pointer && !to.IsAlias && !to.IsArrayView && IsCoreUniqueType(to.TypeName))
+    {
+        TypeAndValue pointee;
+        pointee.TypeName = MangledGenericArgument(*this, to.TypeName);
+        pointee.Pointer = true;
+        pointee.PointerDepth = 1;
+        if (!pointee.TypeName.empty()
+            && IsImplicitUnrelatedStructPointeeConversion(source, pointee, false, /*ownerTypes*/ true))
+            LogError(ImplicitIntegerPointeeConversionText(source, pointee));
+    }
 }
 
 bool LLVMBackend::IsNonCharPointerIntoString(const TypeAndValue& from, const TypeAndValue& to) const
@@ -5173,16 +5184,27 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                 if (IsCoreUniqueToImplementor(args[i], symbol.Parameters[i])) return true;
             return false;
         };
-        if (const auto boxing = std::count_if(candidates.begin(), candidates.end(), boxesUnique);
-            boxing != 0 && static_cast<size_t>(boxing) != candidates.size())
-        {
+        // Lending the class value as an interface comes after even that.
+        auto lendsUnique = [this](const std::pair<std::vector<NamedVariable>, FunctionSymbol>& pair) {
+            const auto& [args, symbol] = pair;
+            for (size_t i = 0; i < args.size() && i < symbol.Parameters.size(); ++i)
+                if (IsCoreUniqueToInterfaceBorrow(args[i], symbol.Parameters[i])) return true;
+            return false;
+        };
+        auto withoutLastResort = [&](const auto& lastResort)
+            -> std::optional<std::pair<std::vector<NamedVariable>, FunctionSymbol>> {
+            const auto count = std::count_if(candidates.begin(), candidates.end(), lastResort);
+            if (count == 0 || static_cast<size_t>(count) == candidates.size()) return std::nullopt;
             std::vector<std::pair<std::vector<NamedVariable>, FunctionSymbol>> unboxed;
-            std::remove_copy_if(candidates.begin(), candidates.end(), std::back_inserter(unboxed), boxesUnique);
+            std::remove_copy_if(candidates.begin(), candidates.end(), std::back_inserter(unboxed), lastResort);
             auto picked = ComputeOverloadFunction(unboxed, tiedOut, preferredOut, selectedPerfectOut,
                 reportNullPointerTemplateAmbiguity, rankEnumToIntegerAsConversion, rankNativeMemberFreeOperators);
             if (!picked.second.UniqueName.empty() || (tiedOut != nullptr && !tiedOut->empty()))
                 return picked;
-        }
+            return std::nullopt;
+        };
+        if (auto picked = withoutLastResort(lendsUnique)) return std::move(*picked);
+        if (auto picked = withoutLastResort(boxesUnique)) return std::move(*picked);
         if (!candidates.empty() && candidates.front().first.size() == 1)
         {
             const NamedVariable& source = candidates.front().first.front();
@@ -6120,6 +6142,7 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                         result = 1;
                     else if (coreUniqueValueReceiver || rawPointerToCoreUnique || coreUniqueToRawPointer
                         || coreUniqueToImplementor || coreUniqueOutParam
+                        || IsCoreUniqueToInterfaceBorrow(arg, tmpParam)
                         || IsStackValueToCoreUniqueInterface(arg, tmpParam))
                         result = 0;
                     else if (tmpParamPointerRef.IsReference
@@ -6188,7 +6211,11 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                         && !tmpParam.IsFunctionPointer && !tmpParam.IsSimd
                         && tmpParam.ConstArraySize == 0 && tmpParam.TypeName != "bool"
                         && (tmpParam.IsInteger() != -1 || tmpParam.IsFloatingPoint() != -1);
-                    if (result < 0 && pointerToArithmetic)
+                    // `f(move g)`: an array of owners is an address, not the one owner `f` takes.
+                    const bool arrayToOneOwner = NamesFixedArray(arg) && !tmpParam.Pointer
+                        && !tmpParam.IsAlias && !tmpParam.IsArrayView && tmpParam.ConstArraySize == 0
+                        && IsCoreUniqueType(tmpParam.TypeName);
+                    if (result < 0 && (pointerToArithmetic || arrayToOneOwner))
                         ;
                     else if (result < 0 && tmpArg.IsTypeMatch(tmpParam))
                         result = 0;
@@ -8389,7 +8416,7 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                 return Result{};
             if (selectedPerfectOut != nullptr)
                 *selectedPerfectOut = winner->perfectMatch && !winner->enumToIntegerConversion
-                    && !boxesUnique(*winner->pair);   // a generic that takes the value wins
+                    && !boxesUnique(*winner->pair) && !lendsUnique(*winner->pair);   // a generic that takes the value wins
             if (const Result* rival = nativeNarrowingRival(*winner); rival != nullptr && tiedOut != nullptr)
             {
                 tiedOut->push_back(winner->pair->second);
@@ -12319,6 +12346,10 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                 }
             }
         }
+        // Lending an owner as an interface yields to a one-arg ctor conversion of it, too.
+        bool selectedUniqueLend = false;
+        for (size_t i = 0; i < matched.size() && i < candidate.Parameters.size() && !selectedUniqueLend; ++i)
+            selectedUniqueLend = IsCoreUniqueToInterfaceBorrow(matched[i], candidate.Parameters[i]);
         // Re-rank a native set with one-arg ctor conversions when nothing matched or a variadic won.
         // Each converted argument is built as the spelled `T(u)`.
         std::vector<FunctionSymbol> nativeConversionTies;
@@ -12326,7 +12357,7 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
             && !candidate.IsCInteropDeclaration && matched.size() > candidate.Parameters.size()
             && std::none_of(candidates.begin(), candidates.end(),
                             [](const FunctionSymbol& c) { return c.IsCInteropDeclaration; });
-        if ((candidate.Function == nullptr || selectedNativeVariadicTail)
+        if ((candidate.Function == nullptr || selectedNativeVariadicTail || selectedUniqueLend)
             && tiedCandidates.empty() && !cxxPreferred.set
             && additionalCandidate == nullptr && !resolvedCandidate.empty()
             && std::none_of(candidates.begin(), candidates.end(),
@@ -13323,10 +13354,14 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                                 LogError(narrowing);
                                 return nullptr;
                             }
+                            const bool concatOperand = shownFunctionName == "operator+"
+                                && !c.Parameters.empty()
+                                && ResolveTypeAlias(c.Parameters.front().TypeName) == "string";
                             LogError(DescribeImplicitPrimitiveToPointer(
                                 c.Parameters[i], arguments[i], arguments[i].Primary, "pass",
                                 std::format("parameter '{}' of '{}'", c.Parameters[i].VariableName,
-                                            shownFunctionName)));
+                                            shownFunctionName), concatOperand,
+                                shownFunctionName.get().find('<') != std::string::npos));
                             return nullptr;
                         }
                 }
@@ -15445,10 +15480,14 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
             if (!inVariadicRange && IsImplicitPrimitiveToPointer(
                     *candParamItr, arg, arg.Primary) && !candidate.IsCxx)
             {
+                // 'string + int': the string operator's char* operand gets the toString advice.
+                const bool concatOperand = diagnosticFunctionName == "operator+"
+                    && !candidate.Parameters.empty()
+                    && ResolveTypeAlias(candidate.Parameters.front().TypeName) == "string";
                 LogError(DescribeImplicitPrimitiveToPointer(
                     *candParamItr, arg, arg.Primary, "pass",
                     std::format("parameter '{}' of '{}'", candParamItr->VariableName,
-                                diagnosticFunctionName)));
+                                diagnosticFunctionName), concatOperand));
                 return nullptr;
             }
 
@@ -15508,6 +15547,13 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                      && IsCoreUniqueToImplementor(arg, *candParamItr))
             {
                 llvm::Value* boxed = BoxCoreUniqueImplementor(arg, *candParamItr);
+                if (boxed == nullptr) return nullptr;
+                argList.push_back(boxed);
+            }
+            // A unique<C> value lent to a plain interface parameter: the owner keeps its object.
+            else if (!inVariadicRange && IsCoreUniqueToInterfaceBorrow(arg, *candParamItr))
+            {
+                llvm::Value* boxed = BorrowCoreUniqueAsInterface(arg, *candParamItr);
                 if (boxed == nullptr) return nullptr;
                 argList.push_back(boxed);
             }
@@ -17101,6 +17147,7 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                 if (!why.empty()) LogError(why);
                 continue;
             }
+            if (RefuseNullConditionalCopy(param.TypeName, arg.Storage)) continue;
             const bool moveRemedy = CxxTrivialCopyCtorRefusal(param.TypeName, false, true)
                 == CxxCopyCtorFault::None;
             const std::string shown = DisplayCxxClassName(param.TypeName);
@@ -19076,7 +19123,7 @@ bool LLVMBackend::IsMoveOrCoreUniqueValue(const TypeAndValue& t) const
 
 bool LLVMBackend::IsCoreUniqueToImplementor(const NamedVariable& arg, const TypeAndValue& param) const
 {
-        // Only an ownership sink takes the box; a plain interface parameter keeps its refusal.
+        // Only an ownership sink takes the box; a plain interface parameter borrows (below).
         if (arg.TypeAndValue.Pointer || param.Pointer || arg.IsBorrowed || arg.IsAliasBorrow
             || arg.TypeAndValue.IsAlias || !IsCoreUniqueType(arg.TypeAndValue.TypeName))
             return false;
@@ -19111,9 +19158,34 @@ llvm::Value* LLVMBackend::BoxCoreUniqueImplementor(const NamedVariable& arg, con
         return CreateCoreUniqueFromRawPointerCall(pointer, param);
 }
 
+bool LLVMBackend::IsCoreUniqueToInterfaceBorrow(const NamedVariable& arg, const TypeAndValue& param) const
+{
+        if (noUniqueInterfaceBorrow_ || arg.TypeAndValue.Pointer || param.Pointer || param.IsMove
+            || param.IsUnique || param.IsArrayView || !param.IsFatInterfaceValue()
+            || !IsCoreUniqueType(arg.TypeAndValue.TypeName) || NamesFixedArray(arg))
+            return false;
+        // `unique K` lends to a parent interface I too; the same interface borrows through get() already.
+        const std::string pointee = MangledGenericArgument(*this, arg.TypeAndValue.TypeName);
+        return !pointee.empty() && (IsInterfaceType(pointee)
+            ? pointee != param.TypeName && InterfaceInheritsFrom(pointee, param.TypeName)
+            : StructImplementsInterface(pointee, param.TypeName));
+}
+
+llvm::Value* LLVMBackend::BorrowCoreUniqueAsInterface(const NamedVariable& arg, const TypeAndValue& param)
+{
+        TypeAndValue rawParam;
+        rawParam.TypeName = MangledGenericArgument(*this, arg.TypeAndValue.TypeName);
+        rawParam.IsInterface = IsInterfaceType(rawParam.TypeName);
+        rawParam.Pointer = !rawParam.IsInterface;
+        llvm::Value* rawPointer = CreateCoreUniqueRawPointerCall(arg, rawParam, false);
+        if (rawParam.IsInterface) return ReboxInterfaceIfNeeded(rawPointer, rawParam.TypeName, param.TypeName);
+        return rawPointer == nullptr ? nullptr
+            : BuildInterfaceFatValue(GetOrCreateVTable(rawParam.TypeName, param.TypeName), rawPointer);
+}
+
 bool LLVMBackend::IsCoreUniqueToRawPointer(const NamedVariable& arg, const TypeAndValue& param) const
 {
-        if (arg.TypeAndValue.Pointer) return false;
+        if (arg.TypeAndValue.Pointer || NamesFixedArray(arg)) return false;
         // R5: a `unique T*` on a C++ class is std::unique_ptr<T>; it borrows to T* the same way.
         const std::string cxxPointee = CxxUniquePtrPointee(arg.TypeAndValue.TypeName);
         if (cxxPointee.empty() && (!IsCoreUniqueType(arg.TypeAndValue.TypeName)
@@ -19263,8 +19335,14 @@ llvm::Value* LLVMBackend::CreateCoreUniqueRawPointerCall(
             && !arg.TypeAndValue.IsAlias && !arg.FromOwningTempField;
         bool consumesCoreUnique = (arg.IsExplicitMove
             && (IsMoveOrCoreUniqueValue(param) || foreignCxxPointerSink)) || consumesUniqueTemporary;
+        // A join whose arms sit in temporaries hands them to a 'move' sink (a null arm has none).
+        if (!consumesCoreUnique && !calleeIsCxx && param.IsMove && arg.Storage == nullptr
+            && arg.TernaryTempAlreadyRegistered && arg.Primary != nullptr)
+            consumesCoreUnique = AdoptTernaryArmStructTemps(llvm::dyn_cast<llvm::PHINode>(arg.Primary));
         bool carriesTempUniqueField = JoinCarriesOwningTempUniqueField(arg.Primary)
             || (arg.FromOwningTempField && arg.OwningTempParent);
+        // The released pointer is the sink's now: the temporaries a join holds its arms in give it up.
+        if (consumesCoreUnique) AdoptTernaryArmTempsForSink(arg);
         if (consumesCoreUnique && !arg.CallerName.empty())
         {
             RecordNullSet(arg.CallerName);
@@ -19308,7 +19386,10 @@ llvm::Value* LLVMBackend::CreateCoreUniqueRawPointerCall(
             RegisterOwningTempUniqueField(result);
         // Keep the provenance link so a diagnostic can still name the source field.
         if (result != nullptr && arg.Primary != nullptr)
+        {
             coreUniqueGetterSource_[result] = arg.Primary;
+            if (!consumesCoreUnique) uniqueReadGetters_[arg.Primary] = result;
+        }
         // Tag the call itself (not a pointer ledger, which speculative parses can leave stale).
         if (auto* resultCall = llvm::dyn_cast_or_null<llvm::CallBase>(result))
             resultCall->setMetadata("cflat.core-unique.raw-read", llvm::MDNode::get(*context, {}));
@@ -19690,13 +19771,33 @@ bool LLVMBackend::IsBorrowingContainerElementSink(const std::string& functionNam
 
 bool LLVMBackend::IsProvenOwningNamedLocal(const NamedVariable& arg) const
 {
+        // A core unique<T> struct read is a unique owner, never a plain one (container borrows stay legal).
+        if (arg.TypeAndValue.IsUnique || IsCoreUniqueType(arg.TypeAndValue.TypeName)) return false;
+        if (!IsRawStoreOwningLocal(arg)) return false;
+        // A `unique T*` local is an owner with a DECLARED policy: it is the spelling the ruling
+        // keeps for "this object is owned here and the container borrows it", so a borrow-add
+        // from one is the sanctioned borrow-collection shape and stays legal. The written
+        // qualifier lives on the DECLARATION - a read hands out a plain pointer value.
+        if (const NamedVariable* decl = FindVariableByStorage(arg.Storage))
+            if (decl->TypeAndValue.IsUnique) return false;
+        return true;
+    }
+
+// The owning-local test the raw-store analysis uses: the same binding checks, but a `unique`
+// local passes too (it frees at scope exit exactly like a plain owner).
+bool LLVMBackend::IsRawStoreOwningLocal(const NamedVariable& arg) const
+{
         if (arg.IsExplicitMove || arg.TypeAndValue.IsMove) return false;
-        if (!arg.TypeAndValue.Pointer || arg.TypeAndValue.IsArrayView) return false;
-        if (arg.TypeAndValue.IsUnique) return false;
+        // A core unique<T> local is read as its struct: the tagged `get` is the pointer, so it passes.
+        const bool uniqueStruct = IsCoreUniqueType(arg.TypeAndValue.TypeName);
+        if ((!arg.TypeAndValue.Pointer && !uniqueStruct) || arg.TypeAndValue.IsArrayView) return false;
         if (arg.IsBorrowed || arg.IsAliasBorrow || arg.BorrowsOwnedElement) return false;
-        if (!arg.IsOwning) return false;
+        // A unique<T> struct always owns what it holds: a move in a branch that returned leaves the
+        // owning and moved-null marks as they were there, so the mark counts only in its own block.
+        if (!uniqueStruct && !arg.IsOwning) return false;
         // Not live any more: already transferred, or handed to an interface box.
-        if (arg.IsMoved || arg.ExplicitlyMovedNull || arg.MovedIntoInterface) return false;
+        const bool movedNull = uniqueStruct ? IsExplicitlyMovedNullHere(arg) : arg.ExplicitlyMovedNull;
+        if (arg.IsMoved || movedNull || arg.MovedIntoInterface) return false;
         // A NAMED local of this frame: an rvalue (`new B()`) has no name, a global/static has
         // non-alloca storage, and a parameter (borrowed or `move`) is the caller's business.
         if (arg.CallerName.empty() || !arg.FieldName.empty()) return false;
@@ -19704,14 +19805,7 @@ bool LLVMBackend::IsProvenOwningNamedLocal(const NamedVariable& arg) const
         if (arg.Storage == nullptr || !llvm::isa<llvm::AllocaInst>(arg.Storage)) return false;
         if (IsFunctionParameter(arg.CallerName)) return false;
         // The binding must still be the owning one the flags describe.
-        if (!IsVariableOwning(arg.CallerName)) return false;
-        // A `unique T*` local is an owner with a DECLARED policy: it is the spelling the ruling
-        // keeps for "this object is owned here and the container borrows it", so a borrow-add
-        // from one is the sanctioned borrow-collection shape and stays legal. The written
-        // qualifier lives on the DECLARATION - a read hands out a plain pointer value.
-        if (const NamedVariable* decl = FindVariableByStorage(arg.Storage))
-            if (decl->TypeAndValue.IsUnique) return false;
-
+        if (!uniqueStruct && !IsVariableOwning(arg.CallerName)) return false;
         return true;
     }
 
@@ -19749,6 +19843,8 @@ void LLVMBackend::RejectOwningLocalIntoBorrowingHelper(const std::string& functi
 {
         if (callee.Function == nullptr || paramIndex >= callee.Parameters.size()) return;
         if (callee.IsMethod && paramIndex == 0) return;
+        if (RecordUniqueLocalRawStoreArg(functionName, callee, paramIndex, arg)) return;
+        if (RecordConstructorRawStoreArg(functionName, callee, paramIndex, arg)) return;
         if (!IsBarePointerParameter(callee.Parameters[paramIndex])
             || !IsProvenOwningNamedLocal(arg)) return;
         auto llvmIndex = CFlatParameterLLVMIndex(callee, (unsigned)paramIndex);
@@ -19761,6 +19857,7 @@ void LLVMBackend::RejectOwningLocalIntoBorrowingHelper(const std::string& functi
                 sourceFileName, currentLine, currentColumn, nullptr, nullptr, nullptr,
                 !expectedError.empty() && expectedError != fileScopeExpectedError_
                     ? activeExpectScope_ : 0 });
+            RecordOwningLocalRawStoreArg(functionName, callee, paramIndex, *llvmIndex, arg);
             return;
         }
         const auto sinkSummary = BorrowingContainerSinkSummaryForParameter(
@@ -19773,6 +19870,7 @@ void LLVMBackend::RejectOwningLocalIntoBorrowingHelper(const std::string& functi
                 sourceFileName, currentLine, currentColumn, nullptr, nullptr, nullptr,
                 !expectedError.empty() && expectedError != fileScopeExpectedError_
                     ? activeExpectScope_ : 0 });
+            RecordOwningLocalRawStoreArg(functionName, callee, paramIndex, *llvmIndex, arg);
             return;
         }
         if (!sinkSummary.ReachesSink())
@@ -19780,6 +19878,7 @@ void LLVMBackend::RejectOwningLocalIntoBorrowingHelper(const std::string& functi
             if (sinkSummary.BudgetExhausted)
                 ReportBorrowingHelperDepthLimit(SpellFunctionSymbol(*this, functionName),
                     callee.Parameters[paramIndex].VariableName, arg.CallerName);
+            RecordOwningLocalRawStoreArg(functionName, callee, paramIndex, *llvmIndex, arg);
             return;
         }
         LogErrorMessage(

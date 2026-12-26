@@ -1,0 +1,7 @@
+// An `alias` return of a `unique T*` call result: the object dies when the callee returns, so the
+// borrow would dangle. Refused at the return.
+expect_error("cannot return an 'alias' value from the result of this call") {
+    class UqRetAlias { int v = 0; UqRetAlias(int a) { v = a; } };
+    unique UqRetAlias* uqAliasMake(int a) { return new UqRetAlias(a); }
+    alias UqRetAlias* uqAliasOwned() { return uqAliasMake(1); }
+}

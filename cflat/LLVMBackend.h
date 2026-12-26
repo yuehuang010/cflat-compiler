@@ -2618,6 +2618,12 @@ public:
         // `v = {}`, out of line and in place: MSVC would give each inline `v = {}` temporary its
         // own stack slot (1168 bytes) in the caller.
         LLVM_ATTRIBUTE_NOINLINE void Reset();
+        // What a selection, index, call or operator yields is not the `?.` place it started from.
+        void LeaveNullConditionalPlace()
+        {
+            IsNullConditionalOwningValue = false;
+            if (RarePtrs.engaged()) RarePtrs.mut().NullConditionalBorrowStorage = nullptr;
+        }
         LLVMBackend::TypeAndValue TypeAndValue;
         ColdField<LLVMBackend::TypeAndValue> OriginalArgumentType;
         // Monotonic local declaration order used for lifetime checks and cleanup order.
@@ -4232,6 +4238,7 @@ private:
      */
     bool JoinCarriesOwningTempUniqueField(const llvm::Value* value, int depth = 0) const;
 
+    bool BoxedJoinCarriesOwningTempUniqueField(llvm::Value* value, int depth = 0);
     bool JoinCarriesOwningTempRawPointerField(const llvm::Value* value, int depth = 0) const;
     bool JoinCarriesOwningTempRawPointerFieldAddress(const llvm::Value* value, int depth = 0) const;
 
@@ -4793,6 +4800,9 @@ private:
     using OperandSourceMap = llvm::ValueMap<llvm::Value*, NamedVariable>;
     std::shared_ptr<OperandSourceMap> operandSources_;
     llvm::ValueMap<llvm::Value*, llvm::Value*> armOwnedSlots_;  // entries drop with their value
+    // `mk()->self()` / `mk()->next`: the receiver temporaries a borrowed result (or field slot) reads from.
+    llvm::ValueMap<llvm::Value*, std::vector<PendingOwnedStructTemp>> borrowedResultReceivers_;
+    llvm::ValueMap<llvm::Value*, bool> testedReceiverTemps_;  // of those, the ones whose result was only tested
     OperandSourceMap& OperandSources()
     {
         if (!operandSources_) operandSources_ = std::make_shared<OperandSourceMap>();
@@ -4914,6 +4924,28 @@ private:
     // The method of a core unique<T> a call resolves to; null for any other call.
     const FunctionSymbol* CoreUniqueMethod(const llvm::CallBase* call) const;
 
+    // The raw-store half of the record below: one read of an owning local passed to a helper that
+    // may keep it (LLVMBackend_RawPointerStores.cpp). OuterStorage = locals that outlive the owner.
+    struct RawPointerStoreSite
+    {
+        llvm::WeakVH Argument;
+        const llvm::Value* Slot = nullptr;
+        bool UniqueSlot = false; // Slot is a core unique<T> struct, and Argument its `get`
+        const llvm::Value* OwnFlag = nullptr;
+        llvm::SmallPtrSet<const llvm::Value*, 8> OuterStorage;
+        std::string PlaceName;
+        bool IsConstructor = false;
+        bool InMainBody = false; // the program ends with this local: a global that keeps it is never read again
+    };
+    class RawPointerStoreAnalysis;
+    std::shared_ptr<RawPointerStoreAnalysis> rawPointerStores_;
+    // The way back of coreUniqueGetterSource_: struct read of a unique -> the `get` a callee was given.
+    std::unordered_map<const llvm::Value*, llvm::WeakVH> uniqueReadGetters_;
+    const llvm::Value* UniqueVariableReadBy(const llvm::Value* argument) const;
+    // On the scope-exit read of an owning local's slot (or its ~unique<T>), to tell it from an explicit release.
+    static constexpr const char* kScopeReleaseMetadata = "cflat.scope-release";
+    bool markScopeRelease_ = false;
+
     // A direct call whose owning-local argument must wait for a callee body emitted below it.
     // The answer is resolved after all direct bodies are complete.
     struct OwningLocalBorrowingHelperArg
@@ -4930,6 +4962,7 @@ private:
         const llvm::Value* FunctionPointerStorage = nullptr;
         const llvm::Function* IndirectTarget = nullptr;
         size_t Owner = 0;
+        std::shared_ptr<RawPointerStoreSite> RawStore;
     };
     std::vector<OwningLocalBorrowingHelperArg> owningLocalBorrowingHelperArgs_;
 
@@ -7238,6 +7271,10 @@ private:
         std::string type;  // "int", "string", etc.
     };
     EmptyFastMap<std::string, CompileTimeMacro> compileTimeMacros;
+    // > 0 while a generic value argument is bound: its literal-looking operands are not source literals.
+    int genericValueBindings_ = 0;
+    // > 0 while an unevaluated operand (sizeof, typeof) is lowered into a throwaway block.
+    int unevaluatedCodegenDepth_ = 0;
 
     // Fold-only view of file-scope `const` integer globals (see SetConstGlobalInt).
     EmptyFastMap<std::string, int64_t> constGlobalInts_;
@@ -7706,6 +7743,88 @@ private:
     };
     std::vector<ChainKeptRelease> chainKeptReleases_;
     void ResolveChainKeptReleases();
+    // Every raw pointer local, with what its scope-exit release answers to (Flag null: a `unique` local or a `move` parameter).
+    struct RawOwnerSlot
+    {
+        llvm::WeakVH Slot;
+        llvm::WeakVH Flag;
+        size_t Depth = 0;
+        bool Capture = false;       // a closure's capture: the closure body nulls it when it frees the block
+    };
+    std::vector<RawOwnerSlot> rawOwnerSlots_;
+    EmptyFastMap<const llvm::Value*, llvm::WeakVH> rawOwnerEscapeCounts_;   // slot -> its field-escape count
+    std::vector<llvm::WeakVH> deletedPointers_;                             // the pointer each `delete` frees
+    void NoteDeletedPointer(llvm::Value* pointer);
+    // A value the block of an owning local can be reached through.
+    struct BlockRef
+    {
+        const llvm::Value* Value = nullptr;
+        unsigned Level = 0;                         // loads left to the block; 0: the block itself
+        bool Named = false;                         // through another local, a call, a join or memory: not the owner itself
+        bool ByAddress = false;                     // through the owner's own address
+        const llvm::Value* Root = nullptr;          // level 1 and up: the local whose address the loads start from
+    };
+    // What a walk over a block's names knows of the module, built once per resolve.
+    struct BlockWalk
+    {
+        std::unordered_set<const llvm::Value*> Deleted;
+        std::unordered_set<const llvm::Value*> Leaving;
+        std::unordered_set<const llvm::Value*> GatedCleanups;
+        std::map<std::tuple<const llvm::Function*, unsigned, unsigned, int64_t>, bool> CalleeDeletes;
+        std::map<std::tuple<const llvm::Function*, unsigned, unsigned, int64_t>, bool> PlaceStores;
+        std::map<std::pair<const llvm::Function*, unsigned>, bool> ClosureDeletes;
+        // Per pointer local: the loads each store of it can reach. Absent store: any load of the local.
+        using LoadsOfStores = std::unordered_map<const llvm::Instruction*, std::vector<const llvm::LoadInst*>>;
+        std::unordered_map<const llvm::AllocaInst*, LoadsOfStores> Reads;
+        // The pointer reads through each struct field, per function.
+        using FieldKey = std::pair<const llvm::Type*, const llvm::Value*>;
+        std::unordered_map<const llvm::Function*, std::map<FieldKey, std::vector<const llvm::LoadInst*>>> FieldReads;
+        // One place that frees the block of an owner, if the comparison there says that it is this block.
+        struct Sink
+        {
+            const RawOwnerSlot* Owner = nullptr;
+            llvm::Instruction* At = nullptr;
+            const llvm::Value* Pointer = nullptr;       // compared right before `At`; null: see below
+            int Argument = -1;                          // the pointer at byte `Offset` of what this call argument names,
+            int64_t Offset = 0;
+            const llvm::Value* Root = nullptr;          // (read only when the argument points into this local)
+            llvm::Type* Env = nullptr;                  // (the closure's environment, and the capture in it)
+            unsigned Field = 0;
+            const llvm::Function* Body = nullptr;       // or the capture this closure body nulls during the call,
+            int Passed = -1;                            // where argument `Passed` is the closure (-1: the call runs it)
+        };
+        std::vector<Sink> Sinks;
+    };
+    // Marks the call just emitted that stored a block into the `unique` local `receiver`, which only borrows it.
+    void NoteBorrowingReset(const llvm::Value* receiver);
+    bool TakesPointerOver(const FunctionSymbol& symbol, const llvm::Function* callee, unsigned index) const;
+    // `Value` names the block after `Loads` reads; the last pointer is `Offset` bytes into what is read there.
+    struct PlaceName { const llvm::Value* Value; unsigned Loads; int64_t Offset; };
+    struct FreeSites
+    {
+        std::unordered_map<const llvm::BasicBlock*, const llvm::Instruction*> Frees; // the first one of each block
+        std::vector<const llvm::Instruction*> Cleared;
+        std::set<std::pair<const llvm::BasicBlock*, const llvm::BasicBlock*>> NullEdges;
+    };
+    bool MayStoreToPlace(BlockWalk& walk, const llvm::Function* callee, unsigned index, unsigned loads, int64_t offset);
+    bool StoreCoversPlace(const llvm::StoreInst* store, unsigned loads, int64_t offset) const;
+    bool CollectFreeSites(BlockWalk& walk, std::vector<PlaceName> names, FreeSites& sites);
+    static bool FreedBeforeCleared(const llvm::Function* body, const FreeSites& sites, bool always);
+    // The callee frees the block of argument `index` on every path that returns: the argument itself, or (level 1)
+    // the pointer at byte `offset` of what it names.
+    bool CalleeFreesBlock(BlockWalk& walk, const llvm::Function* callee, unsigned index, unsigned level, int64_t offset = 0);
+    bool ClosureMayDeleteCapture(BlockWalk& walk, const llvm::Function* body, unsigned field);
+    bool WalkMayDeleteBlock(BlockWalk& walk, std::vector<BlockRef> work, bool ofCapture);
+    const std::vector<const llvm::LoadInst*>* ReadsOfField(BlockWalk& walk, const llvm::Function* fn, const llvm::Value* address);
+    using ClosureCalls = std::vector<std::pair<const llvm::CallBase*, int>>;
+    bool OnlyCalledLocally(const llvm::Value* fat, ClosureCalls& calls, int depth = 0) const;
+    void CaptureSlotOwners(std::vector<RawOwnerSlot>& owners);
+    std::set<int64_t> PointersStoredInto(const llvm::AllocaInst* object, const llvm::Value* address) const;
+    static llvm::Type* RawOwnerPointerType(const RawOwnerSlot& owner);
+    static BlockWalk::LoadsOfStores LoadsReachedByStores(const llvm::AllocaInst* slot);
+    void FindAliasedReleases(BlockWalk& walk, const RawOwnerSlot& owner);
+    void EmitAliasedRelease(const BlockWalk::Sink& sink);
+    void ResolveAliasedReleases();
     // A value through which the block a chain stored into a holder can still be reached.
     struct HolderRef
     {
@@ -8161,6 +8280,15 @@ private:
      * pointer the callee reads out of it (or parks into it) that outlives the call counts too.
      */
     bool ParameterRetainsArgument(const llvm::Function* fn, unsigned argIndex, int depth = 0);
+
+    /*
+     * The two core helpers in cruntime.cb that move bytes without keeping or handing out a pointer:
+     * `__core_copy_chars` (text) and `__core_shift_slots` (elements inside one list buffer).
+     * Matched by the core library symbol, never by name alone: memcpy itself can copy an owned
+     * pointer out of a struct, and a user function may carry the same name.
+     */
+    enum class CoreByteMove { None, Chars, Slots };
+    CoreByteMove CoreByteMoveOf(const llvm::Function* fn) const;
     bool ClosureParameterMayEscape(const llvm::Function* fn, unsigned argIndex);
 
     /*
@@ -8228,12 +8356,24 @@ private:
 
     // Exact local-owner predicate shared by the direct add-site and helper call-site rules.
     bool IsProvenOwningNamedLocal(const NamedVariable& arg) const;
+    // The same binding test without the `unique` exclusion: only the raw-store analysis uses it.
+    bool IsRawStoreOwningLocal(const NamedVariable& arg) const;
     bool IsBarePointerParameter(const TypeAndValue& param) const;
     std::optional<unsigned> CFlatParameterLLVMIndex(const FunctionSymbol& sym,
                                                     unsigned paramIndex) const;
 
     void RejectOwningLocalIntoBorrowingHelper(const std::string& functionName,
         const FunctionSymbol& callee, size_t paramIndex, const NamedVariable& arg);
+    void RecordOwningLocalRawStoreArg(const std::string& functionName, const FunctionSymbol& callee,
+        size_t paramIndex, unsigned llvmIndex, const NamedVariable& arg);
+    // `new T(x)` passes only the value and the name of the local, and its constructor writes the new
+    // object in place. True when the call was such a constructor call and is dealt with.
+    bool RecordUniqueLocalRawStoreArg(const std::string& functionName, const FunctionSymbol& callee,
+                                      size_t paramIndex, const NamedVariable& arg);
+    bool RecordConstructorRawStoreArg(const std::string& functionName, const FunctionSymbol& callee,
+        size_t paramIndex, const NamedVariable& arg);
+    bool OwningLocalRawStoreRefuses(const OwningLocalBorrowingHelperArg& entry);
+    void ReportOwningLocalRawStore(const OwningLocalBorrowingHelperArg& entry);
 
     /*
      * Record every argument of the just-emitted call that reads a temp's `unique` field and lands
@@ -8677,6 +8817,16 @@ private:
     bool IsUniqueOwningCallResult(const TypeAndValue& result) const;
     // True when value IS the last unique owning call result, or loads its pointer back from the temp it was spilled to.
     bool ValueIsUniqueCallResult(llvm::Value* value) const;
+    void RegisterUniqueCallTempForFullExpr(llvm::Value* value);
+    // The value is only tested (a condition, a comparison, a store into a bool): what it owns, or the
+    // temporary it borrows from, is freed at the end of the full expression.
+    void RegisterTestedOwner(llvm::Value* value);
+    void RegisterTestedReceivers(llvm::Value* value);
+    void RegisterTestedJoinHome(llvm::Value* value, llvm::Value* home);
+    bool IsUnheldUniqueOwner(llvm::Value* value) const;
+    void NoteBorrowedReceiverTemp(llvm::Value* storage, llvm::Value* result, llvm::Value* resultSlot);
+    bool IsTestedReceiverTemp(llvm::Value* storage) const { return testedReceiverTemps_.count(storage) != 0; }
+    bool JoinArmsHeldInTemps(const llvm::Value* value) const;
 
     // Ledger a pointer value a `move` of a BORROWED source produced (see movedBorrowedPtrValues_).
     void RegisterMovedBorrowedPtrValue(llvm::Value* value, const std::string& originName);
@@ -9082,6 +9232,7 @@ private:
     // primitives, and moved/aliased locals are no-ops. Shared by EmitDestructorsForScope and the
     // `drop` statement so a value is released identically at scope exit and on explicit drop.
     void DropValue(const NamedVariable& namedVar);
+    void DropLocalAtScopeExit(const NamedVariable& namedVar);
 
     bool NeedsConditionalDropFlag(const NamedVariable& namedVar) const;
     void EnsureConditionalDropFlag(NamedVariable& namedVar, bool initiallyLive = true);
@@ -9447,6 +9598,22 @@ private:
     // Emits the marked checks once every body is complete: the escape, move and null analyses read the
     // bodies before that and must see a closure call's code pointer used as a callee only.
     void InsertClosureNullChecks();
+
+    // On a closure body whose env has the heap header: the index of its env argument.
+    static constexpr const char* kClosureEnvArgumentAttr = "cflat-closure-env";
+    void HoldRunningClosures();
+    // On the destructor of a closure value, in every module that is linked in.
+    static constexpr const char* kClosureDtorAttr = "cflat-closure-dtor";
+    struct ClosureHoldHelpers
+    {
+        llvm::Function* Open;
+        llvm::Function* OpenOnce;
+        llvm::Function* Close;
+        llvm::Function* Release;
+    };
+    ClosureHoldHelpers CreateClosureHoldHelpers(llvm::GlobalVariable* holdsVar, llvm::Function* openFn,
+                                                llvm::Function* closeFn, llvm::Function* releaseFn);
+    void EmitHeldClosureDtor(llvm::Function* dtorFn, llvm::Function* releaseFn);
 
     llvm::Function* GenerateClosureCaptureCleanup(const std::string& name, llvm::StructType* capTy,
         const std::vector<std::pair<unsigned, std::string>>& owningFields);
@@ -11988,6 +12155,22 @@ public:
      */
     bool InterfaceMethodContractConforms(const InterfaceMethod& method, const FunctionSymbol& sym) const;
 
+    /*
+     * Return-type identity for an interface contract: value type (aliases and primitive spellings
+     * resolved), pointer depth, view, simd shape and function type; `T?` is `T*`. Ownership words are not compared
+     * here; InterfaceMethodContractConforms and VerifyInterfaceMethodContract own them. A [winrt]
+     * class may return HResult<T> where the interface declares T (the WinRT thunk adapts it).
+     */
+    bool InterfaceReturnTypeMatches(const std::string& structName, const TypeAndValue& declaredRet,
+                                    const TypeAndValue& returnedRet) const;
+
+    // A class overload with the interface method's name and parameters but another return type.
+    const FunctionSymbol* FindInterfaceReturnMismatch(const std::string& structName,
+                                                      const InterfaceMethod& method) const;
+    std::string InterfaceReturnTypeText(const TypeAndValue& type) const;
+    void ReportInterfaceReturnMismatch(const std::string& structName, const std::string& ifaceName,
+                                       const InterfaceMethod& method, const FunctionSymbol& sym) const;
+
     void VerifyInterfaceMethodContract(const std::string& implName, const std::string& ifaceName,
                                        const InterfaceMethod& method, const FunctionSymbol& sym);
 
@@ -12159,8 +12342,18 @@ public:
     bool InterfaceParamConsumesByType(const TypeAndValue& t) const;
     bool IsRawPointerToCoreUnique(const NamedVariable& arg, const TypeAndValue& param) const;
     bool IsCoreUniqueToRawPointer(const NamedVariable& arg, const TypeAndValue& param) const;
+    // A whole `unique<T>[N]`, or a row `g[1]` of a `unique<T>[N][M]`: its type name is the element's,
+    // but the value is the address of element 0, so nothing may unwrap it like one unique value.
+    static bool NamesFixedArray(const NamedVariable& nv)
+    {
+        return !nv.TypeAndValue.Pointer && (nv.TypeAndValue.ConstArraySize != 0
+            || (nv.BaseType != nullptr && nv.BaseType->isArrayTy()));
+    }
     // A by-value interface parameter fed a unique<C> value whose C implements it: the box holds the owned C.
     bool IsCoreUniqueToImplementor(const NamedVariable& arg, const TypeAndValue& param) const;
+    // The same value lent to a PLAIN by-value interface parameter: the box borrows, the owner keeps C.
+    bool IsCoreUniqueToInterfaceBorrow(const NamedVariable& arg, const TypeAndValue& param) const;
+    llvm::Value* BorrowCoreUniqueAsInterface(const NamedVariable& arg, const TypeAndValue& param);
     // Releases that C and boxes it, for an interface or `unique <interface>` sink.
     llvm::Value* BoxCoreUniqueImplementor(const NamedVariable& arg, const TypeAndValue& param);
     // Call just before `place` is emptied: its loads in this block carry the object out.
@@ -12574,6 +12767,7 @@ public:
 
     // Returns true if the given constant is a pooled string literal (length known at compile time).
     bool IsStringLiteralConstant(llvm::Constant* c) const;
+    bool IsStringLiteralOffset(llvm::Value* value) const;
 
     /*
      * A string LITERAL is a 'const char*'; it is NOT a pointer to a struct. Storing one into a
@@ -12593,7 +12787,9 @@ public:
                                                    const NamedVariable& sourceNV,
                                                    llvm::Value* value,
                                                    const std::string& action,
-                                                   const std::string& destination) const;
+                                                   const std::string& destination,
+                                                   bool concatOperand = false,
+                                                   bool genericPointee = false) const;
 
     // Reject a pointer-shaped value stored as a numeric primitive; bool remains a null test.
     bool IsImplicitPointerToNumber(const TypeAndValue& destTV,
@@ -13509,6 +13705,33 @@ public:
                                   bool leftIsUnsigned, bool rightIsUnsigned);
 
     // Shared diagnostic for syntax-folded and LLVM constant integer operands.
+    // A LITERAL zero divisor on a variable dividend (`x / 0`): refused like '10 / 0'. A named constant
+    // is not judged, its guard may be an early return. True when refused (the caller returns nullptr).
+    bool RejectConstantZeroDivisor(Operation op, llvm::Value* left, llvm::Value* right) const;
+    // Set while a binary '/' or '%' whose operands are literal text (`10 / 0`) is built: master
+    // refuses that even in an arm a constant condition does not take, so it stays refused there.
+    bool pureLiteralDivide_ = false;
+    // Set while a '/', '%', '/=' or '%=' whose divisor is literal text is built.
+    bool literalDivisor_ = false;
+    // Set while a division whose operands are not all literal text is built inside a generic instance:
+    // the divisor may name a type parameter (`sizeof(T) - 4`), so a zero here is not judged in the body.
+    bool typeDependentDivide_ = false;
+    // Operand text made only of digits, spaces, parentheses and arithmetic operators (`10`, `(0)`).
+    static bool IsLiteralOperandText(const std::string& text);
+    // Counts the arms that a constant condition does not take (`if (Z != 0) {...}`, `?:`, `&&`, `||`,
+    // loop bodies). A division or index there never runs, so its compile-time refusal is not raised.
+    int constantDeadArmDepth_ = 0;
+    struct ConstantDeadArmScope
+    {
+        LLVMBackend* compiler;
+        bool active;
+        ConstantDeadArmScope(LLVMBackend* c, bool dead) : compiler(c), active(dead)
+        { if (active) ++compiler->constantDeadArmDepth_; }
+        ~ConstantDeadArmScope() { if (active) --compiler->constantDeadArmDepth_; }
+    };
+    bool IsConstantDeadPosition() const { return constantDeadArmDepth_ > 0; }
+    // A division or modulo that a dead arm never runs: its zero-divisor refusal is not raised.
+    bool DeadDivisionExempt(Operation op) const;
     bool CheckUndefinedConstantIntegerOperation(Operation op,
         const llvm::APInt& leftValue, unsigned leftBits, bool leftIsUnsigned,
         const llvm::APInt& rightValue, unsigned rightBits, bool rightIsUnsigned,
@@ -13601,6 +13824,16 @@ public:
     /// </summary>
     llvm::Value* CoerceToBoolCondition(llvm::Value* cond, bool allowOperatorBool = true,
                                        antlr4::ParserRuleContext* sourceContext = nullptr);
+    // Set only while a '??' left operand is tested: a struct there is never null, so the refusal names '??'.
+    bool testingNullCoalesceLhs_ = false;
+    struct NullCoalesceTestScope
+    {
+        LLVMBackend* backend;
+        bool saved;
+        explicit NullCoalesceTestScope(LLVMBackend* b) : backend(b), saved(b->testingNullCoalesceLhs_)
+        { b->testingNullCoalesceLhs_ = true; }
+        ~NullCoalesceTestScope() { backend->testingNullCoalesceLhs_ = saved; }
+    };
     bool HasOperatorBoolForType(llvm::Type* type) const;
     std::string OperatorBoolFunctionNameForType(llvm::Type* type) const;
     std::vector<std::string> VisibleOperatorFunctionKeys(
@@ -15005,6 +15238,8 @@ public:
     // Set only while CreateOverloadedFunctionCall re-ranks a set no candidate matched without a
     // conversion: ComputeOverloadFunction then scores a native converting ctor as a user conversion.
     bool nativeConvertingCtorArgs_ = false;
+    // Set while an implicit converting constructor is probed: one conversion only, as for a raw `C*`.
+    bool noUniqueInterfaceBorrow_ = false;
     // A native struct with a constructor taking one or more parameters (not its copy ctor).
     bool HasNativeConvertingCtorCandidate(const std::string& typeName);
     // A native converting ctor of typeName whose one parameter is classType (or its C++ base).
@@ -15471,6 +15706,27 @@ public:
         auto* slot = llvm::dyn_cast_or_null<llvm::AllocaInst>(value);
         return slot != nullptr && slot->getMetadata("cflat.cxx.nc.temp") != nullptr;
     }
+    // The address `p?.c` joined for a C++ class field: the live field, or the default object for null.
+    static bool IsNullConditionalPlace(const llvm::Value* value)
+    {
+        const auto* phi = llvm::dyn_cast_or_null<llvm::PHINode>(value);
+        return phi != nullptr && phi->getMetadata("cflat.cxx.nc.place") != nullptr;
+    }
+    // The `p?.c` place `address` is, or is a member or element of; else null.
+    static llvm::PHINode* NullConditionalPlaceOf(llvm::Value* address)
+    {
+        while (auto* member = llvm::dyn_cast_or_null<llvm::GEPOperator>(address))
+            address = member->getPointerOperand();
+        return IsNullConditionalPlace(address) ? llvm::cast<llvm::PHINode>(address) : nullptr;
+    }
+    static void MarkNullConditionalPlace(llvm::PHINode* place)
+    {
+        place->setMetadata("cflat.cxx.nc.place", llvm::MDNode::get(place->getContext(), {}));
+    }
+    // Why a class without a usable copy constructor is not copied out of such a place; else empty.
+    std::string NullConditionalCopyRefusal(const std::string& typeName, const llvm::Value* source) const;
+    // Reports that text; false when there is none.
+    bool RefuseNullConditionalCopy(const std::string& typeName, const llvm::Value* source) const;
     void MarkNullConditionalCallTemp(llvm::AllocaInst* slot)
     {
         slot->setMetadata("cflat.cxx.nc.temp", llvm::MDNode::get(slot->getContext(), {}));

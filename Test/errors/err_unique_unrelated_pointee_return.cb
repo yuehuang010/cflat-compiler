@@ -1,0 +1,7 @@
+// `return new B(..)` from a function returning `unique A*` with unrelated classes A and B: refused
+// like the declaration form.
+expect_error("implicitly: the pointee types differ") {
+    class UqRetA { int v = 0; UqRetA(int a) { v = a; } };
+    class UqRetB { int v = 0; UqRetB(int a) { v = a; } };
+    unique UqRetA* uqRetUnrelated() { return new UqRetB(1); }
+}

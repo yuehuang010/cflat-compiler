@@ -55,9 +55,15 @@ struct Random
         return v ^ (v >> 63);
     }
 
-    // Pseudo-random integer in [min, max] inclusive.
+    // Pseudo-random integer in [min, max] inclusive. An inverted range is a program bug: report
+    // and abort. The range is computed in i64, so INT_MIN..INT_MAX gives 2^32 and cannot be 0.
     int nextInt(int min, int max)
     {
+        if (max < min)
+        {
+            fprintf(__std_iob(2), "Random.nextInt: max (%d) is less than min (%d).\n", max, min);
+            abort();
+        }
         i64 range = (i64)max - (i64)min + 1;
         i64 value = (i64)min + next() % range;
         return (int)value;

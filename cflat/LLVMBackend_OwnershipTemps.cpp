@@ -825,6 +825,28 @@ bool LLVMBackend::JoinCarriesOwningTempUniqueField(const llvm::Value* value, int
         return false;
     }
 
+bool LLVMBackend::BoxedJoinCarriesOwningTempUniqueField(llvm::Value* value, int depth)
+{
+        if (value == nullptr || depth > kMaxJoinArmDepth || IsMovedOutPtrValue(value)) return false;
+        if (auto* phi = llvm::dyn_cast<llvm::PHINode>(value))
+        {
+            for (unsigned i = 0; i < phi->getNumIncomingValues(); i++)
+                if (BoxedJoinCarriesOwningTempUniqueField(phi->getIncomingValue(i), depth + 1)) return true;
+            return false;
+        }
+        if (const NullCoalesceJoin* join = FindNullCoalesceJoin(value))
+        {
+            for (const auto& arm : join->Arms)
+                if (BoxedJoinCarriesOwningTempUniqueField(arm.Value, depth + 1)) return true;
+            return false;
+        }
+        // An interface value holds its object in slot 1.
+        if (auto* box = llvm::dyn_cast<llvm::InsertValueInst>(value))
+            return box->getNumIndices() == 1 && box->getIndices()[0] == 1
+                && BoxedJoinCarriesOwningTempUniqueField(box->getInsertedValueOperand(), depth + 1);
+        return JoinCarriesOwningTempUniqueField(value, depth + 1);
+    }
+
 bool LLVMBackend::JoinCarriesOwningTempRawPointerField(const llvm::Value* value, int depth) const
 {
         if (value == nullptr || depth > kMaxJoinArmDepth) return false;
@@ -2059,6 +2081,7 @@ void LLVMBackend::SetVariableRefCountStorage(const std::string& varName, llvm::V
             if (it != nullptr)
             {
                 (*it).RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::RefCountStorage, refStorage);
+                if (refStorage != nullptr) rawOwnerEscapeCounts_[(*it).Storage] = refStorage;
                 return;
             }
         }
@@ -3790,6 +3813,7 @@ bool LLVMBackend::CollectOrphanCopySlots(const llvm::AllocaInst* owner, const ll
 
 void LLVMBackend::ResolveOwnedReleaseGates()
 {
+        ResolveAliasedReleases();
         ResolveChainKeptReleases();
         // '??' fallback owners first: a bound owner is released only when no copy of its declared
         // pointer escapes (a return, a store, a retaining callee). Otherwise it stays leaked.
@@ -4927,6 +4951,855 @@ void LLVMBackend::EmitWithheldRelease(llvm::IRBuilderBase& at, llvm::Value* ownF
         at.CreateStore(kept, ownFlag)->setMetadata("cflat.release-withheld", llvm::MDNode::get(*context, {}));
 }
 
+void LLVMBackend::NoteDeletedPointer(llvm::Value* pointer)
+{
+        if (llvm::isa<llvm::Instruction>(pointer) && pointer->getType()->isPointerTy())
+            deletedPointers_.emplace_back(pointer);
+}
+
+void LLVMBackend::NoteBorrowingReset(const llvm::Value* receiver)
+{
+        llvm::BasicBlock* block = builder->GetInsertBlock();
+        if (block == nullptr || receiver == nullptr) return;
+        for (llvm::Instruction& made : llvm::reverse(*block))
+            if (auto* call = llvm::dyn_cast<llvm::CallInst>(&made);
+                call != nullptr && call->arg_size() >= 2 && call->getArgOperand(0) == receiver)
+            {
+                call->setMetadata("cflat.borrowing-reset", llvm::MDNode::get(*context, {}));
+                return;
+            }
+}
+
+static bool IsFreeingCallee(const llvm::Function* callee)
+{
+        const llvm::StringRef name = callee->getName();
+        return name == "free" || name.starts_with("_operator delete") || name.starts_with("__cflat_opdelete");
+}
+
+// The closure body and capture index an address inside a new closure environment belongs to.
+static const llvm::Function* CapturingClosure(const llvm::Value* address, const llvm::Value*& env, unsigned& field)
+{
+        const auto* step = llvm::dyn_cast<llvm::GetElementPtrInst>(address);
+        auto* record = step == nullptr ? nullptr : llvm::dyn_cast<llvm::StructType>(step->getSourceElementType());
+        if (record == nullptr || !record->hasName() || !record->getName().starts_with("__closure_")
+            || step->getNumIndices() != 2 || !llvm::isa<llvm::ConstantInt>(step->getOperand(2))) return nullptr;
+        field = static_cast<unsigned>(llvm::cast<llvm::ConstantInt>(step->getOperand(2))->getZExtValue());
+        // The environment pointer is masked (inttoptr, and, ptrtoint) before it is addressed.
+        env = step->getPointerOperand();
+        while (const auto* op = llvm::dyn_cast<llvm::Instruction>(env))
+        {
+            if (!llvm::isa<llvm::IntToPtrInst, llvm::PtrToIntInst>(op) && op->getOpcode() != llvm::Instruction::And) break;
+            env = op->getOperand(0);
+        }
+        for (const llvm::User* use : env->users())
+        {
+            const auto* fat = llvm::dyn_cast<llvm::InsertValueInst>(use);
+            if (fat == nullptr || fat->getInsertedValueOperand() != env) continue;
+            const llvm::Value* code = llvm::FindInsertedValue(const_cast<llvm::Value*>(fat->getAggregateOperand()), { 0u });
+            const auto* body = code == nullptr ? nullptr : llvm::dyn_cast<llvm::Function>(code->stripPointerCasts());
+            if (body == nullptr) return nullptr;
+            env = fat;
+            return body;
+        }
+        return nullptr;
+}
+
+/*
+ * The calls that can run a new closure `fat` while its environment is alive: direct ones, and calls that pass
+ * it by value to a readable callee that only calls it. False when it goes anywhere else (kept, copied, returned).
+ */
+bool LLVMBackend::OnlyCalledLocally(const llvm::Value* fat, ClosureCalls& calls, int depth) const
+{
+        std::vector<const llvm::Value*> work{ fat };
+        std::unordered_set<const llvm::Value*> seen{ fat };
+        auto push = [&](const llvm::Value* value) { if (seen.insert(value).second) work.push_back(value); };
+        for (size_t i = 0; i < work.size(); i++)
+        {
+            if (work.size() > 256) return false;
+            for (const llvm::Use& edge : work[i]->uses())
+            {
+                const auto* use = llvm::dyn_cast<llvm::Instruction>(edge.getUser());
+                if (use == nullptr) return false;
+                if (const auto* store = llvm::dyn_cast<llvm::StoreInst>(use))
+                {
+                    if (store->getPointerOperand() == work[i]) continue;
+                    if (!llvm::isa<llvm::AllocaInst>(store->getPointerOperand())) return false;
+                    push(store->getPointerOperand());
+                }
+                else if (const auto* call = llvm::dyn_cast<llvm::CallBase>(use))
+                {
+                    const llvm::Function* callee = call->getCalledFunction();
+                    if (callee == nullptr)
+                    {
+                        // Called with its own environment last, or handed to somebody else's closure.
+                        if (call->isCallee(&edge)) continue;
+                        if (!call->isArgOperand(&edge) || call->getArgOperandNo(&edge) + 1 != call->arg_size()
+                            || !work[i]->getType()->isPointerTy()) return false;
+                        calls.push_back({ call, -1 });
+                    }
+                    else if (llvm::isa<llvm::IntrinsicInst>(call)) continue;
+                    // A copy has an environment of its own: its calls are watched the same way, but only from here.
+                    else if (callee->getName().starts_with("__closure_fat_ptr.copy")) { if (depth > 0) return false; push(call); }
+                    // A callee that ends the closure ends its environment before the call returns.
+                    else if (callee->getName().starts_with("__closure_fat_ptr.dtor")) { if (depth > 0) return false; }
+                    else
+                    {
+                        ClosureCalls inner;
+                        const unsigned index = call->isArgOperand(&edge) ? call->getArgOperandNo(&edge) : callee->arg_size();
+                        if (depth > 3 || index >= callee->arg_size() || work[i]->getType()->isPointerTy()
+                            || !FunctionBodyIsComplete(callee)
+                            || !OnlyCalledLocally(callee->getArg(index), inner, depth + 1)) return false;
+                        calls.push_back({ call, static_cast<int>(index) });
+                    }
+                }
+                else if (llvm::isa<llvm::LoadInst, llvm::ExtractValueInst, llvm::PtrToIntInst, llvm::IntToPtrInst>(use)
+                    || use->getOpcode() == llvm::Instruction::And) push(use);
+                else if (!llvm::isa<llvm::ICmpInst>(use)) return false;
+            }
+        }
+        return true;
+}
+
+// Argument `index` of the call binds a `move T*` parameter. A leading result slot has no parameter of its own,
+// and a pointer parameter may be followed by its array count.
+bool LLVMBackend::TakesPointerOver(const FunctionSymbol& symbol, const llvm::Function* callee, unsigned index) const
+{
+        unsigned at = callee->arg_size() > 0 && callee->hasParamAttribute(0, llvm::Attribute::StructRet) ? 1u : 0u;
+        for (const auto& parameter : symbol.Parameters)
+        {
+            if (at == index) return parameter.IsMove && parameter.Pointer;
+            if (at > index) return false;
+            at += ParameterCarriesRawArrayCount(parameter) ? 2u : 1u;
+        }
+        return false;
+}
+
+/*
+ * Whether any function the block reaches may free it. One walk over every body on the way, so recursive
+ * callees need no special case. A `T**` whose target is assigned again owns what it now names: not a delete.
+ */
+bool LLVMBackend::WalkMayDeleteBlock(BlockWalk& walk, std::vector<BlockRef> work, bool ofCapture)
+{
+        llvm::DenseSet<std::pair<const llvm::Value*, unsigned>> seen;
+        bool deleted = false;
+        auto push = [&](const llvm::Value* value, unsigned level) {
+            if (level <= 4 && seen.insert({ value, level }).second) work.push_back({ value, level });
+        };
+        for (const BlockRef& root : work) seen.insert({ root.Value, root.Level });
+        for (size_t i = 0; i < work.size(); i++)
+        {
+            // Too large to answer: the release stays as it is today.
+            if (work.size() > 20000) return false;
+            const llvm::Value* node = work[i].Value;
+            const unsigned level = work[i].Level;
+            if (level == 0 && walk.Deleted.contains(node)) deleted = true;
+            for (const llvm::Use& edge : node->uses())
+            {
+                const llvm::User* use = edge.getUser();
+                if (const auto* read = llvm::dyn_cast<llvm::LoadInst>(use))
+                {
+                    if (level > 0 && !walk.GatedCleanups.contains(read)
+                        && (level > 1 || read->getType()->isPointerTy())) push(read, level - 1);
+                }
+                else if (const auto* store = llvm::dyn_cast<llvm::StoreInst>(use))
+                {
+                    if (store->getValueOperand() != node)
+                    {
+                        // A closure's `move` nulls its capture: the enclosing local never sees that.
+                        if (level == 1 && !llvm::isa<llvm::AllocaInst>(AddressedObject(node))
+                            && !(ofCapture && llvm::isa<llvm::ConstantPointerNull>(store->getValueOperand()))) return false;
+                        continue;
+                    }
+                    const llvm::Value* object = AddressedObject(store->getPointerOperand());
+                    const llvm::Value* env = nullptr;
+                    unsigned field = 0;
+                    if (llvm::isa<llvm::AllocaInst>(object)) push(object, level + 1);
+                    else if (level == 0)
+                        if (const auto* body = CapturingClosure(store->getPointerOperand(), env, field))
+                            deleted |= ClosureMayDeleteCapture(walk, body, field);
+                }
+                else if (llvm::isa<llvm::GetElementPtrInst>(use))
+                {
+                    const auto* step = llvm::cast<llvm::GetElementPtrInst>(use);
+                    if (level > 0 || step->hasAllZeroIndices()) push(step, level);
+                }
+                else if (llvm::isa<llvm::SelectInst, llvm::PHINode>(use)) push(use, level);
+                else if (const auto* call = llvm::dyn_cast<llvm::CallBase>(use))
+                {
+                    const llvm::Function* callee = call->getCalledFunction();
+                    if (callee == nullptr || callee->isIntrinsic() || !call->isArgOperand(&edge)) continue;
+                    const unsigned index = call->getArgOperandNo(&edge);
+                    if (IsFreeingCallee(callee)) { deleted |= level == 0; continue; }
+                    const auto* symbol = FindSymbolForFunction(callee);
+                    if (symbol == nullptr || symbol->IsCxx) continue;
+                    if (level == 0 && TakesPointerOver(*symbol, callee, index)) { deleted = true; continue; }
+                    // Core bodies are only present on a cold cache, so they are never read.
+                    if (symbol->IsCoreLibraryFunction || index >= callee->arg_size() || !FunctionBodyIsComplete(callee)) continue;
+                    push(callee->getArg(index), level);
+                    if (level == 0 && call->getType()->isPointerTy() && !symbol->ReturnsFreshOnly) push(call, 0);
+                }
+            }
+        }
+        return deleted;
+}
+
+// Whether the callee may store to the place `loads` reads away from the block: another block (or null) is there then.
+// One walk over every body on the way, so recursive callees need no special case.
+bool LLVMBackend::MayStoreToPlace(BlockWalk& walk, const llvm::Function* callee, unsigned index, unsigned loads, int64_t offset)
+{
+        auto [known, first] = walk.PlaceStores.try_emplace({ callee, index, loads, offset }, true);
+        if (!first) return known->second;
+        std::vector<PlaceName> names;
+        std::set<std::tuple<const llvm::Value*, unsigned, int64_t>> seen;
+        auto push = [&](const llvm::Value* value, unsigned reads, int64_t at) {
+            if (seen.insert({ value, reads, at }).second) names.push_back({ value, reads, at });
+        };
+        // False: the body cannot be read. A core method only writes its own object.
+        auto enter = [&](const llvm::Function* target, unsigned passed, unsigned reads, int64_t at) {
+            const auto* symbol = target == nullptr ? nullptr : FindSymbolForFunction(target);
+            if (symbol != nullptr && symbol->IsCoreLibraryFunction)
+            {
+                const auto* self = passed != 0 || symbol->Parameters.empty() ? nullptr : FindDataStructure(symbol->Parameters[0].TypeName);
+                return at < 0 || (self != nullptr && self->StructType != nullptr && self->StructType->isSized()
+                    && static_cast<uint64_t>(at) >= module->getDataLayout().getTypeAllocSize(self->StructType).getFixedValue());
+            }
+            if (symbol == nullptr || symbol->IsCxx || passed >= target->arg_size() || !FunctionBodyIsComplete(target)) return at < 0;
+            push(target->getArg(passed), reads, at);
+            return true;
+        };
+        if (!enter(callee, index, loads, offset)) return true;
+        for (size_t i = 0; i < names.size(); i++)
+        {
+            if (names.size() > 5000) return true;
+            const auto [node, reads, at] = names[i];
+            for (const llvm::Use& edge : node->uses())
+            {
+                const llvm::User* use = edge.getUser();
+                if (const auto* read = llvm::dyn_cast<llvm::LoadInst>(use))
+                {
+                    if (reads > 1 && read->getType()->isPointerTy()) push(read, reads - 1, at);
+                }
+                else if (const auto* step = llvm::dyn_cast<llvm::GetElementPtrInst>(use))
+                {
+                    llvm::APInt moved(64, 0);
+                    if (reads > 1 || !step->accumulateConstantOffset(module->getDataLayout(), moved)) return true;
+                    push(step, 1, at - moved.getSExtValue());
+                }
+                else if (const auto* store = llvm::dyn_cast<llvm::StoreInst>(use))
+                {
+                    const auto* slot = llvm::dyn_cast<llvm::AllocaInst>(store->getPointerOperand());
+                    if (store->getValueOperand() != node)
+                    {
+                        if (slot == nullptr && StoreCoversPlace(store, reads, at)) return true;
+                    }
+                    else if (slot != nullptr && OnlyStoredValue(slot) == node) push(slot, reads + 1, at);
+                    else return true;
+                }
+                else if (const auto* call = llvm::dyn_cast<llvm::CallBase>(use))
+                {
+                    const llvm::Function* target = call->getCalledFunction();
+                    if (const auto* copy = llvm::dyn_cast<llvm::MemIntrinsic>(call))
+                    {
+                        if (copy->getRawDest() == node && !llvm::isa<llvm::AllocaInst>(node) && at >= 0) return true;
+                        continue;
+                    }
+                    if ((target != nullptr && (target->isIntrinsic() || IsFreeingCallee(target))) || !call->isArgOperand(&edge)) continue;
+                    if (!enter(target, call->getArgOperandNo(&edge), reads, at)) return true;
+                }
+                else if (!llvm::isa<llvm::ICmpInst>(use)) return true;
+            }
+        }
+        return walk.PlaceStores[{ callee, index, loads, offset }] = false;
+}
+
+bool LLVMBackend::StoreCoversPlace(const llvm::StoreInst* store, unsigned loads, int64_t offset) const
+{
+        const auto size = module->getDataLayout().getTypeStoreSize(store->getValueOperand()->getType()).getFixedValue();
+        return loads > 1 || (loads == 1 && offset >= 0 && static_cast<uint64_t>(offset) < size);
+}
+
+// The places in one body that free the block, and those that null the pointer to it. False: another block may be put there.
+bool LLVMBackend::CollectFreeSites(BlockWalk& walk, std::vector<PlaceName> names, FreeSites& sites)
+{
+        // A value read and freed in one block counts from the read: passing it on by `move` nulls the place in between.
+        auto freed = [&](const llvm::Instruction* at, const llvm::Value* pointer) {
+            const auto* read = llvm::dyn_cast<llvm::LoadInst>(pointer);
+            if (read != nullptr && read->getParent() == at->getParent() && read->comesBefore(at)) at = read;
+            auto [it, first] = sites.Frees.try_emplace(at->getParent(), at);
+            if (!first && at->comesBefore(it->second)) it->second = at;
+        };
+        for (size_t i = 0; i < names.size(); i++)
+        {
+            if (names.size() > 1000) return false;
+            const auto [node, loads, at] = names[i];
+            if (loads == 0 && walk.Deleted.contains(node))
+                if (const auto* inst = llvm::dyn_cast<llvm::Instruction>(node)) freed(inst, node);
+            const bool byAddress = loads > 0 && !llvm::isa<llvm::AllocaInst>(node);
+            for (const llvm::Use& edge : node->uses())
+            {
+                const llvm::User* use = edge.getUser();
+                if (const auto* read = llvm::dyn_cast<llvm::LoadInst>(use))
+                {
+                    // Through a local first: the offset is into what the last pointer names.
+                    if (loads > 1 && read->getType()->isPointerTy()) names.push_back({ read, loads - 1, at });
+                    else if (loads == 1 && at == 0 && read->getType()->isPointerTy()) names.push_back({ read, 0, 0 });
+                }
+                else if (const auto* step = llvm::dyn_cast<llvm::GetElementPtrInst>(use))
+                {
+                    llvm::APInt moved(64, 0);
+                    // A place that cannot be told from its neighbours may be written through this address.
+                    if (byAddress && (loads > 1 || !step->accumulateConstantOffset(module->getDataLayout(), moved))) return false;
+                    moved = 0;
+                    if (loads == 1 && step->getPointerOperand() == node && !llvm::isa<llvm::AllocaInst>(node)
+                        && step->accumulateConstantOffset(module->getDataLayout(), moved))
+                        names.push_back({ step, 1, at - moved.getSExtValue() });
+                }
+                else if (const auto* store = llvm::dyn_cast<llvm::StoreInst>(use))
+                {
+                    if (store->getValueOperand() != node)
+                    {
+                        // `*p = other`: the caller's pointer names another block afterwards.
+                        if (llvm::isa<llvm::AllocaInst>(node) || !StoreCoversPlace(store, loads, at)) continue;
+                        if (loads != 1 || at != 0 || !llvm::isa<llvm::ConstantPointerNull>(store->getValueOperand())) return false;
+                        sites.Cleared.push_back(store);
+                        continue;
+                    }
+                    const auto* slot = llvm::dyn_cast<llvm::AllocaInst>(store->getPointerOperand());
+                    if (slot != nullptr && OnlyStoredValue(slot) == node) names.push_back({ slot, loads + 1, at });
+                    else if (loads > 0) return false;
+                }
+                else if (const auto* test = llvm::dyn_cast<llvm::ICmpInst>(use))
+                {
+                    if (!test->isEquality() || !llvm::isa<llvm::ConstantPointerNull>(test->getOperand(1))) continue;
+                    for (const llvm::User* reader : test->users())
+                        if (const auto* branch = llvm::dyn_cast<llvm::BranchInst>(reader); branch != nullptr && branch->isConditional())
+                            sites.NullEdges.insert({ branch->getParent(),
+                                branch->getSuccessor(test->getPredicate() == llvm::ICmpInst::ICMP_EQ ? 0 : 1) });
+                }
+                else if (const auto* call = llvm::dyn_cast<llvm::CallBase>(use))
+                {
+                    const llvm::Function* target = call->getCalledFunction();
+                    if (const auto* copy = llvm::dyn_cast<llvm::MemIntrinsic>(call); copy != nullptr && byAddress
+                        && copy->getRawDest() == node && at >= 0) return false;
+                    if ((target != nullptr && target->isIntrinsic()) || !call->isArgOperand(&edge)) continue;
+                    if (target == nullptr)
+                    {
+                        if (byAddress && at >= 0) return false;
+                        continue;
+                    }
+                    const unsigned passed = call->getArgOperandNo(&edge);
+                    if (loads == 0 && IsFreeingCallee(target)) { freed(call, node); continue; }
+                    if (IsFreeingCallee(target)) continue;
+                    if (CalleeFreesBlock(walk, target, passed, loads, at)) freed(call, node);
+                    else if (byAddress && MayStoreToPlace(walk, target, passed, loads, at)) return false;
+                    std::set<unsigned> returned;
+                    if (loads == 0 && call->getType()->isPointerTy() && ReturnsOnlyItsArguments(target, returned, 0)
+                        && returned == std::set<unsigned>{ passed }) names.push_back({ call, 0, 0 });
+                }
+                else if (loads > 0 && !llvm::isa<llvm::ReturnInst>(use)) return false;
+            }
+        }
+        return true;
+}
+
+// No path nulls the pointer while the block still lives, and with `always` none returns without freeing it.
+bool LLVMBackend::FreedBeforeCleared(const llvm::Function* body, const FreeSites& sites, bool always)
+{
+        std::vector<const llvm::BasicBlock*> work{ &body->getEntryBlock() };
+        std::unordered_set<const llvm::BasicBlock*> seen{ work[0] };
+        for (size_t i = 0; i < work.size(); i++)
+        {
+            auto free = sites.Frees.find(work[i]);
+            for (const llvm::Instruction* cleared : sites.Cleared)
+                if (cleared->getParent() == work[i] && (free == sites.Frees.end() || cleared->comesBefore(free->second))) return false;
+            if (free != sites.Frees.end()) continue;
+            if (always && llvm::isa<llvm::ReturnInst>(work[i]->getTerminator())) return false;
+            for (const llvm::BasicBlock* next : llvm::successors(work[i]))
+                if (!sites.NullEdges.contains({ work[i], next }) && seen.insert(next).second) work.push_back(next);
+        }
+        return true;
+}
+
+bool LLVMBackend::CalleeFreesBlock(BlockWalk& walk, const llvm::Function* callee, unsigned index, unsigned level, int64_t offset)
+{
+        const auto* symbol = FindSymbolForFunction(callee);
+        if (symbol == nullptr || symbol->IsCxx) return false;
+        if (level == 0 && TakesPointerOver(*symbol, callee, index)) return true;
+        if (symbol->IsCoreLibraryFunction || index >= callee->arg_size() || !FunctionBodyIsComplete(callee)) return false;
+        auto [known, first] = walk.CalleeDeletes.try_emplace({ callee, index, level, offset }, false);
+        if (!first) return known->second;
+        FreeSites sites;
+        if (!CollectFreeSites(walk, { { callee->getArg(index), level, offset } }, sites) || sites.Frees.empty()
+            || !FreedBeforeCleared(callee, sites, true)) return false;
+        return walk.CalleeDeletes[{ callee, index, level, offset }] = true;
+}
+
+bool LLVMBackend::ClosureMayDeleteCapture(BlockWalk& walk, const llvm::Function* body, unsigned field)
+{
+        if (body->arg_size() == 0 || !FunctionBodyIsComplete(body)) return false;
+        auto [it, first] = walk.ClosureDeletes.try_emplace({ body, field }, false);
+        if (!first) return it->second;
+        std::vector<BlockRef> captures;
+        std::vector<const llvm::Value*> envs{ body->getArg(body->arg_size() - 1) };
+        for (size_t i = 0; i < envs.size(); i++)
+            for (const llvm::User* use : envs[i]->users())
+            {
+                if (const auto* store = llvm::dyn_cast<llvm::StoreInst>(use))
+                {
+                    if (i != 0 || !llvm::isa<llvm::AllocaInst>(store->getPointerOperand())) continue;
+                    for (const llvm::User* read : store->getPointerOperand()->users())
+                        if (llvm::isa<llvm::LoadInst>(read)) envs.push_back(read);
+                    continue;
+                }
+                const auto* step = llvm::dyn_cast<llvm::GetElementPtrInst>(use);
+                if (step == nullptr || step->getNumIndices() != 2) continue;
+                const auto* member = llvm::dyn_cast<llvm::ConstantInt>(step->getOperand(2));
+                if (member != nullptr && member->getZExtValue() == field) captures.push_back({ step, 1 });
+            }
+        // The caller reads a null capture as a freed one, so nothing else may null it.
+        std::vector<PlaceName> places;
+        for (const auto& capture : captures) places.push_back({ capture.Value, 1, 0 });
+        FreeSites sites;
+        const bool deletes = WalkMayDeleteBlock(walk, std::move(captures), true)
+            && CollectFreeSites(walk, std::move(places), sites) && FreedBeforeCleared(body, sites, false);
+        walk.ClosureDeletes[{ body, field }] = deletes;
+        return deletes;
+}
+
+// The pointer reads through the same struct field as `address`, anywhere in the function.
+const std::vector<const llvm::LoadInst*>* LLVMBackend::ReadsOfField(BlockWalk& walk, const llvm::Function* fn, const llvm::Value* address)
+{
+        auto key = [](const llvm::Value* at) -> BlockWalk::FieldKey {
+            const auto* step = llvm::dyn_cast<llvm::GetElementPtrInst>(at);
+            if (step == nullptr) return { nullptr, nullptr };
+            const llvm::Value* index = step->getOperand(step->getNumOperands() - 1);
+            return { step->getSourceElementType(), llvm::isa<llvm::Constant>(index) ? index : nullptr };
+        };
+        auto [it, first] = walk.FieldReads.try_emplace(fn);
+        if (first)
+            for (const auto& block : *fn)
+                for (const auto& inst : block)
+                    if (const auto* read = llvm::dyn_cast<llvm::LoadInst>(&inst); read != nullptr && read->getType()->isPointerTy())
+                        if (auto field = key(read->getPointerOperand()); field.first != nullptr) it->second[field].push_back(read);
+        auto found = it->second.find(key(address));
+        return found == it->second.end() ? nullptr : &found->second;
+}
+
+// Every pointer capture of a closure body: freeing its block in there nulls it, and the caller of the closure sees that.
+void LLVMBackend::CaptureSlotOwners(std::vector<RawOwnerSlot>& owners)
+{
+        for (llvm::Function& body : *module)
+        {
+            if (body.isDeclaration() || !body.getName().starts_with("___lambda_")) continue;
+            for (llvm::Instruction& inst : body.getEntryBlock())
+                if (auto* step = llvm::dyn_cast<llvm::GetElementPtrInst>(&inst); step != nullptr
+                    && step->hasMetadata(kCaptureSlotMD) && step->getResultElementType()->isPointerTy())
+                    owners.push_back({ step, nullptr, 0, true });
+        }
+}
+
+// The byte offsets from `address` at which a pointer is stored into the local `object`.
+std::set<int64_t> LLVMBackend::PointersStoredInto(const llvm::AllocaInst* object, const llvm::Value* address) const
+{
+        const llvm::DataLayout& layout = module->getDataLayout();
+        llvm::APInt start(64, 0);
+        std::set<int64_t> stores;
+        if (address->stripAndAccumulateConstantOffsets(layout, start, true) != object) return stores;
+        std::vector<std::pair<const llvm::Value*, int64_t>> work{ { object, 0 } };
+        for (size_t i = 0; i < work.size() && i < 1000; i++)
+            for (const llvm::User* use : work[i].first->users())
+            {
+                const auto [node, at] = work[i];
+                llvm::APInt moved(64, 0);
+                if (const auto* step = llvm::dyn_cast<llvm::GetElementPtrInst>(use);
+                    step != nullptr && step->getPointerOperand() == node && step->accumulateConstantOffset(layout, moved))
+                    work.push_back({ step, at + moved.getSExtValue() });
+                else if (const auto* store = llvm::dyn_cast<llvm::StoreInst>(use);
+                         store != nullptr && store->getPointerOperand() == node && store->getValueOperand()->getType()->isPointerTy())
+                    stores.insert(at - start.getSExtValue());
+            }
+        return stores;
+}
+
+// The type of the pointer an owning local holds: a `unique` local is a struct around its one pointer.
+llvm::Type* LLVMBackend::RawOwnerPointerType(const RawOwnerSlot& owner)
+{
+        const llvm::Value* slot = owner.Slot;
+        llvm::Type* type = owner.Capture ? llvm::cast<llvm::GetElementPtrInst>(slot)->getResultElementType()
+            : llvm::cast<llvm::AllocaInst>(slot)->getAllocatedType();
+        auto* wrapper = llvm::dyn_cast<llvm::StructType>(type);
+        if (wrapper != nullptr && owner.Flag == nullptr && !wrapper->isOpaque() && wrapper->getNumElements() > 0)
+            type = wrapper->getElementType(0);
+        return type->isPointerTy() ? type : nullptr;
+}
+
+// The loads of a pointer local each of its stores can reach. Empty when the local is given one block only, has its
+// address taken, or is too large to answer: then any load may see any store.
+LLVMBackend::BlockWalk::LoadsOfStores LLVMBackend::LoadsReachedByStores(const llvm::AllocaInst* slot)
+{
+        BlockWalk::LoadsOfStores reached;
+        llvm::MapVector<const llvm::BasicBlock*, std::vector<const llvm::Instruction*>> uses;
+        size_t given = 0;
+        for (const llvm::User* user : slot->users())
+        {
+            const auto* use = llvm::cast<llvm::Instruction>(user);
+            const auto* store = llvm::dyn_cast<llvm::StoreInst>(use);
+            if (store != nullptr ? store->getPointerOperand() != slot || store->getValueOperand() == slot
+                                 : !llvm::isa<llvm::LoadInst>(use)) return {};
+            given += store != nullptr && !llvm::isa<llvm::ConstantPointerNull>(store->getValueOperand());
+            uses[use->getParent()].push_back(use);
+        }
+        if (given < 2) return {};
+        for (auto& [block, list] : uses)
+        {
+            std::ranges::sort(list, [](const llvm::Instruction* a, const llvm::Instruction* b) { return a->comesBefore(b); });
+            for (const llvm::Instruction* use : list)
+                if (llvm::isa<llvm::StoreInst>(use)) reached.try_emplace(use);
+        }
+        size_t steps = 0;
+        for (const auto& [block, list] : uses)
+        {
+            const llvm::Instruction* last = nullptr;
+            std::vector<const llvm::LoadInst*> exposed;
+            for (const llvm::Instruction* use : list)
+            {
+                const auto* read = llvm::dyn_cast<llvm::LoadInst>(use);
+                if (read == nullptr) last = use;
+                else if (last != nullptr) reached[last].push_back(read);
+                else exposed.push_back(read);
+            }
+            if (exposed.empty()) continue;
+            // Loads ahead of the block's first store read what the nearest stores above left.
+            std::vector<const llvm::BasicBlock*> work{ block };
+            std::unordered_set<const llvm::BasicBlock*> seen;
+            for (size_t i = 0; i < work.size(); i++)
+                for (const llvm::BasicBlock* above : llvm::predecessors(work[i]))
+                {
+                    if (!seen.insert(above).second) continue;
+                    if (++steps > 100000) return {};
+                    const llvm::Instruction* store = nullptr;
+                    if (auto it = uses.find(above); it != uses.end())
+                        for (const llvm::Instruction* use : it->second)
+                            if (llvm::isa<llvm::StoreInst>(use)) store = use;
+                    if (store == nullptr) work.push_back(above);
+                    else reached[store].insert(reached[store].end(), exposed.begin(), exposed.end());
+                }
+        }
+        return reached;
+}
+
+/*
+ * Skips the scope-exit release of one owning local wherever its block is freed through a name no delete site
+ * could connect with the local: `head = n; c = head; delete c;`, `x = id(t); delete x;`. The names are followed
+ * forward from the local. Each such place compares the pointer with what the local holds when it runs, so freeing
+ * another block changes nothing. A block that is only stored or returned keeps the release it has.
+ */
+void LLVMBackend::FindAliasedReleases(BlockWalk& walk, const RawOwnerSlot& owner)
+{
+        auto* slot = llvm::dyn_cast_or_null<llvm::Instruction>(owner.Slot);
+        auto* flag = llvm::dyn_cast_or_null<llvm::AllocaInst>(owner.Flag);
+        if (slot == nullptr || slot->getParent() == nullptr || RawOwnerPointerType(owner) == nullptr) return;
+        // A flag no store ever sets owns nothing.
+        if (flag != nullptr && std::ranges::none_of(flag->users(), [](const llvm::User* use) {
+                const auto* store = llvm::dyn_cast<llvm::StoreInst>(use);
+                return store != nullptr && UnsetFlagValue(store->getValueOperand(), 4) != 0; })) return;
+        std::vector<BlockRef> work;
+        llvm::DenseSet<std::pair<const llvm::Value*, unsigned>> seen;
+        bool reassignedByAddress = false;
+        auto push = [&](BlockRef ref) {
+            const unsigned key = ref.Level * 4u + (ref.Named ? 1u : 0u) + (ref.ByAddress ? 2u : 0u);
+            if (ref.Level <= 4 && seen.insert({ ref.Value, key }).second) work.push_back(ref);
+        };
+        std::vector<std::pair<BlockWalk::Sink, bool>> sinks;   // and whether it was reached by the local's address
+        std::set<std::pair<const llvm::Value*, std::pair<const llvm::Value*, int64_t>>> placed;
+        auto sink = [&](const llvm::Instruction* at, const llvm::Value* pointer, bool byAddress,
+                        int argument = -1, int64_t offset = 0, const llvm::Value* root = nullptr) {
+            if (pointer != nullptr && !pointer->getType()->isPointerTy()) return;
+            if (at != nullptr && placed.insert({ at, { pointer, argument < 0 ? -1 : offset } }).second)
+                sinks.push_back({ { &owner, const_cast<llvm::Instruction*>(at), pointer, argument, offset, root }, byAddress });
+        };
+        // The pointer can be read back from the global or field it was stored to, then freed through that name.
+        auto readBack = [&](const llvm::Value* address, BlockRef next) {
+            next.Level = 0;
+            next.Named = true;
+            auto add = [&](const llvm::LoadInst* read) {
+                next.Value = read;
+                if (!walk.GatedCleanups.contains(read)) push(next);
+            };
+            if (llvm::isa<llvm::GlobalVariable>(address))
+            {
+                for (const llvm::User* use : address->users())
+                    if (const auto* read = llvm::dyn_cast<llvm::LoadInst>(use);
+                        read != nullptr && read->getFunction() == slot->getFunction() && read->getType()->isPointerTy()) add(read);
+            }
+            else if (const auto* reads = ReadsOfField(walk, slot->getFunction(), address))
+                for (const llvm::LoadInst* read : *reads) add(read);
+        };
+        auto after = [](const llvm::Value* value) -> const llvm::Instruction* {
+            const auto* made = llvm::dyn_cast<llvm::Instruction>(value);
+            if (made == nullptr || made->isTerminator()) return nullptr;
+            return llvm::isa<llvm::PHINode>(made) ? &*made->getParent()->getFirstInsertionPt() : made->getNextNode();
+        };
+        push({ .Value = slot, .Level = 1, .Root = slot });
+        for (const llvm::User* use : slot->users())
+            if (const auto* store = llvm::dyn_cast<llvm::StoreInst>(use); store != nullptr && store->getPointerOperand() == slot
+                && llvm::isa<llvm::Instruction>(store->getValueOperand()) && !llvm::isa<llvm::LoadInst>(store->getValueOperand()))
+                push({ .Value = store->getValueOperand() });
+        for (size_t i = 0; i < work.size() && work.size() < 20000; i++)
+        {
+            const BlockRef ref = work[i];
+            const llvm::Value* node = ref.Value;
+            if (ref.Level == 0 && (ref.Named || owner.Capture) && walk.Deleted.contains(node)) sink(after(node), node, ref.ByAddress);
+            for (const llvm::Use& edge : node->uses())
+            {
+                const llvm::User* use = edge.getUser();
+                BlockRef next = ref;
+                next.Value = use;
+                if (const auto* read = llvm::dyn_cast<llvm::LoadInst>(use))
+                {
+                    // The local's own release, delete and `move` name nothing else.
+                    if (ref.Level == 0 || walk.GatedCleanups.contains(read)
+                        || (node == slot && !owner.Capture && walk.Leaving.contains(read))) continue;
+                    llvm::Type* loaded = read->getType();
+                    if (!loaded->isPointerTy() && (ref.Level != 1 || !loaded->isAggregateType())) continue;
+                    next.Level--;
+                    push(next);
+                }
+                else if (const auto* store = llvm::dyn_cast<llvm::StoreInst>(use))
+                {
+                    const llvm::Value* address = store->getPointerOperand();
+                    if (store->getValueOperand() != node)
+                    {
+                        reassignedByAddress |= ref.Level == 1 && !llvm::isa<llvm::AllocaInst>(AddressedObject(node))
+                            && !llvm::isa<llvm::ConstantPointerNull>(store->getValueOperand());
+                        continue;
+                    }
+                    if (address == slot) continue;
+                    const llvm::Value* object = AddressedObject(address);
+                    const llvm::Value* env = nullptr;
+                    unsigned field = 0;
+                    if (const auto* target = llvm::dyn_cast<llvm::AllocaInst>(object))
+                    {
+                        auto depth = localScopeDepth_.find(target);
+                        // The store site answered for a plain copy to an outer local.
+                        if (ref.Level == 0 && !ref.Named && depth != localScopeDepth_.end() && depth->second < owner.Depth) continue;
+                        next.Value = target;
+                        if (next.Level++ == 0) next.Root = target;
+                        const bool whole = target == address && target->getAllocatedType()->isPointerTy();
+                        next.Named = true;
+                        next.ByAddress |= ref.Level > 0;
+                        if (whole && ref.Level == 0)
+                        {
+                            // Only what this store can still be read by: a cursor reused for many blocks names one at a time.
+                            auto [reads, first] = walk.Reads.try_emplace(target);
+                            if (first) reads->second = LoadsReachedByStores(target);
+                            if (auto it = reads->second.find(store); it != reads->second.end())
+                            {
+                                next.Level = 0;
+                                for (const llvm::LoadInst* read : it->second)
+                                {
+                                    next.Value = read;
+                                    if (!walk.GatedCleanups.contains(read)) push(next);
+                                }
+                                continue;
+                            }
+                        }
+                        push(next);
+                    }
+                    else if (ref.Level != 0) continue;
+                    else if (const auto* body = CapturingClosure(address, env, field))
+                    {
+                        if (!ClosureMayDeleteCapture(walk, body, field)) continue;
+                        ClosureCalls calls;
+                        if (!OnlyCalledLocally(env, calls)) continue;
+                        // The closure only runs in these calls, and each nulls the capture when it freed the block.
+                        for (const auto& [call, passed] : calls)
+                            if (placed.insert({ call, { address, -1 } }).second)
+                                walk.Sinks.push_back({ .Owner = &owner, .At = const_cast<llvm::CallBase*>(call),
+                                    .Env = llvm::cast<llvm::GetElementPtrInst>(address)->getSourceElementType(),
+                                    .Field = field, .Body = body, .Passed = passed });
+                    }
+                    else if (ref.Named && flag != nullptr) readBack(address, next);
+                }
+                else if (const auto* step = llvm::dyn_cast<llvm::GetElementPtrInst>(use))
+                {
+                    if (step->getPointerOperand() == node && (ref.Level > 0 || step->hasAllZeroIndices())) push(next);
+                }
+                else if (llvm::isa<llvm::SelectInst, llvm::PHINode>(use))
+                {
+                    next.Named = true;
+                    push(next);
+                }
+                else if (const auto* call = llvm::dyn_cast<llvm::CallBase>(use))
+                {
+                    const llvm::Function* callee = call->getCalledFunction();
+                    if (const auto* copy = llvm::dyn_cast<llvm::MemTransferInst>(call))
+                    {
+                        if (ref.Level != 1 || copy->getSource()->stripPointerCasts() != node) continue;
+                        next.Value = next.Root = llvm::dyn_cast<llvm::AllocaInst>(AddressedObject(copy->getDest()));
+                        next.Named = true;
+                        if (next.Value != nullptr) push(next);
+                        continue;
+                    }
+                    if (callee == nullptr || callee->isIntrinsic() || !call->isArgOperand(&edge)) continue;
+                    const unsigned index = call->getArgOperandNo(&edge);
+                    if (IsFreeingCallee(callee))
+                    {
+                        // `delete x` nulls x itself; only `free(x)` leaves the local holding the block.
+                        if (ref.Level == 0 && (ref.Named || owner.Capture || callee->getName() == "free") && !ReleaseNeverRuns(call))
+                            sink(call, node, ref.ByAddress);
+                        continue;
+                    }
+                    const auto* wrapper = call->getMetadata("cflat.borrowing-reset") == nullptr ? nullptr
+                        : llvm::dyn_cast<llvm::AllocaInst>(call->getArgOperand(0));
+                    if (auto depth = localScopeDepth_.find(wrapper); wrapper != nullptr && ref.Level == 0 && index == 1
+                        && (depth == localScopeDepth_.end() || depth->second >= owner.Depth)
+                        && std::ranges::none_of(wrapper->users(), [](const llvm::User* use) {
+                            const auto* end = llvm::dyn_cast<llvm::CallInst>(use);
+                            const auto* ended = end == nullptr ? nullptr : end->getCalledFunction();
+                            return ended != nullptr && ended->getName().starts_with("_~unique$"); }))
+                    {
+                        // The `unique` local runs no destructor; only its next reset frees what it holds.
+                        for (const llvm::User* other : wrapper->users())
+                            if (const auto* reset = llvm::dyn_cast<llvm::CallInst>(other);
+                                reset != nullptr && reset->getArgOperand(0) == wrapper && reset->arg_size() == call->arg_size()
+                                && reset->getCalledFunction() == callee)
+                                sink(reset, nullptr, ref.ByAddress, 0, 0, wrapper);
+                        continue;
+                    }
+                    // A callee that only may free it changes nothing: the caller cannot tell whether it did.
+                    if (ref.Level == 0 && CalleeFreesBlock(walk, callee, index, 0))
+                    {
+                        // Passing the local itself to a `move` parameter nulls it at the call site already.
+                        if (ref.Named || !TakesPointerOver(*FindSymbolForFunction(callee), callee, index))
+                            sink(call, node, ref.ByAddress);
+                    }
+                    // A callee given a flagless owner's own address (its destructor too) frees what it finds there.
+                    else if (ref.Level == 1 && (flag != nullptr || node != slot))
+                    {
+                        std::set<int64_t> offsets{ 0 };
+                        const auto* object = llvm::dyn_cast<llvm::AllocaInst>(AddressedObject(node));
+                        if (object != nullptr && !object->getAllocatedType()->isPointerTy()) offsets = PointersStoredInto(object, node);
+                        for (const int64_t offset : offsets)
+                            if (CalleeFreesBlock(walk, callee, index, 1, offset))
+                                sink(call, nullptr, node != slot && ref.ByAddress, static_cast<int>(index), offset, ref.Root);
+                    }
+                    if (!call->getType()->isPointerTy()) continue;
+                    if (ref.Level == 1 && node == slot && call->getMetadata("cflat.core-unique.raw-read") != nullptr)
+                    {
+                        next.Level = 0;
+                        push(next);
+                        continue;
+                    }
+                    if (ref.Level != 0) continue;
+                    // The result may be the argument, unless the callee only returns fresh blocks.
+                    const auto* symbol = FindSymbolForFunction(callee);
+                    if (symbol != nullptr && symbol->ReturnsFreshOnly) continue;
+                    next.Named = true;
+                    push(next);
+                }
+            }
+        }
+        for (const auto& [found, byAddress] : sinks)
+            if (!byAddress || !reassignedByAddress) walk.Sinks.push_back(found);
+}
+
+void LLVMBackend::EmitAliasedRelease(const BlockWalk::Sink& sink)
+{
+        llvm::Value* slot = sink.Owner->Slot;
+        llvm::Value* flag = sink.Owner->Flag;
+        llvm::Type* pointerType = RawOwnerPointerType(*sink.Owner);
+        auto give = [&](llvm::IRBuilder<>& at, llvm::Value* taken, llvm::Value* held) {
+            if (flag == nullptr)
+            {
+                at.CreateStore(at.CreateSelect(taken, llvm::Constant::getNullValue(pointerType), held), slot);
+                return;
+            }
+            auto* own = at.CreateAnd(at.CreateLoad(at.getInt1Ty(), flag, "alias.own"), at.CreateNot(taken));
+            at.CreateStore(own, flag);
+            if (auto it = rawOwnerEscapeCounts_.find(slot); it != rawOwnerEscapeCounts_.end() && it->second != nullptr)
+            {
+                llvm::Value* count = it->second;
+                at.CreateStore(at.CreateSelect(taken, at.getInt32(kBorrowedEscapeCount),
+                                               at.CreateLoad(at.getInt32Ty(), count)), count);
+            }
+        };
+        llvm::IRBuilder<> at(sink.At);
+        if (sink.Body != nullptr)
+        {
+            // The capture held the block before the call and is null after it. The closure called may be another one.
+            auto* call = llvm::cast<llvm::CallBase>(sink.At);
+            llvm::Value* code = call->getCalledOperand();
+            llvm::Value* env = call->getArgOperand(call->arg_size() - 1);
+            if (sink.Passed >= 0)
+            {
+                llvm::Value* fat = call->getArgOperand(static_cast<unsigned>(sink.Passed));
+                code = at.CreateExtractValue(fat, { 0u });
+                env = at.CreateIntToPtr(at.CreateAnd(at.CreatePtrToInt(at.CreateExtractValue(fat, { 1u }), at.getInt64Ty()),
+                                                     at.getInt64(~1ull)), at.getPtrTy());
+            }
+            auto* same = at.CreateICmpEQ(code, const_cast<llvm::Function*>(sink.Body), "capture.same");
+            // Another closure called here is not read: a null slot stands in for the capture.
+            llvm::BasicBlock& entry = call->getFunction()->getEntryBlock();
+            llvm::IRBuilder<> top(&entry, entry.begin());
+            auto* none = top.CreateAlloca(pointerType, nullptr, "capture.none");
+            top.SetInsertPoint(&entry, entry.getFirstNonPHIOrDbgOrAlloca());
+            top.CreateStore(llvm::Constant::getNullValue(pointerType), none);
+            auto* capture = at.CreateSelect(same, at.CreateStructGEP(sink.Env, env, sink.Field), none, "capture.at");
+            auto* before = at.CreateLoad(pointerType, capture, "capture.before");
+            auto* invoke = llvm::dyn_cast<llvm::InvokeInst>(call);
+            if (invoke != nullptr) at.SetInsertPoint(&*invoke->getNormalDest()->getFirstInsertionPt());
+            else at.SetInsertPoint(call->getNextNode());
+            auto* held = at.CreateLoad(pointerType, slot, "alias.held");
+            auto* taken = at.CreateAnd(at.CreateAnd(at.CreateICmpEQ(before, held), at.CreateIsNotNull(before)),
+                                       at.CreateIsNull(at.CreateLoad(pointerType, capture, "capture.after")), "alias.taken");
+            give(at, taken, held);
+            return;
+        }
+        auto* held = at.CreateLoad(pointerType, slot, "alias.held");
+        llvm::Value* pointer = const_cast<llvm::Value*>(sink.Pointer);
+        if (sink.Argument >= 0)
+        {
+            // Only the frame's own memory is read: an argument that points anywhere else (or is null) is another block.
+            llvm::Value* object = llvm::cast<llvm::CallBase>(sink.At)->getArgOperand(static_cast<unsigned>(sink.Argument));
+            const auto* root = llvm::dyn_cast<llvm::AllocaInst>(sink.Root);
+            if (AddressedObject(object) != sink.Root)
+            {
+                const auto size = root == nullptr ? 0 : root->getAllocationSize(module->getDataLayout())->getFixedValue();
+                if (root != nullptr && sink.Offset + module->getDataLayout().getPointerSize() > size) return;
+                auto* same = at.CreateICmpEQ(object, const_cast<llvm::Value*>(sink.Root), "alias.same");
+                object = const_cast<llvm::Value*>(sink.Root);
+                pointer = at.CreateLoad(pointerType, at.CreateConstGEP1_64(at.getInt8Ty(), object, static_cast<uint64_t>(sink.Offset)), "field.held");
+                give(at, at.CreateAnd(same, at.CreateICmpEQ(pointer, held), "alias.taken"), held);
+                return;
+            }
+            pointer = at.CreateLoad(pointerType, at.CreateConstGEP1_64(at.getInt8Ty(), object, static_cast<uint64_t>(sink.Offset)), "field.held");
+        }
+        give(at, pointer != nullptr ? at.CreateICmpEQ(pointer, held, "alias.taken") : at.getTrue(), held);
+}
+
+void LLVMBackend::ResolveAliasedReleases()
+{
+        std::vector<RawOwnerSlot> owners;
+        owners.swap(rawOwnerSlots_);
+        CaptureSlotOwners(owners);
+        if (owners.empty()) return;
+        // Every body is lowered: answers given during the walk are asked again.
+        holderCalleeVerdicts_.clear();
+        holderVerdicts_.clear();
+        BlockWalk walk;
+        for (const auto& pointer : deletedPointers_)
+            if (pointer) walk.Deleted.insert(pointer);
+        for (const auto& load : ownSlotLeavingLoads_)
+            if (load) walk.Leaving.insert(load);
+        for (const auto& load : ownFlagGatedCleanupLoads_)
+            if (load) walk.GatedCleanups.insert(load);
+        // Nothing is written before every local is answered: the walks read instruction order.
+        for (const RawOwnerSlot& owner : owners) FindAliasedReleases(walk, owner);
+        for (const BlockWalk::Sink& sink : walk.Sinks) EmitAliasedRelease(sink);
+        rawOwnerEscapeCounts_.clear();
+}
+
 void LLVMBackend::ResolveChainKeptReleases()
 {
         std::vector<ChainKeptRelease> pending;
@@ -5415,6 +6288,8 @@ void LLVMBackend::EmitOwningPtrCleanup(const NamedVariable& namedVar, llvm::Valu
         // Load the current pointer value from the alloca
         auto* ptrVal = builder->CreateLoad(namedVar.BaseType, namedVar.Storage);
         NoteOwnSlotLeavingLoad(ptrVal);
+        if (std::exchange(markScopeRelease_, false))
+            ptrVal->setMetadata(kScopeReleaseMetadata, llvm::MDNode::get(*context, {}));
         if (namedVar.OwnFlagActive && namedVar.OwnFlag != nullptr
             && namedVar.OwnFlag->getFunction() == builder->GetInsertBlock()->getParent())
             ownFlagGatedCleanupLoads_.emplace_back(ptrVal);
@@ -6132,6 +7007,12 @@ void LLVMBackend::EmitOwningUniqueArrayCleanup(const NamedVariable& namedVar)
         auto* arrTy = llvm::cast<llvm::ArrayType>(namedVar.BaseType);
         auto* elemTy = arrTy->getElementType();
         uint64_t count = arrTy->getNumElements();
+        // `unique T*[2][3]` is six slots in a row.
+        while (auto* row = llvm::dyn_cast<llvm::ArrayType>(elemTy))
+        {
+            count *= row->getNumElements();
+            elemTy = row->getElementType();
+        }
         bool isIface = namedVar.TypeAndValue.IsFatInterfaceValue();
         bool isCoreUniqueValue = !namedVar.TypeAndValue.Pointer
             && IsCoreUniqueType(namedVar.TypeAndValue.TypeName);
@@ -7477,7 +8358,9 @@ void LLVMBackend::DropModuleEscapeMemo()
         reflectEmitterFns_.clear();
         tempUniqueFieldGates_.clear();
         coreUniqueGetterSource_.clear();
+        uniqueReadGetters_.clear();
         owningLocalBorrowingHelperArgs_.clear();
+        rawPointerStores_.reset();
         deferredCallReleaseGates_.clear();
         deferredTempUniqueFieldEscapes_.clear();
         pendingLaunderTempUniqueFields_.clear();
@@ -7905,11 +8788,25 @@ bool LLVMBackend::InterfaceDispatchMayRetainReceiver(const llvm::CallBase* call,
         return false;
     }
 
+LLVMBackend::CoreByteMove LLVMBackend::CoreByteMoveOf(const llvm::Function* fn) const
+{
+        if (fn == nullptr || !fn->getName().contains("__core_")) return CoreByteMove::None;
+        auto isCore = [&](const char* name) {
+            auto it = functionTable.find(name);
+            return it != functionTable.end() && std::ranges::any_of(it->second, [&](const FunctionSymbol& sym) {
+                return sym.IsCoreLibraryFunction && sym.Function == fn; });
+        };
+        if (isCore("__core_copy_chars")) return CoreByteMove::Chars;
+        if (isCore("__core_shift_slots")) return CoreByteMove::Slots;
+        return CoreByteMove::None;
+    }
+
 bool LLVMBackend::ParameterRetainsArgument(const llvm::Function* fn, unsigned argIndex, int depth)
 {
         // A va_arg slot is a C boundary: it cannot retain caller ownership and has no body to walk.
         if (fn == nullptr) return true;
         if (fn->isVarArg() && argIndex >= fn->arg_size()) return false;
+        if (CoreByteMoveOf(fn) != CoreByteMove::None) return false;
         if (argIndex >= fn->arg_size() || depth > kMaxRetainDepth) return true;
         // __strconcat copies each segment's bytes into a fresh allocation and stores no input
         // pointer, so its pointer table and segments never outlive the call.
@@ -7947,6 +8844,7 @@ bool LLVMBackend::ParameterRetainsArgumentPastCall(const llvm::Function* fn, uns
         // Only the variadic portion gets the axiom; declared parameters use the ordinary walk.
         if (fn == nullptr) return true;
         if (fn->isVarArg() && argIndex >= fn->arg_size()) return false;
+        if (CoreByteMoveOf(fn) != CoreByteMove::None) return false;
         if (argIndex >= fn->arg_size() || depth > kMaxRetainDepth) return true;
         auto key = std::make_pair(fn, argIndex);
         if (auto it = paramRetainsPastCallMemo_.find(key); it != paramRetainsPastCallMemo_.end())
@@ -9681,6 +10579,7 @@ void LLVMBackend::ReportBorrowingHelperDepthLimit(const std::string& functionNam
 bool LLVMBackend::OwningLocalBorrowingHelperRefuses(
         const OwningLocalBorrowingHelperArg& entry, const llvm::DominatorTree* dominatorTree)
 {
+        if (entry.RawStore != nullptr) return OwningLocalRawStoreRefuses(entry);
         if (entry.IndirectTarget != nullptr
             && (dominatorTree == nullptr
                 || !FunctionPointerLocalHasSingleNamedTarget(entry.IndirectCaller,
@@ -9692,6 +10591,7 @@ bool LLVMBackend::OwningLocalBorrowingHelperRefuses(
 
 void LLVMBackend::ReportOwningLocalBorrowingHelperRefusal(const OwningLocalBorrowingHelperArg& entry)
 {
+        if (entry.RawStore != nullptr) { ReportOwningLocalRawStore(entry); return; }
         const std::string functionName = SpellFunctionSymbol(*this, entry.FunctionName);
         const auto summary = BorrowingContainerSinkSummaryForParameter(entry.Callee, entry.ParamIndex);
         if (!summary.ReachesSink() && summary.BudgetExhausted)
@@ -9723,9 +10623,11 @@ void LLVMBackend::ResolveOwningLocalBorrowingHelperArgs(bool aborted)
         std::vector<OwningLocalBorrowingHelperArg> pending;
         pending.swap(owningLocalBorrowingHelperArgs_);
         std::unordered_map<const llvm::Function*, std::unique_ptr<llvm::DominatorTree>> dominatorTrees;
+        rawPointerStores_.reset();
         for (const auto& entry : pending)
         {
-            if (aborted) continue;
+            // A raw store left inside an expect_error scope: that scope was answered by another error.
+            if (aborted || (entry.RawStore != nullptr && entry.Owner != 0)) continue;
             const llvm::DominatorTree* dominatorTree = nullptr;
             if (entry.IndirectTarget != nullptr)
             {
@@ -11094,6 +11996,89 @@ void LLVMBackend::LogOwningCallRawBindError(const std::string& destName) const
             { destName });
     }
 
+// UNIQRAW: a unique call result that only a comparison or a bool test reads is freed at the end of
+// its full expression. Its struct value has no owned-return entry, so spill it and own the slot.
+void LLVMBackend::RegisterUniqueCallTempForFullExpr(llvm::Value* value)
+{
+        // A value already used has another owner (`(u = mk())`).
+        if (!IsUnheldUniqueOwner(value) || !value->use_empty()) return;
+        auto* record = llvm::cast<llvm::StructType>(value->getType());
+        auto* slot = AllocaAtEntry(record, nullptr, "unique.expr.tmp");
+        builder->CreateStore(value, slot);
+        RegisterOwnedStructTemp(slot, record->getName().str());
+}
+
+bool LLVMBackend::IsUnheldUniqueOwner(llvm::Value* value) const
+{
+        auto* record = value == nullptr ? nullptr : llvm::dyn_cast<llvm::StructType>(value->getType());
+        if (record == nullptr) return false;
+        // A join of owners and a `move x` are owners too, known by value.
+        const bool owner = ValueIsUniqueCallResult(value)
+            || (record->hasName() && IsCoreUniqueType(record->getName().str())
+                && (FindOwnedReturnEntry(value) != nullptr || IsMovedOutPtrValue(value)));
+        return owner && FindArmOwnedSlot(value) == nullptr && !JoinArmsHeldInTemps(value);
+}
+
+// `(bool)(c ? mk() : mk())`: the parentheses already gave the joined owner a home, which now owns it.
+void LLVMBackend::RegisterTestedJoinHome(llvm::Value* value, llvm::Value* home)
+{
+        if (home == nullptr || !llvm::isa_and_nonnull<llvm::PHINode>(value) || !IsUnheldUniqueOwner(value)
+            || !value->hasOneUse() || IsOwnedStructTempSince(OwnedTempMark{}, home))
+            return;
+        RegisterOwnedStructTemp(home, llvm::cast<llvm::StructType>(value->getType())->getName().str());
+}
+
+bool LLVMBackend::JoinArmsHeldInTemps(const llvm::Value* value) const
+{
+        const auto* join = llvm::dyn_cast_or_null<llvm::PHINode>(value);
+        return join != nullptr && llvm::any_of(join->incoming_values(), [this](const llvm::Value* arm) {
+            return FindArmOwnedSlot(arm) != nullptr || JoinArmsHeldInTemps(arm); });
+}
+
+// A borrowed result may outlive the full expression, so its receiver temporary can leave the cleanup
+// ledger; the result remembers it, and a use that only tests the result puts it back.
+void LLVMBackend::NoteBorrowedReceiverTemp(llvm::Value* storage, llvm::Value* result, llvm::Value* resultSlot)
+{
+        for (const auto& temp : pendingOwnedStructTemps)
+        {
+            if (temp.Alloca != storage) continue;
+            // Only a value computed here names this receiver: a constant is shared by the whole module.
+            for (llvm::Value* key : { result, resultSlot == result ? nullptr : resultSlot })
+                if (llvm::isa_and_nonnull<llvm::Instruction>(key)) borrowedResultReceivers_[key].push_back(temp);
+            break;
+        }
+}
+
+void LLVMBackend::RegisterTestedReceivers(llvm::Value* value)
+{
+        // A value already used (`(q = mk()->self())`) is kept by that use.
+        if (value == nullptr || borrowedResultReceivers_.empty() || !value->use_empty()) return;
+        auto found = borrowedResultReceivers_.find(value);
+        if (found == borrowedResultReceivers_.end())
+        {
+            auto* load = llvm::dyn_cast<llvm::LoadInst>(value);
+            if (load == nullptr || !load->getPointerOperand()->hasOneUse()) return;
+            found = borrowedResultReceivers_.find(load->getPointerOperand());
+            if (found == borrowedResultReceivers_.end()) return;
+        }
+        for (auto temp : found->second)
+        {
+            testedReceiverTemps_[temp.Alloca] = true;
+            if (IsOwnedStructTempSince(OwnedTempMark{}, temp.Alloca)) continue;
+            temp.Block = builder->GetInsertBlock();
+            pendingOwnedStructTemps.push_back(temp);
+        }
+        borrowedResultReceivers_.erase(value);
+}
+
+void LLVMBackend::RegisterTestedOwner(llvm::Value* value)
+{
+        if (value == nullptr) return;
+        RegisterUniqueCallTempForFullExpr(value);
+        if (value->getType()->isPointerTy() && value->use_empty()) RegisterOwnedPtrTemp(value);
+        RegisterTestedReceivers(value);
+}
+
 void LLVMBackend::RegisterMovedBorrowedPtrValue(llvm::Value* value, const std::string& originName)
 {
         if (value == nullptr || !value->getType()->isPointerTy()) return;
@@ -11458,6 +12443,8 @@ bool LLVMBackend::IsFieldOfOwnedStructTemp(const llvm::Value* storage,
             else if (auto* join = llvm::dyn_cast<llvm::PHINode>(base))
             {
                 if (throughGep && allArmsOwned(join, 0)) return true;
+                // `mk()?.c`: the field of a temporary, or the default object, a temporary as well.
+                if (IsNullConditionalPlace(join)) work.emplace_back(join->getIncomingValue(0), throughGep);
             }
             else if (auto* cast = llvm::dyn_cast<llvm::BitCastInst>(base))
                 work.emplace_back(cast->getOperand(0), throughGep);
@@ -12884,6 +13871,10 @@ bool LLVMBackend::ExtendOwnedStructTempToScope(const PendingOwnedStructTemp& tem
             std::optional<llvm::DominatorTree> domTree;
             if (!OwnedTempDominatesHere(temp.Block, builder->GetInsertBlock(), domTree)) return false;
         }
+        // `alias C r = p?.c`: r names an object that can change, no longer the fresh default one.
+        for (llvm::User* user : slot->users())
+            if (IsNullConditionalPlace(user))
+                llvm::cast<llvm::PHINode>(user)->setMetadata("cflat.cxx.nc.place", nullptr);
         const std::string name = "$alias" + std::to_string(nextDeclSequence);
         NamedVariable& owner = GetOrCreateStackVariable(name);
         owner.Storage = slot;
@@ -13505,6 +14496,10 @@ bool LLVMBackend::AdoptTernaryArmStructTemps(llvm::PHINode* join)
         std::vector<size_t> armEntries;
         for (llvm::Value* incoming : join->incoming_values())
         {
+            // A null owner has no temporary; its zero store would match another arm's cleared slot.
+            if (auto* constant = llvm::dyn_cast<llvm::Constant>(incoming);
+                constant != nullptr && constant->isNullValue())
+                continue;
             bool found = false;
             for (size_t i = 0; i < pendingOwnedStructTemps.size() && !found; ++i)
                 if (pendingOwnedStructTemps[i].Alloca != nullptr)  // released in place
@@ -14259,9 +15254,13 @@ void LLVMBackend::RearmConditionalDropFlag(NamedVariable& namedVar)
 void LLVMBackend::EmitConditionalFullDestructor(const NamedVariable& namedVar, llvm::Function* dtor)
 {
         if (dtor == nullptr) return;
+        const bool scopeExit = std::exchange(markScopeRelease_, false);
         auto emitDestructor = [&]() {
             EmitFullDestructorOverStorage(*builder, namedVar.Storage, namedVar.BaseType, dtor,
                                           namedVar.TypeAndValue.TypeName, true);
+            if (scopeExit && !builder->GetInsertBlock()->empty())
+                if (auto* call = llvm::dyn_cast<llvm::CallBase>(&builder->GetInsertBlock()->back()))
+                    call->setMetadata(kScopeReleaseMetadata, llvm::MDNode::get(*context, {}));
         };
         if (namedVar.RarePtrs.get().ConditionalDropFlag == nullptr)
         {
@@ -14278,6 +15277,14 @@ void LLVMBackend::EmitConditionalFullDestructor(const NamedVariable& namedVar, l
         emitDestructor();
         builder->CreateBr(afterBlock);
         builder->SetInsertPoint(afterBlock);
+    }
+
+// The ~unique<T> of a scope exit is marked, to tell it from the one an assignment runs.
+void LLVMBackend::DropLocalAtScopeExit(const NamedVariable& namedVar)
+{
+        markScopeRelease_ = !namedVar.TypeAndValue.Pointer && IsCoreUniqueType(namedVar.TypeAndValue.TypeName);
+        DropValue(namedVar);
+        markScopeRelease_ = false;
     }
 
 void LLVMBackend::DropValue(const NamedVariable& namedVar)
@@ -14304,6 +15311,7 @@ void LLVMBackend::DropValue(const NamedVariable& namedVar)
         }
         if (namedVar.TypeAndValue.Pointer && IsOwnedAtScopeExit(namedVar))
         {
+            markScopeRelease_ = true;
             if (namedVar.RarePtrs.get().RefCountStorage == nullptr)
             {
                 EmitOwningPtrCleanup(namedVar);
@@ -14425,7 +15433,7 @@ void LLVMBackend::EmitDestructorsForScope(const StackState& frame)
         });
         for (const auto* namedVar : locals)
             if (namedVar->DeclSequence < unwindSkipSeqFloor_)
-                DropValue(*namedVar);
+                DropLocalAtScopeExit(*namedVar);
 
         EmitScopeArgumentAndLockCleanups(frame);
     }
@@ -15068,7 +16076,7 @@ void LLVMBackend::CollectScopeCleanupUnits(std::vector<CleanupUnit>& units, bool
             {
                 std::string key = context + "L";
                 AppendCleanupKey(key, *local);
-                units.push_back({ [this, local = local] { DropValue(*local); }, std::move(key) });
+                units.push_back({ [this, local = local] { DropLocalAtScopeExit(*local); }, std::move(key) });
             }
             const StackState* frame = &*it;
             std::string key = context + "F";

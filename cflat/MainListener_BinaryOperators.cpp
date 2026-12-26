@@ -817,6 +817,14 @@ LLVMBackend::TypedValue MainListener::ParseEqualityExpression(CFlatParser::Equal
             PromoteBitfieldOperand(Compiler(ctx), rv, lv.value, lv.sourceTypeName);
             RegisterBorrowedStringOperandTemp(Compiler(ctx), rv.value);
             Compiler(ctx)->RegisterOwnedPtrTemp(rv.value);
+            Compiler(ctx)->RegisterTestedReceivers(lv.value);
+            Compiler(ctx)->RegisterTestedReceivers(rv.value);
+            // UNIQRAW: `mk() != nullptr` compares the unique value with no conversion, so nothing else
+            // frees it; a comparison with a raw pointer already takes the pointer's owner.
+            if (llvm::isa_and_nonnull<llvm::ConstantPointerNull>(rv.value))
+                Compiler(ctx)->RegisterUniqueCallTempForFullExpr(lv.value);
+            if (llvm::isa_and_nonnull<llvm::ConstantPointerNull>(lv.value))
+                Compiler(ctx)->RegisterUniqueCallTempForFullExpr(rv.value);
             // A moved slot compared with the null constant is exempt only when the operand IS that
             // slot's load (`a[0] == nullptr`, `o.a[0].p == (nullptr)`). A read beneath the operand
             // (`a[0]->next`, a call argument) keeps its check. Decided on the resolved values only.
@@ -1834,6 +1842,7 @@ LLVMBackend::TypedValue MainListener::ParseRelationalExpression(CFlatParser::Rel
             NormalizeCxxReferenceOperand(ctx, lv);
             RegisterBorrowedStringOperandTemp(Compiler(ctx), lv.value);
             Compiler(ctx)->RegisterOwnedPtrTemp(lv.value);
+            Compiler(ctx)->RegisterTestedReceivers(lv.value);
             Compiler(ctx)->lastCallReturnsOwned = false;
             const bool cxxOperatorArgument = inCxxCallArgument_
                 || (IsCxxOperatorClassOperand(Compiler(ctx), lv.value, lv.sourceTypeName)
@@ -1848,6 +1857,7 @@ LLVMBackend::TypedValue MainListener::ParseRelationalExpression(CFlatParser::Rel
             PromoteBitfieldOperand(Compiler(ctx), rv, lv.value, lv.sourceTypeName);
             RegisterBorrowedStringOperandTemp(Compiler(ctx), rv.value);
             Compiler(ctx)->RegisterOwnedPtrTemp(rv.value);
+            Compiler(ctx)->RegisterTestedReceivers(rv.value);
             std::string op = ctx->children[1]->getText();
 
             auto orderingCategory = [](const std::string& name) {
@@ -3679,6 +3689,14 @@ LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::Addit
                 TrackOwnedStringOperatorResult(Compiler(ctx), rvalue);
                 RegisterBorrowedStringOperandTemp(Compiler(ctx), rvalue);
                 std::string op = ctx->children[i * 2 - 1]->getText();
+                // `"n=" + 5` is pointer arithmetic: joined to a string or another C string it would read the
+                // bytes past the text, so the offset is refused there (R5). A constant offset inside the literal stays legal.
+                if (op == "+" && ((Compiler(ctx)->IsStringLiteralOffset(lvalue)
+                        && (rvalue->getType()->isPointerTy() || rv.sourceType.get().TypeName == "string"))
+                    || (Compiler(ctx)->IsStringLiteralOffset(rvalue)
+                        && (lvalue->getType()->isPointerTy() || lhsSourceTypeName == "string"))))
+                    LogErrorContext(ctx, "cannot concatenate a string literal plus an integer: '+' is pointer "
+                        "arithmetic here, not concatenation; use \"n=\" + toString(5) or an interpolated string");
                 const size_t operatorIndex = i * 2 - 1;
                 bool isPointerDifference = false;
                 // Set again only by the built-in arithmetic arm below.
@@ -4744,9 +4762,23 @@ llvm::Value* MainListener::TryUnaryOperatorOverload(
         // A FREE operator's only parameter is bound to the operand, so a written `move` is checked as
         // a call's argument; a member receiver is not a parameter (receiver move is out of scope).
         bool receiverIsFreeParam = false;
+        // Is there any unary candidate for this operand? Decides whether binary ones are filtered out.
+        const bool anyUnaryCandidate = [&] {
+            auto found = compiler->functionTable.find(opName);
+            return found != compiler->functionTable.end()
+                && std::any_of(found->second.begin(), found->second.end(),
+                       [&](const LLVMBackend::FunctionSymbol& c) {
+                           return c.Parameters.size() == 1 && isMemberReceiver(c)
+                               && (c.Parameters[0].TypeName == typeName
+                                   || CflatBaseParamTakesDerived(compiler, c, typeName));
+                       });
+        }();
         if (auto it = compiler->functionTable.find(opName); it != compiler->functionTable.end())
             for (const auto& candidate : it->second)
-                if (!candidate.Parameters.empty() && isMemberReceiver(candidate)
+                // With a unary candidate present, binary ones (a member's Parameters[0] is its self) must
+                // not hide it; with none, binary candidates keep the diagnostic route they always had.
+                if (!candidate.Parameters.empty() && (!anyUnaryCandidate || candidate.Parameters.size() == 1)
+                    && isMemberReceiver(candidate)
                     && (candidate.Parameters[0].TypeName == typeName
                         || CflatBaseParamTakesDerived(compiler, candidate, typeName)))
                 {
@@ -4987,6 +5019,7 @@ llvm::Value* MainListener::TryUnaryOperatorOverload(
                 for (const auto& candidate : funcSym->second)
                 {
                     if (!candidate.Parameters.empty()
+                        && (!anyUnaryCandidate || candidate.Parameters.size() == 1)
                         && candidate.Parameters[0].TypeName == typeName
                         && isMemberReceiver(candidate)
                         && candidate.Parameters[0].Pointer)
@@ -12028,6 +12061,15 @@ LLVMBackend::TypedValue MainListener::ParseMultiplicativeExpression(CFlatParser:
                     auto rightArith = NamedArithOperand(rightNV, rvalue);
                     rightArith.isUnsigned = ru;
                     const bool operationUnsigned = BinaryJoinIsUnsigned(lu, leftBits, ru, rightBits);
+                    bool pureOperands = true;
+                    for (size_t k = 0; k <= i; k++)
+                        pureOperands = pureOperands && LLVMBackend::IsLiteralOperandText(nextCtxs[k]->getText());
+                    const bool literalDivisor = LLVMBackend::IsLiteralOperandText(nextCtxs[i]->getText());
+                    llvm::SaveAndRestore pureScope(Compiler(ctx)->pureLiteralDivide_, pureOperands);
+                    llvm::SaveAndRestore divisorScope(Compiler(ctx)->literalDivisor_, literalDivisor);
+                    // Only a non-literal divisor may name a type parameter; a literal one (`z / 0`) is still refused.
+                    llvm::SaveAndRestore typeScope(Compiler(ctx)->typeDependentDivide_,
+                        !activeTypeSubstitutions.empty() && !literalDivisor);
                     lvalue = Compiler(ctx)->CreateOperation(op, lvalue, rvalue, lu, ru);
                     const bool operationOverflow = CxxBraceSignedOperationOverflow(
                         op, arithLhs, rightArith, operationUnsigned, lvalue);

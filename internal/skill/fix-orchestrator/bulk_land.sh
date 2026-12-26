@@ -1,7 +1,8 @@
 #!/bin/bash
 # Bulk landing: one full bar gates several reviewed fix branches (see SKILL.md, "Bulk landing").
 #   bulk_land.sh prepare <name> <branch>...   stack one commit per branch on master in ../cflat-fix-bulk-<name>
-#   bulk_land.sh land <name> <bar-log>        check the log, fast-forward master, remove the member worktrees
+#   bulk_land.sh land <name> <bar-log>        check the log, fast-forward master, save the probe
+#                                             sources to scratch/repro_keep, remove the member worktrees
 set -euo pipefail
 die() { echo "ABORT: $*" >&2; exit 1; }
 [ $# -ge 3 ] || die "usage: bulk_land.sh prepare <name> <branch>... | land <name> <bar-log>"
@@ -48,7 +49,7 @@ land() {
   grep -Eq 'summary: [0-9]+ passed, 0 failed' "$log" || die "the examples are not green"
   bad=$(grep -E 'rc=[1-9]|BUILD FAIL|FAIL=[1-9]|^FAIL' "$log" | head -3 || true); [ -z "$bad" ] || die "red bar: $bad"
   if ! git merge-base --is-ancestor master "$branch"; then
-    f=$(git diff --name-only "$base" master | grep -v '^internal/' | head -3 || true)
+    f=$(git diff --name-only "$base" master | grep -Ev '^(internal/|doc/[^ ]*\.md$)' | head -3 || true)
     [ -z "$f" ] || die "master changed since prepare: $f"
     git -C "$wt" rebase -q master
   fi
@@ -69,7 +70,16 @@ land() {
     tree=$(wt_of "$b")
     if [ "$(git rev-parse -q --verify "refs/heads/$b")" != "$sha" ] || { [ -n "$tree" ] && ! clean "$tree"; }; then
       echo "KEPT $b: it changed after prepare"; continue; fi
-    [ -z "$tree" ] || git worktree remove --force "$tree"
+    if [ -n "$tree" ]; then
+      # Keep the probe sources; everything compiled goes with the worktree.
+      if [ -d "$tree/scratch" ]; then
+        mkdir -p "$repo/scratch/repro_keep/${b#fix/}"
+        rsync -a --prune-empty-dirs --exclude='.cflat/' --include='*/' --include='*.cb' --include='*.py' --include='*.sh' \
+          --include='*.md' --include='*.txt' --include='*.h' --include='*.hpp' --include='*.c' --include='*.cpp' --exclude='*' \
+          "$tree/scratch/" "$repo/scratch/repro_keep/${b#fix/}/" || { echo "KEPT $b: its probes could not be saved"; continue; }
+      fi
+      git worktree remove --force "$tree"
+    fi
     git branch -q -D "$b"
   done
   rm -f "$state"

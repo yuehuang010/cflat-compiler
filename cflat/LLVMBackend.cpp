@@ -3759,6 +3759,7 @@ bool LLVMBackend::Compile(const ArgParser& args, const std::string& inputOverrid
 
     DropSharedHolderReleases();
     InsertClosureNullChecks();
+    if (!checkOnly) HoldRunningClosures();
 
     // Clang's own initializers are in llvm.global_ctors only after the link above, so the
     // single-driver rewrite that fixes construction order has to run here, not earlier.
@@ -5457,7 +5458,7 @@ void LLVMBackend::OptimizeModule(int optimizationLevel)
         // get redzones and no __asan_load*/__asan_store* checks are emitted.
         for (llvm::Function& F : *module)
         {
-            if (F.isDeclaration())
+            if (F.isDeclaration() || F.hasFnAttribute(llvm::Attribute::DisableSanitizerInstrumentation))
                 continue;
             F.addFnAttr(llvm::Attribute::SanitizeAddress);
         }
@@ -6131,6 +6132,7 @@ void LLVMBackend::ResetForReanalysis()
     moveIfacePlainNulls_.clear();
     movedStateMergeStack_.reset();
     nativeConvertingCtorArgs_ = false;
+    noUniqueInterfaceBorrow_ = false;
     implicitUniqueReset = false;   // a throw inside the implicit reset must not leak the window
     cflatDefaultArgumentContexts.clear();
     closureTakingBodies.clear();
@@ -6207,6 +6209,9 @@ void LLVMBackend::ResetForReanalysis()
     activeExpectScope_ = 0;
     fallbackOwnerGates_.clear();
     chainKeptReleases_.clear();
+    rawOwnerSlots_.clear();
+    rawOwnerEscapeCounts_.clear();
+    deletedPointers_.clear();
     fallbackDeletedRoots_.clear();
     cxxThisEscapeGates_.clear();
     deferredCallReleaseGates_.clear();
@@ -6838,6 +6843,7 @@ void LLVMBackend::ResetForReanalysis()
     // Holds llvm::Function* into a module a rebuild invalidates.
     tempUniqueFieldArgs_.clear();
     coreUniqueGetterSource_.clear();
+    uniqueReadGetters_.clear();
     deferredTempUniqueFieldEscapes_.clear();
     deferredPtrDiffElements_.clear();
     deferredRawPointerCalleeStores_.clear();

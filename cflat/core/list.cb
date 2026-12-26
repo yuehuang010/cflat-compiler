@@ -188,11 +188,20 @@ class list<T> : IEnumerable<T>, IList<T>, ICopyable<list<T>>
         {
             _checkBounds(index, "removeAt");
             _releaseAt(index);
-            int i = index;
-            while (i < _size - 1)
+            // Byte-copy shift for types whose move is a plain copy (rule as in insert()).
+            if const (is_primitive(T) || is_enum(T) || is_pointer(T) && !is_unique(T))
             {
-                construct_at(&_data[i], move _data[i + 1]);
-                i++;
+                if (index < _size - 1)
+                    __core_shift_slots((void*)&_data[index], (void*)&_data[index + 1], (i64)(_size - 1 - index) * (i64)sizeof(_data[0]));
+            }
+            else
+            {
+                int i = index;
+                while (i < _size - 1)
+                {
+                    construct_at(&_data[i], move _data[i + 1]);
+                    i++;
+                }
             }
             _size--;
         }
@@ -214,11 +223,20 @@ class list<T> : IEnumerable<T>, IList<T>, ICopyable<list<T>>
             // The moved-from source is still a live object until released; the shift below
             // constructs over it, so release it here (as removeAt does) or it leaks.
             _releaseAt(index);
-            int i = index;
-            while (i < _size - 1)
+            // Byte-copy shift for types whose move is a plain copy (rule as in insert()).
+            if const (is_primitive(T) || is_enum(T) || is_pointer(T) && !is_unique(T))
             {
-                construct_at(&_data[i], move _data[i + 1]);
-                i++;
+                if (index < _size - 1)
+                    __core_shift_slots((void*)&_data[index], (void*)&_data[index + 1], (i64)(_size - 1 - index) * (i64)sizeof(_data[0]));
+            }
+            else
+            {
+                int i = index;
+                while (i < _size - 1)
+                {
+                    construct_at(&_data[i], move _data[i + 1]);
+                    i++;
+                }
             }
             _size--;
             return v;
@@ -518,11 +536,21 @@ class list<T> : IEnumerable<T>, IList<T>, ICopyable<list<T>>
             }
             _checkBounds(index, "insert");
             if (_size >= _capacity) _grow();
-            int i = _size;
-            while (i > index)
+            // Byte-copy shift for primitives, enums and non-owning pointers (the helper
+            // handles the overlap); structs, C++ classes and owners keep the per-slot move.
+            if const (is_primitive(T) || is_enum(T) || is_pointer(T) && !is_unique(T))
             {
-                construct_at(&_data[i], move _data[i - 1]);
-                i--;
+                if (index < _size)
+                    __core_shift_slots((void*)&_data[index + 1], (void*)&_data[index], (i64)(_size - index) * (i64)sizeof(_data[0]));
+            }
+            else
+            {
+                int i = _size;
+                while (i > index)
+                {
+                    construct_at(&_data[i], move _data[i - 1]);
+                    i--;
+                }
             }
             construct_at(&_data[index], value);
             _size++;
@@ -541,11 +569,20 @@ class list<T> : IEnumerable<T>, IList<T>, ICopyable<list<T>>
             }
             _checkBounds(index, "insert");
             if (_size >= _capacity) _grow();
-            int i = _size;
-            while (i > index)
+            // Same byte-copy shift as the copy overload above.
+            if const (is_primitive(T) || is_enum(T) || is_pointer(T) && !is_unique(T))
             {
-                construct_at(&_data[i], move _data[i - 1]);
-                i--;
+                if (index < _size)
+                    __core_shift_slots((void*)&_data[index + 1], (void*)&_data[index], (i64)(_size - index) * (i64)sizeof(_data[0]));
+            }
+            else
+            {
+                int i = _size;
+                while (i > index)
+                {
+                    construct_at(&_data[i], move _data[i - 1]);
+                    i--;
+                }
             }
             construct_at(&_data[index], move value);
             _size++;

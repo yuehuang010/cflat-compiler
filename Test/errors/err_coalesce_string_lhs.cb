@@ -1,0 +1,11 @@
+// '??' tests its left side for null, so the left side must be nullable; a string never is.
+import "string.cb";
+
+extern int main()
+{
+    expect_error("'??' needs a nullable left side; 'string' is never null, so '??' cannot test it") {
+        string n = "x";
+        string r = n ?? "nobody";
+    }
+    return 0;
+}

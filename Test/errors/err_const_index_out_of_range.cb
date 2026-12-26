@@ -1,0 +1,14 @@
+// A literal index outside a fixed array is refused; one past the end stays legal only under '&'
+// (testStaticStorageRules in test_basic.cb).
+extern int main()
+{
+    expect_error("index 5 is out of range for 'int[3]' (valid: 0 to 2)") {
+        int[3] a;
+        a[0] = 1;
+        const int K = 3;
+        if (K == 3) {
+            int v = a[5];
+        }
+    }
+    return 0;
+}

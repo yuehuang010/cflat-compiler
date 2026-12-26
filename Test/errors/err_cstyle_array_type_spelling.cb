@@ -1,0 +1,8 @@
+// The C-style array refusal suggests the type-first spelling with the declared element type.
+extern int main()
+{
+    expect_error("C-style array declaration 'a[3]' is not allowed; use 'int[3] a'") {
+        int a[3];
+    }
+    return 0;
+}

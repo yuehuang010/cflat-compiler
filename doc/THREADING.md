@@ -268,18 +268,18 @@ lock (a.mtx, b.mtx)
 
 ### Atomic (`core/atomic.cb`)
 
-`Atomic<T>` (from `mutex.cb`) is the high-level wrapper for a single integer value with seq-cst load/store/CAS:
+`atomic.cb` provides a counter and value-typed atomics. `atomic_counter` is a 64-bit counter with `increment()`, `add(delta)` and `read()`:
 
 ```c
-import "mutex.cb";
+import "atomic.cb";
 
-Atomic<int> counter;
-counter.store(0);
-counter.fetchAdd(1);
-int v = counter.load();
+atomic_counter counter = default;
+counter.increment();
+counter.add(4);
+i64 v = counter.read();
 ```
 
-`atomic.cb` also provides low-level value-typed atomics - `atomic__i32`, `atomic__i64`, and `atomic_flag` - used when you need release/acquire ordering or want to guard associated fields (see [Atomic Memory-Ordering Guards](#atomic-memory-ordering-guards)):
+The value-typed atomics - `atomic__i32`, `atomic__i64`, and `atomic_flag` - are used when you need release/acquire ordering or want to guard associated fields (see [Atomic Memory-Ordering Guards](#atomic-memory-ordering-guards)). They have `load()`, `store()` and `cas(expected, desired)`:
 
 ```c
 import "atomic.cb";
@@ -287,15 +287,15 @@ import "atomic.cb";
 atomic__i32 seq = default;
 seq.store(1);
 int v = seq.load();
-seq.fetchAdd(1);
+bool swapped = seq.cas(1, 2);
 ```
 
 > `atomic_flag` is a spinlock primitive (`test_and_set` / `clear`); it has no `load()`. Use `atomic__i32` when you need to poll a flag value.
 
 ### Other Synchronization Primitives
 
-- `core/semaphore.cb` - `Semaphore` with `acquire`/`release`
-- `core/latch.cb` - `Latch` countdown; `countDown`, `wait` (one-shot - see [Barrier](#barrier-corebarriercb) for the reusable equivalent)
+- `core/semaphore.cb` - `semaphore` with `init(initial, max_count)`, `acquire`/`release`
+- `core/latch.cb` - `latch` countdown; `init(n)`, `count_down`, `wait` (one-shot - see [Barrier](#barrier-corebarriercb) for the reusable equivalent)
 - `core/barrier.cb` - `barrier` / `spin_barrier` reusable rendezvous; `arrive_and_wait`
 - `core/rwlock.cb` - `rwlock`; taken with `lock(rw.read)` (shared) or `lock(rw.write)` / `lock(rw)` (exclusive)
 - `core/channel.cb` - `channel<T>` blocking MPMC queue; `send`, `receive`, `try_receive`, `add_producer`, `close_producer`

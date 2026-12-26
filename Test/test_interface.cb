@@ -7490,6 +7490,39 @@ class IstrTmpT : IString
 // Pointer-holding ToString shapes: an interpolation or concat result is fresh, a field return aliases it.
 class IstrFieldI : IString { int v = 0; string name = "nm"; IstrFieldI(int x) { v = x; } ~IstrFieldI() { gIstrTmpDead++; } string ToString() { return "F{v}{name}"; } };
 class IstrFieldC : IString { int v = 0; string name = "nm"; IstrFieldC(int x) { v = x; } ~IstrFieldC() { gIstrTmpDead++; } string ToString() { return "F" + name; } };
+
+// Core byte copies and slot shifts keep neither pointer: a temporary whose method runs one is
+// destroyed at the end of its statement like any other.
+int gIstrByteA = 1;
+int gIstrByteB = 2;
+// One interface per operation: a dispatch is judged against every implementor of its interface.
+interface IIstrByteCopy { string go(); };
+class IstrByteCopy : IIstrByteCopy { string name = "nm"; ~IstrByteCopy() { gIstrTmpDead++; } string go() { return name.copy(); } };
+string istrByteCopy(IIstrByteCopy s) { return s.go(); }
+interface IIstrByteScs { string go(); };
+class IstrByteScs : IIstrByteScs { string name = "nm"; ~IstrByteScs() { gIstrTmpDead++; } string go() { const char* z = "z"; return name + z; } };
+string istrByteScs(IIstrByteScs s) { return s.go(); }
+interface IIstrByteCss { string go(); };
+class IstrByteCss : IIstrByteCss { string name = "nm"; ~IstrByteCss() { gIstrTmpDead++; } string go() { return "z" + name; } };
+string istrByteCss(IIstrByteCss s) { return s.go(); }
+interface IIstrByteSs { string go(); };
+class IstrByteSs : IIstrByteSs { string name = "nm"; ~IstrByteSs() { gIstrTmpDead++; } string go() { return name + name; } };
+string istrByteSs(IIstrByteSs s) { return s.go(); }
+interface IIstrBytePad { string go(); };
+class IstrBytePad : IIstrBytePad { string name = "nm"; ~IstrBytePad() { gIstrTmpDead++; } string go() { return name.padLeft(4); } };
+string istrBytePad(IIstrBytePad s) { return s.go(); }
+interface IIstrByteSub { string go(); };
+class IstrByteSub : IIstrByteSub { string name = "nm"; ~IstrByteSub() { gIstrTmpDead++; } string go() { return name.substring(1); } };
+string istrByteSub(IIstrByteSub s) { return s.go(); }
+interface IIstrByteRem { string go(); };
+class IstrByteRem : IIstrByteRem { string name = "nm"; list<int> l; IstrByteRem() { l.add(1); l.add(2); l.add(3); } ~IstrByteRem() { gIstrTmpDead++; } string go() { l.removeAt(0); return l[0].toString(); } };
+string istrByteRem(IIstrByteRem s) { return s.go(); }
+interface IIstrByteTake { string go(); };
+class IstrByteTake : IIstrByteTake { string name = "nm"; list<int> l; IstrByteTake() { l.add(1); l.add(2); l.add(3); } ~IstrByteTake() { gIstrTmpDead++; } string go() { int t = l.take(1); return (t * 10 + l[1]).toString(); } };
+string istrByteTake(IIstrByteTake s) { return s.go(); }
+interface IIstrBytePRem { string go(); };
+class IstrBytePRem : IIstrBytePRem { string name = "nm"; list<int*> p; IstrBytePRem() { p.add(&gIstrByteA); p.add(&gIstrByteB); } ~IstrBytePRem() { gIstrTmpDead++; } string go() { p.removeAt(0); return p[0] == &gIstrByteB ? "b" : "a"; } };
+string istrBytePRem(IIstrBytePRem s) { return s.go(); }
 int istrFieldUse(IString s) { string r = s.ToString(); return r == "F1nm" ? 1 : 0; }
 // A keeping implementor on its own interface: an IString implementor that returns its field would make
 // every IString dispatch in this program judged as retaining.
@@ -7688,6 +7721,33 @@ bool testClassTempAsInterfaceDestroyed()
     result &= Test("istrtmp_cond_loop_dead", istrTmpDeadSince(), 8);
     { IString r = IstrTmpT(27); for (int i = 0; i < 3; i++) r = istrTmpMake(i); }
     result &= Test("istrtmp_reassign_loop_dead", istrTmpDeadSince(), 4);
+    { string r = istrByteCopy(IstrByteCopy()); v = r == "nm" ? 1 : 0; }
+    result &= Test("istrtmp_bytes_copy_value", v, 1);
+    result &= Test("istrtmp_bytes_copy_dead", istrTmpDeadSince(), 1);
+    { string r = istrByteScs(IstrByteScs()); v = r == "nmz" ? 1 : 0; }
+    result &= Test("istrtmp_bytes_string_cstr_value", v, 1);
+    result &= Test("istrtmp_bytes_string_cstr_dead", istrTmpDeadSince(), 1);
+    { string r = istrByteCss(IstrByteCss()); v = r == "znm" ? 1 : 0; }
+    result &= Test("istrtmp_bytes_cstr_string_value", v, 1);
+    result &= Test("istrtmp_bytes_cstr_string_dead", istrTmpDeadSince(), 1);
+    { string r = istrByteSs(IstrByteSs()); v = r == "nmnm" ? 1 : 0; }
+    result &= Test("istrtmp_bytes_string_string_value", v, 1);
+    result &= Test("istrtmp_bytes_string_string_dead", istrTmpDeadSince(), 1);
+    { string r = istrBytePad(IstrBytePad()); v = r == "  nm" ? 1 : 0; }
+    result &= Test("istrtmp_bytes_pad_left_value", v, 1);
+    result &= Test("istrtmp_bytes_pad_left_dead", istrTmpDeadSince(), 1);
+    { string r = istrByteSub(IstrByteSub()); v = r == "m" ? 1 : 0; }
+    result &= Test("istrtmp_bytes_substring_value", v, 1);
+    result &= Test("istrtmp_bytes_substring_dead", istrTmpDeadSince(), 1);
+    { string r = istrByteRem(IstrByteRem()); v = r == "2" ? 1 : 0; }
+    result &= Test("istrtmp_bytes_list_remove_at_value", v, 1);
+    result &= Test("istrtmp_bytes_list_remove_at_dead", istrTmpDeadSince(), 1);
+    { string r = istrByteTake(IstrByteTake()); v = r == "23" ? 1 : 0; }
+    result &= Test("istrtmp_bytes_list_take_value", v, 1);
+    result &= Test("istrtmp_bytes_list_take_dead", istrTmpDeadSince(), 1);
+    { string r = istrBytePRem(IstrBytePRem()); v = r == "b" ? 1 : 0; }
+    result &= Test("istrtmp_bytes_list_ptr_remove_at_value", v, 1);
+    result &= Test("istrtmp_bytes_list_ptr_remove_at_dead", istrTmpDeadSince(), 1);
     return result;
 }
 
@@ -8673,6 +8733,277 @@ bool testMoveIfaceLastResort()
     return result;
 }
 
+// IFACERET: an implementing method's return type must match the interface method's. These legs
+// are the accept side: an alias spelling, a generic return, an overload and void/pointer returns.
+using IfRetNum = int;
+interface IfRetAlias { IfRetNum get(); int twice(int x); };
+class IfRetAliasImpl : IfRetAlias
+{
+    int get() { return 7; }
+    IfRetNum twice(int x) { return x * 2; }
+};
+
+interface IfRetGen<T> { T get(); };
+class IfRetGenInt : IfRetGen<int>
+{
+    int get() { return 9; }
+};
+
+interface IfRetOv { double scale(int k); };
+class IfRetOvImpl : IfRetOv
+{
+    int scale(double d) { return 1; }
+    double scale(int k) { return k * 0.5; }
+};
+
+int gIfRetRun = 0;
+interface IfRetRun { void run(); int* ptr(); };
+class IfRetRunImpl : IfRetRun
+{
+    void run() { gIfRetRun += 1; }
+    int* ptr() { return nullptr; }
+};
+
+// A `unique T*` result implements a `move T*` one: both hand the caller the object.
+int gIfRetLive = 0;
+class IfRetObj { int v = 0; IfRetObj(int a) { v = a; gIfRetLive++; } ~IfRetObj() { gIfRetLive--; } };
+interface IfRetMoves { move IfRetObj* make(); };
+interface IfRetMovesFace { move IfRetAlias make(); };
+class IfRetMakesUnique : IfRetMoves { unique IfRetObj* make() { return new IfRetObj(6); } };
+class IfRetMakesFace : IfRetMovesFace { unique IfRetAlias make() { return new IfRetAliasImpl(); } };
+
+// An alias inside a function type, and `T?` for `T*`, are the same type.
+int ifRetTwice(int a) { return a * 2; }
+interface IfRetPicks { function<IfRetNum(IfRetNum)> pick(); IfRetObj? find(); };
+interface IfRetMaybe { IfRetAlias? peer(); };
+class IfRetHasPeer : IfRetMaybe { IfRetAlias a = default; IfRetAlias peer() { return a; } };
+interface IfRetFnPlain { Lambda<int(int)> op(); };
+class IfRetFnGeneric<T> : IfRetFnPlain { T kept = default; T op() { return kept; } };
+class IfRetFnOfGen : IfRetGen<function<int(int)>> { function<int(int)> get() { return ifRetTwice; } };
+class IfRetPicksImpl : IfRetPicks
+{
+    IfRetObj own = IfRetObj(5);
+    function<int(int)> pick() { return ifRetTwice; }
+    IfRetObj* find() { return &own; }
+};
+
+int ifRetSameTypes()
+{
+    IfRetPicksImpl p = default;
+    IfRetPicks i = p;
+    IfRetFnOfGen fg = default;
+    IfRetGen<function<int(int)>> g = fg;
+    IfRetFnGeneric<Lambda<int(int)>> fl = default;
+    fl.kept = (int x) => { return x * 3; };
+    IfRetFnPlain l = fl;
+    IfRetHasPeer hp = default;
+    IfRetMaybe m = hp;
+    int same = m.peer() == nullptr ? 1 : 0;
+    return i.pick()(4) * 10 + i.find().v + g.get()(50) * 10 + l.op()(1000) + same * 10000;
+}
+
+int ifRetOwnedResults()
+{
+    IfRetMakesUnique mu = default;
+    IfRetMakesFace mf = default;
+    IfRetMoves a = mu;
+    IfRetMovesFace b = mf;
+    IfRetObj* x = a.make();
+    unique IfRetAlias y = b.make();
+    return x.v * 100 + y.twice(4) * 10 + gIfRetLive;
+}
+
+bool testIfaceReturnTypeAccepted()
+{
+    bool result = true;
+
+    IfRetAliasImpl* a = new IfRetAliasImpl();
+    IfRetAlias ia = a;
+    result &= Test("iface_ret_alias_spelling", ia.get() + ia.twice(4), 15);
+    delete ia;
+
+    IfRetGenInt* g = new IfRetGenInt();
+    IfRetGen<int> ig = g;
+    result &= Test("iface_ret_generic", ig.get(), 9);
+    delete ig;
+
+    IfRetOvImpl* o = new IfRetOvImpl();
+    IfRetOv io = o;
+    result &= Test("iface_ret_overload", (int)(io.scale(3) * 2.0), 3);
+    delete io;
+
+    IfRetRunImpl* r = new IfRetRunImpl();
+    IfRetRun ir = r;
+    ir.run();
+    ir.run();
+    result &= Test("iface_ret_void", gIfRetRun, 2);
+    result &= Test("iface_ret_owned_results", ifRetOwnedResults(), 681);
+    result &= Test("iface_ret_same_types", ifRetSameTypes(), 14085);
+    result &= Test("iface_ret_owned_results_freed", gIfRetLive, 0);
+    result &= Test("iface_ret_ptr_null", ir.ptr() == nullptr, true);
+    delete ir;
+
+    return result;
+}
+
+// UNIQIFACE: a `unique C*` lends its C to every plain interface slot
+int uqLive = 0;
+interface IUqKey { int key(); };
+interface IUqOther { int other(); };
+interface IUqWide : IUqKey { int wide(); };
+class UqNode : IUqKey { int v = 0; UqNode(int a) { v = a; uqLive++; } ~UqNode() { uqLive--; } int key() { return v; } };
+class UqBoth : IUqKey, IUqOther { int v = 0; UqBoth(int a) { v = a; uqLive++; } ~UqBoth() { uqLive--; } int key() { return v; } int other() { return v + 100; } };
+class UqWide : IUqWide { int v = 0; UqWide(int a) { v = a; uqLive++; } ~UqWide() { uqLive--; } int key() { return v; } int wide() { return v + 200; } };
+struct UqHolder { unique UqNode* one = default; unique UqNode*[2][2] grid = default; unique IUqKey owned = default; IUqKey lent = default; };
+unique UqNode* uqMake(int a) { return new UqNode(a); }
+unique UqNode* uqNone() { return nullptr; }
+int uqKey(IUqKey p) { return p == nullptr ? -1 : p.key(); }
+IUqKey uqSame(IUqKey p) { return p; }
+IUqKey uqGlobal = default;
+unique IUqKey uqOwnedGlobal = default;
+
+int uqAssignBorrows()
+{
+    unique UqNode* u = new UqNode(3);
+    UqHolder h = default; h.one = new UqNode(4); h.grid[1][0] = new UqNode(5);
+    unique IUqKey[2][3] faces = default; faces[1][2] = new UqNode(6);
+    unique UqWide* w = new UqWide(7);
+    IUqKey x = default;
+    x = u; int sum = x.key();
+    if (uqLive != 5) { return -1; }
+    x = h.one; sum = sum * 10 + x.key();
+    x = h.grid[1][0]; sum = sum * 10 + x.key();
+    x = faces[1][2]; sum = sum * 10 + x.key();
+    x = w; sum = sum * 10 + x.key();
+    h.lent = u; uqGlobal = u;
+    IUqKey[2] many = default; many[1] = u;
+    if (h.lent.key() + uqGlobal.key() + many[1].key() + u.v != 12) { return -2; }
+    unique UqNode* none = nullptr;
+    x = none;
+    return x == nullptr ? sum : -3;
+}
+
+int uqMovesIntoOwner()
+{
+    unique UqNode* a = new UqNode(1); unique UqNode* b = new UqNode(2); unique UqNode* c = new UqNode(3);
+    UqHolder h = default; h.one = new UqNode(4); h.owned = new UqNode(9);
+    unique IUqKey z = move a;
+    unique IUqKey y = new UqNode(9);
+    y = move b;
+    uqOwnedGlobal = move c;
+    h.owned = move h.one;
+    if (a != nullptr || b != nullptr || c != nullptr || h.one != nullptr || uqLive != 4) { return -1; }
+    int sum = z.key() * 1000 + y.key() * 100 + uqOwnedGlobal.key() * 10 + h.owned.key();
+    uqOwnedGlobal = nullptr;
+    z = uqMake(6);
+    unique IUqKey made = uqMake(7);
+    unique IUqKey none = uqNone();
+    return uqLive == 4 && none == nullptr ? sum * 100 + z.key() * 10 + made.key() : -2;
+}
+
+interface IUqCall { int go(IUqKey p); };
+class UqCaller : IUqCall {
+    IUqKey kept = default;
+    UqCaller(IUqKey p) { kept = p; }
+    int go(IUqKey p) { return p.key() * 10 + kept.key(); }
+};
+int uqArguments()
+{
+    unique UqNode* u = new UqNode(3); unique UqNode* none = nullptr;
+    UqHolder h = default; h.grid[1][1] = new UqNode(4);
+    int sum = uqKey(u) * 10 + uqKey(h.grid[1][1]);
+    int temp = uqKey(uqMake(5));
+    if (uqKey(none) != -1 || temp != 5 || uqLive != 2) { return -1; }
+    UqCaller c = UqCaller(u);
+    unique UqCaller* made = new UqCaller(h.grid[1][1]);
+    IUqCall i = made;
+    temp = c.go(uqMake(6)) * 1000 + i.go(uqMake(5));
+    if (temp != 63054 || i.go(u) != 34 || uqLive != 2) { return -2; }
+    function<int(IUqKey)> f = uqKey;
+    Lambda<int(IUqKey)> g = (IUqKey p) => { return p.key() + 1; };
+    temp = f(uqMake(7)) * 10 + g(uqMake(7));
+    if (temp != 78 || f(u) != 3 || g(u) != 4 || uqLive != 2) { return -3; }
+    list<IUqKey> all = default; all.add(u);
+    IUqKey back = uqSame(u);
+    return uqLive == 2 && u.v == 3 ? sum * 100 + all[0].key() * 10 + back.key() : -4;
+}
+
+int uqPickPtr(IUqKey p) { return 1; }
+int uqPickPtr(UqNode* p) { return 2; }
+int uqPickOwner(IUqKey p) { return 1; }
+int uqPickOwner(unique UqNode* p) { return 2; }
+int uqPickSink(IUqKey p) { return 1; }
+int uqPickSink(move IUqKey p) { return 2; }
+int uqPickGeneric(IUqKey p) { return 1; }
+int uqPickGeneric<T>(T p) { return 2; }
+class UqFromNode { int t = 0; UqFromNode(UqNode* p) { t = 2; } };
+int uqPickConverted(IUqKey p) { return 1; }
+int uqPickConverted(UqFromNode p) { return p.t; }
+int uqPickFace(IUqKey p) { return 1; }
+int uqPickFace(IUqOther p) { return 2; }
+int uqOverloads()
+{
+    unique UqNode* u = new UqNode(3); unique UqBoth* b = new UqBoth(4); UqBoth* raw = b;
+    if (uqPickFace(b) != uqPickFace(raw)) { return -1; }
+    int r = uqPickPtr(u) * 10 + uqPickConverted(u);
+    r = r * 10 + uqPickGeneric(uqMake(1));
+    r = r * 10 + uqPickSink(uqMake(1));
+    r = r * 10 + uqPickSink(move u);
+    return r * 10 + uqPickOwner(uqMake(1));
+}
+
+struct UqCell { string s = ""; };
+int uqGridInLambda()
+{
+    unique UqNode*[2][3] g = default; g[1][1] = new UqNode(3);
+    UqCell[2][3] cells = default; cells[1][2].s = "abcd";
+    Lambda<int()> read = () => { return g[1][1] != nullptr && g[0][1] == nullptr ? uqKey(g[1][1]) * 10 + cells[1][2].s.length() : 0; };
+    Lambda<void()> write = () => { g[1][1] = new UqNode(5); g[0][2] = new UqNode(6); };
+    int before = read();
+    write();
+    return uqLive == 2 && g[0][2].v == 6 ? before * 100 + read() : -1;
+}
+
+struct UqSpare { unique UqNode* n = default; unique UqNode*[2] s = default; };
+struct UqOuter { UqSpare h = default; };
+UqSpare uqSpare(int a) { UqSpare h = default; h.n = new UqNode(a); h.s[1] = new UqNode(a + 1); return h; }
+UqOuter uqOuter(int a) { UqOuter o = default; o.h.n = new UqNode(a); return o; }
+int uqTemporaryFields()
+{
+    unique IUqKey z = new UqNode(9);
+    z = move uqSpare(1).n; int sum = z.key();
+    z = (move uqOuter(2).h.n); sum = sum * 10 + z.key();
+    UqSpare kept = uqSpare(2); z = move kept.s[1]; sum = sum * 10 + z.key();
+    unique IUqKey made = move (uqSpare(4).n); sum = sum * 10 + made.key();
+    unique IUqKey[2] slots = default; slots[1] = move uqSpare(5).n; sum = sum * 10 + slots[1].key();
+    uqOwnedGlobal = move uqSpare(6).n; sum = sum * 10 + uqOwnedGlobal.key();
+    uqOwnedGlobal = nullptr;
+    unique UqNode* u = new UqNode(7); UqSpare h = uqSpare(8);
+    z = move (uqLive == 7 ? h.n : u);           // only the picked arm gives its object up
+    return uqLive == 6 && h.n == nullptr ? sum * 10 + z.key() : -1;
+}
+
+struct UqLent { IUqKey i = default; IUqKey[2] pair = default; };
+int uqBraces()
+{
+    unique UqNode* u = new UqNode(3); unique IUqKey f = new UqNode(4); unique IUqWide w = new UqWide(5);
+    UqHolder h = default; h.grid[1][0] = new UqNode(6);
+    UqLent a = { i = u, pair = { u, f } };
+    UqLent b = { i = f }; UqLent c = { i = w }; UqLent d = { i = h.grid[1][0] };
+    IUqKey[2] q = { u, w }; IUqKey[2][2] g = { { f, u }, { w, f } }; IUqKey[] v = { f, u };
+    int sum = a.i.key() * 100000 + a.pair[1].key() * 10000 + b.i.key() * 1000 + c.i.key() * 100 + d.i.key() * 10 + q[1].key();
+    return uqLive == 4 && u.v == 3 && g[1][0].key() == 5 && v[1].key() == 3 && uqKey(w) == 5 ? sum : -1;
+}
+
+bool testUniqueLentAsInterface()
+{
+    int a = uqAssignBorrows(); int b = uqMovesIntoOwner(); int c = uqArguments(); int d = uqOverloads(); int e = uqGridInLambda();
+    int f = uqTemporaryFields(); int g = uqBraces();
+    bool ok = f == 1234568 && g == 344565 && a == 34567 && b == 123467 && c == 3433 && d == 222222 && e == 3454 && uqLive == 0;
+    if (!ok) { printf("FAIL unique lent as interface: %d %d %d %d %d %d %d live %d\n", a, b, c, d, e, f, g, uqLive); }
+    return ok;
+}
+
 extern int main()
 {
     int passed = 0;
@@ -8817,6 +9148,8 @@ extern int main()
     total++; passed += testMoveIfaceUnprovenCallers()                    ? 1 : 0;
     total++; passed += testMoveIfaceHeldBoxes()                          ? 1 : 0;
     total++; passed += testGenericInterfaceInOrder()                     ? 1 : 0;
+    total++; passed += testIfaceReturnTypeAccepted()                     ? 1 : 0;
+    total++; passed += testUniqueLentAsInterface()                       ? 1 : 0;
 
     printf("Interface/is/as tests: %d/%d passed.\n", passed, total);
     return passed == total ? 0 : 1;

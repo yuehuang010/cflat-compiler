@@ -98,6 +98,7 @@ import cpp "library/cpp_interop_virtbrace.h";
 import cpp "library/cpp_interop_override_abi.h";
 import cpp "library/cpp_interop_override_trivial_abi.h";
 import cpp "library/cpp_interop_ctor_byvalue.h";
+import cpp "library/cpp_interop_nullcond_field.h";
 import cpp "library/cpp_interop_ncdbl.h";
 import cpp "library/cpp_interop_discard_move.h";
 import cpp "library/cpp_interop_b2adj.h";
@@ -336,6 +337,7 @@ import cpp "library/cpp_convctor_value.h";
 import cpp "library/cpp_movcall.h";
 import cpp "library/cpp_constfold.hpp";
 import cpp "library/cpp_asgord_grow.hpp";
+import cpp "library/cpp_closure_running.hpp";
 import "library/cpp_interop_gfield_a.cb";
 import "library/cpp_interop_gfield_b.cb";
 import "test_helper.cb";
@@ -5837,6 +5839,7 @@ extern int main(int argc, char** argv)
     constfoldCppLegs();
     anonunionCppLegs();
     constfoldPromotionLegs();
+    closureRunningLegs();
     b2aR2Legs();
     b2aR3Legs();
     std.optional<i64> t177Opt = t177_optional_return();
@@ -11775,6 +11778,38 @@ extern int main(int argc, char** argv)
     bridge_check("CTORINIT throwing second field destroys the first", ctorInitThrow(), 2000);
     bridge_check("CTORINIT class field from a call or ?: of another type", ctorInitCallArgs(), 456);
     bridge_check("CTORINIT vector sized by a call", ctorInitVector(), 4);
+    bridge_check("NCCXX ?. field of a C++ class copies once from the live field", nullcondCopy(), 310);
+    bridge_check("NCCXX ?. field of a null C++ class is a default value", nullcondNull(), 10);
+    bridge_check("NCCXX ?. field assigned to a C++ class variable with operator=", nullcondAssign(), 32);
+    bridge_check("NCCXX ?. field passed by value copies once", nullcondArg(), 310);
+    bridge_check("NCCXX ?. field returned by value copies once", nullcondReturn(), 310);
+    bridge_check("NCCXX ?. field of a null receiver returned by value", nullcondReturnNull(), 1);
+    bridge_check("NCCXX ?. field of a temporary receiver", nullcondTemp(), 31);
+    bridge_check("NCCXX ?. field with a call receiver evaluated once", nullcondOnce(), 31);
+    bridge_check("NCCXX ?. read of a move-only field in place", nullcondReadUnique(), 111184);
+    bridge_check("NCCXX ?. read of a std::function field in place", nullcondReadFunction(), 445);
+    bridge_check("NCCXX ?. read of private-copy and move-only-element fields", nullcondReadPrivate(), 2816);
+    bridge_check("NCCXX ?. reads copy nothing", nullcondReadCounts(), 333100);
+    bridge_check("NCCXX ?. reads of a null receiver see a default object", nullcondReadNull(), 1110);
+    bridge_check("NCCXX ?. default object lives to the end of its expression", nullcondNullLoops(), 4260);
+    bridge_check("NCCXX ?. field address is the live field or null", nullcondAddress(), 1115);
+    bridge_check("NCCXX ?. taken values copy once each", nullcondTaken(), 51080);
+    bridge_check("NCCXX ?. taken values of a null receiver", nullcondTakenNull(), 33000);
+    bridge_check("NCCXX ?. default object destroyed when a call throws", nullcondThrow(), 5550);
+    bridge_check("NCCXX ?. field bound to an alias", nullcondAlias(), 656610);
+    bridge_check("NCCXX ?. move out of a field", nullcondMove(), 811);
+    bridge_check("NCCXX ?. condition on a field without a default constructor", nullcondNoDefault(), 1017);
+    bridge_check("NCCXX ?. [cpp] struct field reads in place", nullcondCppStruct(), 330);
+    bridge_check("NCCXX ?. member read after (p?.a) uses the member", nullcondMemberRead(), 6616626);
+    bridge_check("NCCXX ?. member read after (q?.a) of a null receiver", nullcondMemberReadNull(), 664200);
+    bridge_check("NCCXX ?. member write after (p?.a) reaches the member", nullcondMemberWrite(), 65791);
+    bridge_check("NCCXX ?. range-for and index after (p?.a)", nullcondMemberRange(), 6006002);
+    bridge_check("NCCXX ?. chain (p?.next)?.a", nullcondMemberChain(), 66600);
+    bridge_check("NCCXX ?. native member and element after (p?.a)", nullcondMemberNative(), 527212);
+    bridge_check("NCCXX ?. member of a [cpp] struct field", nullcondMemberCppStruct(), 330);
+    bridge_check("NCCXX ?. member address is the live member or null", nullcondMemberAddress(), 1111164);
+    bridge_check("NCCXX ?. alias of a reference result keeps the default object", nullcondAliasResult(), 6000);
+    bridge_check("NCCXX ?. move out of a member for C&&", nullcondMoveMember(), 660);
     bridge_check("CTORINIT listed no-argument constructor builds every default form", ctorInitDefaults(), 99960);
     // ASGCXX: the right side of a C++ class assignment runs before its destination.
     for (int form = 0; form < 15; form++)
@@ -12432,4 +12467,517 @@ int asgCxxOwners()
     u[asgcxx.note(1, 1)] = std.make_unique<asgcxx.C>(asgcxx.note(2, 5));
     u[asgcxx.note(3, 0)] = move u[asgcxx.note(4, 1)];
     return asgcxx.trace == 26143 && (*u[0]).get() == 5 && asgcxx.copies == 0 ? 1 : asgcxx.trace;
+}
+
+// NCCXX: a value taken from `p?.c` on a C++ class field: one copy construction from the live field,
+// a default value when p is null, and every object is destroyed once. Mirror: clang++ -std=c++20.
+int nullcondBumps = 0;
+nullcnt.Holder* nullcondGp = nullptr;
+nullcnt.Holder* nullcondBump() { nullcondBumps = nullcondBumps + 1; return nullcondGp; }
+nullcnt.Counted nullcondGive(nullcnt.Holder* p) { return p?.c; }
+int nullcondTake(nullcnt.Counted x) { return x.v; }
+nullcnt.Holder nullcondMakeHolder() { nullcnt.Holder h = default; return h; }
+int nullcondCopy()
+{
+    nullcnt.reset();
+    int seen = 0;
+    {
+        nullcnt.Holder h = default;
+        nullcnt.Holder* p = &h;
+        nullcnt.Counted d = p?.c;
+        seen = d.v * 100 + nullcnt.copies * 10;
+    }
+    return seen + nullcnt.live;
+}
+int nullcondNull()
+{
+    nullcnt.reset();
+    int seen = 0;
+    {
+        nullcnt.Holder* q = nullptr;
+        nullcnt.Counted d = q?.c;
+        seen = d.v * 100 + nullcnt.copies * 10 + nullcnt.live;
+    }
+    return seen * 10 + nullcnt.live;
+}
+int nullcondAssign()
+{
+    nullcnt.reset();
+    nullcnt.Holder h = default;
+    nullcnt.Holder* p = &h;
+    nullcnt.Counted d = nullcnt.Counted(9);
+    d = p?.c;
+    return d.v * 10 + nullcnt.live;
+}
+int nullcondArg()
+{
+    nullcnt.reset();
+    int seen = 0;
+    {
+        nullcnt.Holder h = default;
+        nullcnt.Holder* p = &h;
+        seen = nullcondTake(p?.c) * 10 + nullcnt.copies;
+    }
+    return seen * 10 + nullcnt.live;
+}
+int nullcondReturn()
+{
+    nullcnt.reset();
+    int seen = 0;
+    {
+        nullcnt.Holder h = default;
+        nullcnt.Counted r = nullcondGive(&h);
+        seen = r.v * 10 + nullcnt.copies;
+    }
+    return seen * 10 + nullcnt.live;
+}
+int nullcondReturnNull()
+{
+    nullcnt.reset();
+    nullcnt.Counted r = nullcondGive(nullptr);
+    return r.v * 10 + nullcnt.live;
+}
+int nullcondTemp()
+{
+    nullcnt.reset();
+    nullcnt.Counted d = nullcondMakeHolder()?.c;
+    return d.v * 10 + nullcnt.live;
+}
+int nullcondOnce()
+{
+    nullcnt.reset();
+    nullcondBumps = 0;
+    nullcnt.Holder h = default;
+    nullcondGp = &h;
+    nullcnt.Counted d = nullcondBump()?.c;
+    return d.v * 10 + nullcondBumps;
+}
+
+// NCCXX: read-only uses of `p?.c` see the live field; for a null p they see a default object that
+// lives to the end of the full expression. No read copies; a taken value copies once.
+int nullcondReadUnique()
+{
+    nullcnt.Mixed h = default;
+    nullcnt.Mixed* p = &h;
+    nullcnt.Mixed* q = nullptr;
+    int seen = p?.up != nullptr ? 1 : 0;
+    if (p?.up) seen = seen * 10 + 1;
+    if (!(q?.up)) seen = seen * 10 + 1;
+    if (q?.up == nullptr) seen = seen * 10 + 1;
+    seen = seen * 10 + *p?.up;
+    return seen * 10 + ((p?.u).get() == 4 && nullcnt.byRefUnique(p?.u) == 4 ? 4 : 0);
+}
+int nullcondReadFunction()
+{
+    nullcnt.Mixed h = default;
+    nullcnt.Mixed* p = &h;
+    nullcnt.Mixed* q = nullptr;
+    int seen = (p?.fn)(3) * 10;
+    if (p?.fn) seen = seen + 4;
+    std.function<int(int)> g = p?.fn;
+    seen = seen * 10 + g(3);
+    if (q?.fn) return -1;
+    return seen + g(0);
+}
+int nullcondReadPrivate()
+{
+    nullcnt.Mixed h = default;
+    nullcnt.Mixed* p = &h;
+    return (p?.r).size() * 100 + (int)(p?.vu).size() * 10 + *(p?.vu)[0];
+}
+int nullcondReadCounts()
+{
+    nullcnt.reset();
+    int seen = 0;
+    {
+        nullcnt.Mixed h = default;
+        nullcnt.Mixed* p = &h;
+        seen = (p?.c).get() * 10 + nullcnt.byRef(p?.c);
+        seen = seen * 10 + (p?.c).v;
+        seen = seen * 10 + (p?.c == h.c ? 1 : 0);
+        seen = seen * 10 + nullcnt.copies + nullcnt.moves;
+    }
+    return seen * 10 + nullcnt.live;
+}
+int nullcondReadNull()
+{
+    nullcnt.reset();
+    nullcnt.Mixed* q = nullptr;
+    int seen = (q?.c).get() == 0 ? 1 : 0;
+    seen = seen * 10 + (nullcnt.byRef(q?.c) == 0 ? 1 : 0);
+    seen = seen * 10 + ((q?.vec).size() == 0 ? 1 : 0);
+    for (int x in q?.vec) seen = 0;
+    return seen * 10 + nullcnt.live + nullcnt.copies;
+}
+int nullcondNullLoops()
+{
+    nullcnt.reset();
+    nullcnt.Mixed h = default;
+    nullcnt.Mixed* p = &h;
+    nullcnt.Mixed* q = nullptr;
+    int base = nullcnt.live;
+    int i = 0;
+    while ((q?.c).get() == 0 && i < 9)
+    {
+        i++;
+        if (i == 2) continue;
+        if (i == 4) break;
+    }
+    int n = 0;
+    for (int k = 0; k < 4; k++)
+        if (k > 1 && (q?.c).get() == 0 && nullcnt.live == base + 1) n++;
+    int sum = 0;
+    for (int k = 0; k < 3; k++)
+        for (int x in (k == 1 ? p : q)?.vec) sum = sum + x;
+    return ((i * 10 + n) * 10 + sum) * 10 + nullcnt.live - base;
+}
+int nullcondAddress()
+{
+    nullcnt.Mixed h = default;
+    nullcnt.Mixed* p = &h;
+    nullcnt.Mixed* q = nullptr;
+    nullcnt.Counted* a = &(p?.c);
+    nullcnt.Counted* b = &(q?.c);
+    nullcnt.NoDefault* n = &(q?.n);
+    a.v = 5;
+    int seen = a == &h.c ? 1 : 0;
+    seen = seen * 10 + (b == nullptr ? 1 : 0);
+    seen = seen * 10 + (n == nullptr ? 1 : 0);
+    return seen * 10 + h.c.v;
+}
+struct NcTaken { nullcnt.Counted c = nullcnt.Counted(1); };
+int nullcondTaken()
+{
+    nullcnt.reset();
+    int seen = 0;
+    {
+        nullcnt.Mixed h = default;
+        nullcnt.Mixed* p = &h;
+        nullcnt.Counted d = p?.c;
+        auto e = p?.c;
+        seen = d.get() + e.get();
+        seen = seen + nullcnt.byValue(p?.c, d);
+        nullcnt.Counted[1] a = { p?.c };
+        NcTaken t = { c = p?.c };
+        list<nullcnt.Counted> l = default;
+        l.add(p?.c);
+        seen = seen + a[0].get() + t.c.get() + l[0].get() + nullcondTake(p?.c);
+        seen = seen * 100 + nullcnt.copies;
+    }
+    return seen * 10 + nullcnt.live;
+}
+int nullcondTakenNull()
+{
+    nullcnt.reset();
+    int seen = 0;
+    {
+        nullcnt.Mixed h = default;
+        nullcnt.Mixed* p = &h;
+        nullcnt.Mixed* q = nullptr;
+        nullcnt.Counted d = q?.c;
+        nullcnt.Counted e = q != nullptr ? p?.c : q?.c;
+        seen = d.get() + e.get() + nullcnt.copies;
+        seen = seen * 10 + nullcnt.byValue(q?.c, p?.c);
+        seen = seen * 100 + nullcnt.byValue(p?.c, q?.c);
+    }
+    return seen * 10 * 10 + nullcnt.live;
+}
+int nullcondFailNull(nullcnt.Mixed* p, nullcnt.Mixed* q) { return (q?.c).fail(); }
+int nullcondFailLive(nullcnt.Mixed* p, nullcnt.Mixed* q) { return (p?.c).fail(); }
+int nullcondFailLater(nullcnt.Mixed* p, nullcnt.Mixed* q) { return nullcnt.byRef(q?.c) + (p?.c).fail(); }
+int nullcondThrow()
+{
+    nullcnt.reset();
+    int seen = 0;
+    {
+        nullcnt.Mixed h = default;
+        seen = nullcnt.guarded(nullcondFailNull, &h, nullptr);
+        seen = seen * 10 + nullcnt.guarded(nullcondFailLive, &h, nullptr);
+        seen = seen * 10 + nullcnt.guarded(nullcondFailLater, &h, nullptr);
+    }
+    return seen * 10 + nullcnt.live;
+}
+int nullcondAlias()
+{
+    nullcnt.reset();
+    int seen = 0;
+    {
+        nullcnt.Mixed h = default;
+        nullcnt.Mixed* p = &h;
+        nullcnt.Mixed* q = nullptr;
+        alias nullcnt.Counted r = q?.c;
+        r.v = 6;
+        nullcnt.Counted d = r;
+        alias nullcnt.Counted s = p?.c;
+        s.v = 5;
+        seen = (d.get() * 10 + h.c.get()) * 10 + r.get();
+        seen = seen * 10 + d.get();
+        seen = seen * 10 + nullcnt.copies;
+    }
+    return seen * 10 + nullcnt.live;
+}
+int nullcondMove()
+{
+    nullcnt.Mixed h = default;
+    nullcnt.Mixed* p = &h;
+    nullcnt.Mixed* q = nullptr;
+    std.unique_ptr<int> a = move p?.up;
+    std.unique_ptr<int> b = move q?.up;
+    int seen = *a * 10 + (b == nullptr ? 1 : 0);
+    return seen * 10 + (h.up == nullptr ? 1 : 0);
+}
+int nullcondNoDefault()
+{
+    nullcnt.Mixed h = default;
+    nullcnt.Mixed* p = &h;
+    nullcnt.Mixed* q = nullptr;
+    int seen = p?.n ? 1 : 0;
+    seen = seen * 10 + (q?.n ? 1 : 0);
+    if (!(q?.n)) seen = seen * 10 + 1;
+    return seen * 10 + p?.n.get();
+}
+[cpp] struct NcCppPart { nullcnt.Counted c = nullcnt.Counted(3); int get() { return c.get(); } };
+struct NcCppHolder { NcCppPart q; };
+int nullcondCppStruct()
+{
+    nullcnt.reset();
+    int seen = 0;
+    {
+        NcCppHolder h = default;
+        NcCppHolder* p = &h;
+        NcCppHolder* z = nullptr;
+        seen = (p?.q).get() * 10 + (z?.q).get();
+    }
+    return seen * 10 + nullcnt.live + nullcnt.copies;
+}
+// `(p?.a).x`: the `?.` ends at the parenthesis, so x has its own address, not that of a.
+int nullcondMemberRead()
+{
+    nullcnt.Outer h = default;
+    nullcnt.Outer* p = &h;
+    nullcnt.Counted six = nullcnt.Counted(6);
+    int seen = (p?.a).c.get();
+    seen = seen * 10 + nullcnt.byRef((p?.a).c);
+    seen = seen * 10 + ((p?.a).c == six ? 1 : 0);
+    seen = seen * 10 + nullcnt.pass((p?.a).c).get();
+    seen = seen * 10 + ((p?.a).c).get();
+    seen = seen * 10 + nullcnt.byRef((p?.a).arr[1]);
+    return seen * 10 + (((p?.a)).c).v;
+}
+int nullcondMemberReadNull()
+{
+    nullcnt.reset();
+    int seen = 0;
+    {
+        nullcnt.Outer* q = nullptr;
+        seen = (q?.a).c.get();
+        seen = seen * 10 + nullcnt.byRef((q?.a).c);
+        seen = seen * 10 + (q?.a).n;
+        seen = seen * 100 + (q?.a).w[1];
+    }
+    return seen * 10 + nullcnt.live + nullcnt.copies;
+}
+int nullcondMemberWrite()
+{
+    nullcnt.Outer h = default;
+    nullcnt.Outer* p = &h;
+    (p?.a).c.v = 65;
+    (p?.a).n = 7;
+    (p?.a).arr[1].v = 9;
+    int seen = h.a.c.get() * 10 + h.a.n;
+    seen = seen * 10 + h.a.arr[1].get();
+    return seen * 10 + (h.a.name == "x" ? 1 : 0);
+}
+int nullcondMemberRange()
+{
+    nullcnt.Outer h = default;
+    nullcnt.Outer* p = &h;
+    nullcnt.Outer* q = nullptr;
+    int live = 0;
+    int none = 0;
+    for (auto x in (p?.a).w) live = live + x;
+    for (auto x in (q?.a).w) none = none + x;
+    return (live * 1000 + none) * 100 + (p?.a).arr[1].get();
+}
+int nullcondMemberChain()
+{
+    nullcnt.reset();
+    int seen = 0;
+    {
+        nullcnt.Outer h = default;
+        nullcnt.Outer g = default;
+        h.next = &g;
+        nullcnt.Outer* p = &h;
+        seen = (p?.next)?.a.c.get();
+        seen = seen * 10 + ((p?.next)?.a).c.get();
+        seen = seen * 10 + nullcnt.byRef(((p?.next)?.a).c);
+        seen = seen * 10 + ((g.next)?.a.n);
+    }
+    return seen * 10 + nullcnt.live;
+}
+struct NcPair { int a = 1; int b = 2; int get() { return a * 10 + b; } };
+struct NcPairs { NcPair x = default; NcPair y = default; };
+struct NcNative { int pad = 9; NcPairs s = default; NcPair[2] arr = default; };
+int nullcondPair(NcPair* p) { return p.get(); }
+int nullcondMemberNative()
+{
+    NcNative h = default;
+    h.s.y.a = 5;
+    h.arr[1].a = 7;
+    NcNative* p = &h;
+    int seen = (p?.s).y.get();
+    if (nullcondPair((p?.s).y) != seen) return 0;
+    seen = seen * 100 + nullcondPair((p?.arr)[1]);
+    return seen * 100 + (p?.s).x.get();
+}
+int nullcondMemberCppStruct()
+{
+    nullcnt.reset();
+    int seen = 0;
+    {
+        NcCppHolder h = default;
+        NcCppHolder* p = &h;
+        NcCppHolder* z = nullptr;
+        seen = nullcnt.byRef((p?.q).c) * 10 + nullcnt.byRef((z?.q).c);
+    }
+    return seen * 10 + nullcnt.live + nullcnt.copies;
+}
+int nullcondMemberAddress()
+{
+    nullcnt.Outer h = default;
+    nullcnt.Outer* p = &h;
+    nullcnt.Outer* q = nullptr;
+    std.string* s = &(q?.a).name;
+    nullcnt.Counted* e = &(q?.a).arr[1];
+    int seen = s == nullptr ? 1 : 0;
+    seen = seen * 10 + (e == nullptr ? 1 : 0);
+    seen = seen * 10 + (&(p?.a).name == &h.a.name ? 1 : 0);
+    seen = seen * 10 + (&(p?.a).arr[1] == &h.a.arr[1] ? 1 : 0);
+    int size = (int)(q?.a).name.size();
+    nullcnt.Counted* c = &(p?.a).c;
+    return ((seen * 10 + size) * 10 + c.get()) * 10 + *&(q?.a).n;
+}
+int nullcondAliasResult()
+{
+    nullcnt.reset();
+    int seen = 0;
+    {
+        nullcnt.Outer h = default;
+        nullcnt.Mixed* q = nullptr;
+        nullcnt.Outer* p = &h;
+        const alias nullcnt.Counted r = nullcnt.pass((p?.a).c);
+        const alias nullcnt.Counted s = nullcnt.pass(q?.c);
+        nullcnt.Mixed other = default;
+        seen = r.get() * 10 + s.v;
+        seen = seen * 10 + (s.s == h.a.c.s ? 0 : 1);
+    }
+    return seen * 10 + nullcnt.live + nullcnt.copies;
+}
+int nullcondMoveMember()
+{
+    nullcnt.reset();
+    int seen = 0;
+    {
+        nullcnt.Outer h = default;
+        nullcnt.Outer* p = &h;
+        seen = nullcnt.steal(move (p?.a).c) * 10;
+        nullcnt.Outer* q = nullptr;
+        seen = seen + nullcnt.steal(move (q?.a).c);
+    }
+    return seen * 10 + nullcnt.live + nullcnt.copies;
+}
+
+// A closure that clears its slot and then throws, or is released before its call or in C++:
+// its captures stay valid to the end of the call and are released once.
+int closrunLive = 0;
+int closrunOut = 0;
+struct ClosrunLive { int n = 0; ClosrunLive(int v) { n = v; closrunLive++; } ~ClosrunLive() { if (n != 0) closrunLive--; } };
+Lambda<void()> closrunSlot = default;
+void closrunFire() { closrunSlot(); }
+void closrunTwice(Lambda<void()> f) { f(); f(); }
+void closrunFireTwice() { closrunTwice(closrunSlot); }
+void closrunStop() { closrunSlot = default; }
+void closrunThroughCpp(Lambda<void()> f) { closrun.caught(closrunStop); f(); }
+Lambda<int(int)> closrunCalc = default;
+int closrunNext(int code) { closrun.throwIf(code); closrunCalc = default; return 1; }
+int closrunCode = 0;
+void closrunArgument() { closrunOut = closrunCalc(closrunNext(closrunCode)); }
+void closrunArmCalc() { ClosrunLive q = ClosrunLive(4); closrunCalc = (int a) => a + q.n; }
+struct ClosrunHolder { Lambda<int(int)> calc = default; int n = 0; };
+ClosrunHolder closrunHolder = default;
+int closrunEmptyHolder() { closrunHolder.calc = default; return 1; }
+int closrunRunHolder(ClosrunHolder holder, int v) { return holder.calc(v); }
+Lambda<void()> closrunOther = default;
+void closrunArmOther(int v) { ClosrunLive q = ClosrunLive(v); closrunOther = () => { if (q.n == 99) { closrunStop(); } }; }
+
+void closureRunningLegs()
+{
+    {
+        ClosrunLive q = ClosrunLive(3);
+        closrunSlot = () => { closrunSlot = default; closrunOut += q.n; closrun.throwIf(q.n + 4); closrunOut += 100; };
+    }
+    bridge_check("closrun throw reaches the caller", closrun.caught(closrunFire), 7);
+    bridge_check("closrun value before the throw", closrunOut, 3);
+    bridge_check("closrun throw frees the cleared closure", closrunLive, 0);
+    {
+        ClosrunLive q = ClosrunLive(2);
+        closrunSlot = () => { closrunOut += q.n; closrun.throwIf(q.n); };
+    }
+    int twice = closrun.caught(closrunFire) * 10;
+    twice += closrun.caught(closrunFire);
+    bridge_check("closrun throw keeps the held closure", twice * 10 + closrunLive, 221);
+    closrunSlot = default;
+    bridge_check("closrun released after the throws", closrunLive, 0);
+    {
+        ClosrunLive q = ClosrunLive(3);
+        int calls = 0;
+        closrunSlot = () => { calls++; closrunSlot = default; closrun.throwIf(calls > 1 ? q.n : 0); };
+    }
+    bridge_check("closrun throw out of a second borrowed call", closrun.caught(closrunFireTwice), 3);
+    bridge_check("closrun borrower lets go on a throw", closrunLive, 0);
+    {
+        int k = 3;
+        bool done = true;
+        closrunOut = 0;
+        closrunSlot = () => { if (done) { closrunStop(); return; } closrunOut += k; };
+        closrunThroughCpp(closrunSlot);
+        bridge_check("closrun entered after a release in C++", closrunOut, 0);
+    }
+    closrunArmCalc();
+    bridge_check("closrun argument releases the callee", closrun.caught(closrunArgument) * 100 + closrunOut, 5);
+    bridge_check("closrun argument frees it", closrunLive, 0);
+    closrunArmCalc();
+    closrunCode = 6;
+    bridge_check("closrun argument throws", closrun.caught(closrunArgument), 6);
+    closrunCalc = default;
+    bridge_check("closrun argument throw leaks nothing", closrunLive, 0);
+    {
+        ClosrunLive q = ClosrunLive(4);
+        closrunHolder.calc = (int a) => { if (a > 9) { closrunEmptyHolder(); } return a + q.n; };
+    }
+    bridge_check("closrun argument releases a struct's closure", closrunRunHolder(closrunHolder, closrunEmptyHolder()), 5);
+    bridge_check("closrun struct argument frees it", closrunLive, 0);
+    if const (!__WINDOWS__)
+    {
+        // Left by longjmp: the abandoned call must not put off a later release.
+        closrunOut = 0;
+        bool clear = false;
+        {
+            ClosrunLive q = ClosrunLive(3);
+            closrunSlot = () => { if (clear) { closrunStop(); } closrunOut += q.n; closrun.jump(); };
+        }
+        bridge_check("closrun longjmp out of a body", closrun.landed(closrunFire) * 10 + closrunOut, 13);
+        closrunStop();
+        bridge_check("closrun released after a longjmp", closrunLive, 0);
+        closrunOut = 0;
+        for (int i = 0; i < 20; i++)
+        {
+            ClosrunLive q = ClosrunLive(1);
+            closrunSlot = () => { closrunStop(); closrunOut += q.n; closrun.jump(); };
+            closrun.landed(closrunFire);
+        }
+        closrunArmOther(1);
+        closrunOther = default;
+        bridge_check("closrun abandoned calls let go", closrunOut * 10 + closrunLive, 200);
+    }
 }

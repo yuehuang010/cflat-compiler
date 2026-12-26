@@ -50,8 +50,18 @@ master and refused or wrong on the branch goes back at once, without spending a 
 **Reading results.** A background command's "exit code 0" says nothing about a suite: read the pass / fail
 lines. A bar is green with 0 failed in every suite line plus "BAR DONE".
 
-**Scripts.** Tracked: `internal/skill/fix-issue/branch.py` (status, squash), `internal/skill/fix-orchestrator/bulk_land.sh`.
-The rest live in gitignored `scratch/` and are rewritten from this list when missing:
+**Scripts.** Tracked: `internal/skill/fix-issue/branch.py` (status, squash), `internal/skill/fix-orchestrator/bulk_land.sh`,
+`internal/skill/fix-orchestrator/prune_compiled.py` (disk, next paragraph).
+The rest live in gitignored `scratch/` and are rewritten from this list when missing (table below).
+
+**Disk** (maintainer, 2026-12-26: leftovers clean themselves up). A private compiler copy with its cache is
+2 to 7 GB, so nothing compiled stays in `scratch/` once its run is over; sources, scripts, reports, logs do.
+- `bulk_land.sh land` saves the source files of each member's `scratch/` to `scratch/repro_keep/<slug>/`
+  itself. Copying by hand: source files only, never a whole folder.
+- A script that makes a compiler copy removes it at its end, for the main checkout as well as a worktree.
+- A search or probe folder: `prune_compiled.py --delete <folder>` as soon as its report is collected.
+- Heartbeat: `prune_compiled.py --delete --idle 6 scratch/box<N>/*/ scratch/repro_keep/*/`; the close does
+  the same without `--idle`. A built tool that must stay gets an empty `.keep-built` file in its folder.
 
 | Script | Does |
 |--------|------|
@@ -90,8 +100,8 @@ Prompt (fill in the angle brackets, keep the rules verbatim and dated):
 Box <N> heartbeat (every 2 hours; <the user's words that opened it, date>). Read the tail of
 scratch/resume_box<N>.md. Rules: <each rule in force: models and escalation, max implementers, never push,
 no question cards, log assumptions, bulk landings>. Check: usage, battery, disk, load, running agents
-and cflat processes and their age, stuck runs. Collect finished rounds, main check, review, bar and
-land, rebuild main after each landing, then launch the next item: rounds sent back by a review first,
+and cflat processes and their age, stuck runs. Prune idle compiled leftovers (SKILL.md, Disk).
+Collect finished rounds, main check, review, bar and land, rebuild main after each landing, then launch the next item: rounds sent back by a review first,
 then <build order or where it is written>. Append one line to the log. Land-only from <deadline - 2 h>;
 at <deadline> update scratch/box<N>/closeout.md, stop the memory guard and delete this cron job.
 ```
@@ -101,7 +111,7 @@ At each beat:
 | Check | How | Act when |
 |-------|-----|----------|
 | usage | `mcp__ccd_session_mgmt__get_usage` | 5-hour or weekly window nearly used: finish and land, launch nothing; log the reset time |
-| power, disk, load | `pmset -g batt`, `df -h .`, `uptime` | on battery, or disk under ~40 GB (remove merged worktrees), or load far above the usual: hold launches |
+| power, disk, load | `pmset -g batt`, `df -h .`, `uptime` | on battery, or disk under ~40 GB (prune as under Disk, remove merged worktrees), or load far above the usual: hold launches |
 | stuck runs | `ps -axo pid,etime,command` for cflat, `test*.sh`, ninja older than 10 min; age of each worktree's exe and last edit | a compile past its timeout or a worktree with no edit, build or suite for ~40 min: read what it does, then ask the agent; kill by PID only |
 | memory guard | its log | it stopped a process: that run's failure is not a compiler crash |
 | agents and places | the log against what runs | collect, launch the next item into a free place |
@@ -113,8 +123,8 @@ user. Nothing changed: say so in a line, do not repeat the state table.
 
 From 2 h before the deadline: start nothing new, land what is reviewed, then a green final build. At the
 deadline: write `scratch/box<N>/closeout.md` (landed with hashes, open rounds with branch and brief, assumptions with
-veto open, candidates found, gates owed), update Queue.md and the box status memory, stop the memory
-guard, delete the heartbeat. A closed box needs a new word from the user to go on.
+veto open, candidates found, gates owed), update Queue.md and the box status memory, prune the
+compiled leftovers (Disk), stop the memory guard, delete the heartbeat. A closed box needs a new word from the user to go on.
 
 ## Step 0 - Resolve the issue and tier
 

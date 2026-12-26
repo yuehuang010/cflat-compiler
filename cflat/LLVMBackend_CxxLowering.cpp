@@ -249,7 +249,9 @@ bool LLVMBackend::EmitCxxEarlyArgumentCopy(NamedVariable& argNV, const std::stri
                                     [&](const auto& e) { return e.Alloca == a; });
                         };
                         auto* join = llvm::dyn_cast<llvm::PHINode>(argNV.Storage);
-                        bool splitJoin = join != nullptr && join->getType()->isPointerTy();
+                        // The default object of a `p?.c` is no parameter object: that place is copied as a whole.
+                        bool splitJoin = join != nullptr && join->getType()->isPointerTy()
+                            && !IsNullConditionalPlace(join);
                         if (splitJoin)
                         {
                             bool anyOwned = false;
@@ -6473,7 +6475,8 @@ bool LLVMBackend::NativeConvertingCtorArgument(const NamedVariable& arg, const T
             return false;
         // The probe's own overload ranking is the spelled `T(u)`: it never converts again.
         struct Restore { bool& flag; bool saved; ~Restore() { flag = saved; } }
-            restore{ nativeConvertingCtorArgs_, std::exchange(nativeConvertingCtorArgs_, false) };
+            restore{ nativeConvertingCtorArgs_, std::exchange(nativeConvertingCtorArgs_, false) },
+            restoreBorrow{ noUniqueInterfaceBorrow_, std::exchange(noUniqueInterfaceBorrow_, true) };
         NamedVariable probe = arg;
         return ConvertThroughNativeConvertingCtor(probe, param, /*cxxValueClass*/ false, sourceText,
                                                   /*probeOnly*/ true)
@@ -7398,6 +7401,26 @@ bool LLVMBackend::RequestSameClassCopy(const std::string& typeName, const NamedV
         return true;
 }
 
+std::string LLVMBackend::NullConditionalCopyRefusal(const std::string& typeName, const llvm::Value* source) const
+{
+        if (!IsNullConditionalPlace(source)) return {};
+        const auto* info = GetCxxClassInfoWithConstructors(typeName);
+        if (info == nullptr) return {};
+        if (!info->hasDeletedCopyCtor)
+            for (const auto& ctor : info->constructors)
+                if (ctor.isCopyCtor && !ctor.isDeleted && ctor.access != cflat_cinterop::AccessPrivate)
+                    return {};
+        return LocalizeMessage("cannot read C++ class '{}' by value from a null-conditional '?.' "
+            "access: it has no usable copy constructor", { DisplayCxxClassName(typeName) });
+}
+
+bool LLVMBackend::RefuseNullConditionalCopy(const std::string& typeName, const llvm::Value* source) const
+{
+        const std::string why = NullConditionalCopyRefusal(typeName, source);
+        if (!why.empty()) LogError(why);
+        return !why.empty();
+}
+
 bool LLVMBackend::EmitCxxCopyOrMoveConstruct(const std::string& typeName, llvm::Value* dest,
                                              llvm::Value* src, bool useMove, const char* context,
                                              const std::string& displayTypeName,
@@ -7405,6 +7428,30 @@ bool LLVMBackend::EmitCxxCopyOrMoveConstruct(const std::string& typeName, llvm::
                                              bool forceClangPick, bool rvaluePickFallback)
 {
         if (dest == nullptr || src == nullptr) return false;
+        // Out of a null `p?.c` the destination is default-constructed itself, as C++ `p ? p->c : C()` does.
+        if (const auto* defaultCtor = !useMove && IsNullConditionalPlace(src) && IsInsertBlockLive()
+                ? FindCxxDefaultCtor(typeName) : nullptr)
+            if (NullConditionalCopyRefusal(typeName, src).empty())
+            {
+                auto* place = llvm::cast<llvm::PHINode>(src);
+                auto* copyBlock = CreateBasicBlock("nc.copy");
+                auto* defaultBlock = CreateBasicBlock("nc.copy.default");
+                auto* doneBlock = CreateBasicBlock("nc.copy.done");
+                builder->CreateCondBr(builder->CreateICmpEQ(place, place->getIncomingValue(1)),
+                    defaultBlock, copyBlock);
+                SwitchToBlock(defaultBlock);
+                EmitCxxStructorCall(typeName, *defaultCtor, dest, {});
+                CreateJump(doneBlock);
+                SwitchToBlock(copyBlock);
+                auto* mark = place->getMetadata("cflat.cxx.nc.place");
+                place->setMetadata("cflat.cxx.nc.place", nullptr);
+                const bool copied = EmitCxxCopyOrMoveConstruct(typeName, dest, src, false, context,
+                    displayTypeName, constSource, directInit, forceClangPick, rvaluePickFallback);
+                place->setMetadata("cflat.cxx.nc.place", mark);
+                CreateJump(doneBlock);
+                SwitchToBlock(doneBlock);
+                return copied;
+            }
         if (IsLoweredCFlatOnlyStruct(typeName))
         {
             auto* valueType = GetType(TypeAndValue{ .TypeName = typeName });
@@ -7621,6 +7668,7 @@ bool LLVMBackend::EmitCxxCopyOrMoveConstruct(const std::string& typeName, llvm::
                     context));
                 return false;
             }
+            if (!useMove && RefuseNullConditionalCopy(typeName, src)) return false;
             const bool deleted = info != nullptr && info->hasDeletedCopyCtor;
             LogError(std::format(
                 "cannot {} C++ class '{}' {}: its {} constructor is {} - "

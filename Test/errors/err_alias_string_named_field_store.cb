@@ -1,0 +1,24 @@
+// A NAMED `alias` string local stays refused at a field store: the generic `alias T s` binds
+// the element by borrow (T = string), and copying it would silently make a second owner.
+// `f[0]` itself is an element, not a named local, and is copied (see test_collection_leaks.cb).
+import "string.cb";
+import "list.cb";
+
+struct NamedAliasRec { string name = default; };
+
+void fillNamedAlias<T>(NamedAliasRec* r, list<T> f)
+{
+    alias T s = f.get(0);
+    r->name = s;
+}
+
+extern int main()
+{
+    expect_error("into a longer-lived location; its buffer is owned elsewhere") {
+        list<string> f = default;
+        f.add("x");
+        NamedAliasRec r = default;
+        fillNamedAlias(&r, f);
+    }
+    return 0;
+}

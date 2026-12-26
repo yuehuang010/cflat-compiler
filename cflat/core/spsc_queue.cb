@@ -5,7 +5,7 @@
 //
 // Usage:
 //   spsc_queue<int> q;
-//   q.init(1024);          // allocate 1023 usable slots (one slot is a sentinel)
+//   q.init(1024);          // 1024 usable slots; init allocates one extra as a sentinel
 //
 //   q.try_push(42);        // producer thread - returns false if full
 //   int v = 0;

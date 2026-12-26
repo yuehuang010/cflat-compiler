@@ -1629,7 +1629,10 @@ XREOF
       # path is up to date only while SDKROOT is unchanged.
       printf '%s\n' 'int sr_c(void) { return 3; }' >"$sr/sr.c"
       printf '%s\n' 'import "sr.c";' 'extern int main() { return sr_c() - 3; }' >"$sr/srm.cb"
-      sr_build() { SDKROOT="$1" CFLAT_CACHE_DIR="$sr/cache" $TIMEOUT "$CFLAT" "$sr/srm.cb" -v -o "$sr/srm" >"$sr/$2.log" 2>&1; }
+      # Xcode's own clang, not the /usr/bin stub: given an SDK path it cannot look up, the stub opens
+      # the "install the command line developer tools" dialog.
+      sr_cc="$(dirname "$(xcrun --find clang 2>/dev/null)")"
+      sr_build() { SDKROOT="$1" PATH="$sr_cc:$PATH" CFLAT_CACHE_DIR="$sr/cache" $TIMEOUT "$CFLAT" "$sr/srm.cb" -v -o "$sr/srm" >"$sr/$2.log" 2>&1; }
       if [ -z "$cc_fail" ]; then
         CFLAT_CACHE_DIR="$sr/cache" $TIMEOUT "$CFLAT" --init >"$sr/init.log" 2>&1 || true  # an exe links the cached runtime
         if ! sr_build "$sr_sdk" c1 || ! sr_build "$sr_sdk" c2; then

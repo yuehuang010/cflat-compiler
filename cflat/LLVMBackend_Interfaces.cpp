@@ -3795,6 +3795,125 @@ bool LLVMBackend::InterfaceMethodContractConforms(const InterfaceMethod& method,
         return true;
     }
 
+bool LLVMBackend::InterfaceReturnTypeMatches(const std::string& structName, const TypeAndValue& declaredRet,
+                                             const TypeAndValue& returnedRet) const
+{
+        // A function type that arrived as a generic argument is known by its encoded name only.
+        const auto expanded = [&](const TypeAndValue& type) -> const TypeAndValue& {
+            if (!type.Pointer && type.Rare.get().FuncPtrReturnTypeName.empty())
+                if (const auto* encoded = GetEncodedClosureType(type.TypeName))
+                    return *encoded;
+            return type;
+        };
+        const TypeAndValue& ifaceRet = expanded(declaredRet);
+        const TypeAndValue& implRet = expanded(returnedRet);
+        // [winrt]: an HRESULT-ABI method returns HResult<T> for a logical T (see FindWinrtMethod).
+        if (IsWinrtClass(structName) && IsHResultType(implRet.TypeName)) return true;
+        // `long` and `i64` (64-bit targets), an alias and its target are one type.
+        const auto canonical = [&](const std::string& name) {
+            return CanonicalPointeeTypeName(ResolveTypeAlias(name));
+        };
+        if (ifaceRet.IsFunctionPointer != implRet.IsFunctionPointer) return false;
+        // Function types compare by signature, not by spelling: an alias inside one is no difference.
+        std::string from, to;
+        if (ifaceRet.IsFunctionPointer
+            && (ifaceRet.IsThinFnPtr() != implRet.IsThinFnPtr()
+                || !FuncPtrBindReason(implRet, ifaceRet, true).empty()
+                || !FuncPtrBindReason(ifaceRet, implRet, true).empty()
+                || FuncPtrPointeeConstDiffers(implRet, ifaceRet, from, to)
+                || !std::ranges::equal(ifaceRet.Rare.get().FuncPtrParams, implRet.Rare.get().FuncPtrParams,
+                                       [](const auto& a, const auto& b) { return a.IsMove == b.IsMove; })))
+            return false;
+        if (ifaceRet.IsSimd != implRet.IsSimd || ifaceRet.SimdLanes != implRet.SimdLanes) return false;
+        // `unique T*` may implement `move T*` (`unique I` `move I`): one owned value, and the caller presets
+        // the array count only a `move T*` method writes. The reverse would write through no argument.
+        const auto sameOwnedPointer = [&](const TypeAndValue& owner, const TypeAndValue& moved) {
+            if (owner.Pointer || owner.IsAlias || !IsCoreUniqueType(owner.TypeName)
+                || !moved.IsMove || moved.IsArrayView)
+                return false;
+            const std::string pointee = canonical(MangledGenericArgument(*this, owner.TypeName));
+            return moved.ValuePointerDepth() == (IsInterfaceType(pointee) ? 0 : 1)
+                && pointee == canonical(moved.TypeName);
+        };
+        if (sameOwnedPointer(implRet, ifaceRet)) return true;
+        // `K?` of an interface is the same fat value as `K`.
+        const auto depth = [&](const TypeAndValue& type) {
+            return type.IsNullable && IsInterfaceType(canonical(type.TypeName)) ? 0 : type.ValuePointerDepth();
+        };
+        return canonical(ifaceRet.TypeName) == canonical(implRet.TypeName)
+            && depth(ifaceRet) == depth(implRet)
+            && ifaceRet.IsArrayView == implRet.IsArrayView;
+}
+
+const LLVMBackend::FunctionSymbol* LLVMBackend::FindInterfaceReturnMismatch(const std::string& structName,
+                                                                            const InterfaceMethod& method) const
+{
+        auto funcIt = functionTable.find(method.Name);
+        if (funcIt == functionTable.end()) return nullptr;
+        size_t expectedParamCount = 1 + method.Parameters.size();
+        for (const auto& sym : funcIt->second)
+        {
+            if (sym.Parameters.size() != expectedParamCount) continue;
+            if (sym.Parameters[0].TypeName != structName || !sym.Parameters[0].Pointer) continue;
+            bool paramsMatch = true;
+            for (size_t pi = 0; pi < method.Parameters.size(); pi++)
+            {
+                if (sym.Parameters[1 + pi].TypeName != method.Parameters[pi].TypeName
+                    || sym.Parameters[1 + pi].ValuePointerDepth()
+                        != method.Parameters[pi].ValuePointerDepth())
+                { paramsMatch = false; break; }
+            }
+            if (paramsMatch && !InterfaceReturnTypeMatches(structName, method.ReturnType, sym.ReturnType))
+                return &sym;
+        }
+        return nullptr;
+    }
+
+std::string LLVMBackend::InterfaceReturnTypeText(const TypeAndValue& type) const
+{
+        std::string text;
+        const TypeAndValue* signature = &type;
+        if (const auto* encoded = GetEncodedClosureType(type.TypeName);
+            encoded != nullptr && type.Rare.get().FuncPtrReturnTypeName.empty())
+            signature = encoded;
+        if (!signature->Rare.get().FuncPtrReturnTypeName.empty())
+            text = (signature->IsThinFnPtr() ? "function<" : "Lambda<") + FuncPtrSpellingOf(*signature, true)
+                + ">" + std::string(type.ValuePointerDepth(), '*');
+        else if (type.IsSimd)
+            text = std::format("simd<{},{}>{}", SpellType(*this, TypeAndValue{ .TypeName = type.TypeName }),
+                type.SimdLanes, std::string(type.ValuePointerDepth(), '*'));
+        else
+        {
+            text = InterfaceMethodTypeText(type);
+            if (type.IsNullable && text.ends_with('*')) text.back() = '?';
+            return text;
+        }
+        return type.IsAlias ? "alias " + text : text;
+    }
+
+void LLVMBackend::ReportInterfaceReturnMismatch(const std::string& structName, const std::string& ifaceName,
+                                                const InterfaceMethod& method, const FunctionSymbol& sym) const
+{
+        // An unknown type in the interface is the cause, not the class.
+        const std::string& declared = method.ReturnType.TypeName;
+        if (!method.ReturnType.IsFunctionPointer && declared.find_first_of("$<>") == std::string::npos
+            && !declared.starts_with("__") && !IsKnownTypeName(ResolveQualifiedName(declared)))
+        {
+            LogErrorMessage("unknown type '{}'", { declared });
+            return;
+        }
+        std::string params;
+        for (const auto& ip : method.Parameters)
+        {
+            if (!params.empty()) params += ", ";
+            params += InterfaceMethodTypeText(ip, ip.VariableName);
+        }
+        LogErrorMessage("method '{}.{}' returns '{}', but interface '{}' declares '{}'",
+            { SpellType(*this, TypeAndValue{ .TypeName = structName }), method.Name,
+              InterfaceReturnTypeText(sym.ReturnType), SpellType(*this, TypeAndValue{ .TypeName = ifaceName }),
+              std::format("{} {}({})", InterfaceReturnTypeText(method.ReturnType), method.Name, params) });
+    }
+
 void LLVMBackend::VerifyInterfaceMethodContract(const std::string& implName, const std::string& ifaceName,
                                        const InterfaceMethod& method, const FunctionSymbol& sym)
 {
@@ -3949,6 +4068,7 @@ llvm::Function* LLVMBackend::LookupInterfaceMethodImpl(const std::string& struct
                 { paramsMatch = false; break; }
             }
             if (!paramsMatch) continue;
+            if (!InterfaceReturnTypeMatches(structName, method.ReturnType, sym.ReturnType)) continue;
             // Bind the overload whose ownership contract matches the interface method, so dispatch
             // honors the interface's move/alias/bond spelling regardless of declaration order.
             if (!fallback) fallback = sym.Function;
@@ -3987,6 +4107,12 @@ llvm::GlobalVariable* LLVMBackend::GetOrCreateProgramVTable(ProgramData& pd, con
             llvm::Function* fn = LookupInterfaceMethodImpl(structName, method);
             if (fn == nullptr)
             {
+                if (const FunctionSymbol* mismatch = FindInterfaceReturnMismatch(structName, method))
+                {
+                    ReportInterfaceReturnMismatch(structName, ifaceName, method, *mismatch);
+                    entries.push_back(llvm::ConstantPointerNull::get(ptrTy));
+                    continue;
+                }
                 LogErrorMessage("GetOrCreateProgramVTable: '{}' does not implement '{}::{}'",
                                 { SpellType(*this, TypeAndValue{ .TypeName = structName }),
                                   SpellType(*this, TypeAndValue{ .TypeName = ifaceName }), method.Name });
@@ -4061,6 +4187,12 @@ llvm::GlobalVariable* LLVMBackend::GetOrCreateVTable(const std::string& structNa
             llvm::Function* fn = LookupInterfaceMethodImpl(structName, method);
             if (fn == nullptr)
             {
+                if (const FunctionSymbol* mismatch = FindInterfaceReturnMismatch(structName, method))
+                {
+                    ReportInterfaceReturnMismatch(structName, ifaceName, method, *mismatch);
+                    entries.push_back(llvm::ConstantPointerNull::get(ptrTy));
+                    continue;
+                }
                 LogErrorMessage("GetOrCreateVTable: '{}' does not implement '{}::{}'",
                                 { SpellType(*this, TypeAndValue{ .TypeName = structName }),
                                   SpellType(*this, TypeAndValue{ .TypeName = ifaceName }), method.Name });

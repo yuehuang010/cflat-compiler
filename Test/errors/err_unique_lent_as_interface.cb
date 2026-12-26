@@ -1,0 +1,58 @@
+// A `unique C*` lends its C to a plain interface slot; it still owns it, so it cannot fill an
+// owning slot without `move`, cannot be returned through the borrow, and an array is no single C.
+interface IErrLend { int k(); };
+class ErrLend : IErrLend { int v = 0; int k() { return v; } };
+class ErrOther { int v = 0; };
+struct ErrLendHolder { unique ErrLend* a = default; unique IErrLend c = default; };
+
+struct ErrLendPlain { IErrLend i = default; };
+
+int errLendKey(IErrLend p) { return p.k(); }
+ErrLendHolder errLendMake() { ErrLendHolder h = default; h.a = new ErrLend(); return h; }
+
+expect_error("cannot return a borrow of a local owner as interface 'IErrLend'") {
+    IErrLend errLendReturn() { unique ErrLend* u = new ErrLend(); IErrLend x = default; x = u; return x; }
+}
+expect_error("cannot return a borrow of a local owner as interface 'IErrLend'") {
+    IErrLend errLendSame(IErrLend p) { return p; }
+    IErrLend errLendThrough() { unique ErrLend* u = new ErrLend(); return errLendSame(u); }
+}
+
+extern int main()
+{
+    unique ErrLend* u = new ErrLend();
+    unique ErrOther* other = new ErrOther();
+    unique ErrLend*[3] a = default;
+    unique ErrLend*[2][3] grid = default;
+    unique IErrLend[3] faces = default;
+    ErrLendHolder h = default;
+    IErrLend x = default;
+    unique IErrLend z = default;
+    function<int(IErrLend)> f = errLendKey;
+    expect_error("cannot initialize unique<IErrLend> 'y' from borrowed value 'u'") { unique IErrLend y = u; }
+    expect_error("cannot assign unique<IErrLend> 'z' from borrowed value 'u'") { z = u; }
+    expect_error("cannot assign a borrowed value to unique field 'ErrLendHolder.c'") { h.c = u; }
+    expect_error("dereference of moved variable 'u'") { z = move u; printf("%d", u.v); }
+    expect_error("'ErrOther' does not implement interface 'IErrLend'") { x = other; }
+    expect_error("no overload of 'errLendKey' matches the given arguments") { errLendKey(other); }
+    expect_error("cannot convert 'ErrLend[3]' to interface 'IErrLend'") { x = a; }
+    expect_error("cannot convert 'ErrLend[3]' to interface 'IErrLend'") { x = grid[1]; }
+    expect_error("cannot convert 'IErrLend[3]' to interface 'IErrLend'") { x = faces; }
+    expect_error("no overload of 'errLendKey' matches the given arguments") { errLendKey(a); }
+    expect_error("no overload of 'errLendKey' matches the given arguments") { errLendKey(grid[1]); }
+    expect_error("cannot pass 'unique<ErrLend>' as interface parameter 'IErrLend' of") { f(a); }
+    expect_error("parameter 'p' BORROWS its argument, so 'move u' transfers nothing") { errLendKey(move u); }
+    expect_error("cannot store unique field 'errLendMake.a' of a temporary into") { x = errLendMake().a; }
+    expect_error("cannot store unique field 'errLendMake.a' of a temporary into") { unique IErrLend y = move errLendMake().a; }
+    expect_error("cannot store unique field 'errLendMake.a' of a temporary into") { h.c = move errLendMake().a; }
+    bool pick = other != nullptr;
+    expect_error("cannot store a unique field of a temporary, reached through a cast or a '?:'") {
+        unique IErrLend y = pick ? move errLendMake().a : move errLendMake().a;
+    }
+    expect_error("copying owning value 'unique<ErrLend>' by value into a struct field") { ErrLendHolder w = { c = u }; }
+    expect_error("'ErrOther' does not implement interface 'IErrLend'") { ErrLendPlain w = { i = other }; }
+    expect_error("'ErrOther' does not implement interface 'IErrLend'") { IErrLend[2] q = { other, other }; }
+    expect_error("cannot convert 'ErrLend[3]' to interface 'IErrLend'") { ErrLendPlain w = { i = a }; }
+    expect_error("cannot store unique field 'errLendMake.a' of a temporary into") { IErrLend[2] q = { errLendMake().a, u }; }
+    return 0;
+}

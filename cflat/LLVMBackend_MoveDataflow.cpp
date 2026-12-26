@@ -4702,7 +4702,8 @@ void LLVMBackend::CreateReturnCall(llvm::Value* value, llvm::Value* returnedLoca
                 auto* ptrTy = cflat_llvm::PointerTo(builder->getInt8Ty());
                 if (value->getType() == ptrTy)
                 {
-                    if (auto* c = llvm::dyn_cast<llvm::Constant>(value); c && IsStringLiteralConstant(c))
+                    if (auto* c = llvm::dyn_cast<llvm::Constant>(value); (c && IsStringLiteralConstant(c))
+                        || IsStringLiteralOffset(value))
                         value = WrapStringLiteralAsString(value);
                     else if (!VisibleOperatorCandidates("operator string", "char").empty())
                     {
@@ -5633,6 +5634,7 @@ void LLVMBackend::ResolveDeferredExpectationVerdicts(bool aborted)
     constCalls.swap(pendingConstReceiverCalls_);
     std::vector<OwningLocalBorrowingHelperArg> helperCalls;
     helperCalls.swap(owningLocalBorrowingHelperArgs_);
+    rawPointerStores_.reset();
     std::vector<ThisClosureCopySite> closureSites;
     closureSites.swap(thisClosureCopySites_);
     std::vector<DeferredFunctionPointerTargetCall> functionPointerCalls;

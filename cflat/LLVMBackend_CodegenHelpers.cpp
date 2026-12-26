@@ -1,6 +1,7 @@
 #pragma warning(push)
 #pragma warning(disable: 4244 4267)
 #include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/InstIterator.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Verifier.h>
@@ -9,6 +10,7 @@
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/Linker/Linker.h>
 #include <llvm/Passes/PassBuilder.h>
+#include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/Transforms/Utils/Mem2Reg.h>
 #include <llvm/Transforms/Scalar/SROA.h>
@@ -900,6 +902,7 @@ void LLVMBackend::EnsureClosureLifetimeRegistered()
             b.CreateCall(freeFn->getFunctionType(), freeFn, { env });
             b.CreateStore(llvm::ConstantPointerNull::get(i8PtrTy), envPtr);
             b.CreateRetVoid();
+            dtorFn->addFnAttr(kClosureDtorAttr);
             RegisterDestructor("__closure_fat_ptr", dtorFn);
         }
 
@@ -1969,7 +1972,8 @@ bool LLVMBackend::IsImplicitPrimitiveToPointer(const TypeAndValue& destTV,
 
 std::string LLVMBackend::DescribeImplicitPrimitiveToPointer(
     const TypeAndValue& destTV, const NamedVariable& sourceNV, llvm::Value* value,
-    const std::string& action, const std::string& destination) const
+    const std::string& action, const std::string& destination, bool concatOperand,
+    bool genericPointee) const
 {
     std::string sourceType = SpellType(*this, sourceNV.TypeAndValue);
     // The declared type survives where TypeName is dropped for a primitive; every integer width
@@ -2007,6 +2011,24 @@ std::string LLVMBackend::DescribeImplicitPrimitiveToPointer(
             "a code address with an explicit cast '({})x'",
             action, destination, slotType, sourceType, head, slotType);
     }
+    // '&x' is advice only when the source IS the pointee ('int' into 'int*'); 'strlen(k)' with an int
+    // gets the cast alone, since '&k' is an 'int*' and would not fit a 'char*' parameter either.
+    // A generic callee's T* pointee is fixed by deduction, so '&x' stays the advice there.
+    // A 'void*' parameter takes the address of any object, so '&x' is the advice for every source type.
+    const bool pointeeMatches = genericPointee || (destTV.Pointer && targetType.size() > 1
+        && targetType.back() == '*'
+        && (targetType.substr(0, targetType.size() - 1) == sourceType || targetType == "void*"));
+    // 'string + 5': the cast would hand the number's bits to strlen-style code; text comes from toString.
+    if (concatOperand)
+        return std::format(
+            "cannot {} {} of type '{}' from a value of type '{}' - a number is not text; "
+            "use toString(x) or an interpolated string to build text from it",
+            action, destination, targetType, sourceType);
+    if (!pointeeMatches)
+        return std::format(
+            "cannot {} {} of type '{}' from a value of type '{}' - an integer or other primitive "
+            "is not an address; an explicit cast '({})x' asserts this conversion",
+            action, destination, targetType, sourceType, targetType);
     return std::format(
         "cannot {} {} of type '{}' from a value of type '{}' - an integer or other primitive "
         "is not an address; use '&x' to take an address or an explicit cast '({})x' to assert "
@@ -3031,6 +3053,619 @@ void LLVMBackend::InsertClosureNullChecks()
                     auto* checked = b.CreateCall(guard, { &inst, name }, "checked_code");
                     inst.replaceUsesWithIf(checked, [&](llvm::Use& use) { return use.getUser() != checked; });
                 }
+}
+
+namespace
+{
+/*
+ * Which functions can free a closure env, directly or in a callee. Visible follows the calls whose
+ * body is in the module; ByType also follows an indirect call to every address-taken function of its
+ * type; Unseen takes every indirect call and every call out of the module for a release, except
+ * intrinsics and the C library. The allocator entry points (their hooks never see closures) never do.
+ */
+enum class ReleaseScan { Visible, ByType, Unseen };
+class ClosureReleaseReach
+{
+public:
+    ClosureReleaseReach(llvm::Module& module, llvm::Function* freeFn,
+                        const llvm::SmallPtrSetImpl<llvm::Function*>& allocators, ReleaseScan scan)
+        : freeFn_(freeFn), allocators_(allocators), scan_(scan), libraryImpl_(module.getTargetTriple()),
+          library_(libraryImpl_)
+    {
+        if (scan != ReleaseScan::ByType) return;
+        for (auto& function : module)
+            if (!function.isDeclaration() && function.hasAddressTaken())
+                addressTaken_[function.getFunctionType()].push_back(&function);
+    }
+
+    void Scan(llvm::ArrayRef<llvm::Function*> roots)
+    {
+        llvm::SmallVector<llvm::Function*> work;
+        auto enqueue = [&](llvm::Function* function) {
+            if (seen_.insert(function).second) work.push_back(function);
+        };
+        for (llvm::Function* root : roots) enqueue(root);
+        llvm::SmallVector<llvm::Function*> hits;
+        auto hit = [&](llvm::Function* function) {
+            if (reaching_.insert(function).second) hits.push_back(function);
+        };
+        while (!work.empty())
+        {
+            llvm::Function* function = work.pop_back_val();
+            for (auto& inst : llvm::instructions(function))
+            {
+                auto* call = llvm::dyn_cast<llvm::CallBase>(&inst);
+                if (call == nullptr || call->isInlineAsm()) continue;
+                llvm::Function* callee = Callee(*call);
+                if (callee == freeFn_) hit(function);
+                else if (callee != nullptr)
+                {
+                    if (allocators_.contains(callee)) continue;
+                    if (callee->isDeclaration()) { if (IsUnseen(*call, *callee)) hit(function); continue; }
+                    callers_[callee].push_back(function);
+                    enqueue(callee);
+                }
+                else if (scan_ == ReleaseScan::Unseen) hit(function);
+                else if (scan_ == ReleaseScan::ByType)
+                {
+                    auto [entry, isNew] = callersOfType_.try_emplace(call->getFunctionType());
+                    entry->second.push_back(function);
+                    if (!isNew) continue;
+                    if (auto targets = addressTaken_.find(call->getFunctionType()); targets != addressTaken_.end())
+                        for (llvm::Function* target : targets->second) enqueue(target);
+                }
+            }
+        }
+        while (!hits.empty())
+        {
+            llvm::Function* function = hits.pop_back_val();
+            if (auto callers = callers_.find(function); callers != callers_.end())
+                for (llvm::Function* caller : callers->second) hit(caller);
+            auto* type = function->getFunctionType();
+            if (scan_ != ReleaseScan::ByType || callersOfType_.find(type) == callersOfType_.end()
+                || !function->hasAddressTaken() || !releasingTypes_.insert(type).second) continue;
+            for (llvm::Function* caller : callersOfType_[type]) hit(caller);
+        }
+    }
+
+    bool Reaches(llvm::Function* function) const { return reaching_.contains(function); }
+
+    // Whether this call can free an env.
+    bool Reaches(const llvm::CallBase& call) const
+    {
+        if (call.isInlineAsm()) return false;
+        llvm::Function* callee = Callee(call);
+        if (callee == nullptr)
+            return scan_ == ReleaseScan::Unseen || releasingTypes_.contains(call.getFunctionType());
+        return callee == freeFn_ || reaching_.contains(callee) || (callee->isDeclaration() && IsUnseen(call, *callee));
+    }
+
+private:
+    static llvm::Function* Callee(const llvm::CallBase& call)
+    {
+        return llvm::dyn_cast<llvm::Function>(call.getCalledOperand()->stripPointerCasts());
+    }
+
+    // A call out of the module that may call back: not an intrinsic, not a C library function
+    // without a callback argument.
+    bool IsUnseen(const llvm::CallBase& call, const llvm::Function& callee) const
+    {
+        if (scan_ != ReleaseScan::Unseen || allocators_.contains(&callee)) return false;
+        if (callee.isIntrinsic()) return callee.getName().starts_with("llvm.coro.");
+        llvm::LibFunc known;
+        return !library_.getLibFunc(callee, known) || known == llvm::LibFunc_qsort
+            || std::any_of(call.arg_begin(), call.arg_end(), [](const llvm::Use& argument) {
+                   return llvm::isa<llvm::Function>(argument.get()->stripPointerCasts()); });
+    }
+
+    llvm::Function* freeFn_;
+    const llvm::SmallPtrSetImpl<llvm::Function*>& allocators_;
+    ReleaseScan scan_;
+    llvm::TargetLibraryInfoImpl libraryImpl_;
+    llvm::TargetLibraryInfo library_;
+    llvm::DenseMap<llvm::FunctionType*, llvm::SmallVector<llvm::Function*, 4>> addressTaken_;
+    llvm::DenseMap<llvm::Function*, llvm::SmallVector<llvm::Function*, 4>> callers_;
+    llvm::DenseMap<llvm::FunctionType*, llvm::SmallVector<llvm::Function*, 4>> callersOfType_;
+    llvm::SmallPtrSet<llvm::FunctionType*, 8> releasingTypes_;
+    llvm::SmallPtrSet<llvm::Function*, 32> seen_, reaching_;
+};
+
+using ClosurePath = llvm::SmallVector<unsigned, 4>;
+
+// Every place a closure sits by value in `type` (a closure parameter, or a field of a struct parameter).
+void CollectClosurePaths(llvm::Type* type, llvm::Type* closureType, ClosurePath& prefix,
+                         std::vector<ClosurePath>& paths)
+{
+        if (type == closureType) { paths.push_back(prefix); return; }
+        const unsigned count = type->isStructTy() ? type->getStructNumElements()
+            : type->isArrayTy() ? static_cast<unsigned>(std::min<uint64_t>(type->getArrayNumElements(), 16)) : 0;
+        for (unsigned i = 0; i < count && paths.size() < 16; ++i)
+        {
+            prefix.push_back(i);
+            CollectClosurePaths(type->isStructTy() ? type->getStructElementType(i) : type->getArrayElementType(),
+                                closureType, prefix, paths);
+            prefix.pop_back();
+        }
+}
+
+/*
+ * The instructions that read `value` or anything computed from it, through the local slots it is
+ * spilled to. A destructor of the slot is the owner's own release, not a read. False when the value or
+ * its slot is stored elsewhere (a nested closure captures it): then it can be read at any time.
+ */
+bool CollectClosureReads(llvm::Value* value, llvm::SmallPtrSetImpl<llvm::Instruction*>& reads)
+{
+        llvm::SmallVector<llvm::Value*, 8> work{ value };
+        llvm::SmallPtrSet<llvm::Value*, 8> slots;
+        bool complete = true;
+        while (!work.empty())
+        {
+            llvm::Value* current = work.pop_back_val();
+            for (llvm::User* user : current->users())
+            {
+                auto* inst = llvm::dyn_cast<llvm::Instruction>(user);
+                if (inst == nullptr) continue;
+                if (auto* store = llvm::dyn_cast<llvm::StoreInst>(inst))
+                {
+                    if (store->getValueOperand() != current) continue;
+                    auto* slot = llvm::dyn_cast<llvm::AllocaInst>(store->getPointerOperand()->stripPointerCasts());
+                    if (slot == nullptr) complete = false;
+                    else if (slots.insert(slot).second) work.push_back(slot);
+                    continue;
+                }
+                if (auto* call = llvm::dyn_cast<llvm::CallBase>(inst); call != nullptr && call->getCalledFunction()
+                    && call->getCalledFunction()->getName().contains(".dtor")) continue;
+                // A call result is a new value; everything else (extract, cast, GEP, load) carries it on.
+                if (reads.insert(inst).second && !llvm::isa<llvm::CallBase>(inst)) work.push_back(inst);
+            }
+        }
+        return complete;
+}
+
+/*
+ * What can run after `from` (or before it, with Forward = false), without running `barrier` again.
+ */
+template <bool Forward>
+class Reachable
+{
+public:
+    Reachable(llvm::ArrayRef<llvm::Instruction*> from, const llvm::Instruction* barrier) : barrier_(barrier)
+    {
+        llvm::SmallVector<llvm::BasicBlock*> work;
+        auto leave = [&](llvm::BasicBlock* block) {
+            if constexpr (Forward) { for (auto* next : llvm::successors(block)) if (blocks_.insert(next).second) work.push_back(next); }
+            else { for (auto* next : llvm::predecessors(block)) if (blocks_.insert(next).second) work.push_back(next); }
+        };
+        for (llvm::Instruction* start : from)
+        {
+            starts_.push_back(start);
+            const bool blocked = barrier != nullptr && start != barrier && barrier->getParent() == start->getParent()
+                && Before(start, barrier);
+            if (!blocked) leave(start->getParent());
+        }
+        while (!work.empty())
+        {
+            llvm::BasicBlock* block = work.pop_back_val();
+            if (barrier == nullptr || barrier->getParent() != block) leave(block);
+        }
+    }
+
+    bool Contains(const llvm::Instruction* inst) const
+    {
+        if (blocks_.contains(inst->getParent())
+            && (barrier_ == nullptr || barrier_->getParent() != inst->getParent() || Before(inst, barrier_))) return true;
+        for (const llvm::Instruction* start : starts_)
+            if (start->getParent() == inst->getParent() && start != inst && Before(start, inst)) return true;
+        return false;
+    }
+
+private:
+    static bool Before(const llvm::Instruction* a, const llvm::Instruction* b)
+    {
+        return Forward ? a->comesBefore(b) : b->comesBefore(a);
+    }
+
+    const llvm::Instruction* barrier_;
+    llvm::SmallVector<const llvm::Instruction*, 4> starts_;
+    llvm::SmallPtrSet<const llvm::BasicBlock*, 16> blocks_;
+};
+
+// A closure loaded before an argument that can release it, up to the calls that take it.
+struct ClosureArgumentHold { llvm::LoadInst* Load; ClosurePath Path; llvm::SmallVector<llvm::CallBase*, 2> Takers; };
+
+/*
+ * `g(f())` and `run(g, f())` load g before f runs, and f may replace g: the loads of `function` with one
+ * of `releases` between the load and a call that takes the value or its env. The same for a struct that
+ * holds closures.
+ */
+std::vector<ClosureArgumentHold> CollectClosureArgumentHolds(llvm::Function& function, llvm::Type* closureType,
+                                                             llvm::ArrayRef<llvm::Instruction*> releases)
+{
+        std::vector<ClosureArgumentHold> result;
+        for (auto& inst : llvm::instructions(function))
+        {
+            auto* load = llvm::dyn_cast<llvm::LoadInst>(&inst);
+            if (load == nullptr) continue;
+            std::vector<ClosurePath> paths;
+            ClosurePath prefix;
+            CollectClosurePaths(load->getType(), closureType, prefix, paths);
+            for (auto& path : paths)
+            {
+                ClosureArgumentHold hold{ load, path, {} };
+                llvm::SmallVector<llvm::Value*, 8> work{ load };
+                llvm::SmallPtrSet<llvm::Value*, 8> seen;
+                while (!work.empty())
+                    for (llvm::User* user : work.pop_back_val()->users())
+                    {
+                        if (!seen.insert(user).second) continue;
+                        if (auto* field = llvm::dyn_cast<llvm::ExtractValueInst>(user); field != nullptr
+                            && field->getAggregateOperand() == load
+                            && !std::equal(path.begin(), path.begin() + std::min<size_t>(path.size(), field->getNumIndices()),
+                                           field->idx_begin())) continue;   // another field
+                        if (auto* call = llvm::dyn_cast<llvm::CallBase>(user)) hold.Takers.push_back(call);
+                        else if (llvm::isa<llvm::ExtractValueInst, llvm::InsertValueInst, llvm::CastInst, llvm::BinaryOperator,
+                                           llvm::PHINode, llvm::SelectInst>(user)) work.push_back(user);
+                    }
+                if (hold.Takers.empty()) continue;
+                const bool local = std::all_of(hold.Takers.begin(), hold.Takers.end(), [&](llvm::CallBase* taker) {
+                    return taker->getParent() == load->getParent() && load->comesBefore(taker); });
+                bool between = false;
+                if (local)
+                    between = std::any_of(releases.begin(), releases.end(), [&](llvm::Instruction* release) {
+                        return release->getParent() == load->getParent() && load->comesBefore(release)
+                            && std::any_of(hold.Takers.begin(), hold.Takers.end(), [&](llvm::CallBase* taker) {
+                                   return release->comesBefore(taker); }); });
+                else
+                {
+                    llvm::SmallVector<llvm::Instruction*, 4> takers(hold.Takers.begin(), hold.Takers.end());
+                    Reachable<true> after(load, load);
+                    Reachable<false> before(takers, load);
+                    between = std::any_of(releases.begin(), releases.end(), [&](llvm::Instruction* release) {
+                        return after.Contains(release) && before.Contains(release); });
+                }
+                if (between) result.push_back(std::move(hold));
+            }
+        }
+        return result;
+}
+}
+
+/*
+ * A closure stays alive while it runs. core/function.cb keeps a list of holds per thread; a hold names
+ * an env by address and never reads it, so holding an env that is freed already is harmless. While a
+ * hold on an env is open, its release is put off until the hold closes.
+ *
+ * Who holds, in a program where some closure body can release a closure through code in the module:
+ *  - such a body, its own env;
+ *  - a function that reads a closure parameter after a call that can release one, that closure;
+ *  - a function that loads a closure before an argument that can release it, that closure.
+ * The body of the function moves into `<name>.held`; what stays closes the holds however it is left.
+ * A hold opens just before the first call that may release anything: a run without one pays a flag test.
+ * Runs once every body is linked.
+ */
+void LLVMBackend::HoldRunningClosures()
+{
+        llvm::SmallVector<llvm::Function*> bodies;
+        for (auto& function : *module)
+            if (!function.isDeclaration() && function.hasFnAttribute(kClosureEnvArgumentAttr))
+                bodies.push_back(&function);
+        llvm::Function* freeFn = GetFunction("__closure_env_free");
+        if (bodies.empty() || freeFn == nullptr) return;
+        MaterializeCoreIfLazy();
+        llvm::SmallPtrSet<llvm::Function*, 16> allocators;
+        for (const char* name : { "operator new", "operator delete" })
+            if (auto symbols = functionTable.find(name); symbols != functionTable.end())
+                for (const auto& symbol : symbols->second) allocators.insert(symbol.Function);
+
+        // A held env: an argument of the function (at a path into it), or a loaded value.
+        struct Hold { unsigned Argument = 0; ClosurePath Path; bool IsEnv = false; };
+        struct HeldFunction { std::vector<Hold> Holds; std::vector<ClosureArgumentHold> Loads; };
+        llvm::MapVector<llvm::Function*, HeldFunction> held;
+        ClosureReleaseReach visible(*module, freeFn, allocators, ReleaseScan::Visible);
+        visible.Scan(bodies);
+        auto canHold = [](const llvm::Function* function) {
+            return !function->isVarArg() && !function->hasFnAttribute(llvm::Attribute::PresplitCoroutine)
+                && !function->hasFnAttribute(llvm::Attribute::Naked);
+        };
+        for (llvm::Function* body : bodies)
+        {
+            unsigned envIndex = 0;
+            body->getFnAttribute(kClosureEnvArgumentAttr).getValueAsString().getAsInteger(10, envIndex);
+            body->removeFnAttr(kClosureEnvArgumentAttr);
+            if (visible.Reaches(body) && envIndex < body->arg_size() && canHold(body))
+                held[body].Holds.push_back({ envIndex, {}, true });
+        }
+        if (held.empty()) return;
+
+        auto* closureTy = GetClosureFatPtrType();
+        llvm::Function* openFn = GetFunction("__closure_hold_open");
+        llvm::Function* closeFn = GetFunction("__closure_hold_close");
+        llvm::Function* releaseFn = GetFunction("__closure_env_release");
+        auto* holdsVar = module->getGlobalVariable("__closure_holds", /*AllowInternal*/ true);
+        llvm::Function* forgetFn = GetFunction("__closure_hold_forget");
+        llvm::Function* staleFn = GetFunction("__closure_hold_stale");
+        llvm::Function* envNewFn = GetFunction("__closure_env_new");
+        if (openFn == nullptr || closeFn == nullptr || releaseFn == nullptr || holdsVar == nullptr
+            || forgetFn == nullptr || staleFn == nullptr || envNewFn == nullptr) return;
+        // Reads slots of frames that may be gone, which asan would report.
+        if (asan_) staleFn->addFnAttr(llvm::Attribute::DisableSanitizerInstrumentation);
+        std::vector<llvm::Function*> functions;
+        for (auto& function : *module)
+            if (!function.isDeclaration() && &function != openFn && &function != closeFn && &function != releaseFn)
+                functions.push_back(&function);
+        ClosureReleaseReach byType(*module, freeFn, allocators, ReleaseScan::ByType);
+        byType.Scan(functions);
+        for (llvm::Function* function : functions)
+        {
+            if (!byType.Reaches(function) || !canHold(function)) continue;
+            llvm::SmallVector<llvm::Instruction*> releases;
+            for (auto& inst : llvm::instructions(function))
+                if (auto* call = llvm::dyn_cast<llvm::CallBase>(&inst); call != nullptr && byType.Reaches(*call))
+                    releases.push_back(call);
+            if (auto loads = CollectClosureArgumentHolds(*function, closureTy, releases); !loads.empty())
+                held[function].Loads = std::move(loads);
+            std::optional<Reachable<true>> afterRelease;
+            for (auto& argument : function->args())
+            {
+                std::vector<ClosurePath> paths;
+                ClosurePath prefix;
+                CollectClosurePaths(argument.getType(), closureTy, prefix, paths);
+                if (paths.empty()) continue;
+                llvm::SmallPtrSet<llvm::Instruction*, 16> reads;
+                bool readsLater = !CollectClosureReads(&argument, reads);
+                if (!afterRelease) afterRelease.emplace(releases, nullptr);
+                readsLater |= std::any_of(reads.begin(), reads.end(), [&](llvm::Instruction* read) {
+                    return afterRelease->Contains(read); });
+                if (!readsLater) continue;
+                for (auto& path : paths) held[function].Holds.push_back({ argument.getArgNo(), std::move(path), false });
+            }
+        }
+
+        ClosureReleaseReach unseen(*module, freeFn, allocators, ReleaseScan::Unseen);
+        unseen.Scan(functions);
+        // The releases of the program look at the holds from here on.
+        const ClosureHoldHelpers helpers = CreateClosureHoldHelpers(holdsVar, openFn, closeFn, releaseFn);
+        for (llvm::Function* function : functions)
+            if (function->hasFnAttribute(kClosureDtorAttr)) EmitHeldClosureDtor(function, helpers.Release);
+
+        auto* scopeTy = builder->getInt64Ty();
+        for (auto& [function, plan] : held)
+        {
+            const unsigned holdCount = static_cast<unsigned>(plan.Holds.size() + plan.Loads.size());
+            llvm::SmallVector<llvm::CallBase*> openers;
+            if (!plan.Holds.empty())
+                for (auto& inst : llvm::instructions(*function))
+                    if (auto* call = llvm::dyn_cast<llvm::CallBase>(&inst); call != nullptr && unseen.Reaches(*call))
+                        openers.push_back(call);
+
+            // The body moves into a function that takes the scopes as one more argument.
+            auto* type = function->getFunctionType();
+            llvm::SmallVector<llvm::Type*, 8> parameterTypes(type->param_begin(), type->param_end());
+            parameterTypes.push_back(builder->getPtrTy());
+            auto* inner = llvm::Function::Create(llvm::FunctionType::get(type->getReturnType(), parameterTypes, false),
+                                                 llvm::Function::InternalLinkage, function->getAddressSpace(),
+                                                 function->getName() + ".held", module.get());
+            inner->copyAttributesFrom(function);
+            inner->setVisibility(llvm::GlobalValue::DefaultVisibility);
+            inner->setDLLStorageClass(llvm::GlobalValue::DefaultStorageClass);
+            inner->setLinkage(llvm::GlobalValue::InternalLinkage);
+            inner->splice(inner->begin(), function);
+            inner->copyMetadata(function, 0);
+            function->clearMetadata();
+            function->setPersonalityFn(nullptr);
+            // The scopes stay on the stack: asan could move them to a fake one, where no order holds.
+            if (asan_) function->addFnAttr(llvm::Attribute::DisableSanitizerInstrumentation);
+            for (auto& argument : function->args())
+            {
+                argument.replaceAllUsesWith(inner->getArg(argument.getArgNo()));
+                inner->getArg(argument.getArgNo())->takeName(&argument);
+            }
+            llvm::Value* scopes = inner->getArg(function->arg_size());
+            auto scopeAt = [&](llvm::IRBuilder<>& b, llvm::Value* base, unsigned index) {
+                return b.CreateConstInBoundsGEP1_64(scopeTy, base, index);
+            };
+
+            llvm::IRBuilder<> b(&*inner->getEntryBlock().getFirstInsertionPt());
+            llvm::SmallVector<llvm::Value*, 4> envs, opened;
+            for (auto& hold : plan.Holds)
+            {
+                // Never leaves this frame, so the test of it folds away; the scope itself is in the list.
+                opened.push_back(b.CreateAlloca(b.getInt1Ty(), nullptr, "opened"));
+                b.CreateStore(b.getFalse(), opened.back());
+                llvm::Value* env = inner->getArg(hold.Argument);
+                if (!hold.IsEnv)
+                {
+                    hold.Path.push_back(1);
+                    env = b.CreateExtractValue(env, hold.Path);
+                }
+                envs.push_back(env);
+            }
+            auto locate = [&](llvm::IRBuilder<>& at) {
+                if (inner->getSubprogram() != nullptr && !at.getCurrentDebugLocation())
+                    at.SetCurrentDebugLocation(llvm::DILocation::get(*context, 0, 0, inner->getSubprogram()));
+            };
+            // In front of the outermost loop when there is one: opening early costs nothing but the hold.
+            llvm::SmallSetVector<llvm::Instruction*, 8> openAt;
+            if (!openers.empty())
+            {
+                llvm::DominatorTree dominators(*inner);
+                llvm::LoopInfo loops(dominators);
+                for (llvm::CallBase* opener : openers)
+                {
+                    llvm::Loop* loop = loops.getLoopFor(opener->getParent());
+                    llvm::BasicBlock* before = loop == nullptr ? nullptr : loop->getOutermostLoop()->getLoopPreheader();
+                    openAt.insert(before == nullptr ? static_cast<llvm::Instruction*>(opener) : before->getTerminator());
+                }
+            }
+            for (llvm::Instruction* opener : openAt)
+            {
+                llvm::IRBuilder<> at(opener);
+                locate(at);
+                for (unsigned i = 0; i < envs.size(); ++i)
+                {
+                    // A body gets its env without the tag.
+                    llvm::Value* env = !plan.Holds[i].IsEnv ? envs[i]
+                        : at.CreateIntToPtr(at.CreateOr(at.CreatePtrToInt(envs[i], scopeTy), 1), builder->getPtrTy());
+                    at.CreateCall(helpers.OpenOnce, { opened[i], scopeAt(at, scopes, i), env });
+                }
+            }
+            for (unsigned i = 0; i < plan.Loads.size(); ++i)
+            {
+                const auto& hold = plan.Loads[i];
+                const unsigned index = static_cast<unsigned>(plan.Holds.size()) + i;
+                llvm::IRBuilder<> at(hold.Load->getNextNode());
+                locate(at);
+                at.CreateCall(helpers.Close, { scopeAt(at, scopes, index) });   // of the last iteration
+                ClosurePath path = hold.Path;
+                path.push_back(1);
+                at.CreateCall(helpers.Open, { scopeAt(at, scopes, index), at.CreateExtractValue(hold.Load, path) });
+                // Close after a call no other one can follow; what is left closes with the function.
+                for (llvm::CallBase* taker : hold.Takers)
+                {
+                    Reachable<true> later({ taker }, hold.Load);
+                    if (taker->isTerminator() || std::any_of(hold.Takers.begin(), hold.Takers.end(),
+                            [&](llvm::CallBase* other) { return later.Contains(other); })) continue;
+                    llvm::IRBuilder<> after(taker->getNextNode());
+                    locate(after);
+                    after.CreateCall(helpers.Close, { scopeAt(after, scopes, index) });
+                }
+            }
+
+            b.SetInsertPoint(llvm::BasicBlock::Create(*context, "entry", function));
+            auto* storage = b.CreateAlloca(llvm::ArrayType::get(scopeTy, holdCount), nullptr, "holds");
+            for (unsigned i = 0; i < holdCount; ++i) b.CreateStore(b.getInt64(0), scopeAt(b, storage, i));
+            llvm::SmallVector<llvm::Value*, 8> args;
+            for (auto& argument : function->args()) args.push_back(&argument);
+            args.push_back(storage);
+            auto closeAll = [&](llvm::ArrayRef<llvm::OperandBundleDef> bundles) {
+                for (unsigned i = holdCount; i-- > 0;) b.CreateCall(helpers.Close, { scopeAt(b, storage, i) }, bundles);
+            };
+            llvm::Function* personality = cppInteropUsed_ && !inner->doesNotThrow()
+                ? GetTargetEhPersonality() : nullptr;
+            llvm::CallBase* call = nullptr;
+            if (personality == nullptr) call = b.CreateCall(inner, args);
+            else
+            {
+                auto* returned = llvm::BasicBlock::Create(*context, "returned", function);
+                auto* thrown = llvm::BasicBlock::Create(*context, "thrown", function);
+                function->setPersonalityFn(personality);
+                call = b.CreateInvoke(inner, returned, thrown, args);
+                b.SetInsertPoint(thrown);
+                if (targetWindows_)
+                {
+                    auto* pad = b.CreateCleanupPad(llvm::ConstantTokenNone::get(*context), {});
+                    llvm::Value* token = pad;
+                    closeAll(llvm::OperandBundleDef("funclet", token));
+                    b.CreateCleanupRet(pad);
+                }
+                else
+                {
+                    auto* pad = b.CreateLandingPad(
+                        llvm::StructType::get(*context, { b.getPtrTy(), b.getInt32Ty() }), 0);
+                    pad->setCleanup(true);
+                    closeAll({});
+                    b.CreateResume(pad);
+                }
+                b.SetInsertPoint(returned);
+            }
+            call->setCallingConv(inner->getCallingConv());
+            // The ABI attributes of the parameters and the result; nothing else describes the call.
+            llvm::SmallVector<llvm::AttributeSet, 8> argumentAttrs;
+            for (unsigned i = 0; i < inner->arg_size(); ++i)
+                argumentAttrs.push_back(inner->getAttributes().getParamAttrs(i));
+            call->setAttributes(llvm::AttributeList::get(*context, llvm::AttributeSet(),
+                                                         inner->getAttributes().getRetAttrs(), argumentAttrs));
+            closeAll({});
+            if (call->getType()->isVoidTy()) b.CreateRetVoid();
+            else b.CreateRet(call);
+        }
+
+        // Last, no scan knows it: a new env clears the holds that name an old one at its address.
+        auto* newFn = llvm::Function::Create(envNewFn->getFunctionType(), llvm::Function::InternalLinkage,
+                                             "__closure_env_new.list", *module);
+        envNewFn->replaceUsesWithIf(newFn, [&](llvm::Use& use) { return llvm::isa<llvm::CallBase>(use.getUser()); });
+        llvm::IRBuilder<> b(llvm::BasicBlock::Create(*context, "entry", newFn));
+        auto* env = b.CreateCall(envNewFn, { newFn->getArg(0), newFn->getArg(1) });
+        b.CreateCall(forgetFn, { b.CreateThreadLocalAddress(holdsVar), env });
+        b.CreateRet(env);
+}
+
+// The closure destructor of a program that holds closures: `if (owned) __closure_env_release(env)`.
+void LLVMBackend::EmitHeldClosureDtor(llvm::Function* dtorFn, llvm::Function* releaseFn)
+{
+        dtorFn->dropAllReferences();
+        llvm::IRBuilder<> b(llvm::BasicBlock::Create(*context, "entry", dtorFn));
+        auto* ownedBB = llvm::BasicBlock::Create(*context, "owned", dtorFn);
+        auto* doneBB = llvm::BasicBlock::Create(*context, "done", dtorFn);
+        auto* envField = b.CreateStructGEP(GetClosureFatPtrType(), dtorFn->getArg(0), 1, "envfield");
+        auto* env = b.CreateLoad(b.getPtrTy(), envField, "env");
+        b.CreateCondBr(b.CreateICmpNE(b.CreateAnd(b.CreatePtrToInt(env, b.getInt64Ty()), 1), b.getInt64(0)),
+                       ownedBB, doneBB);
+        b.SetInsertPoint(ownedBB);
+        b.CreateCall(releaseFn, { env });
+        b.CreateBr(doneBB);
+        b.SetInsertPoint(doneBB);
+        b.CreateStore(llvm::ConstantPointerNull::get(b.getPtrTy()), envField);
+        b.CreateRetVoid();
+}
+
+/*
+ * Open(scope, taggedEnv); OpenOnce(opened, scope, taggedEnv) tests and sets the flag `opened`;
+ * Close(scope) does nothing for a scope that is not in the list. The tests are in line, the list work
+ * of core out of line. Release(taggedEnv) is what the closure destructor calls.
+ */
+LLVMBackend::ClosureHoldHelpers LLVMBackend::CreateClosureHoldHelpers(llvm::GlobalVariable* holdsVar,
+    llvm::Function* openFn, llvm::Function* closeFn, llvm::Function* releaseFn)
+{
+        auto* scopeTy = builder->getInt64Ty();
+        auto* onePtrTy = llvm::FunctionType::get(builder->getVoidTy(), { builder->getPtrTy() }, false);
+        auto* twoPtrTy = llvm::FunctionType::get(builder->getVoidTy(), { builder->getPtrTy(), builder->getPtrTy() }, false);
+        auto make = [&](const char* name, llvm::FunctionType* type, llvm::Attribute::AttrKind inlining) {
+            auto* function = llvm::Function::Create(type, llvm::Function::InternalLinkage, name, *module);
+            function->addFnAttr(inlining);
+            return function;
+        };
+        // `name(args...)`: the core function with the list of this thread, in a frame of its own.
+        auto makeListCall = [&](const char* name, llvm::FunctionType* type, llvm::Function* target, bool passFrame) {
+            auto* function = make(name, type, llvm::Attribute::NoInline);
+            llvm::IRBuilder<> b(llvm::BasicBlock::Create(*context, "entry", function));
+            llvm::SmallVector<llvm::Value*, 4> args{ b.CreateThreadLocalAddress(holdsVar) };
+            for (auto& argument : function->args()) args.push_back(&argument);
+            if (passFrame)
+                args.push_back(b.CreateIntrinsic(llvm::Intrinsic::frameaddress, { b.getPtrTy() }, { b.getInt32(0) }));
+            b.CreateCall(target, args);
+            b.CreateRetVoid();
+            return function;
+        };
+        auto* openListFn = makeListCall("__closure_hold_open.list", twoPtrTy, openFn, true);
+        auto* closeListFn = makeListCall("__closure_hold_close.list", onePtrTy, closeFn, false);
+        auto* threePtrTy = llvm::FunctionType::get(builder->getVoidTy(),
+            { builder->getPtrTy(), builder->getPtrTy(), builder->getPtrTy() }, false);
+        ClosureHoldHelpers helpers{ openListFn, make("__closure_hold_enter", threePtrTy, llvm::Attribute::AlwaysInline),
+                                    make("__closure_hold_leave", onePtrTy, llvm::Attribute::AlwaysInline),
+                                    makeListCall("__closure_env_release.list", onePtrTy, releaseFn, true) };
+        auto emitTest = [&](llvm::Function* function, auto test, auto act) {
+            llvm::IRBuilder<> b(llvm::BasicBlock::Create(*context, "entry", function));
+            auto* actBB = llvm::BasicBlock::Create(*context, "act", function);
+            auto* doneBB = llvm::BasicBlock::Create(*context, "done", function);
+            b.CreateCondBr(test(b), actBB, doneBB, llvm::MDBuilder(*context).createBranchWeights(1, 1u << 10));
+            b.SetInsertPoint(actBB);
+            act(b);
+            b.CreateBr(doneBB);
+            b.SetInsertPoint(doneBB);
+            b.CreateRetVoid();
+        };
+        llvm::Function* once = helpers.OpenOnce;
+        emitTest(once, [&](llvm::IRBuilder<>& b) { return b.CreateNot(b.CreateLoad(b.getInt1Ty(), once->getArg(0))); },
+                 [&](llvm::IRBuilder<>& b) {
+                     b.CreateStore(b.getTrue(), once->getArg(0));
+                     b.CreateCall(openListFn, { once->getArg(1), once->getArg(2) });
+                 });
+        llvm::Function* leave = helpers.Close;
+        emitTest(leave, [&](llvm::IRBuilder<>& b) {
+                     return b.CreateICmpNE(b.CreateLoad(scopeTy, leave->getArg(0)), b.getInt64(0)); },
+                 [&](llvm::IRBuilder<>& b) { b.CreateCall(closeListFn, { leave->getArg(0) }); });
+        return helpers;
 }
 
 llvm::Function* LLVMBackend::GenerateClosureCaptureCleanup(const std::string& name, llvm::StructType* capTy,

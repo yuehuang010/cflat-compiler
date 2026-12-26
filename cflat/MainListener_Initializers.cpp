@@ -1836,9 +1836,19 @@ bool MainListener::UnwrapUniqueForInterfaceField(LLVMBackend::NamedVariable& sou
     const bool handedOver = !ownParameter
         && (source.TypeAndValue.IsMove || source.IsExplicitMove || source.Storage == nullptr);
     const bool lends = !handedOver && interfaceField;
-    // A sole named owner stays a refused copy; a named unique<class> never moves into an interface.
-    if (!handedOver && !(lends ? joinArm || (heldInterface && (uniqueFieldRead || ownParameter)) : heldInterface || ownParameter))
+    // A named owner lends in a brace, as `w.i = u` does; `field(u)` keeps its refusal. A named
+    // unique<class> never moves into an owning interface field.
+    const bool ctorArgument = errCtx == ctorFieldArgument_;
+    if (!handedOver && !(lends ? !ctorArgument || joinArm || (heldInterface && (uniqueFieldRead || ownParameter))
+                               : heldInterface || ownParameter))
         return true;
+    if (lends && !heldInterface && !compiler->StructImplementsInterface(held, field.TypeName))
+    {
+        LogErrorContext(errCtx, std::format("'{}' does not implement interface '{}'",
+            SpellType(*compiler, LLVMBackend::TypeAndValue{ .TypeName = held }),
+            SpellType(*compiler, LLVMBackend::TypeAndValue{ .TypeName = field.TypeName })));
+        return false;
+    }
     if (!handedOver && !lends)
     {
         if (uniqueFieldRead)
@@ -1996,8 +2006,7 @@ bool MainListener::EmitOneFieldInit(
             && (rightNV.TypeAndValue.IsAlias
                 || (rightNV.FromOwningTempField && rightNV.TypeAndValue.TypeName == "string")))
         {
-            const bool namedAliasLocal = rightNV.Storage != nullptr
-                && !rightNV.IsElementAccess && !rightNV.CallerName.empty()
+            const bool namedAliasLocal = IsNamedAliasStringBorrow(rightNV)
                 && !rightNV.FromOwningTempField;
             if (namedAliasLocal)
                 // Same template as the `=` twin, so the two spellings share one localized message.
@@ -2443,7 +2452,7 @@ bool MainListener::EmitOneFieldInit(
             && val->getType() == cflat_llvm::PointerTo(compiler->builder->getInt8Ty()))
         {
             auto* c = llvm::dyn_cast<llvm::Constant>(val);
-            if (c && compiler->IsStringLiteralConstant(c))
+            if ((c && compiler->IsStringLiteralConstant(c)) || compiler->IsStringLiteralOffset(val))
                 val = compiler->WrapStringLiteralAsString(val);
             else if (!compiler->VisibleOperatorCandidates("operator string", "char").empty())
             {
@@ -2492,6 +2501,8 @@ bool MainListener::EmitOneFieldInit(
         // 'IA[]' slot is thin, so boxing here would store 16 bytes into 8.
         else if (fieldType.IsInterface && !fieldType.IsArrayView)
         {
+            // A whole `unique C*[N]` names no single C.
+            if (RejectOwnerArrayInterfaceUpcast(errCtx, rightNV, fieldType.TypeName)) return false;
             val = CoerceInitValueToInterface(rightNV, val, fieldType.TypeName, errCtx);
         }
         // Closure destination, spelled OR generic-substituted: the same two conversions the `=`
@@ -2654,7 +2665,10 @@ bool MainListener::EmitOneFieldInit(
         {
             auto* boolFieldType = compiler->GetType(fieldType);
             if (boolFieldType != nullptr && boolFieldType->isIntegerTy(1))
+            {
+                compiler->RegisterTestedOwner(val);
                 val = compiler->CoerceToBoolCondition(val);
+            }
         }
 
         llvm::Value* destination = nullptr;
@@ -5329,6 +5343,25 @@ void MainListener::CollectFieldJoinArms(antlr4::ParserRuleContext* arm,
     CollectFieldJoinArms(join->conditionalExpression(), arms);
 }
 
+// What `A ?? B` branches on: A's value, or `valid()` of a unique<T> A.
+llvm::Value* MainListener::NullTestOfJoinOperand(LLVMBackend::NamedVariable& value,
+        antlr4::ParserRuleContext* join)
+{
+    auto* compiler = Compiler(join);
+    auto* test = LoadNamedVariable(value);
+    if (test == nullptr || test->getType()->isVoidTy())
+        LogErrorContext(join, "the left operand of '\?" "?' gives no value, so there is nothing to test for null");
+    const std::string type = compiler->ResolveTypeAlias(value.TypeAndValue.TypeName);
+    if (value.TypeAndValue.Pointer || !compiler->IsCoreUniqueType(type)) return test;
+    LLVMBackend::NamedVariable receiver;
+    receiver.Primary = test;
+    receiver.BaseType = test->getType();
+    receiver.TypeAndValue.TypeName = type;
+    SpillMovedJoin(receiver);
+    auto* valid = compiler->CreateOverloadedFunctionCall("valid", { receiver });
+    return valid != nullptr ? valid : test;
+}
+
 void MainListener::EmitFieldJoinArm(antlr4::ParserRuleContext* arm, const FieldSourceStore& store)
 {
     auto* source = AsAssignmentExpression(arm);
@@ -5355,19 +5388,7 @@ void MainListener::EmitFieldJoinArm(antlr4::ParserRuleContext* arm, const FieldS
     llvm::SaveAndRestore joinLends(fieldJoinLendsLocals_, true);
     store(AsAssignmentExpression(join->logicalOrExpression()),
         [&](LLVMBackend::NamedVariable& value, const std::function<void()>& storeValue) {
-            auto* test = LoadNamedVariable(value);
-            if (test == nullptr || test->getType()->isVoidTy())
-                LogErrorContext(join, "the left operand of '\?" "?' gives no value, so there is nothing to test for null");
-            if (const std::string type = compiler->ResolveTypeAlias(value.TypeAndValue.TypeName);
-                !value.TypeAndValue.Pointer && compiler->IsCoreUniqueType(type))
-            {
-                LLVMBackend::NamedVariable receiver;
-                receiver.Primary = test;
-                receiver.BaseType = test->getType();
-                receiver.TypeAndValue.TypeName = type;
-                if (auto* valid = compiler->CreateOverloadedFunctionCall("valid", { receiver })) test = valid;
-            }
-            compiler->CreateConditionJump(test, taken, other);
+            compiler->CreateConditionJump(NullTestOfJoinOperand(value, join), taken, other);
             EmitFieldJoinBranches(join, taken, other, storeValue,
                 [&]() { EmitFieldJoinArm(join->conditionalExpression(), store); });
         });
@@ -5921,7 +5942,7 @@ void MainListener::CoerceElementToString(
 
         llvm::Value* strVal = nullptr;
         auto* c = llvm::dyn_cast<llvm::Constant>(val);
-        if (c && compiler->IsStringLiteralConstant(c))
+        if ((c && compiler->IsStringLiteralConstant(c)) || compiler->IsStringLiteralOffset(val))
         {
             strVal = compiler->WrapStringLiteralAsString(val);
         }
@@ -6841,7 +6862,11 @@ void MainListener::EmitPositionalFixedArrayIntoSlot(
             }
             // Interface element: same boxing/rebox the struct-field brace path applies.
             if (!tv.ElemPointer && compiler->IsInterfaceType(tv.TypeName))
+            {
+                // `I[2] q = { u, u }`: a unique owner lends its object, as `q[0] = u` does.
+                if (!tv.IsUnique) LendCoreUniqueToImplementedInterface(fi, nv, val, tv.TypeName);
                 val = CoerceInitValueToInterface(nv, val, tv.TypeName, fi);
+            }
 
             if (cxxElement)
             {
@@ -8426,6 +8451,20 @@ bool MainListener::FoldCxxConstFloatingGlobal(LLVMBackend* compiler, LLVMBackend
     return true;
 }
 
+// An enumerator, or a constant with a fixed initializer, is foldable wherever it is named: an
+// imported enum or struct static is in neither set. Other globals need a name in one of the sets.
+static bool IsFoldableConstGlobal(const llvm::GlobalVariable* gv,
+                                  const std::unordered_set<std::string>* constGlobals,
+                                  const std::unordered_set<std::string>* extraGlobals) {
+        if (gv->hasMetadata("cflat.enum_member")) return true;
+        if (gv->isConstant() && gv->hasInitializer()
+            && gv->getMetadata(LLVMBackend::kDynamicInitMetadata) == nullptr)
+            return true;
+        if (constGlobals == nullptr) return true;
+        return constGlobals->count(std::string(gv->getName())) != 0
+            || (extraGlobals != nullptr && extraGlobals->count(std::string(gv->getName())) != 0);
+}
+
 bool MainListener::TryFoldConstInt(llvm::Value* v, uint64_t& out,
                                 const std::unordered_set<std::string>* constGlobals,
                                 const std::unordered_set<std::string>* extraGlobals) {
@@ -8444,10 +8483,7 @@ bool MainListener::TryFoldConstInt(llvm::Value* v, uint64_t& out,
                 if (auto* value = LLVMBackend::GlobalConstantValue(gv))
                     if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(value))
                     {
-                        if (constGlobals != nullptr
-                            && constGlobals->count(std::string(gv->getName())) == 0
-                            && (extraGlobals == nullptr
-                                || extraGlobals->count(std::string(gv->getName())) == 0))
+                        if (!IsFoldableConstGlobal(gv, constGlobals, extraGlobals))
                             return false;
                         out = (uint64_t)ci->getSExtValue();
                         return true;
@@ -8461,10 +8497,7 @@ bool MainListener::TryFoldConstInt(llvm::Value* v, uint64_t& out,
                     if (auto* stored = LLVMBackend::GlobalConstantValue(global))
                         if (auto* cf = llvm::dyn_cast<llvm::ConstantFP>(stored))
                         {
-                            if (constGlobals != nullptr
-                                && constGlobals->count(std::string(global->getName())) == 0
-                                && (extraGlobals == nullptr
-                                    || extraGlobals->count(std::string(global->getName())) == 0))
+                            if (!IsFoldableConstGlobal(global, constGlobals, extraGlobals))
                                 return std::nullopt;
                             return cf->getValueAPF();
                         }
@@ -8924,7 +8957,10 @@ void MainListener::EmitArrayViewInferredInit(
             }
             // Interface element: same boxing/rebox the struct-field brace path applies.
             if (!elemTV.Pointer && compiler->IsInterfaceType(elemTV.TypeName))
+            {
+                if (!elemTV.IsUnique) LendCoreUniqueToImplementedInterface(fi, nv, val, elemTV.TypeName);
                 val = CoerceInitValueToInterface(nv, val, elemTV.TypeName, fi);
+            }
 
             compiler->CreateAssignment(val, elemPtr,
                 nv.TypeAndValue.IsUnsignedInteger() != -1, elemTy, elemTV.IsUnsignedInteger() != -1);

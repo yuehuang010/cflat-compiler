@@ -486,8 +486,46 @@ static bool IsIncompleteRecordPoison(const llvm::Value* value)
 // A ternary arm parsed for its VALUE. Same lowering as ParseExpression (which forwards a
 // non-assignment expression straight to ParseConditionalExpression), but it keeps the arm's
 // signedness so the join can zero-extend an unsigned arm instead of sign-extending it.
+// A `?:` arm whose constant condition does not take it: `arm` is the arm, its parent the `?:` owner.
+// The `??` form has no constant arm, so it never reports one.
+static bool TernaryArmNotTaken(LLVMBackend* compiler, antlr4::ParserRuleContext* arm, bool trueArm)
+{
+    auto* owner = RuleAs<CFlatParser::ConditionalExpressionContext>(arm->parent);
+    if (owner == nullptr || owner->expression() == nullptr || owner->logicalOrExpression() == nullptr) return false;
+    const auto folded = FoldGuardCondition(compiler, owner->logicalOrExpression());
+    return folded && (trueArm ? *folded == 0 : *folded != 0);
+}
+
+// A right operand of `&&` / `||` after an earlier operand that already decides the result never runs.
+// `decisive` is the value that short-circuits: 0 for `&&`, nonzero for `||`.
+static bool ShortCircuitedOperand(LLVMBackend* compiler, antlr4::ParserRuleContext* operand, bool andOperand)
+{
+    if (andOperand)
+    {
+        auto* chain = RuleAs<CFlatParser::LogicalAndExpressionContext>(operand->parent);
+        if (chain == nullptr) return false;
+        for (auto* earlier : chain->inclusiveOrExpression())
+        {
+            if (earlier == operand) break;
+            const auto folded = FoldGuardCondition(compiler, earlier);
+            if (folded && *folded == 0) return true;
+        }
+        return false;
+    }
+    auto* chain = RuleAs<CFlatParser::LogicalOrExpressionContext>(operand->parent);
+    if (chain == nullptr) return false;
+    for (auto* earlier : chain->logicalAndExpression())
+    {
+        if (earlier == operand) break;
+        const auto folded = FoldGuardCondition(compiler, earlier);
+        if (folded && *folded != 0) return true;
+    }
+    return false;
+}
+
 LLVM_ATTRIBUTE_NOINLINE LLVMBackend::TypedValue MainListener::ParseTernaryArmExpression(
         CFlatParser::ExpressionContext* ctx) {
+        LLVMBackend::ConstantDeadArmScope deadArm(Compiler(ctx), TernaryArmNotTaken(Compiler(ctx), ctx, true));
         auto* assignCtx = ctx->assignmentExpression();
         auto* bareIdentifier = BareIdentifierInExpression(ctx);
         if (assignCtx != nullptr && !HasAssignmentOperator(assignCtx))
@@ -2856,6 +2894,554 @@ static bool IsNestedConditionalJoinArm(antlr4::ParserRuleContext* ctx)
         return false;
 }
 
+// The suffix token after `(a ? b : c)` when the join is the receiver of a postfix chain, else empty.
+static std::string ParenReceiverSuffix(antlr4::tree::ParseTree* node)
+{
+        bool parens = false;
+        for (; node != nullptr; node = node->parent)
+        {
+            auto* parent = TreeAs<antlr4::ParserRuleContext>(node->parent);
+            if (parent == nullptr) return {};
+            if (RuleAs<CFlatParser::PostfixExpressionContext>(parent) != nullptr
+                && parent->children.size() > 1)
+                return parens && parent->children[0] == node ? parent->children[1]->getText() : std::string();
+            const bool paren = parent->children.size() == 3
+                && parent->children[0]->getText() == "(" && parent->children[2]->getText() == ")";
+            if (!paren && parent->children.size() != 1) return {};
+            parens = parens || paren;
+        }
+        return {};
+}
+
+// `(a ? b : c).m`: the join is the receiver of a member access.
+static bool IsParenMemberReceiver(antlr4::tree::ParseTree* node)
+{
+        return ParenReceiverSuffix(node) == ".";
+}
+
+// `(a ?? b)?.m`: the guard branches before the member runs, so the receiver needs its home first.
+static bool IsParenGuardedReceiver(antlr4::tree::ParseTree* node)
+{
+        return ParenReceiverSuffix(node) == "?.";
+}
+
+// The operator rule `node` is a whole operand of, through parentheses, else null.
+static antlr4::ParserRuleContext* OperandOfRule(antlr4::tree::ParseTree* node)
+{
+        for (; node != nullptr; node = node->parent)
+        {
+            auto* parent = TreeAs<antlr4::ParserRuleContext>(node->parent);
+            if (parent == nullptr) return nullptr;
+            auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(parent);
+            const bool paren = primary != nullptr && primary->expression() != nullptr
+                && primary->children.size() == 3;
+            if (!paren && parent->children.size() != 1) return parent;
+        }
+        return nullptr;
+}
+
+static bool IsEqualityOperand(antlr4::tree::ParseTree* node)
+{
+        return RuleAs<CFlatParser::EqualityExpressionContext>(OperandOfRule(node)) != nullptr;
+}
+
+// The join is only tested: a condition of `if`, a loop, `?:`, or an operand of `!`, `&&`, `||`.
+static bool IsConditionOperand(antlr4::tree::ParseTree* node)
+{
+        auto* rule = OperandOfRule(node);
+        if (auto* unary = RuleAs<CFlatParser::UnaryExpressionContext>(rule))
+            return unary->unaryOperator() != nullptr && unary->unaryOperator()->getText() == "!";
+        if (auto* join = RuleAs<CFlatParser::ConditionalExpressionContext>(rule))
+            return join->Question() != nullptr && join->logicalOrExpression()->getSourceInterval()
+                .properlyContains(node->getSourceInterval());
+        return RuleAs<CFlatParser::SelectionStatementContext>(rule) != nullptr
+            || RuleAs<CFlatParser::IterationStatementContext>(rule) != nullptr
+            || RuleAs<CFlatParser::ForConditionContext>(rule) != nullptr
+            || RuleAs<CFlatParser::LogicalAndExpressionContext>(rule) != nullptr
+            || RuleAs<CFlatParser::LogicalOrExpressionContext>(rule) != nullptr;
+}
+
+// The outermost `?:` / `??` whose value the join `ctx` becomes when `ctx` is an operand of a `??`.
+static CFlatParser::ConditionalExpressionContext* EnclosingCoalesce(CFlatParser::ConditionalExpressionContext* ctx)
+{
+        auto* root = RuleAs<CFlatParser::ConditionalExpressionContext>(OperandOfRule(ctx));
+        if (root == nullptr || root->QuestionQuestion() == nullptr) return nullptr;
+        for (auto* next = root; next != nullptr;
+             next = RuleAs<CFlatParser::ConditionalExpressionContext>(OperandOfRule(next)))
+        {
+            // The condition of a `?:` ends the value's path.
+            if (next->Question() != nullptr && next->logicalOrExpression()->getSourceInterval()
+                    .properlyContains(root->getSourceInterval()))
+                break;
+            root = next;
+        }
+        return root;
+}
+
+// The joined owner sits in one temporary, released after the full expression.
+void MainListener::HoldJoinedOwner(llvm::Value* joined)
+{
+        auto* compiler = compilerLLVM;
+        auto* slot = compiler->AllocaAtEntry(joined->getType(), nullptr, "argtemp");
+        compiler->builder->CreateStore(joined, slot);
+        compiler->RegisterOwnedStructTemp(slot, llvm::cast<llvm::StructType>(joined->getType())->getName().str());
+        compiler->NoteArmOwnedSlot(joined, slot);
+}
+
+// `move (c ? a : b)` already emptied the slot the join read: a later read takes the value it moved out.
+void MainListener::SpillMovedJoin(LLVMBackend::NamedVariable& value)
+{
+        auto* compiler = compilerLLVM;
+        if (!llvm::isa_and_nonnull<llvm::PHINode>(value.Primary)) return;
+        value.Storage = compiler->AllocaAtEntry(value.Primary->getType(), nullptr, "moved.join");
+        compiler->builder->CreateStore(value.Primary, value.Storage);
+}
+
+// Why a unique left operand of '??' does not join with this raw right operand, naming the arm at fault.
+std::string MainListener::OwnedCoalesceArmDiagnostic(CFlatParser::ConditionalExpressionContext* ctx,
+        bool leftHandedOver, const std::string& uniqueType, llvm::Value* right)
+{
+        auto* compiler = compilerLLVM;
+        const std::string left = CollapsedSourceText(ctx->logicalOrExpression());
+        const std::string rightText = CollapsedSourceText(ctx->conditionalExpression());
+        if (!compiler->IsCoreUniqueType(uniqueType))
+            return std::format("cannot join '{0}' and '{1}' in a '\?\?': '{0}' is a '{2}' and '{1}' is a separate "
+                "pointer; use each one in its own branch",
+                left, rightText, compiler->DisplayCxxClassName(uniqueType));
+        if (!leftHandedOver)
+            return std::format("cannot join '{0}' and '{1}' in a '\?\?': '{0}' keeps its object, and '{1}' is a "
+                "separate pointer; write 'move {0}' to hand the object over, or use each one in its own branch",
+                left, rightText);
+        const auto* fresh = compiler->FindOwnedNewTemp(right);
+        if (fresh != nullptr && !compiler->IsRawArrayResult(right))
+        {
+            // Of a join of several classes, name one that does not fit.
+            std::string made = fresh->TypeName;
+            std::set<std::string> classes;
+            CollectMadeClasses(right, classes);
+            for (const auto& name : classes)
+                if (!name.empty() && !NewFitsUniquePointee(name, MangledGenericArgument(*compiler, uniqueType)))
+                    made = name;
+            return std::format("cannot join '{}' and '{}*' in a '\?\?': the pointee types differ",
+                SpellType(*compiler, LLVMBackend::TypeAndValue{ .TypeName = uniqueType }),
+                compiler->DisplayCxxClassName(made));
+        }
+        return std::format("cannot join '{0}' and '{1}' in a '\?\?': '{0}' hands its object over, but '{1}' only "
+            "uses an existing object and does not free it; make both arms hand an object over", left, rightText);
+}
+
+// The arm hands a core unique<T> value over: `move x`, a move-returning call, or a join of them.
+bool MainListener::ArmHandsUniqueOver(llvm::Value* value, bool explicitMove)
+{
+        auto* structTy = llvm::dyn_cast_or_null<llvm::StructType>(value == nullptr ? nullptr : value->getType());
+        return structTy != nullptr && structTy->hasName()
+            && compilerLLVM->IsCoreUniqueType(structTy->getName().str())
+            // `move mk().p` as an arm leaves the temporary its owner: nothing clears that slot here.
+            && ((explicitMove && !compilerLLVM->JoinCarriesOwningTempUniqueField(value))
+                || compilerLLVM->IsMovedOutPtrValue(value)
+                || compilerLLVM->FindOwnedReturnEntry(value) != nullptr);
+}
+
+// An owner of `pointee` can hold a `new` object of class `made`: the class itself or one it derives from.
+bool MainListener::NewFitsUniquePointee(const std::string& made, const std::string& pointee)
+{
+        auto* compiler = compilerLLVM;
+        if (compiler->IsInterfaceType(pointee)) return compiler->StructImplementsInterface(made, pointee);
+        const LLVMBackend::TypeAndValue from{ .TypeName = made, .Pointer = true, .PointerDepth = 1 };
+        const LLVMBackend::TypeAndValue to{ .TypeName = pointee, .Pointer = true, .PointerDepth = 1 };
+        return compiler->ResolveTypeAlias(made) == compiler->ResolveTypeAlias(pointee)
+            || compiler->IsCxxDerivedToBasePointer(from, to);
+}
+
+// The classes of the objects a raw pointer holds: one, or one per arm of a (nested) join. "" is unknown.
+void MainListener::CollectMadeClasses(llvm::Value* value, std::set<std::string>& classes, int depth)
+{
+        if (value == nullptr || llvm::isa<llvm::ConstantPointerNull>(value)) return;
+        const auto arms = CollectPointerJoinArms(value);
+        for (const auto& arm : arms)
+            if (depth < kMaxNestedJoinDepth) CollectMadeClasses(arm.Value, classes, depth + 1);
+            else classes.insert(std::string());
+        if (!arms.empty()) return;
+        const auto* fresh = compilerLLVM->FindOwnedNewTemp(value);
+        classes.insert(compilerLLVM->ResolveTypeAlias(fresh != nullptr && !fresh->TypeName.empty()
+            ? fresh->TypeName : compilerLLVM->ResolvePointerElementTypeName(value)));
+}
+
+// The arm can become `uniqueType` in its own block: null, a fresh `new`, or a handed-over owner.
+bool MainListener::ArmConvertsToUnique(llvm::Value* value, bool explicitMove, const std::string& uniqueType)
+{
+        auto* compiler = compilerLLVM;
+        if (value == nullptr) return false;
+        const std::string pointee = MangledGenericArgument(*compiler, uniqueType);
+        const bool interfacePointee = compiler->IsInterfaceType(pointee);
+        if (ArmHandsUniqueOver(value, explicitMove))
+        {
+            const std::string type = llvm::cast<llvm::StructType>(value->getType())->getName().str();
+            return type == uniqueType || (interfacePointee && compiler->StructImplementsInterface(
+                MangledGenericArgument(*compiler, type), pointee));
+        }
+        if (!value->getType()->isPointerTy()) return false;
+        if (llvm::isa<llvm::ConstantPointerNull>(value)) return true;
+        const auto* fresh = compiler->FindOwnedNewTemp(value);
+        if (fresh == nullptr || compiler->IsRawArrayResult(value)) return false;
+        if (CollectPointerJoinArms(value).empty()) return NewFitsUniquePointee(fresh->TypeName, pointee);
+        // A raw join is recorded under one arm's class: each arm must fit, and only an interface takes several.
+        if (interfacePointee) return NestedJoinArmsBoxable(value, pointee, nullptr);
+        std::set<std::string> classes;
+        CollectMadeClasses(value, classes);
+        return classes.size() == 1 && NewFitsUniquePointee(*classes.begin(), pointee);
+}
+
+// The arms of a joined owner sit in temporaries until a sink is known; the outer join takes them over.
+void MainListener::AdoptHeldJoinArms(llvm::Value* join)
+{
+        auto* phi = llvm::dyn_cast_or_null<llvm::PHINode>(join);
+        if (phi == nullptr) return;
+        for (llvm::Value* arm : phi->incoming_values())
+        {
+            compilerLLVM->UnregisterOwnedStructTemp(compilerLLVM->FindArmOwnedSlot(arm));
+            AdoptHeldJoinArms(arm);
+        }
+}
+
+// `move a ?? new T(..)` is one owner: the arm is built as the unique value its partner hands over.
+llvm::Value* MainListener::ConvertArmToUnique(llvm::Value* value, const std::string& uniqueType)
+{
+        auto* compiler = compilerLLVM;
+        LLVMBackend::TypeAndValue type;
+        type.TypeName = uniqueType;
+        if (llvm::isa<llvm::ConstantPointerNull>(value))
+            return llvm::Constant::getNullValue(compiler->GetType(type));
+        LLVMBackend::NamedVariable source;
+        source.Primary = value;
+        source.BaseType = value->getType();
+        source.IsOwning = true;
+        llvm::Value* owner = nullptr;
+        if (auto* structTy = llvm::dyn_cast<llvm::StructType>(value->getType()))
+        {
+            if (structTy->getName() == uniqueType) return value;
+            source.TypeAndValue.TypeName = structTy->getName().str();
+            compiler->SuppressCallerRelease(value);
+            owner = compiler->BoxCoreUniqueImplementor(source, type);
+            compiler->UnregisterOwnedStructTempsHolding(value);
+        }
+        else
+        {
+            const std::string pointee = MangledGenericArgument(*compiler, uniqueType);
+            source.TypeAndValue.TypeName = compiler->FindOwnedNewTemp(value)->TypeName;
+            source.TypeAndValue.Pointer = true;
+            if (compiler->IsInterfaceType(pointee) && !CollectPointerJoinArms(value).empty())
+            {
+                // The arms of a raw join may differ in class: each is boxed with its own vtable.
+                std::string failure;
+                source.Primary = UpcastPointerJoinToInterface(value, pointee, &failure);
+                if (source.Primary == nullptr)
+                    compiler->LogErrorMessage("cannot convert '?:' arm to interface '{}': {}", { pointee, failure });
+                source.BaseType = source.Primary->getType();
+                source.TypeAndValue.TypeName = pointee;
+                source.TypeAndValue.Pointer = false;
+                source.TypeAndValue.IsInterface = true;
+            }
+            owner = compiler->CreateCoreUniqueFromRawPointerCall(source, type);
+            compiler->SuppressCallerRelease(source.Primary);
+            compiler->ConsumeOwnedNewTemp(value);
+        }
+        compiler->RegisterOwnedReturnTemp(owner, "new", type);
+        return owner;
+}
+
+// The parameters a call's argument can go to: one entry per overload, by name or by position.
+static std::vector<const LLVMBackend::TypeAndValue*> OwnerJoinParameters(
+        const LLVMBackend::FunctionSymbol& callee, const std::vector<LLVMBackend::FunctionSymbol>& family,
+        const std::string& name, size_t slot, size_t arity)
+{
+        std::vector<const LLVMBackend::TypeAndValue*> parameters;
+        for (const auto& candidate : family)
+        {
+            if (candidate.IsCxx || candidate.IsMethod != callee.IsMethod || candidate.Parameters.size() < arity
+                || (candidate.Parameters.size() > arity && candidate.DefaultArguments.empty())
+                || (candidate.IsMethod && !callee.Parameters.empty()
+                    && candidate.Parameters.front().TypeName != callee.Parameters.front().TypeName))
+                continue;
+            if (name.empty()) parameters.push_back(&candidate.Parameters[slot]);
+            else
+                for (const auto& parameter : candidate.Parameters)
+                    if (parameter.VariableName == name) parameters.push_back(&parameter);
+        }
+        return parameters;
+}
+
+/*
+ * True when an argument of an overloaded call joins owners. The overload is not known before every argument
+ * is, so the join is parsed with no destination: its arms sit in temporaries, which an owning parameter takes
+ * over and any other parameter leaves to be freed after the call (ResolveOwnerJoinArguments picks).
+ * `ownedInterface`: the unique<I> that arms of different classes join as, when the overloads offer one.
+ */
+bool MainListener::IsOverloadedOwnerJoin(CFlatParser::AssignmentExpressionContext* argument,
+        const LLVMBackend::FunctionSymbol& callee, const std::vector<LLVMBackend::FunctionSymbol>& family,
+        const std::string& name, size_t slot, size_t arity, std::string& ownedInterface)
+{
+        auto* compiler = compilerLLVM;
+        if (callee.IsCxx || slot >= arity || SoleJoinExpression(argument) == nullptr) return false;
+        const auto parameters = OwnerJoinParameters(callee, family, name, slot, arity);
+        if (parameters.size() < 2) return false;
+        bool ownerMatters = false, otherTaker = false, twoInterfaces = false;
+        for (const auto* parameter : parameters)
+        {
+            const bool owner = IsUniqueOwnerType(compiler, *parameter);
+            const std::string interfaceName = parameter->IsInterface ? parameter->TypeName
+                : owner ? MangledGenericArgument(*compiler, parameter->TypeName) : std::string();
+            const bool ofInterface = !interfaceName.empty() && compiler->IsInterfaceType(interfaceName);
+            const std::string unique = owner ? compiler->ResolveTypeAlias(parameter->TypeName)
+                : MangleGenericInstance(*compiler, "unique", { interfaceName });
+            ownerMatters = ownerMatters || owner || parameter->IsInterface || (parameter->Pointer && parameter->IsMove);
+            otherTaker = otherTaker || parameter->Pointer || (owner && !ofInterface) || parameter->IsInterface;
+            if (!ofInterface || !compiler->IsDataStructure(unique)) continue;
+            twoInterfaces = twoInterfaces || (!ownedInterface.empty() && ownedInterface != unique);
+            ownedInterface = unique;
+        }
+        if (twoInterfaces) ownedInterface.clear();
+        if (!ownerMatters) return false;
+        std::vector<CFlatParser::AssignmentExpressionContext*> arms;
+        CollectJoinOperands(argument, arms);
+        bool owner = false;
+        std::set<std::string> made;
+        for (auto* arm : arms)
+            if (auto* fresh = AsDirectNew(arm)) made.insert(NewExpressionElementTypeName(fresh));
+            else owner = owner || !IsNullptrLiteralExpressionTree(arm);
+        // `new` arms alone join as their pointer, unless two classes have only an owned interface to go to.
+        if (!owner && (made.size() < 2 || otherTaker || ownedInterface.empty())) return false;
+        return ArmGivesOwnerUp(argument, false, compiler);
+}
+
+/*
+ * Picks the overload once every argument is known. Each kind of arm (new, null, owner) is resolved alone, in
+ * the place of the join: arms that agree decide, whatever the declaration order. Where they disagree a `new`
+ * decides, then a null: it is the raw pointer a joined argument was always resolved as.
+ */
+void MainListener::ResolveOwnerJoinArguments(std::vector<LLVMBackend::NamedVariable>& arguments,
+        const std::vector<OwnerJoinArgument>& joins, const LLVMBackend::FunctionSymbol& callee,
+        const std::vector<LLVMBackend::FunctionSymbol>& family, size_t arity)
+{
+        auto* compiler = compilerLLVM;
+        if (joins.empty() || arguments.size() > arity) return;
+        const size_t missing = arity - arguments.size();   // an implicit receiver is not in `arguments`
+        std::vector<LLVMBackend::FunctionSymbol> candidates;
+        for (const auto& candidate : family)
+        {
+            if (candidate.IsCxx || candidate.IsMethod != callee.IsMethod || candidate.Parameters.size() < arity
+                || (candidate.IsMethod && !callee.Parameters.empty()
+                    && candidate.Parameters.front().TypeName != callee.Parameters.front().TypeName))
+                continue;
+            candidates.push_back(candidate);
+            auto& last = candidates.back();
+            last.Parameters.erase(last.Parameters.begin(), last.Parameters.begin() + missing);
+            if (last.DefaultArguments.size() >= missing)
+                last.DefaultArguments.erase(last.DefaultArguments.begin(), last.DefaultArguments.begin() + missing);
+        }
+        // The facts each kind of arm would hand to the overload scorer.
+        struct Join { size_t index; std::vector<LLVMBackend::NamedVariable> kinds; bool null = false; };
+        std::vector<Join> resolved;
+        std::vector<llvm::Value*> placeholders;
+        const auto dropPlaceholders = llvm::make_scope_exit([&]() {
+            for (auto* value : placeholders) compiler->ConsumeOwnedNewTemp(value);
+        });
+        for (const auto& join : joins)
+        {
+            if (join.index >= arguments.size()) return;
+            const auto& joined = arguments[join.index];
+            auto* type = joined.Primary == nullptr ? nullptr
+                : llvm::dyn_cast<llvm::StructType>(joined.Primary->getType());
+            if (type == nullptr || !type->hasName() || !compiler->IsCoreUniqueType(type->getName().str())) continue;
+            std::vector<CFlatParser::AssignmentExpressionContext*> arms;
+            CollectJoinOperands(join.expression, arms);
+            Join entry{ join.index };
+            CFlatParser::NewExpressionContext* fresh = nullptr;
+            bool owner = false, null = false;
+            for (auto* arm : arms)
+                if (auto* made = AsDirectNew(arm)) fresh = made;
+                else (IsNullptrLiteralExpressionTree(arm) ? null : owner) = true;
+            auto pointer = [&](const std::string& pointee) {
+                LLVMBackend::NamedVariable facts;
+                facts.BaseType = compiler->builder->getPtrTy();
+                facts.TypeAndValue.VariableName = joined.TypeAndValue.VariableName;
+                facts.TypeAndValue.TypeName = pointee;
+                facts.TypeAndValue.Pointer = true;
+                return facts;
+            };
+            if (fresh != nullptr)
+            {
+                // What the argument `new T()` is: an owned object of class T. The value only names it.
+                auto facts = pointer(NewExpressionElementTypeName(fresh));
+                facts.TypeAndValue.PointerDepth = 1;
+                facts.InferSourceTypeName = facts.TypeAndValue.TypeName;
+                facts.Primary = llvm::ConstantExpr::getIntToPtr(
+                    compiler->builder->getInt64(join.index + 1), facts.BaseType);
+                facts.IsRvalue = true;
+                compiler->RegisterOwnedNewTemp(facts.Primary, facts.TypeAndValue.TypeName);
+                placeholders.push_back(facts.Primary);
+                entry.kinds.push_back(std::move(facts));
+            }
+            if (null)
+            {
+                auto facts = pointer(std::string());
+                facts.TypeAndValue.Pointer = false;
+                facts.TypeAndValue.IsCxxNullptrT = true;
+                facts.Primary = llvm::ConstantPointerNull::get(compiler->builder->getPtrTy());
+                facts.IsRvalue = true;
+                entry.kinds.push_back(std::move(facts));
+            }
+            if (owner)
+            {
+                auto facts = joined;
+                facts.IsRvalue = true;
+                entry.kinds.push_back(std::move(facts));
+                // Last, the owner lent as a plain pointer: an interface parameter takes that.
+                const std::string pointee = MangledGenericArgument(*compiler, type->getName().str());
+                if (!compiler->IsInterfaceType(pointee))
+                {
+                    auto lent = pointer(pointee);
+                    lent.TypeAndValue.PointerDepth = 1;
+                    lent.Primary = llvm::UndefValue::get(lent.BaseType);
+                    entry.kinds.push_back(std::move(lent));
+                }
+            }
+            resolved.push_back(std::move(entry));
+        }
+        if (resolved.empty()) return;
+        // Every join at its first kind, then the later joins at their next kinds; the first pick decides.
+        size_t combinations = 1;
+        for (const auto& join : resolved) combinations = std::min<size_t>(256, combinations * join.kinds.size());
+        std::optional<LLVMBackend::FunctionSymbol> picked;
+        for (size_t n = 0; n < combinations && !picked; ++n)
+        {
+            auto values = arguments;
+            size_t rest = n;
+            for (auto join = resolved.rbegin(); join != resolved.rend(); ++join)
+            {
+                values[join->index] = join->kinds[rest % join->kinds.size()];
+                rest /= join->kinds.size();
+            }
+            std::vector<std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol>> viable;
+            for (const auto& candidate : candidates)
+            {
+                // A lone null is no owner of an interface: `unique<I>(nullptr)` is refused.
+                bool nullInterface = false;
+                for (const auto& join : resolved)
+                {
+                    const auto* parameter = OwnerJoinTarget(candidate, values[join.index], join.index);
+                    nullInterface = nullInterface || (parameter != nullptr
+                        && llvm::isa<llvm::ConstantPointerNull>(values[join.index].Primary)
+                        && IsUniqueOwnerType(compiler, *parameter)
+                        && compiler->IsInterfaceType(MangledGenericArgument(*compiler, parameter->TypeName)));
+                }
+                if (nullInterface) continue;
+                if (auto matched = compiler->MatchFunction(values, candidate.Parameters, candidate.Variadic, true,
+                        &candidate.DefaultArguments); !matched.empty())
+                    viable.emplace_back(std::move(matched), candidate);
+            }
+            if (viable.empty()) continue;
+            std::vector<LLVMBackend::FunctionSymbol> tied;
+            auto best = compiler->ComputeOverloadFunction(viable, &tied).second;
+            if (tied.empty() && !best.Parameters.empty()) picked = std::move(best);
+        }
+        if (!picked) return;
+        for (const auto& join : resolved)
+        {
+            auto& joined = arguments[join.index];
+            const auto* parameter = OwnerJoinTarget(*picked, joined, join.index);
+            if (parameter == nullptr) continue;
+            const std::string pointee = MangledGenericArgument(*compiler, joined.TypeAndValue.TypeName);
+            if (parameter->IsMove || IsUniqueOwnerType(compiler, *parameter))
+            {
+                joined.IsRvalue = true;   // the join gives its owner up, as a call result does
+                if (!IsUniqueOwnerType(compiler, *parameter)
+                    || !compiler->IsCoreUniqueToImplementor(joined, *parameter))
+                    continue;
+                // An owned interface was picked: hand it that type, so the call resolves to the same overload.
+                auto* boxed = compiler->BoxCoreUniqueImplementor(joined, *parameter);
+                if (boxed == nullptr) return;
+                joined.Primary = boxed;
+                joined.BaseType = boxed->getType();
+                joined.TypeAndValue.TypeName = compiler->ResolveTypeAlias(parameter->TypeName);
+                joined.InferSourceTypeName = joined.TypeAndValue.TypeName;
+            }
+            else if (parameter->IsInterface && !parameter->IsInterfacePointer && !parameter->Pointer
+                && !compiler->IsInterfaceType(pointee))
+            {
+                // The parameter borrows: it takes the interface value of the owner the temporaries hold.
+                auto* phi = llvm::dyn_cast<llvm::PHINode>(joined.Primary);
+                if (phi == nullptr || !std::ranges::any_of(phi->incoming_values(), [&](const auto& arm) {
+                        return compiler->FindArmOwnedSlot(arm) != nullptr; }))
+                    HoldJoinedOwner(joined.Primary);
+                LLVMBackend::NamedVariable borrowed;
+                borrowed.Primary = BorrowOwnerAsInterface(joins.front().expression, joined.Primary, parameter->TypeName);
+                if (borrowed.Primary == nullptr) return;
+                borrowed.BaseType = borrowed.Primary->getType();
+                borrowed.TypeAndValue.VariableName = joined.TypeAndValue.VariableName;
+                borrowed.TypeAndValue.TypeName = parameter->TypeName;
+                borrowed.TypeAndValue.IsInterface = true;
+                borrowed.TernaryTempAlreadyRegistered = joined.TernaryTempAlreadyRegistered;
+                borrowed.ConditionalMoveSources = joined.ConditionalMoveSources;
+                joined = std::move(borrowed);
+            }
+        }
+}
+
+// The arms of an overloaded call's argument hold objects of two classes, and one owned interface fits both.
+bool MainListener::ArmsShareOwnedInterface(CFlatParser::ConditionalExpressionContext* join,
+                                           llvm::Value* trueValue, llvm::Value* falseValue)
+{
+        if (ownerJoinInterface_.empty() || trueValue == nullptr || falseValue == nullptr) return false;
+        for (antlr4::tree::ParseTree* node = join; node != ownerJoinArgument_; node = node->parent)
+            if (node == nullptr || RuleAs<CFlatParser::ArgumentExpressionListContext>(node) != nullptr) return false;
+        const auto classOf = [&](llvm::Value* value) -> std::string {
+            if (const auto* fresh = compilerLLVM->FindOwnedNewTemp(value)) return fresh->TypeName;
+            auto* type = llvm::dyn_cast<llvm::StructType>(value->getType());
+            return type != nullptr && type->hasName() && compilerLLVM->IsCoreUniqueType(type->getName().str())
+                ? MangledGenericArgument(*compilerLLVM, type->getName().str()) : std::string();
+        };
+        const std::string left = classOf(trueValue), right = classOf(falseValue);
+        const std::string target = MangledGenericArgument(*compilerLLVM, ownerJoinInterface_);
+        const auto fits = [&](const std::string& name) {
+            return name == target || (!compilerLLVM->IsInterfaceType(name) && NewFitsUniquePointee(name, target));
+        };
+        return !left.empty() && !right.empty() && left != right && fits(left) && fits(right);
+}
+
+// The parameter of `candidate` that the argument at `index` goes to: by its spelled name, else by position.
+const LLVMBackend::TypeAndValue* MainListener::OwnerJoinTarget(const LLVMBackend::FunctionSymbol& candidate,
+        const LLVMBackend::NamedVariable& argument, size_t index)
+{
+        const std::string& name = argument.TypeAndValue.VariableName;
+        for (const auto& parameter : candidate.Parameters)
+            if (!name.empty() && parameter.VariableName == name) return &parameter;
+        return name.empty() && index < candidate.Parameters.size() ? &candidate.Parameters[index] : nullptr;
+}
+
+// The interface value an owner's object has; the owner keeps the object.
+llvm::Value* MainListener::BorrowOwnerAsInterface(antlr4::ParserRuleContext* ctx, llvm::Value* owner,
+                                                  const std::string& target)
+{
+        auto* compiler = compilerLLVM;
+        const std::string pointee = MangledGenericArgument(*compiler,
+            llvm::cast<llvm::StructType>(owner->getType())->getName().str());
+        llvm::Value* object = compiler->CreateExtractValue(owner, 0);
+        if (llvm::isa<llvm::Constant>(owner)) return llvm::Constant::getNullValue(compiler->GetFatPtrType());
+        if (compiler->IsInterfaceType(pointee))
+            object = compiler->ReboxInterfaceIfNeeded(object, pointee, target);
+        else
+        {
+            compiler->RegisterValueElementTypeName(object, pointee);
+            std::string failure;
+            object = BoxTernaryThinArmToInterface(object, target, failure);
+            if (object == nullptr)
+                LogErrorContext(ctx, std::format("cannot convert '?:' arm to interface '{}': {}", target, failure));
+        }
+        compiler->RegisterFatInterfaceValueTypeName(object, target);
+        return object;
+}
+
 bool MainListener::UnifyTernaryArmTypes(CFlatParser::ConditionalExpressionContext* ctx,
                               llvm::Value*& trueValue, llvm::Value*& falseValue,
                               LLVMBackend::TypedValue& trueShape,
@@ -5020,6 +5606,11 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranches(
             use, outerExpected, cxxTernaryDeclDest, cxxTernaryDeclType, collapseLvalueArms,
             collapseLvalueSink, ownedCallArms);
         joined.ownedCallArms = ownedCallArms;
+        if (auto* tested = std::exchange(testedOwnerJoin_, nullptr); tested != nullptr && tested == joined.value)
+        {
+            AdoptHeldJoinArms(tested);
+            HoldJoinedOwner(tested);
+        }
         Compiler(ctx)->lastTernaryJoinValue = joined.value;
         Compiler(ctx)->lastTernaryJoinArms = ownedCallArms;
         Compiler(ctx)->lastTernaryJoinShape = joined;
@@ -5202,6 +5793,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
         auto parseFunctionDestinationConditionalArm = [&](
                 CFlatParser::ConditionalExpressionContext* arm,
                 const LLVMBackend::TypeAndValue& destination) {
+            LLVMBackend::ConstantDeadArmScope deadArm(Compiler(arm), TernaryArmNotTaken(Compiler(arm), arm, false));
             if (isFunctionValueDestination(destination))
                 if (auto* identifier = BareGenericFunctionValueIdentifierInExpression(arm))
                 {
@@ -5318,23 +5910,6 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
          * `c ? move a : move b;`. A discarded mixed join is a prvalue, so its moved bytes are
          * destroyed like the C++ temporary. The source is re-armed either way.
          */
-        auto isParenMemberReceiver = [](antlr4::tree::ParseTree* node) {
-            bool parens = false;
-            for (; node != nullptr; node = node->parent)
-            {
-                auto* parent = TreeAs<antlr4::ParserRuleContext>(node->parent);
-                if (parent == nullptr) return false;
-                if (RuleAs<CFlatParser::PostfixExpressionContext>(parent) != nullptr
-                    && parent->children.size() > 1)
-                    return parens && parent->children[0] == node
-                        && parent->children[1]->getText() == ".";
-                const bool paren = parent->children.size() == 3
-                    && parent->children[0]->getText() == "(" && parent->children[2]->getText() == ")";
-                if (!paren && parent->children.size() != 1) return false;
-                parens = parens || paren;
-            }
-            return false;
-        };
         // A (parenthesised) `?:` whose arms all move counts as a moved arm here, recursively.
         std::function<bool(antlr4::tree::ParseTree*)> armAllMoves =
             [&](antlr4::tree::ParseTree* node) -> bool {
@@ -5363,7 +5938,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
         const bool falseKeepMove = falseExplicitMove
             || (expressionFalseCtx != nullptr && armAllMoves(expressionFalseCtx));
         const bool keepBothMoved = trueKeepMove && falseKeepMove;
-        const bool movedReceiverArms = keepBothMoved && isParenMemberReceiver(ctx);
+        const bool movedReceiverArms = keepBothMoved && IsParenMemberReceiver(ctx);
         // Re-arms the source behind `storage`; a nested join's sources in their own arm blocks.
         std::function<void(llvm::Value*)> rearmMovedSource = [&](llvm::Value* storage) {
             auto* join = llvm::dyn_cast<llvm::PHINode>(storage);
@@ -8630,10 +9205,18 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             return structTy != nullptr && structTy->hasName()
                 && compiler->IsCoreUniqueType(structTy->getName().str());
         };
-        const bool expectedUniqueInterface = compiler->IsCoreUniqueType(outerExpected.TypeName)
+        // An argument of an overloaded call has no destination yet: the join keeps the type its arms have.
+        const bool undecidedArgument = inCallArgument_ && !callArgDestinationUnique_;
+        // Owners of different classes have one common type left: the unique<I> the overloads offer.
+        LLVMBackend::TypeAndValue sharedOwner;
+        if (undecidedArgument && ArmsShareOwnedInterface(ctx, trueValue, falseValue))
+            sharedOwner.TypeName = ownerJoinInterface_;
+        const auto& joinExpected = sharedOwner.TypeName.empty() ? outerExpected : sharedOwner;
+        const bool expectedUniqueInterface = (!undecidedArgument || !sharedOwner.TypeName.empty())
+            && compiler->IsCoreUniqueType(joinExpected.TypeName)
             && compiler->IsInterfaceType(
-                MangledGenericArgument(*compiler, outerExpected.TypeName));
-        const bool expectedInterfaceDestination = outerExpected.IsInterface || expectedUniqueInterface;
+                MangledGenericArgument(*compiler, joinExpected.TypeName));
+        const bool expectedInterfaceDestination = joinExpected.IsInterface || expectedUniqueInterface;
         // A move-returning interface function consumes each selected unique<T> arm. Lower the
         // wrapper through release in its own arm so the selected source is empty at scope exit;
         // the returned pointer/fat value then goes through the ordinary interface boxing path.
@@ -8675,6 +9258,13 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             compiler->builder->SetInsertPoint(block);
             if (extractDetachedWrapper)
             {
+                // `move mk().p` detached nothing: the temporary still frees the object.
+                if (compiler->JoinCarriesOwningTempUniqueField(value) && !compiler->IsMovedOutPtrValue(value))
+                {
+                    LLVMBackend::NamedVariable armSource;
+                    armSource.Primary = value;
+                    RejectOwningTempUniqueFieldEscape(armSource, "an interface value", ctx);
+                }
                 value = compiler->CreateExtractValue(value, (unsigned)fieldIndex);
             }
             else
@@ -8704,8 +9294,8 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             if (expectedInterfaceDestination)
             {
                 std::string target = expectedUniqueInterface
-                    ? MangledGenericArgument(*compiler, outerExpected.TypeName)
-                    : outerExpected.TypeName;
+                    ? MangledGenericArgument(*compiler, joinExpected.TypeName)
+                    : joinExpected.TypeName;
                 if (!interfaceField)
                 {
                     std::string armFailure;
@@ -8728,8 +9318,90 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             block = compiler->builder->GetInsertBlock();
             return true;
         };
-        lowerUniqueMoveReturnArm(trueValue, trueStorage, trueEnd, trueExplicitMove);
-        lowerUniqueMoveReturnArm(falseValue, falseStorage, falseEnd, falseExplicitMove);
+        // An argument or a receiver has no destination to adopt a raw join: a handed-over owner, or arms of
+        // two classes behind one interface, make the join a unique value.
+        const bool trueOwner = ArmHandsUniqueOver(trueValue, trueExplicitMove);
+        const bool falseOwner = ArmHandsUniqueOver(falseValue, falseExplicitMove);
+        const auto* trueFresh = compiler->FindOwnedNewTemp(trueValue);
+        const auto* falseFresh = compiler->FindOwnedNewTemp(falseValue);
+        std::set<std::string> madeClasses;
+        if (expectedUniqueInterface && trueFresh != nullptr && falseFresh != nullptr)
+        {
+            CollectMadeClasses(trueValue, madeClasses);
+            CollectMadeClasses(falseValue, madeClasses);
+        }
+        const bool twoClasses = madeClasses.size() > 1;
+        bool ownerJoin = false, testedOwners = false;
+        if (trueOwner || falseOwner || twoClasses)
+        {
+            // An operand of `??` joins as that owner only when the whole join gives one up.
+            auto* coalesce = EnclosingCoalesce(ctx);
+            const bool testedJoin = IsParenGuardedReceiver(ctx) || IsConditionOperand(ctx) || IsEqualityOperand(ctx);
+            if (coalesce != nullptr ? ArmGivesOwnerUp(coalesce, false, compiler)
+                : testedJoin || ((inCallArgument_ || IsParenMemberReceiver(ctx)) && !TernaryIsBinaryOperand(ctx)))
+            {
+                const std::string target = expectedUniqueInterface
+                    ? compiler->ResolveTypeAlias(joinExpected.TypeName)
+                    : llvm::cast<llvm::StructType>((trueOwner ? trueValue : falseValue)->getType())->getName().str();
+                if (ArmConvertsToUnique(trueValue, trueExplicitMove, target)
+                    && ArmConvertsToUnique(falseValue, falseExplicitMove, target))
+                {
+                    auto convert = [&](llvm::Value*& value, llvm::Value*& storage, llvm::BasicBlock*& block,
+                                       LLVMBackend::TypedValue& shape) {
+                        compiler->builder->SetInsertPoint(block);
+                        auto* owner = ConvertArmToUnique(value, target);
+                        block = compiler->builder->GetInsertBlock();
+                        if (owner == value) return;
+                        value = owner;
+                        storage = nullptr;
+                        shape = LLVMBackend::TypedValue{ owner };
+                    };
+                    convert(trueValue, trueStorage, trueEnd, trueShape);
+                    convert(falseValue, falseStorage, falseEnd, falseShape);
+                    ownerJoin = true;
+                    testedOwners = testedJoin;
+                    // No sink is known yet: each arm's owner sits in a temporary, which a consuming
+                    // parameter adopts and any other use releases after the full expression.
+                    const bool consumed = !undecidedArgument && (joinExpected.IsMove || (joinExpected.IsOwningSink
+                        && compiler->OwningSinkConsumesConcrete(joinExpected)));
+                    if (coalesce == nullptr && !testedJoin && ternaryDepth.IsOutermost() && !movedReceiverArms && !consumed)
+                    {
+                        // An interface parameter borrows: the join is the interface value of the held owner.
+                        auto borrow = [&](llvm::Value*& value, llvm::BasicBlock*& block, LLVMBackend::TypedValue& shape) {
+                            compiler->builder->SetInsertPoint(block);
+                            value = BorrowOwnerAsInterface(ctx, value, joinExpected.TypeName);
+                            shape = LLVMBackend::TypedValue{ value };
+                            block = compiler->builder->GetInsertBlock();
+                        };
+                        auto hold = [&](llvm::Value* value, llvm::BasicBlock*& block) {
+                            if (llvm::isa<llvm::Constant>(value) || compiler->FindArmOwnedSlot(value) != nullptr)
+                                return;
+                            compiler->builder->SetInsertPoint(block);
+                            const auto armMark = compiler->MarkOwnedTemps();
+                            auto* slot = compiler->AllocaAtEntry(value->getType(), nullptr, "argtemp");
+                            compiler->builder->CreateStore(value, slot);
+                            compiler->RegisterOwnedStructTemp(slot, target);
+                            compiler->NoteArmOwnedSlot(value, slot);
+                            compiler->FlushOwnedTempsSince(armMark, value, branchBlock);
+                            block = compiler->builder->GetInsertBlock();
+                        };
+                        hold(trueValue, trueEnd);
+                        hold(falseValue, falseEnd);
+                        if (!undecidedArgument && joinExpected.IsInterface && !joinExpected.IsInterfacePointer)
+                        {
+                            borrow(trueValue, trueEnd, trueShape);
+                            borrow(falseValue, falseEnd, falseShape);
+                        }
+                    }
+                    compiler->SwitchToBlock(resumeBlock);
+                }
+            }
+        }
+        if (!ownerJoin)
+        {
+            lowerUniqueMoveReturnArm(trueValue, trueStorage, trueEnd, trueExplicitMove);
+            lowerUniqueMoveReturnArm(falseValue, falseStorage, falseEnd, falseExplicitMove);
+        }
         // An owned source arm (unique field, owning unique local, global pointer) joins as a raw pointer;
         // EmitImplicitUniqueFieldMove nulls the taken slot on its path and refuses a global source.
         auto ownedSourceArm = [&](llvm::Value* value, llvm::Value* storage, bool alias,
@@ -9083,11 +9755,11 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
         // The fat interface LLVM type is shared by every interface. Rebox each moved arm against
         // the declared return interface after unification, using the per-value source-interface
         // ledger; this also handles parent/derived arms whose LLVM types are identical.
-        if ((outerExpected.IsInterface || expectedUniqueInterface)
+        if ((joinExpected.IsInterface || expectedUniqueInterface)
             && trueValue->getType() == compiler->GetFatPtrType()
             && falseValue->getType() == compiler->GetFatPtrType())
         {
-            std::string target = outerExpected.TypeName;
+            std::string target = joinExpected.TypeName;
             if (compiler->IsCoreUniqueType(target))
                 target = MangledGenericArgument(*compiler, target);
             atTrue();
@@ -9459,6 +10131,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             valuePhi->addIncoming(falseValue, falseEnd);
             phi = valuePhi;
         }
+        if (testedOwners) testedOwnerJoin_ = phi;
         compiler->RegisterJoinArmCastOccurrence(phi, 0, trueOcc);
         compiler->RegisterJoinArmCastOccurrence(phi, 1, falseOcc);
         compiler->PropagateProducedTempValue(trueValue, phi);
@@ -12132,6 +12805,7 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
                 uniqueValue.BaseType = lhs->getType();
                 uniqueValue.TypeAndValue.TypeName = lhsType.TypeName;
                 uniqueValue.TypeAndValue.VariableName.clear();
+                if (lhsTv.isExplicitMove || ArmIsExplicitMove(logicCtx)) SpillMovedJoin(uniqueValue);
                 if (auto* valid = compiler->CreateOverloadedFunctionCall("valid", { uniqueValue }))
                     conditionValue = valid;
             }
@@ -12238,7 +12912,10 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
             // A bare `new` LHS runs on both paths; ledger it here so the after-call cleanup frees it.
             if (inCallArgument_ && compiler->IsOwnedNewTemp(lhs))
                 compiler->RegisterOwnedPtrTemp(lhs);
-            compiler->CreateConditionJump(conditionValue, notNullBlock, nullBlock);
+            {
+                LLVMBackend::NullCoalesceTestScope nullCoalesceTest(compiler);
+                compiler->CreateConditionJump(conditionValue, notNullBlock, nullBlock);
+            }
             // insert point is now notNullBlock (lhs is not null)
             if (moveUniquePointerJoin)
             {
@@ -12374,6 +13051,23 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
                     if (ArmIsExplicitMove(ctx->conditionalExpression()))
                         compiler->MarkUniqueFieldReadExplicitMove(rhs, rhsStorage,
                             compiler->builder->GetInsertBlock());
+                    // A unique left operand that is no lent slot fixes the join's type: the raw right
+                    // operand is built as that owner in its own block.
+                    // `u ?? nullptr` of an unmoved owner stays a borrow of `u`.
+                    const bool leftHandedOver = ArmHandsUniqueOver(lhs, lhsTv.isExplicitMove);
+                    if (auto* joinType = llvm::dyn_cast<llvm::StructType>(resultAlloca->getAllocatedType());
+                        joinType != nullptr && joinType->hasName() && rhs->getType()->isPointerTy()
+                        && (leftHandedOver || !llvm::isa<llvm::ConstantPointerNull>(rhs))
+                        && (compiler->IsCoreUniqueType(joinType->getName().str())
+                            || !compiler->CxxUniquePtrPointee(joinType->getName().str()).empty()))
+                    {
+                        const std::string uniqueType = joinType->getName().str();
+                        if (!leftHandedOver || !ArmConvertsToUnique(rhs, false, uniqueType))
+                            LogErrorContext(ctx, OwnedCoalesceArmDiagnostic(ctx, leftHandedOver, uniqueType, rhs));
+                        rhs = ConvertArmToUnique(rhs, uniqueType);
+                        rhsShape = LLVMBackend::TypedValue{ rhs };
+                        rhsStorage = nullptr;
+                    }
                     rhsCxxReferencePointer = LowerCxxReferenceJoinArmToPointer(compiler, rhs, rhsStorage,
                         rhsShape, coalesceLeftExpected, "null-coalescing expression");
                     auto lhsJoinType = InferTernaryArmType(lhsTv);
@@ -12924,6 +13618,31 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
                                         coalesceArmIsProvenBorrow(rhsShape, rhs, rhsStorage),
                                         coalesceArmIsUnmovedUniqueField(rhsShape, rhs, rhsStorage) } });
                     compiler->PropagateUniqueFieldRead(lhs, rhs, joined);
+                    // Both operands hand their owner over, so the join is one fresh owner, as for '?:'.
+                    if (ArmHandsUniqueOver(lhs, lhsTv.isExplicitMove)
+                        && (ArmHandsUniqueOver(rhs, rhsShape.isExplicitMove)
+                            || llvm::isa<llvm::ConstantAggregateZero>(rhs)))
+                    {
+                        AdoptHeldJoinArms(lhs);
+                        AdoptHeldJoinArms(rhs);
+                        if (lhsTv.isExplicitMove) compiler->RegisterMovedOutPtrValue(lhs);
+                        if (rhsShape.isExplicitMove) compiler->RegisterMovedOutPtrValue(rhs);
+                        compiler->PropagateTernaryOwnership(lhs, rhs, joined);
+                        const auto& returned = compiler->currentFunctionReturnTV;
+                        const std::string owner = llvm::cast<llvm::StructType>(joined->getType())->getName().str();
+                        const bool interfaceReceiver = IsParenMemberReceiver(ctx)
+                            && compiler->IsInterfaceType(MangledGenericArgument(*compiler, owner));
+                        // Like a call result, a use that only borrows the join releases it. An operator, a test,
+                        // a `?.` or an interface receiver releases no call result: a temporary holds the join.
+                        if (interfaceReceiver || IsEqualityOperand(ctx) || IsConditionOperand(ctx)
+                            || IsParenGuardedReceiver(ctx))
+                        {
+                            HoldJoinedOwner(joined);
+                        }
+                        // A plain `T*` return takes the raw pointer out of the join and frees nothing.
+                        else if (use != ResultUse::ReturnOperand || !returned.Pointer || returned.IsMove)
+                            compiler->nullConditionalTempResults_.push_back(joined);
+                    }
                 }
             }
             LLVMBackend::TypedValue result{ joined, numericCommon.IsUnsignedInteger() != -1 };
@@ -14040,6 +14759,7 @@ LLVMBackend::TypedValue MainListener::ParseLogicalOrExpression(CFlatParser::Logi
     }
 
 LLVMBackend::TypedValue MainListener::ParseLogicalAndExpression(CFlatParser::LogicalAndExpressionContext* ctx, ResultUse use) {
+        LLVMBackend::ConstantDeadArmScope deadArm(Compiler(ctx), ShortCircuitedOperand(Compiler(ctx), ctx, false));
         if (auto* operand = OperandBelow(ctx)) return ParseOperatorLevel(operand, use);
         DeclExpectedTypeGate declExpectedGate(&declExpectedType, ctx->children.size() == 1);
         auto* compiler = Compiler(ctx);
@@ -14166,6 +14886,7 @@ LLVMBackend::TypedValue MainListener::ParseLogicalAndExpression(CFlatParser::Log
     }
 
 LLVMBackend::TypedValue MainListener::ParseInclusiveOrExpression(CFlatParser::InclusiveOrExpressionContext* ctx, ResultUse use) {
+        LLVMBackend::ConstantDeadArmScope deadArm(Compiler(ctx), ShortCircuitedOperand(Compiler(ctx), ctx, true));
         if (auto* operand = OperandBelow(ctx)) return ParseOperatorLevel(operand, use);
         CallPostfixScope operatorPostfix(this);
         DeclExpectedTypeGate declExpectedGate(&declExpectedType, ctx->children.size() == 1);

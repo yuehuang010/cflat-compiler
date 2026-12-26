@@ -58,13 +58,7 @@ char* data_mut(string* self)
     {
         i32 len = self->_len;
         char* buf = new char[len + 1];
-        (const char)* src = self->data();
-        i32 i = 0;
-        while (i < len)
-        {
-            buf[i] = src[i];
-            i = i + 1;
-        }
+        __core_copy_chars(buf, self->data(), len);
         buf[len] = 0;
         *self = _strOwned(move buf, len);
     }
@@ -387,7 +381,7 @@ move string toString(const char* self)
 {
     i32 len = strlen(self);
     char* buf = new char[len + 1];
-    memcpy(buf, self, (i64)(len + 1));
+    __core_copy_chars(buf, self, len + 1);
     return _strOwned(move buf, len);
 }
 
@@ -516,21 +510,8 @@ string operator+(string a, string b)
     i32 total = alen + blen;
     char* buf   = new char[total + 1];
 
-    (const char)* aptr = a.data();
-    i32 i = 0;
-    while (i < alen)
-    {
-        buf[i] = aptr[i];
-        i++;
-    }
-
-    (const char)* bptr = b.data();
-    i32 j = 0;
-    while (j < blen)
-    {
-        buf[alen + j] = bptr[j];
-        j++;
-    }
+    __core_copy_chars(buf, a.data(), alen);
+    __core_copy_chars(buf + alen, b.data(), blen);
     buf[total] = 0;
 
     return _strOwned(move buf, total);
@@ -544,20 +525,8 @@ string operator+(string a, const char* b)
     i32 total = alen + blen;
     char* buf   = new char[total + 1];
 
-    (const char)* aptr = a.data();
-    i32 i = 0;
-    while (i < alen)
-    {
-        buf[i] = aptr[i];
-        i++;
-    }
-
-    i32 j = 0;
-    while (j < blen)
-    {
-        buf[alen + j] = b[j];
-        j++;
-    }
+    __core_copy_chars(buf, a.data(), alen);
+    __core_copy_chars(buf + alen, b, blen);
     buf[total] = 0;
 
     return _strOwned(move buf, total);
@@ -571,11 +540,8 @@ string operator+(const char* a, string b)
     i32 blen  = b.length();
     i32 total = alen + blen;
     char* buf   = new char[total + 1];
-    i32 i = 0;
-    while (i < alen) { buf[i] = a[i]; i++; }
-    (const char)* bptr = b.data();
-    i32 j = 0;
-    while (j < blen) { buf[alen + j] = bptr[j]; j++; }
+    __core_copy_chars(buf, a, alen);
+    __core_copy_chars(buf + alen, b.data(), blen);
     buf[total] = 0;
     return _strOwned(move buf, total);
 }
@@ -589,10 +555,8 @@ string operator+(const char* a, const char* b)
     i32 blen  = strlen(b);
     i32 total = alen + blen;
     char* buf   = new char[total + 1];
-    i32 i = 0;
-    while (i < alen) { buf[i] = a[i]; i++; }
-    i32 j = 0;
-    while (j < blen) { buf[alen + j] = b[j]; j++; }
+    __core_copy_chars(buf, a, alen);
+    __core_copy_chars(buf + alen, b, blen);
     buf[total] = 0;
     return _strOwned(move buf, total);
 }
@@ -609,13 +573,7 @@ move string copy(string self)
 {
     i32 len = self.length();
     char* buf = new char[len + 1];
-    (const char)* src = self.data();
-    i32 i = 0;
-    while (i < len)
-    {
-        buf[i] = src[i];
-        i = i + 1;
-    }
+    __core_copy_chars(buf, self.data(), len);
     buf[len] = 0;
 
     return _strOwned(move buf, len);
@@ -629,13 +587,7 @@ move string copy(string self, IAllocator alloc)
 {
     i32 len  = self.length();
     char* buf  = (char*)alloc.alloc((i64)len + 1);
-    (const char)* src  = self.data();
-    i32 i = 0;
-    while (i < len)
-    {
-        buf[i] = src[i];
-        i = i + 1;
-    }
+    __core_copy_chars(buf, self.data(), len);
     buf[len] = 0;
 
     return _strOwned(move buf, len);
@@ -943,12 +895,7 @@ struct stringbuilder
         i32 newCap = needed * 2;
         if (newCap < 16) newCap = 16;
         char* newData = new char[newCap];
-        int i = 0;
-        while (i < _length)
-        {
-            newData[i] = _data[i];
-            i++;
-        }
+        __core_copy_chars(newData, _data, _length);
         newData[_length] = 0;
         if (_data != nullptr) delete[] _data;
         _data = newData;
@@ -967,12 +914,7 @@ struct stringbuilder
         i32 addLen = s.length();
         i32 newLen = _length + addLen;
         _ensure(newLen + 1);
-        int i = 0;
-        while (i < addLen)
-        {
-            _data[_length + i] = src[i];
-            i++;
-        }
+        __core_copy_chars(_data + _length, src, addLen);
         _data[newLen] = 0;
         _length = newLen;
     }
@@ -983,12 +925,7 @@ struct stringbuilder
         i32 addLen = strlen(s);
         i32 newLen = _length + addLen;
         _ensure(newLen + 1);
-        int i = 0;
-        while (i < addLen)
-        {
-            _data[_length + i] = s[i];
-            i++;
-        }
+        __core_copy_chars(_data + _length, s, addLen);
         _data[newLen] = 0;
         _length = newLen;
     }
@@ -1139,9 +1076,7 @@ struct stringbuilder
         if (addLen == 0) return;
         i32 newLen = _length + addLen;
         _ensure(newLen + 1);
-        (const char)* src = sv.data();
-        int i = 0;
-        while (i < addLen) { _data[_length + i] = src[i]; i++; }
+        __core_copy_chars(_data + _length, sv.data(), addLen);
         _data[newLen] = 0;
         _length = newLen;
     }
@@ -1175,8 +1110,7 @@ struct stringbuilder
     move string toString()
     {
         char* copy = new char[_length + 1];
-        int i = 0;
-        while (i < _length) { copy[i] = _data[i]; i++; }
+        __core_copy_chars(copy, _data, _length);
         copy[_length] = 0;
         return _strOwned(move copy, _length);
     }
@@ -1207,9 +1141,7 @@ move string substring(string self, i32 start)
     if (start > slen) start = slen;
     i32 len = slen - start;
     char* buf = new char[len + 1];
-    (const char)* src = self.data() + start;
-    i32 i = 0;
-    while (i < len) { buf[i] = src[i]; i++; }
+    __core_copy_chars(buf, self.data() + start, len);
     buf[len] = 0;
     return _strOwned(move buf, len);
 }
@@ -1223,9 +1155,7 @@ move string substring(string self, i32 start, i32 len)
     if (len < 0) len = 0;
     if (len > slen - start) len = slen - start;
     char* buf = new char[len + 1];
-    (const char)* src = self.data() + start;
-    i32 i = 0;
-    while (i < len) { buf[i] = src[i]; i++; }
+    __core_copy_chars(buf, self.data() + start, len);
     buf[len] = 0;
     return _strOwned(move buf, len);
 }
@@ -1240,30 +1170,24 @@ move string replace(string self, string oldVal, string newVal)
     i32 slen = self.length();
     (const char)* sp = self.data();
     (const char)* op = oldVal.data();
-    (const char)* np = newVal.data();
-    i32 nlen = newVal.length();
     stringbuilder sb;
     i32 pos = 0;
+    i32 kept = 0;   // start of the unmatched bytes not yet copied
     while (pos <= slen - olen)
     {
         if (memcmp(sp + pos, op, (i64)olen) == 0)
         {
-            i32 i = 0;
-            while (i < nlen) { sb.appendChar(np[i]); i++; }
+            sb.append(string_view(sp + kept, pos - kept));
+            sb.append(newVal);
             pos = pos + olen;
+            kept = pos;
         }
-        else
-        {
-            sb.appendChar(sp[pos]);
-            pos++;
-        }
+        else pos++;
     }
-    while (pos < slen) { sb.appendChar(sp[pos]); pos++; }
+    sb.append(string_view(sp + kept, slen - kept));
     i32 rlen = sb.length();
     char* buf = new char[rlen + 1];
-    char* sd = sb.data();
-    i32 i = 0;
-    while (i < rlen) { buf[i] = sd[i]; i++; }
+    __core_copy_chars(buf, sb.data(), rlen);
     buf[rlen] = 0;
     return _strOwned(move buf, rlen);
 }
@@ -1318,8 +1242,7 @@ move string trimStart(string self)
     }
     i32 newLen = len - startIdx;
     char* buf = new char[newLen + 1];
-    i32 i = 0;
-    while (i < newLen) { buf[i] = src[startIdx + i]; i++; }
+    __core_copy_chars(buf, src + startIdx, newLen);
     buf[newLen] = 0;
     return _strOwned(move buf, newLen);
 }
@@ -1337,8 +1260,7 @@ move string trimEnd(string self)
         else break;
     }
     char* buf = new char[endIdx + 1];
-    i32 i = 0;
-    while (i < endIdx) { buf[i] = src[i]; i++; }
+    __core_copy_chars(buf, src, endIdx);
     buf[endIdx] = 0;
     return _strOwned(move buf, endIdx);
 }
@@ -1364,14 +1286,13 @@ move string trim(string self)
     }
     i32 newLen = endIdx - startIdx;
     char* buf = new char[newLen + 1];
-    i32 i = 0;
-    while (i < newLen) { buf[i] = src[startIdx + i]; i++; }
+    __core_copy_chars(buf, src + startIdx, newLen);
     buf[newLen] = 0;
     return _strOwned(move buf, newLen);
 }
 
-// Return a copy left-padded with spaces to at least width characters.
-// No-op (returns a copy) if self is already >= width characters wide.
+// Return a copy left-padded with spaces to at least width BYTES (UTF-8 bytes, not code points).
+// No-op (returns a copy) if self is already >= width bytes long.
 move string padLeft(string self, i32 width)
 {
     i32 len = self.length();
@@ -1380,23 +1301,20 @@ move string padLeft(string self, i32 width)
     char* buf = new char[width + 1];
     i32 i = 0;
     while (i < pad) { buf[i] = ' '; i++; }
-    (const char)* src = self.data();
-    i32 j = 0;
-    while (j < len) { buf[pad + j] = src[j]; j++; }
+    __core_copy_chars(buf + pad, self.data(), len);
     buf[width] = 0;
     return _strOwned(move buf, width);
 }
 
-// Return a copy right-padded with spaces to at least width characters.
-// No-op (returns a copy) if self is already >= width characters wide.
+// Return a copy right-padded with spaces to at least width BYTES (UTF-8 bytes, not code points).
+// No-op (returns a copy) if self is already >= width bytes long.
 move string padRight(string self, i32 width)
 {
     i32 len = self.length();
     if (len >= width) return self.copy();
     char* buf = new char[width + 1];
-    (const char)* src = self.data();
-    i32 i = 0;
-    while (i < len) { buf[i] = src[i]; i++; }
+    __core_copy_chars(buf, self.data(), len);
+    i32 i = len;
     while (i < width) { buf[i] = ' '; i++; }
     buf[width] = 0;
     return _strOwned(move buf, width);
@@ -1408,8 +1326,7 @@ move string padRight(string self, i32 width)
 move string _str_owned_range((const char)* src, i32 len)
 {
     char* buf = new char[len + 1];
-    i32 k = 0;
-    while (k < len) { buf[k] = src[k]; k++; }
+    __core_copy_chars(buf, src, len);
     buf[len] = 0;
     return _strOwned(move buf, len);
 }
@@ -1522,13 +1439,12 @@ move string join(string sep, list<string> parts)
     {
         string part = parts.get(idx);
         i32 plen = part.length();
-        (const char)* pp = part.data();
-        i32 k = 0;
-        while (k < plen) { buf[pos] = pp[k]; pos++; k++; }
+        __core_copy_chars(buf + pos, part.data(), plen);
+        pos = pos + plen;
         if (idx < count - 1)
         {
-            i32 s = 0;
-            while (s < sepLen) { buf[pos] = sepPtr[s]; pos++; s++; }
+            __core_copy_chars(buf + pos, sepPtr, sepLen);
+            pos = pos + sepLen;
         }
         idx++;
     }

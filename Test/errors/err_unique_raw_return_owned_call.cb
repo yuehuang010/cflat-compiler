@@ -1,0 +1,51 @@
+// A `unique T*` call result returned from a function that returns a raw `T*`: nothing frees the
+// object once the frame ends, so the return is refused and steers to `unique` or `.release()`.
+import cpp "cpp_interop_uniqueptr.h";
+
+expect_error("cannot return the result of this call from") {
+    class UqRetRaw { int v = 0; UqRetRaw(int a) { v = a; } };
+    unique UqRetRaw* uqRetMake(int a) { return new UqRetRaw(a); }
+    UqRetRaw* uqRetRawOwned() { return uqRetMake(1); }
+}
+
+// The same in a generic function: refused when it is instantiated.
+class UqRetGen { int v = 0; UqRetGen(int a) { v = a; } };
+unique UqRetGen* uqRetGenMake(int a) { return new UqRetGen(a); }
+T* uqRetGenRaw<T>() { return uqRetGenMake(1); }
+expect_error("cannot return the result of this call from") {
+    int uqRetGenUse() { UqRetGen* q = uqRetGenRaw<UqRetGen>(); return q->v; }
+}
+
+// The text names the function as written and the whole return type, const included.
+class UqRetConst { int v = 0; UqRetConst(int a) { v = a; } };
+unique UqRetConst* uqRetConstMake(int a) { return new UqRetConst(a); }
+expect_error("cannot return the result of this call from 'uqRetConstRaw' as raw pointer 'const UqRetConst*'") {
+    const UqRetConst* uqRetConstRaw() { return uqRetConstMake(1); }
+}
+const T* uqRetConstGen<T>() { return uqRetConstMake(1); }
+expect_error("cannot return the result of this call from 'uqRetConstGen' as raw pointer 'const UqRetConst*'") {
+    int uqRetConstUse() { const UqRetConst* q = uqRetConstGen<UqRetConst>(); return q->v; }
+}
+
+// `unique T*` on a C++ class is std::unique_ptr<T>: the same returns are refused, with the same text.
+unique cpuq.Widget* uqRetCxxMake(int a) { return new cpuq.Widget(a); }
+unique cpuq.Widget* uqRetCxxMaybe(bool c) { if (c) { return new cpuq.Widget(1); } return nullptr; }
+expect_error("cannot return the result of this call from 'uqRetCxxRaw' as raw pointer 'cpuq.Widget*'") {
+    cpuq.Widget* uqRetCxxRaw() { return uqRetCxxMake(1); }
+}
+expect_error("cannot return an 'alias' value from the result of this call in 'uqRetCxxAlias'") {
+    alias cpuq.Widget* uqRetCxxAlias() { return uqRetCxxMake(1); }
+}
+expect_error("cannot return the result of this call from 'uqRetCxxTernary'") {
+    cpuq.Widget* uqRetCxxTernary(bool c) { return c ? uqRetCxxMake(1) : uqRetCxxMake(2); }
+}
+expect_error("cannot return the result of this call from 'uqRetCxxCoalesce'") {
+    cpuq.Widget* uqRetCxxCoalesce(bool c) { return uqRetCxxMaybe(c) ?? uqRetCxxMake(2); }
+}
+expect_error("cannot return the result of this call from 'get'") {
+    class UqRetCxxHolder { int z = 0; cpuq.Widget* get() { return uqRetCxxMake(1); } };
+}
+T* uqRetCxxGen<T>() { return uqRetCxxMake(1); }
+expect_error("cannot return the result of this call from 'uqRetCxxGen' as raw pointer 'cpuq.Widget*'") {
+    int uqRetCxxUse() { cpuq.Widget* q = uqRetCxxGen<cpuq.Widget>(); return q->value(); }
+}

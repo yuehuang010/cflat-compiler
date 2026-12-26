@@ -530,6 +530,8 @@ bool HasTernary(antlr4::tree::ParseTree* node);
 bool IsStructurallyGrouped(antlr4::tree::ParseTree* node);
 bool IsGroupedFoldCandidate(antlr4::tree::ParseTree* node);
 std::optional<int64_t> FoldCompileTimeInt(LLVMBackend* compiler, antlr4::tree::ParseTree* node);
+// The same fold for a question about a guard (`if`, loop, `?:`, `&&`, `||`): it reports nothing itself.
+std::optional<int64_t> FoldGuardCondition(LLVMBackend* compiler, antlr4::tree::ParseTree* node);
 class QuietConstantIntegerFoldDiagnostics
 {
 public:
@@ -1765,7 +1767,8 @@ ValueStructReturnKind ClassifyValueStructReturns(
     CFlatParser::FunctionDefinitionContext* func,
     const LLVMBackend::DeclTypeAndValue& returnType,
     const std::vector<LLVMBackend::TypeAndValue>& allParams,
-    std::string* outBorrowedParamName);
+    std::string* outBorrowedParamName,
+    bool declaredAlias = false);
 
 // True when every own 'return' is `move p;` of a by-value parameter p of the return type: the
 // callee moves its argument out, so a caller's armed result slot can take the sret directly.
@@ -2023,7 +2026,8 @@ void ApplyOwningSinkInferenceToBody(const LLVMBackend* compiler,
                                      std::vector<LLVMBackend::TypeAndValue>& allParams,
                                      const IfConstEvaluator& evalIfConst = {},
                                      const CFlatParser::LambdaExpressionContext* functionLambda = nullptr,
-                                     CFlatParser::ConstructorInitializerListContext* ctorList = nullptr);
+                                     CFlatParser::ConstructorInitializerListContext* ctorList = nullptr,
+                                     bool returnsAlias = false);
 
 // A declared `Lambda<...>` / `function<...>` spelling cannot express an INFERRED owning sink, so a
 // funcptr destination adopts the flags of the lambda literal (or funcptr value) it is bound to.
@@ -2035,7 +2039,8 @@ void AdoptInferredParamSinks(LLVMBackend::TypeAndValue& dest,
 void ApplyOwningSinkInference(const LLVMBackend* compiler,
                                      CFlatParser::FunctionDefinitionContext* func,
                                      std::vector<LLVMBackend::TypeAndValue>& allParams,
-                                     const IfConstEvaluator& evalIfConst = {});
+                                     const IfConstEvaluator& evalIfConst = {},
+                                     bool returnsAlias = false);
 
 // True when the function declares a RETURN TYPE, which is what separates an ordinary member
 // from a constructor. Not the same as having declarationSpecifiers: per CFlat.g4:783 a ctor
@@ -5570,6 +5575,7 @@ public:
         std::vector<std::pair<std::string, LLVMBackend::CompileTimeMacro>> shadowed;
         std::vector<std::string> introduced;
         EmptyFastSet<std::string> touched;
+        int bindCount = 0;
 
         explicit GenericValueMacroScope(LLVMBackend* c) : compiler(c) {}
         ~GenericValueMacroScope() { Restore(); }
@@ -5600,6 +5606,8 @@ public:
         {
             const int64_t value = ParseValueArg(spelled);
             Record(name);
+            ++bindCount;
+            ++compiler->genericValueBindings_;
             if (!declaredType.empty())
             {
                 auto* type = llvm::dyn_cast_or_null<llvm::IntegerType>(
@@ -5624,6 +5632,8 @@ public:
 
         void Restore()
         {
+            compiler->genericValueBindings_ -= bindCount;
+            bindCount = 0;
             for (const auto& name : introduced) compiler->compileTimeMacros.erase(name);
             for (const auto& [name, prior] : shadowed) compiler->compileTimeMacros[name] = prior;
             introduced.clear();
@@ -6111,6 +6121,15 @@ public:
                               const std::string& retText,
                               bool defaultValue = false,
                               CFlatParser::ReturnBraceInitializerContext* braceInitializer = nullptr);
+    // `return c ? A : B;` into a `unique` return is `if (c) return A; else return B;` when every arm is an
+    // owner, a `new` or nullptr. False when the value is no such join (nothing emitted).
+    bool TryEmitReturnPerArm(antlr4::ParserRuleContext* errCtx, CFlatParser::AssignmentExpressionContext* expr);
+    static bool IsUniqueOwnerType(LLVMBackend* compiler, const LLVMBackend::TypeAndValue& type);
+    bool ArmGivesOwnerUp(antlr4::ParserRuleContext* arm, bool returned, LLVMBackend* compiler);
+    void CollectJoinOperands(antlr4::ParserRuleContext* value,
+                             std::vector<CFlatParser::AssignmentExpressionContext*>& operands);
+    std::string UnmovedCoalesceOwner(antlr4::tree::ParseTree* expr);
+    antlr4::tree::TerminalNode* ReturnedOwnerName(antlr4::ParserRuleContext* arm);
     void CheckCxxReferenceAggregateReturn(
         const LLVMBackend::NamedVariable& value,
         const std::string& returnTypeName,
@@ -6646,6 +6665,10 @@ public:
      * second owner.
      */
     bool IsImplicitCopyableStringTemp(const LLVMBackend::NamedVariable& nv);
+    // The ONE test for a named `alias` borrow (the twin sites must agree). An element or call result
+    // such as `keep[0]` keeps its receiver's name in CallerName, so a call result is named only when
+    // its storage is that variable's own slot.
+    bool IsNamedAliasStringBorrow(const LLVMBackend::NamedVariable& nv) const;
 
     // The DECLARED half of the predicate above, read straight off the NamedVariable the
     // member-access branch built. Also the condition under which the read is ledgered.
@@ -6859,6 +6882,12 @@ public:
         const LLVMBackend::NamedVariable& rightNV,
         llvm::Value* right,
         antlr4::ParserRuleContext* ctx);
+
+    static bool IsNullConditionalCxxPlace(LLVMBackend& compiler, const LLVMBackend::NamedVariable& field,
+        const LLVMBackend::OwnedTempMark* mark);
+    void JoinNullConditionalCxxPlace(antlr4::ParserRuleContext* ctx, LLVMBackend::NamedVariable& field,
+        const std::optional<LLVMBackend::OwnedTempMark>& mark, llvm::BasicBlock* hoistBlock,
+        llvm::BasicBlock* nullBlock, llvm::BasicBlock* resumeBlock);
 
     void BindNullConditionalReceiver(
         LLVMBackend::NamedVariable& value,
@@ -7075,9 +7104,10 @@ public:
      */
     static void ApplyCallResultBorrowProvenance(LLVMBackend* compiler,
                                                 LLVMBackend::NamedVariable& nv);
+    // `nullDefaults`: default objects of `p?.c` places the result may name; the caller can keep them.
     static bool AliasResultMayBorrowOwnedTemp(
         LLVMBackend* compiler, const LLVMBackend::NamedVariable& nv,
-        const LLVMBackend::OwnedTempMark& mark);
+        const LLVMBackend::OwnedTempMark& mark, std::vector<llvm::Value*>& nullDefaults);
 
     /*
      * The ADOPTING sites (owning-local store, `move` argument) additionally require the borrow to
@@ -7366,6 +7396,23 @@ public:
      * control would not fall through into the boxing code and emit a fat pointer built over
      * wrong-shaped storage.
      */
+    bool RejectOwnerArrayInterfaceUpcast(antlr4::ParserRuleContext* errCtx,
+                                         const LLVMBackend::NamedVariable& source,
+                                         const std::string& interfaceName);
+    // True when `source` was a unique<C> / unique<I> value; it and `value` then hold what it owns.
+    bool LendCoreUniqueToInterface(antlr4::ParserRuleContext* errCtx, LLVMBackend::NamedVariable& source,
+                                   llvm::Value*& value, const std::string& interfaceName);
+    // The same for a store that has no later class check: a C that lacks the interface is refused.
+    void LendCoreUniqueToImplementedInterface(antlr4::ParserRuleContext* errCtx,
+                                              LLVMBackend::NamedVariable& source, llvm::Value*& value,
+                                              const std::string& interfaceName);
+    // Turns a given-up unique<C> source of a `unique <interface>` destination into that destination's type.
+    void AdoptCoreUniqueIntoUniqueInterface(antlr4::ParserRuleContext* errCtx,
+                                            antlr4::tree::ParseTree* sourceTree,
+                                            const LLVMBackend::TypeAndValue& destination,
+                                            const std::string& declaredName,
+                                            const LLVMBackend::NamedVariable* assignedTo,
+                                            LLVMBackend::NamedVariable& source);
     bool RejectPointerShapedInterfaceUpcast(antlr4::ParserRuleContext* errCtx,
                                             const LLVMBackend::TypeAndValue& src,
                                             const std::string& interfaceName);
@@ -7860,6 +7907,33 @@ public:
     bool RejectCodeValueTernaryStringArm(CFlatParser::ConditionalExpressionContext* ctx,
                                          llvm::Value* armValue, size_t armOccurrence);
 
+    // A join of owners in one unique<T> value (see the definitions).
+    llvm::Value* testedOwnerJoin_ = nullptr;  // a joined owner that is only tested: one temporary holds it
+    void HoldJoinedOwner(llvm::Value* joined);
+    void SpillMovedJoin(LLVMBackend::NamedVariable& value);
+    // An argument of an overloaded call that joins owners; the overload is picked after the last argument.
+    struct OwnerJoinArgument { size_t index = 0; CFlatParser::AssignmentExpressionContext* expression = nullptr; };
+    antlr4::ParserRuleContext* ownerJoinArgument_ = nullptr;
+    std::string ownerJoinInterface_;   // the unique<I> its arms may join as
+    bool IsOverloadedOwnerJoin(CFlatParser::AssignmentExpressionContext* argument,
+        const LLVMBackend::FunctionSymbol& callee, const std::vector<LLVMBackend::FunctionSymbol>& family,
+        const std::string& name, size_t slot, size_t arity, std::string& ownedInterface);
+    void ResolveOwnerJoinArguments(std::vector<LLVMBackend::NamedVariable>& arguments,
+        const std::vector<OwnerJoinArgument>& joins, const LLVMBackend::FunctionSymbol& callee,
+        const std::vector<LLVMBackend::FunctionSymbol>& family, size_t arity);
+    static const LLVMBackend::TypeAndValue* OwnerJoinTarget(const LLVMBackend::FunctionSymbol& candidate,
+        const LLVMBackend::NamedVariable& argument, size_t index);
+    bool ArmsShareOwnedInterface(CFlatParser::ConditionalExpressionContext* join,
+        llvm::Value* trueValue, llvm::Value* falseValue);
+    llvm::Value* BorrowOwnerAsInterface(antlr4::ParserRuleContext* ctx, llvm::Value* owner, const std::string& target);
+    bool ArmHandsUniqueOver(llvm::Value* value, bool explicitMove);
+    void CollectMadeClasses(llvm::Value* value, std::set<std::string>& classes, int depth = 0);
+    bool ArmConvertsToUnique(llvm::Value* value, bool explicitMove, const std::string& uniqueType);
+    bool NewFitsUniquePointee(const std::string& made, const std::string& pointee);
+    void AdoptHeldJoinArms(llvm::Value* join);
+    llvm::Value* ConvertArmToUnique(llvm::Value* value, const std::string& uniqueType);
+    std::string OwnedCoalesceArmDiagnostic(CFlatParser::ConditionalExpressionContext* ctx,
+        bool leftHandedOver, const std::string& uniqueType, llvm::Value* right);
     /*
      * Align the two '?:' arm values onto one LLVM type so the join (a PHI, or a select in the
      * constant-context fallback) has matching operand types. `atTrue`/`atFalse` reposition the
@@ -9311,6 +9385,7 @@ public:
     bool JoinsMovedBorrowWithAllocation(antlr4::tree::ParseTree* node, LLVMBackend* compiler);
     void CollectFieldJoinArms(antlr4::ParserRuleContext* arm,
         std::vector<CFlatParser::AssignmentExpressionContext*>& arms);
+    llvm::Value* NullTestOfJoinOperand(LLVMBackend::NamedVariable& value, antlr4::ParserRuleContext* join);
     void EmitFieldJoinArm(antlr4::ParserRuleContext* arm, const FieldSourceStore& store);
     void EmitFieldJoinBranches(antlr4::ParserRuleContext* site, llvm::BasicBlock* first,
         llvm::BasicBlock* second, const std::function<void()>& emitFirst,
@@ -9946,6 +10021,8 @@ public:
     // `&&` / `||` nodes whose free C++ operator probe, made inside an enclosing probe, found none.
     // Cleared per statement: the enclosing expression is lowered again right after its probe.
     std::set<std::pair<const antlr4::ParserRuleContext*, const llvm::Function*>> refusedLogicalProbes_;
+    // Calls ArmGivesOwnerUp already typed in this statement, and whether each returns an owner.
+    std::map<std::pair<const antlr4::ParserRuleContext*, const llvm::Function*>, bool> callGivesOwnerUp_;
     // SCTCLS: C++ class (empty: none) of each `?:` leaf typed for a scoped-enum arm, keyed by leaf
     // and function; owned by the outermost conditional so a nested chain types every leaf once.
     std::map<std::pair<antlr4::tree::ParseTree*, llvm::Function*>, std::string>* enumArmLeafClassMemo_ = nullptr;

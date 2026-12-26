@@ -1443,8 +1443,37 @@ bool LLVMBackend::IsStringLiteralConstant(llvm::Constant* c) const
         return stringLiteralLenByPtr.count(c) > 0;
     }
 
+// A string literal plus a constant offset past its terminator (`"n=" + 5`): a read of bytes the
+// literal does not contain, never the text the source spells. An offset inside the literal keeps
+// C's suffix meaning (`"xyz" + 1` is "yz"), as test_basic.cb pins.
+bool LLVMBackend::IsStringLiteralOffset(llvm::Value* value) const
+{
+    // A '?:' join of two arms is a phi or select: an offset arm makes the joined pointer an offset too.
+    if (auto* phi = llvm::dyn_cast_or_null<llvm::PHINode>(value))
+    {
+        for (llvm::Value* incoming : phi->incoming_values())
+            if (IsStringLiteralOffset(incoming)) return true;
+        return false;
+    }
+    if (auto* select = llvm::dyn_cast_or_null<llvm::SelectInst>(value))
+        return IsStringLiteralOffset(select->getTrueValue()) || IsStringLiteralOffset(select->getFalseValue());
+    auto* offset = llvm::dyn_cast_or_null<llvm::GEPOperator>(value);
+    if (offset == nullptr) return false;
+    auto* base = llvm::dyn_cast<llvm::GlobalVariable>(offset->getPointerOperand());
+    if (base == nullptr || !IsStringLiteralConstant(base)) return false;
+    auto* text = llvm::dyn_cast<llvm::ArrayType>(base->getValueType());
+    auto* index = llvm::dyn_cast<llvm::ConstantInt>(offset->getOperand(offset->getNumOperands() - 1));
+    // A runtime offset reads whatever bytes it lands on, so it is never the text the source spells;
+    // a constant one is refused only past the terminator (`"xyz" + 1` stays legal).
+    return text != nullptr && (index == nullptr || index->getSExtValue() >= static_cast<int64_t>(text->getNumElements()));
+}
+
 llvm::Value* LLVMBackend::WrapStringLiteralAsString(llvm::Value* strLitPtr)
 {
+        // 'literal + n' is pointer arithmetic: the bytes it points at are not the text the source spells.
+        if (IsStringLiteralOffset(strLitPtr))
+            LogError("cannot convert a string literal plus an integer to 'string': '+' is pointer "
+                     "arithmetic here, not concatenation; use \"n=\" + toString(5) or an interpolated string");
         auto* strTy = llvm::StructType::getTypeByName(*context, "string");
         if (!strTy) return strLitPtr;
 
@@ -1508,6 +1537,8 @@ llvm::Value* LLVMBackend::CoerceCharPointerToString(llvm::Value* rawPtr)
         if (rawPtr == nullptr) return rawPtr;
         auto* c = llvm::dyn_cast<llvm::Constant>(rawPtr);
         if (c != nullptr && IsStringLiteralConstant(c))
+            return WrapStringLiteralAsString(rawPtr);
+        if (IsStringLiteralOffset(rawPtr))
             return WrapStringLiteralAsString(rawPtr);
         if (!VisibleOperatorCandidates("operator string", "char").empty())
         {
@@ -1621,8 +1652,14 @@ void LLVMBackend::RejectOwningTempUniqueFieldIntoSinkParam(const std::string& fu
             || (param.Pointer && !param.IsAlias
                 && (param.IsMove
                     || param.IsUnique));
-        if (!paramClaimsOwnership) return;
-        if (!JoinCarriesOwningTempUniqueField(arg.Primary))
+        // A `move I` parameter gets its join boxed: look for the field behind each arm's box. The
+        // constructor of unique<I> takes a value its caller has checked already.
+        const bool boxedField = param.IsInterface && param.IsMove && !param.IsAlias && !arg.MovableTempField
+            && !IsCoreUniqueType(functionName)
+            && (llvm::isa_and_nonnull<llvm::PHINode>(arg.Primary) || FindNullCoalesceJoin(arg.Primary) != nullptr)
+            && BoxedJoinCarriesOwningTempUniqueField(arg.Primary);
+        if (!paramClaimsOwnership && !boxedField) return;
+        if (!boxedField && !JoinCarriesOwningTempUniqueField(arg.Primary))
         {
             // Callee still below its call site: defer this destination like the others.
             RecordDeferredTempUniqueFieldSinkEscape(arg.Primary, functionName, param.VariableName);
@@ -6051,7 +6088,7 @@ llvm::Value* LLVMBackend::LowerByValueArg(llvm::Value* value, const TypeAndValue
         {
             // Implicit char* -> string coercion: string literal or char* passed to a string param.
             auto* c = llvm::dyn_cast<llvm::Constant>(value);
-            if (c && IsStringLiteralConstant(c))
+            if ((c && IsStringLiteralConstant(c)) || IsStringLiteralOffset(value))
                 value = WrapStringLiteralAsString(value);
             else if (!VisibleOperatorCandidates("operator string", "char").empty())
             {
@@ -7551,6 +7588,12 @@ llvm::Value* LLVMBackend::CallInterfaceMethod(llvm::Value* ifacePtr, const std::
                 if (boxed == nullptr) return nullptr;
                 callArgs.push_back(boxed);
             }
+            else if (IsCoreUniqueToInterfaceBorrow(nv, param))
+            {
+                llvm::Value* boxed = BorrowCoreUniqueAsInterface(nv, param);
+                if (boxed == nullptr) return nullptr;
+                callArgs.push_back(boxed);
+            }
             else if (param.IsInterface && !param.IsArrayView && !nv.TypeAndValue.IsInterface
                 && IsCoreUniqueToRawPointer(nv, param))
             {
@@ -8048,6 +8091,23 @@ void LLVMBackend::VerifyInterfaceImplementation(const std::string& structName, c
         const auto* ifaceMethods = FindInterface(interfaceName);
         if (ifaceMethods == nullptr)
         {
+            // A C++ class in a base clause: a class derives from it only as a [cpp] struct.
+            if (IsCxxRecord(interfaceName))
+            {
+                const bool qualified = interfaceName.find('.') != std::string::npos;
+                TypeAndValue shownStruct;
+                shownStruct.TypeName = structName;
+                const std::string shown = SpellType(*this, shownStruct);
+                if (qualified)
+                    LogErrorMessage("'{}' is a C++ class, not an interface: declare '{}' as "
+                        "'[cpp] struct {} : {}' to derive from it",
+                        { interfaceName, shown, shown, interfaceName });
+                else
+                    LogErrorMessage("'{}' is a C++ class, not an interface: declare '{}' as "
+                        "'[cpp] struct {} : {}'; a [cpp] base must be namespace-qualified",
+                        { interfaceName, shown, shown, interfaceName });
+                return;
+            }
             TypeAndValue displayInterface;
             displayInterface.TypeName = interfaceName;
             LogErrorMessage("unknown interface{} '{}'", { ":", SpellType(*this, displayInterface) });
@@ -8063,6 +8123,7 @@ void LLVMBackend::VerifyInterfaceImplementation(const std::string& structName, c
             // signature-matching candidate to blame only if none conform.
             const FunctionSymbol* firstCandidate = nullptr;
             const FunctionSymbol* conforming = nullptr;
+            const FunctionSymbol* returnMismatch = nullptr;
             bool anyConforms = false;
             auto funcIt = functionTable.find(method.Name);
             if (funcIt != functionTable.end())
@@ -8087,6 +8148,13 @@ void LLVMBackend::VerifyInterfaceImplementation(const std::string& structName, c
                         }
                     }
 
+                    // A same-parameter overload that returns another type is not this method's
+                    // implementation; remember it only to name the mismatch if nothing else matches.
+                    if (paramsMatch && !InterfaceReturnTypeMatches(structName, method.ReturnType, sym.ReturnType))
+                    {
+                        if (!returnMismatch) returnMismatch = &sym;
+                        continue;
+                    }
                     // Selection matches on type alone; the ownership qualifiers are contract and are
                     // validated across all matching overloads below, accepting if any conforms.
                     if (paramsMatch)
@@ -8103,7 +8171,11 @@ void LLVMBackend::VerifyInterfaceImplementation(const std::string& structName, c
                 }
             }
 
-            if (!found)
+            if (!found && returnMismatch != nullptr)
+            {
+                ReportInterfaceReturnMismatch(structName, interfaceName, method, *returnMismatch);
+            }
+            else if (!found)
             {
                 LogErrorMessage("class '{}' does not implement '{}::{}'",
                     { SpellType(*this, TypeAndValue{ .TypeName = structName }),

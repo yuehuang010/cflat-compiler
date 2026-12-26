@@ -179,6 +179,7 @@ set(CFLAT_SOURCES
   ${CFLAT_DIR}/LLVMBackend_Lookup.cpp
   ${CFLAT_DIR}/LLVMBackend_Overloads.cpp
   ${CFLAT_DIR}/LLVMBackend_MoveDataflow.cpp
+  ${CFLAT_DIR}/LLVMBackend_RawPointerStores.cpp
   ${CFLAT_DIR}/LLVMBackend_StateAndImports.cpp
   ${CFLAT_DIR}/ForwardRefScanner.cpp
   ${CFLAT_DIR}/MainListener_Declarations.cpp
@@ -330,6 +331,7 @@ if(MSVC)
     ${CFLAT_DIR}/LLVMBackend_Lookup.cpp
     ${CFLAT_DIR}/LLVMBackend_Overloads.cpp
     ${CFLAT_DIR}/LLVMBackend_MoveDataflow.cpp
+    ${CFLAT_DIR}/LLVMBackend_RawPointerStores.cpp
     ${CFLAT_DIR}/LLVMBackend_StateAndImports.cpp
     ${CFLAT_DIR}/ForwardRefScanner.cpp
     ${CFLAT_DIR}/MainListener_Declarations.cpp

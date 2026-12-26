@@ -124,6 +124,16 @@ public:
             d.message = reserved;
             d.sourceMessage = reservedSourceMessage;
         }
+        else if (antlr4::Token* scope = scopeSeparatorBefore(recognizer, offendingSymbol))
+        {
+            // The failed statement names a type with '::': point at the separator.
+            d.line = static_cast<int>(scope->getLine());
+            d.col = static_cast<int>(scope->getCharPositionInLine());
+            const std::string message = "'::' is not a CFlat name separator; spell a namespace "
+                "or C++ name with '.', e.g. 'std.vector<int>'";
+            d.message = localizeMessage_(message, {});
+            d.sourceMessage = DiagnosticLocalization::FormatSourceTemplate(message, {});
+        }
         else
         {
             d.message = humanizeMessage(msg);
@@ -159,6 +169,37 @@ private:
     std::set<int> seenLines_;
     std::string reservedKeywordPending_;
     std::function<std::string(std::string, std::vector<std::string>)> localizeMessage_;
+
+    // `std::vector<int> v`: the '::' of a type-shaped `Identifier :: Identifier <|Identifier` run
+    // earlier in the same statement, found by token type (`global::x` is CFlat and keeps its own error).
+    static antlr4::Token* scopeSeparatorBefore(antlr4::Recognizer* recognizer,
+                                               antlr4::Token* offendingSymbol)
+    {
+        auto* parser = dynamic_cast<antlr4::Parser*>(recognizer);
+        if (parser == nullptr || parser->getTokenStream() == nullptr || offendingSymbol == nullptr)
+            return nullptr;
+        auto* tokens = parser->getTokenStream();
+        const size_t offendingIndex = offendingSymbol->getTokenIndex();
+        for (size_t back = 1; back <= 8 && back <= offendingIndex; ++back)
+        {
+            auto* sep = tokens->get(offendingIndex - back);
+            const size_t type = sep->getType();
+            if (type == CFlatParser::Semi || type == CFlatParser::LeftBrace || type == CFlatParser::RightBrace)
+                return nullptr;
+            if (type != CFlatParser::DoubleColon) continue;
+            auto* head = offendingIndex - back >= 1 ? tokens->get(offendingIndex - back - 1) : nullptr;
+            auto* name = tokens->get(offendingIndex - back + 1);
+            // `Name::` at the end of the file has no second token after the separator.
+            auto* after = back >= 2 || offendingIndex + 1 < tokens->size()
+                ? tokens->get(offendingIndex - back + 2) : nullptr;
+            const bool typeShaped = head != nullptr && head->getType() == CFlatParser::Identifier
+                && head->getText() != "global"
+                && name->getType() == CFlatParser::Identifier && after != nullptr
+                && (after->getType() == CFlatParser::Less || after->getType() == CFlatParser::Identifier);
+            return typeShaped ? sep : nullptr;
+        }
+        return nullptr;
+    }
 
     static bool isUnsupportedStringExpression(antlr4::Recognizer* recognizer,
                                              antlr4::Token* offendingSymbol)
@@ -310,6 +351,45 @@ private:
         return srcLine.find(';', static_cast<size_t>(col)) != std::string::npos;
     }
 
+    // The nearest token before the offending one on the default channel (nullptr at the start).
+    static antlr4::Token* previousVisibleToken(antlr4::Recognizer* recognizer, antlr4::Token* offendingSymbol)
+    {
+        auto* parser = dynamic_cast<antlr4::Parser*>(recognizer);
+        if (parser == nullptr || parser->getTokenStream() == nullptr || offendingSymbol == nullptr)
+            return nullptr;
+        auto* tokens = parser->getTokenStream();
+        for (size_t i = offendingSymbol->getTokenIndex(); i-- > 0;)
+            if (tokens->get(i)->getChannel() == antlr4::Token::DEFAULT_CHANNEL) return tokens->get(i);
+        return nullptr;
+    }
+
+    // A missing ';' is the fix only when the offending token can begin a statement and the token
+    // before it can end one. 'foreach (', 'for (a, b', 'if x:', 'case y =' fail both tests (hunt7 D1).
+    static bool missingSemicolonHintFits(antlr4::Recognizer* recognizer, antlr4::Token* offendingSymbol)
+    {
+        static const std::set<std::string> cannotBegin = { ",", ":", "=>", ")", "]", "=", "==", "!=",
+            "<", ">", "<=", ">=", "?", ".", "->", "+=", "-=", "*=", "/=", "%=", "&&", "||", "in", "is", "as", "{" };
+        static const std::set<std::string> cannotEndWord = { "foreach", "for", "if", "elif", "while", "case",
+            "else", "switch", "is", "as", "in", "do", "new", "delete", "sizeof", "typeof", "struct", "class",
+            "enum", "import", "extern", "const", "unsigned", "signed", "int", "long", "char", "bool", "float",
+            "double", "void", "byte" };
+        if (offendingSymbol == nullptr) return true;
+        if (cannotBegin.count(offendingSymbol->getText())) return false;
+        antlr4::Token* before = previousVisibleToken(recognizer, offendingSymbol);
+        if (before == nullptr) return true;
+        const std::string prev = before->getText();
+        if (prev.empty()) return true;
+        // 'new int[3]' ends a statement at 'int' (h14): the '[' is the array-new suffix, not a new statement.
+        if (offendingSymbol->getText() == "[" && cannotEndWord.count(prev) != 0)
+            if (antlr4::Token* newToken = previousVisibleToken(recognizer, before);
+                newToken != nullptr && newToken->getText() == "new")
+                return true;
+        const unsigned char first = static_cast<unsigned char>(prev[0]);
+        if (std::isalpha(first) || first == '_') return cannotEndWord.count(prev) == 0;
+        if (std::isdigit(first) || first == '"' || first == '\'') return true;
+        return prev == ")" || prev == "]" || prev == "}" || prev == "++" || prev == "--";
+    }
+
     std::string buildHint(antlr4::Recognizer* recognizer,
                           antlr4::Token* offendingSymbol,
                           std::exception_ptr /*e*/,
@@ -346,9 +426,13 @@ private:
         bool offendingIsEof = offendingSymbol &&
                               offendingSymbol->getType() == cflat::kTokenEOF;
 
+        bool inHeader = false;
         while (ctx)
         {
             // Check inner (more specific) rules before outer ones.
+            if (RuleAs<CFlatParser::SelectionStatementContext>(ctx) ||
+                RuleAs<CFlatParser::IterationStatementContext>(ctx))
+                inHeader = true;
 
             if (RuleAs<CFlatParser::ExpressionStatementContext>(ctx) ||
                 RuleAs<CFlatParser::StatementContext>(ctx)           ||
@@ -360,6 +444,7 @@ private:
                 // reader to the previous line looking for a semicolon that is not missing.
                 if (msg.find("missing ';'") == std::string::npos
                     && statementIsTerminated(offendingSymbol)) return {};
+                if (inHeader || !missingSemicolonHintFits(recognizer, offendingSymbol)) return {};
                 return localizeMessage_("missing ';' at end of statement", {});
             }
 

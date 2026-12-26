@@ -1746,6 +1746,37 @@ int CTwinReceiverLegs()
 int AsgOrdLegs();
 int AsgCxxLegs();
 
+// OPFREE: a unary use sees only unary candidates, so a binary member (or binary free operator) of the
+// same name never hides a free unary one, and a binary use still picks the binary overload.
+struct OpfreeM { int v = 0; OpfreeM operator-(OpfreeM b) { return { v = v - b.v }; } };
+OpfreeM operator-(OpfreeM a) { return { v = -a.v }; }
+struct OpfreeStar { int v = 0; int operator*(int k) { return v * k; } };
+int operator*(OpfreeStar p) { return p.v + 100; }
+struct OpfreePlus { int v = 0; OpfreePlus operator+(OpfreePlus b) { return { v = v + b.v }; } };
+OpfreePlus operator+(OpfreePlus a) { return { v = a.v * 10 }; }
+struct OpfreeTilde { int v = 0; OpfreeTilde operator-(int k) { return { v = v - k }; } };
+OpfreeTilde operator-(OpfreeTilde a) { return { v = -a.v }; }
+
+int OpfreeUnaryLegs()
+{
+    OpfreeM a = { v = 5 };
+    OpfreeM b = { v = 2 };
+    if ((a - b).v != 3) return 9801;
+    if ((-a).v != -5) return 9802;
+    if ((-(a - b)).v != -3) return 9803;
+    OpfreePlus pa = { v = 2 };
+    OpfreePlus pb = { v = 3 };
+    if ((pa + pb).v != 5) return 9804;
+    if ((+pa).v != 20) return 9805;
+    OpfreeStar sp = { v = 3 };
+    if (sp * 4 != 12) return 9806;
+    if (*sp != 103) return 9807;
+    OpfreeTilde ta = { v = 7 };
+    if ((ta - 1).v != 6) return 9808;
+    if ((-ta).v != -7) return 9809;
+    return 0;
+}
+
 extern int main()
 {
     int asgOrdCode = AsgOrdLegs();
@@ -1758,6 +1789,8 @@ extern int main()
     if (ctwinCode != 0) return ctwinCode;
     int dynCxxCode = DynCxxGlobalLegs();
     if (dynCxxCode != 0) return dynCxxCode;
+    int opfreeCode = OpfreeUnaryLegs();
+    if (opfreeCode != 0) return opfreeCode;
     int wideidCode = WideIdNativeLegs();
     if (wideidCode != 0) return wideidCode;
     int wideidAddCode = WideIdNativeAddLegs(0);

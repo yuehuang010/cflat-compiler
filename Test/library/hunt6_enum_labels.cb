@@ -1,0 +1,11 @@
+// Enums, a struct static and a const global used as case labels (test_basic.cb hunt6 legs).
+import "hunt6_enum_base.cb";
+enum HKind : int { Lit = 0, Ref, Neg };
+namespace HNs { enum HMode : int { A = 4, B, C = 10 }; }
+enum HSmall : u8 { SA = 0, SB = 200, SC = 255 };
+enum HBig : i64 { BX = 4294967296, BY = -5 };
+enum HU : u32 { UHi = 4000000000, ULo = 1 };
+enum HNeg : int { M = -2, P = 1 << 3, Q = -2 + 5, R = 8 * 2 };
+enum HSz : int { SzN = 4 };
+const int HLimit = 3;
+struct HCfg { static const int Lim = 4; };
