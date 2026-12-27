@@ -21,6 +21,8 @@ Do not modify the root `./vcpkg.json` without explicit permission.
 
 Use the repo-root `scratch/` folder for ALL temporary files - throwaway `.cb` repros, scratch scripts, intermediate outputs, compiled binaries used for one-off checks. Do not use the system temp directory or the session scratchpad; keeping temp files in `scratch/` makes them easy to inspect and clean up. `scratch/` is gitignored, and files there are never picked up by `test.bat` / `test_example.bat` wildcards.
 
+One subfolder per task: `scratch/<task>/`, nothing loose in `scratch/` itself, logs included. Its first file is `TASK.md`, one line: `<what> | opened <date> | delete when <condition>`. When the task is done, fold any repro worth keeping into its issue file, then delete the whole folder by its absolute path.
+
 ## Agent Delegation: Cost vs Intelligence
 
 Before delegating, first decide whether delegation is proportionate. Account for the cost of

@@ -111,6 +111,8 @@ compiler):**
     template kinds). Probe them - it is cheap and sets the real scope.
   - **Sub-case axis**: a deferred or filed item is often two sub-cases with
     different answers (e.g. mixed vs fully-generic). Split and test each.
+- ALL temp files of the run go in one folder, `scratch/<prefix>/`, nothing loose in `scratch/`. First file:
+  `TASK.md`, one line: `<what> | opened <date> | delete when <condition>`. It is deleted whole after the merge.
 - Write the matrix as a probe corpus in the agent's own `scratch/<prefix>/` directory and run
   every cell against the CURRENT binary, recording verbatim pre-fix behaviour
   per cell. A leg that behaves identically before and after the fix tests

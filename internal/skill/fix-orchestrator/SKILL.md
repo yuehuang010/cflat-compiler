@@ -51,8 +51,22 @@ master and refused or wrong on the branch goes back at once, without spending a 
 lines. A bar is green with 0 failed in every suite line plus "BAR DONE".
 
 **Scripts.** Tracked: `internal/skill/fix-issue/branch.py` (status, squash), `internal/skill/fix-orchestrator/bulk_land.sh`,
-`internal/skill/fix-orchestrator/prune_compiled.py` (disk, next paragraph).
+`internal/skill/fix-orchestrator/prune_compiled.py` (see Disk).
 The rest live in gitignored `scratch/` and are rewritten from this list when missing (table below).
+
+**Scratch folders** (maintainer, 2026-12-26: one subfolder per task, so finished work can be deleted whole).
+- Every task gets ONE folder, made before its first file: `scratch/<task>/`, in a box `scratch/box<N>/<slug>/`.
+  Briefs, probes, logs, commit messages, binaries: all inside. Nothing loose in `scratch/` or `scratch/box<N>/`,
+  except the box's own files (`scratch/resume_box<N>.md`, closeout.md, box scripts) and the shared scripts below.
+- Its first file is `TASK.md`, one line: `<what> | opened <date> | delete when <landed / answered / box closed>`.
+  A folder without one is an orphan: read it, then add the line or ask.
+- The task ends -> its folder goes in the same turn, by its literal absolute path. First move out what must live:
+  a repro into the issue file itself (fenced code, never only a path), a ruling into the issue file, a script worth
+  reusing into the table below. Parked work keeps its folder; the line says `parked, fix/<slug>`.
+- `scratch/repro_keep/<slug>/` is only for probes an OPEN issue names by path. Issue file deleted or no longer
+  naming it -> that folder goes too.
+- Box close: read every `TASK.md` (`head -1 scratch/*/TASK.md scratch/box<N>/*/TASK.md`), delete what is due, list
+  what stays and why in closeout.md. A folder you did not make and whose line does not settle it: ask first.
 
 **Disk** (maintainer, 2026-12-26: leftovers clean themselves up). A private compiler copy with its cache is
 2 to 7 GB, so nothing compiled stays in `scratch/` once its run is over; sources, scripts, reports, logs do.
@@ -66,7 +80,7 @@ The rest live in gitignored `scratch/` and are rewritten from this list when mis
 | Script | Does |
 |--------|------|
 | `scratch/mk_wt.sh <name>` | worktree `../cflat-fix-<name>` on `fix/<name>`, with `scratch/briefs/` |
-| `scratch/bar_wt.sh <worktree> <name> [torch]` | the full landing bar into `scratch/bar_<name>.log`: "HEAD <sha>", build, header-parse budget cold and warm, `test.sh`, examples, libs, torch if C++ interop changed, "BAR DONE" |
+| `scratch/bar_wt.sh <worktree> <name> [torch]` | the full landing bar into `scratch/bars/<name>/bar.log` (its other logs beside it; the folder goes at box close): "HEAD <sha>", build, header-parse budget cold and warm, `test.sh`, examples, libs, torch if C++ interop changed, "BAR DONE" |
 | `scratch/box19/heavy_wait.sh <worktree>` | blocks while 2 other checkouts build or test, or under 35% memory is free |
 | `scratch/box<N>/mem_guard.sh` | every 5 s: stops, by PID, one compiler process of a `cflat-fix-*` worktree over 16 GB, or the largest when under 12% memory is free; logs it |
 | `scratch/rebuild_main.sh` | rebuilds the main checkout after a landing, `--init-local`, one probe |
@@ -123,8 +137,8 @@ user. Nothing changed: say so in a line, do not repeat the state table.
 
 From 2 h before the deadline: start nothing new, land what is reviewed, then a green final build. At the
 deadline: write `scratch/box<N>/closeout.md` (landed with hashes, open rounds with branch and brief, assumptions with
-veto open, candidates found, gates owed), update Queue.md and the box status memory, prune the
-compiled leftovers (Disk), stop the memory guard, delete the heartbeat. A closed box needs a new word from the user to go on.
+veto open, candidates found, gates owed), update Queue.md and the box status memory, delete the finished
+task folders (Scratch folders), prune the compiled leftovers (Disk), stop the memory guard, delete the heartbeat. A closed box needs a new word from the user to go on.
 
 ## Step 0 - Resolve the issue and tier
 
@@ -272,8 +286,8 @@ git -C ../cflat-fix-<slug> rev-list --count master..HEAD   # must print 1
 
 ```bash
 # rebase + ancestor check + single-commit squash; exits 1 on a conflict or a bad message
-git -C ../cflat-fix-<slug> log -1 --format=%B > scratch/<slug>.msg   # keep the branch's message
-python3 internal/skill/fix-issue/branch.py squash ../cflat-fix-<slug> -F scratch/<slug>.msg
+git -C ../cflat-fix-<slug> log -1 --format=%B > scratch/box<N>/<slug>/commit.msg   # keep the branch's message
+python3 internal/skill/fix-issue/branch.py squash ../cflat-fix-<slug> -F scratch/box<N>/<slug>/commit.msg
 # re-verify after rebase (skippable ONLY if the rebase was a no-op - "up to date" -
 # and the full bar already ran green on this exact commit)
 cd ../cflat-fix-<slug> && ./cmake_build.sh release && ./test.sh Release && bash test_example.sh Release

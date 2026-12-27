@@ -6,7 +6,8 @@
   --idle <hours>                        only a <dir> in which nothing changed for that long
 
 Removed below each <dir>: compiled files (Mach-O / ELF / PE programs and objects, archives, LLVM
-bitcode, recognised by content), `.ll` dumps, `.dSYM` bundles and `.cflat` compiler caches.
+bitcode, recognised by content), `.ll` dumps, `.dSYM` bundles, `.cflat` compiler caches and renamed
+copies of one, and the JSON the compiler writes (`*.cflat-dep.json`, `*.time-trace.json`). Other `.json` stays.
 Every <dir> must be a real directory inside this checkout's scratch/. Skipped, with a note: a
 folder holding a git checkout or a `.keep-built` file (a built tool still in use), and a <dir> that a running process names. Links are never followed.
 """
@@ -16,18 +17,24 @@ MAGIC = (b'\xcf\xfa\xed\xfe', b'\xce\xfa\xed\xfe', b'\xca\xfe\xba\xbe', b'\x7fEL
          b'\xde\xc0\x17\x0b')
 
 TEXT = ('.cb', '.c', '.h', '.hpp', '.cpp', '.md', '.txt', '.py', '.sh', '.json', '.log', '.diff', '.patch')
+GENERATED = ('.cflat-dep.json', '.time-trace.json', '.ll')
 
 def compiled(path, name):
+    if name.endswith(GENERATED):
+        return True
     if name.endswith(TEXT):
         return False
-    if name.endswith('.ll'):
-        return True
     try:
         with open(path, 'rb') as f:
             head = f.read(4)
     except OSError:
         return False
     return head in MAGIC or (head[:2] == b'MZ' and name.lower().endswith(('.exe', '.dll', '.obj')))
+
+def cache_copy(path):
+    """A compiler cache under another name: parser tables beside one of the cache's own folders."""
+    return os.path.isfile(os.path.join(path, 'parser_tables.bin')) and any(
+        os.path.isdir(os.path.join(path, sub)) for sub in ('runtime', 'cheaders', 'macsdk'))
 
 def visit(path, found, newest):
     """Collects (path, bytes, is_dir) of every compiled item; returns the newest change below path."""
@@ -42,7 +49,7 @@ def visit(path, found, newest):
         st = e.stat(follow_symlinks=False)
         newest = max(newest, st.st_mtime)
         if e.is_dir():
-            if e.name == '.cflat' or e.name.endswith('.dSYM'):
+            if e.name == '.cflat' or e.name.endswith('.dSYM') or cache_copy(e.path):
                 total = 0
                 for root, _, files in os.walk(e.path):
                     total += sum(os.lstat(os.path.join(root, f)).st_blocks * 512 for f in files)
